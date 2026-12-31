@@ -2251,6 +2251,11 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ListServiceAccounts"
                     | "CreatePolicy"
                     | "UpdatePolicy"
+                    | "DeletePolicy"
+                    | "SearchPolicyBindings"
+                    | "AttachPolicies"
+                    | "DetachPolicies"
+                    | "ReplacePolicyBindings"
                     | "CreateUser"
                     | "ResetUserSecret"
                     | "SetUserAccess"
@@ -2358,7 +2363,10 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             "CreateSiteResync" | "CancelSiteResync" => !disabled
                 .iter()
                 .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteResync")),
-            "CreatePolicy" | "UpdatePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
+            "CreatePolicy" | "UpdatePolicy" | "DeletePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
+            "AttachPolicies" | "DetachPolicies" | "ReplacePolicyBindings" => !disabled
+                .iter()
+                .any(|name| matches!(name.as_str(), "GetUser" | "GetPolicy" | "SearchPolicyBindings")),
             "CreateUser" | "ResetUserSecret" | "EnableUser" | "DisableUser" | "DeleteUser" => {
                 !disabled.iter().any(|name| name == "GetUser")
             }
@@ -3329,8 +3337,18 @@ mod tests {
         ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
-            assert_eq!(cluster_methods(&[]).contains(&method), matches!(method, "CreatePolicy" | "UpdatePolicy"));
+            assert!(cluster_methods(&[]).contains(&method));
+            assert!(!cluster_methods(&["GetPolicy".into()]).contains(&method));
+            assert!(
+                !intersect_peer_methods(cluster_methods(&[]), &[peer_capabilities(&cluster_methods(&[method.into()]))])
+                    .contains(&method)
+            );
             assert_eq!(requires_inactive_site_replication(method), method != "CreatePolicy");
+        }
+        for method in ["AttachPolicies", "DetachPolicies", "ReplacePolicyBindings"] {
+            for read in ["SearchPolicyBindings", "GetUser"] {
+                assert!(!cluster_methods(&[read.into()]).contains(&method));
+            }
         }
         assert!(!requires_inactive_site_replication("GetPolicy"));
     }

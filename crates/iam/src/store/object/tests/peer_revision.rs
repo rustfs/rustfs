@@ -52,6 +52,23 @@ async fn peer_revision_rejects_stale_policy_and_does_not_reinstall_a_deleted_doc
         .unwrap();
     assert!(matches!(reader.refresh_policy_revision(name, changed).await, Err(Error::NoSuchPolicy)));
     assert!(reader.refresh_policy_revision("readonly", changed).await.is_err());
+    assert!(reader.refresh_policy_absence("readonly").await.is_err());
+    reader.refresh_policy_absence(name).await.expect("publish deletion");
+    assert!(!cold.cache.snapshot().policy_docs.contains_key(name));
+    let recreated = writer
+        .prepare_policy_change(name, PolicyChange::Create(policy_fixture()), |_| false)
+        .await
+        .expect("prepare replacement")
+        .commit()
+        .await
+        .expect("create replacement")
+        .expect("replacement generation");
+    reader
+        .refresh_policy_revision(name, recreated)
+        .await
+        .expect("publish replacement");
+    assert!(matches!(reader.refresh_policy_absence(name).await, Err(Error::PolicyRevisionMismatch)));
+    assert!(cold.cache.snapshot().policy_docs.contains_key(name));
 }
 
 #[tokio::test]

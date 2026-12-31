@@ -1755,7 +1755,7 @@ impl Store for ObjectStore {
             let edit = self.lock_policy(name).await?;
             edit.current().await?;
             self.ensure_policy_unbound(name).await?;
-            return edit.delete().await;
+            return edit.delete(None).await;
         }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {

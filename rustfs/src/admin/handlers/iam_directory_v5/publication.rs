@@ -223,6 +223,7 @@ impl IamWrite {
         let iam = app.iam().handle();
         let local = async {
             match revision {
+                IamCacheRevision::PolicyAbsent => iam.refresh_policy_absence(id).await,
                 IamCacheRevision::Policy(expected) => iam.refresh_policy_revision(id, expected).await,
                 IamCacheRevision::User(expected) => iam.refresh_user_revision(id, expected).await,
                 IamCacheRevision::UserAccess { principal, mapping } => {
@@ -243,7 +244,9 @@ impl IamWrite {
         // Revoke after publication so a stale cached policy cannot mint a
         // replacement session between revocation and the refresh.
         match revision {
-            IamCacheRevision::Policy(_) => revoke_express_iam_policy_cluster_wide(Some(app)).await?,
+            IamCacheRevision::Policy(_) | IamCacheRevision::PolicyAbsent => {
+                revoke_express_iam_policy_cluster_wide(Some(app)).await?
+            }
             _ => revoke_express_principal_cluster_wide(Some(app), [id]).await?,
         }
         local_result?;

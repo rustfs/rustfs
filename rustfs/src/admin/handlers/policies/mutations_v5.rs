@@ -193,7 +193,7 @@ async fn mutate(
         (None, Some(_)) => PolicyChange::Delete,
         (None, None) => return Err(s3_error!(InvalidRequest)),
     };
-    let mut guards = IamWrite::acquire(&req, &store, operation, document.is_some()).await?;
+    let mut guards = IamWrite::acquire(&req, &store, operation, true).await?;
     let current = authenticate_settings_request(&mut req).await?;
     guards.check(&current)?;
     let directory = DirectoryRequest::resolve(&req).await?;
@@ -243,13 +243,8 @@ async fn mutate(
             Some(revision) => json!({"etag":policy_etag(store.id, &id, revision)}),
             None => json!({}),
         };
-        if let Some(revision) = committed {
-            guards
-                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt)
-                .await?;
-        } else {
-            permit.finish(&receipt).await?;
-        }
+        let revision = committed.map_or(IamCacheRevision::PolicyAbsent, IamCacheRevision::Policy);
+        guards.finish(permit, &app, &id, revision, &receipt).await?;
         reply(&id, deleting, &receipt)
     })
     .await
