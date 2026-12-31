@@ -193,7 +193,7 @@ async fn mutate(
         (None, Some(_)) => PolicyChange::Delete,
         (None, None) => return Err(s3_error!(InvalidRequest)),
     };
-    let guards = IamWrite::acquire(&req, &store, operation, document.is_some()).await?;
+    let mut guards = IamWrite::acquire(&req, &store, operation, document.is_some()).await?;
     let current = authenticate_settings_request(&mut req).await?;
     guards.check(&current)?;
     let directory = DirectoryRequest::resolve(&req).await?;
@@ -222,6 +222,7 @@ async fn mutate(
             })
             .await
             .map_err(write_error)?;
+        guards.prepare_replication().await?;
         let permit = match replay.begin(&store).await? {
             Admission::Replay(value) => return reply(&id, deleting, &value),
             Admission::Fresh(permit) => permit,
@@ -244,7 +245,7 @@ async fn mutate(
         };
         if let Some(revision) = committed {
             guards
-                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt)
+                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt, changed)
                 .await?;
         } else {
             permit.finish(&receipt).await?;

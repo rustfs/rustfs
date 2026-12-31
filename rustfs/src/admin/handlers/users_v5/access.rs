@@ -171,7 +171,7 @@ impl Operation for SetUserAccessV5Handler {
             (AdminAction::RemoveUserFromGroupAdminAction, change.remove_groups.len()),
         ];
         authorize(&DirectoryRequest::resolve(&req).await?, &actions).await?;
-        let guards = IamWrite::acquire(
+        let mut guards = IamWrite::acquire(
             &req,
             &store,
             "SetUserAccess",
@@ -209,22 +209,24 @@ impl Operation for SetUserAccessV5Handler {
         tokio::spawn(async move {
             let matches = |record: &UserAccessRecord| access_etag(store.id, &id, record) == change.etag;
             let mut changed = false;
-            let (permit, committed) = if let Some(site) = guards.site() {
+            let (permit, committed) = if let Some(site) = guards.site().cloned() {
                 let policies = change.policies.as_deref().ok_or_else(|| s3_error!(InvalidArgument))?;
                 let plan = iam
                     .prepare_user_policy_replacement(&id, policies, matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication().await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,
                 };
-                (permit, plan.commit_fenced(&mut changed, site).await)
+                (permit, plan.commit_fenced(&mut changed, &site).await)
             } else {
                 let plan = iam
                     .prepare_user_access(&id, &change.add_groups, &change.remove_groups, change.policies.as_deref(), matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication().await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,
@@ -247,7 +249,7 @@ impl Operation for SetUserAccessV5Handler {
                 principal: next.direct.principal_revision,
                 mapping: next.direct.mapping_revision,
             };
-            guards.finish(permit, &ctx, &id, revision, &receipt).await?;
+            guards.finish(permit, &ctx, &id, revision, &receipt, changed).await?;
             response(&id, receipt)
         })
         .await

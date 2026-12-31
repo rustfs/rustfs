@@ -2228,6 +2228,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateUser"
                     | "ResetUserSecret"
                     | "SetUserAccess"
+                    | "EnableUser"
+                    | "DisableUser"
                     | "DeleteUser"
                     | "GetPoolMaintenance"
                     | "ListTiers"
@@ -2331,7 +2333,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                 .iter()
                 .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteResync")),
             "CreatePolicy" | "UpdatePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
-            "CreateUser" | "ResetUserSecret" | "DeleteUser" => !disabled.iter().any(|name| name == "GetUser"),
+            "CreateUser" | "ResetUserSecret" | "EnableUser" | "DisableUser" | "DeleteUser" => {
+                !disabled.iter().any(|name| name == "GetUser")
+            }
             "SetUserAccess" => !disabled.iter().any(|name| matches!(name.as_str(), "GetGroup" | "GetPolicy")),
             _ => true,
         })
@@ -2683,7 +2687,7 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
     if single_node && inactive_site && enabled.contains(&"CreateUser") {
         features.push("CREATE_USER_INITIAL_ACCESS");
     }
-    if !single_node && enabled.contains(&"SetUserAccess") {
+    if (!single_node || !inactive_site) && enabled.contains(&"SetUserAccess") {
         features.push("USER_ACCESS_POLICIES_ONLY");
     }
     let mut result = json!({
@@ -2733,10 +2737,17 @@ fn is_iam_write(method: &str) -> bool {
     )
 }
 
+pub(super) fn replicated_iam_write(method: &str) -> bool {
+    matches!(
+        method,
+        "CreateUser" | "EnableUser" | "DisableUser" | "DeleteUser" | "CreatePolicy" | "SetUserAccess"
+    )
+}
+
 fn requires_inactive_site_replication(method: &str) -> bool {
     method == "ProvisionBucket"
         || super::groups_v5::is_group_write(method)
-        || (is_iam_write(method) && !matches!(method, "CreateUser" | "RevokeAccessKeySessions"))
+        || (is_iam_write(method) && method != "RevokeAccessKeySessions" && !replicated_iam_write(method))
 }
 
 #[async_trait::async_trait]
@@ -3158,7 +3169,7 @@ mod tests {
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
             assert!(is_iam_write(method));
-            assert!(requires_inactive_site_replication(method));
+            assert_eq!(requires_inactive_site_replication(method), method != "CreatePolicy");
             assert_eq!(
                 local_methods(&["GetIdentityProvider".into()]).contains(&method),
                 method == "CreateIdentityProvider"
@@ -3180,7 +3191,7 @@ mod tests {
             assert!(!intersect_peer_methods(cluster_methods(&[]), &[peer]).contains(&"SetUserAccess"));
         }
         assert!(is_iam_write("SetUserAccess"));
-        assert!(requires_inactive_site_replication("SetUserAccess"));
+        assert!(!requires_inactive_site_replication("SetUserAccess"));
     }
 
     #[test]
@@ -3213,7 +3224,7 @@ mod tests {
             assert!(local_methods(&[]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
             assert!(is_iam_write(method));
-            assert!(requires_inactive_site_replication(method));
+            assert_eq!(requires_inactive_site_replication(method), method != "CreatePolicy");
             for dependency in [
                 method,
                 read,
@@ -3240,7 +3251,7 @@ mod tests {
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
             assert!(is_iam_write(method));
-            assert!(requires_inactive_site_replication(method));
+            assert_eq!(requires_inactive_site_replication(method), method != "CreatePolicy");
             assert_eq!(
                 local_methods(&["GetServiceAccount".into()]).contains(&method),
                 matches!(method, "CreateServiceAccount" | "IssueServiceAccount")
@@ -3250,7 +3261,7 @@ mod tests {
     }
 
     #[test]
-    fn user_writes_require_locks_and_inactive_site_replication() {
+    fn user_writes_require_locks_and_supported_site_publication() {
         for method in [
             "CreateUser",
             "ResetUserSecret",
@@ -3263,10 +3274,13 @@ mod tests {
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert_eq!(
                 cluster_methods(&[]).contains(&method),
-                matches!(method, "CreateUser" | "ResetUserSecret" | "DeleteUser")
+                matches!(method, "CreateUser" | "ResetUserSecret" | "EnableUser" | "DisableUser" | "DeleteUser")
             );
             assert!(is_iam_write(method));
-            assert_eq!(requires_inactive_site_replication(method), method != "CreateUser");
+            assert_eq!(
+                requires_inactive_site_replication(method),
+                matches!(method, "ResetUserSecret" | "ResetUserMfa")
+            );
         }
         assert!(!requires_inactive_site_replication("RevokeAccessKeySessions"));
         assert!(!requires_inactive_site_replication("GetUser"));
@@ -3275,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_writes_require_locks_and_inactive_site_replication() {
+    fn policy_writes_require_locks_and_supported_site_publication() {
         for method in [
             "CreatePolicy",
             "UpdatePolicy",
@@ -3287,7 +3301,7 @@ mod tests {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert_eq!(cluster_methods(&[]).contains(&method), matches!(method, "CreatePolicy" | "UpdatePolicy"));
-            assert!(requires_inactive_site_replication(method));
+            assert_eq!(requires_inactive_site_replication(method), method != "CreatePolicy");
         }
         assert!(!requires_inactive_site_replication("GetPolicy"));
     }
@@ -3814,11 +3828,27 @@ mod tests {
     }
 
     #[test]
-    fn active_sites_only_allow_basic_creation_and_session_revocation() {
-        let mut methods = vec!["CreateUser", "DeleteUser", "RevokeAccessKeySessions"];
+    fn active_sites_advertise_only_replicated_user_operations() {
+        let mut methods = vec![
+            "CreateUser",
+            "DeleteUser",
+            "SetUserAccess",
+            "ResetUserSecret",
+            "ReplacePolicyBindings",
+            "RevokeAccessKeySessions",
+        ];
         methods.retain(|method| !requires_inactive_site_replication(method));
         let doc = render_deployment_capabilities(methods, true, false, false);
-        assert_eq!(doc["methods"], json!(["CreateUser", "RevokeAccessKeySessions"]));
+        assert_eq!(
+            doc["methods"],
+            json!(["CreateUser", "DeleteUser", "SetUserAccess", "RevokeAccessKeySessions"])
+        );
+        assert!(doc.to_string().contains("USER_ACCESS_POLICIES_ONLY"));
+        for method in ["EnableUser", "DisableUser"] {
+            assert!(!cluster_methods(&["GetUser".into()]).contains(&method));
+            let peer = cluster_methods(&[method.into()]);
+            assert!(!intersect_peer_methods(cluster_methods(&[]), &[peer]).contains(&method));
+        }
         assert!(!doc.to_string().contains("CREATE_USER_INITIAL_ACCESS"));
     }
 

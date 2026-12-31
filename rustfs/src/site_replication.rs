@@ -1178,7 +1178,7 @@ pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Resul
 /// and the local lifecycle guard are acquired first, as for a standalone edit.
 pub(crate) async fn lock_site_replication_for_iam(
     store: Arc<ECStore>,
-    create_user: bool,
+    replicated_write: bool,
     distributed: bool,
 ) -> S3Result<WriteCommitGuard> {
     state_lock::with_site_replication_state_lock_on(store.clone(), move |guard| async move {
@@ -1189,7 +1189,7 @@ pub(crate) async fn lock_site_replication_for_iam(
             && (state.removal_pending()
                 || state.pending_endpoint_refresh.is_some()
                 || state.pending_rotation.is_some()
-                || (state.enabled() && !create_user))
+                || (state.enabled() && !replicated_write))
         {
             return Err(s3_error!(ServiceUnavailable));
         }
@@ -1201,11 +1201,11 @@ pub(crate) async fn lock_site_replication_for_iam(
     .await
 }
 
-/// Queue a snapshot before creating the user. The state lock stays held
+/// Queue a snapshot before an IAM edit. The state lock stays held
 /// through the IAM commit and cache publication, so a worker cannot observe
 /// the request early. A failed commit only causes a redundant snapshot.
 /// Deletes must still use explicit tombstones and cannot use this path.
-pub(crate) async fn prepare_site_user_creation(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<bool> {
+pub(crate) async fn prepare_site_iam_snapshot(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<bool> {
     use rustfs_site_replication::{SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, record_iam_snapshot_retries};
     let Some(mut state) = read_iam_site_state(store.clone(), true)
         .await?
@@ -1230,7 +1230,7 @@ pub(crate) async fn prepare_site_user_creation(store: Arc<ECStore>, guard: &Writ
             event.id = uuid::Uuid::new_v4().to_string();
         }
     }
-    if record_iam_snapshot_retries(&mut state, &local, "IAM user creation")? != 0 {
+    if record_iam_snapshot_retries(&mut state, &local, "IAM change")? != 0 {
         return Err(s3_error!(ServiceUnavailable));
     }
     let tx = RustfsConfigWriteTx {
@@ -1243,9 +1243,68 @@ pub(crate) async fn prepare_site_user_creation(store: Arc<ECStore>, guard: &Writ
     Ok(true)
 }
 
+/// A snapshot cannot carry an absent record. Keep the deletion mark and
+/// the per-peer tombstone under the same fence as the committed IAM edit.
+pub(crate) async fn record_site_iam_removal(
+    store: Arc<ECStore>,
+    guard: &WriteCommitGuard,
+    id: &str,
+    delete_user: bool,
+) -> S3Result<()> {
+    use rustfs_site_replication::{iam_item_deletion_mark_entities, record_failed_iam_delivery};
+    let mut state = read_iam_site_state(store.clone(), true)
+        .await?
+        .filter(SiteReplicationState::enabled)
+        .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let local = rustfs_site_replication::current_local_runtime_peer(&HOST, &state);
+    if local.deployment_id != store.id.to_string() || guard.is_lock_lost() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let version = Some(SITE_REPL_API_VERSION.to_owned());
+    let item = SRIAMItem {
+        r#type: if delete_user { "iam-user" } else { "policy-mapping" }.to_owned(),
+        iam_user: delete_user.then(|| rustfs_madmin::SRIAMUser {
+            access_key: id.to_owned(),
+            is_delete_req: true,
+            user_req: None,
+            api_version: version.clone(),
+        }),
+        policy_mapping: (!delete_user).then(|| SRPolicyMapping {
+            user_or_group: id.to_owned(),
+            user_type: sr_wire_user_type(UserType::Reg, false),
+            is_group: false,
+            policy: String::new(),
+            updated_at: Some(now),
+            api_version: version.clone(),
+            ..Default::default()
+        }),
+        updated_at: Some(now),
+        api_version: version,
+        ..Default::default()
+    };
+    let peers = state
+        .peers
+        .values()
+        .filter(|peer| peer.deployment_id != local.deployment_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    record_iam_deletion_marks(&mut state, &iam_item_deletion_mark_entities(&item), now);
+    for peer in peers {
+        record_failed_iam_delivery(&mut state, &peer, &item, "Pending IAM removal")?;
+    }
+    let tx = RustfsConfigWriteTx {
+        store,
+        guard: guard.clone(),
+    };
+    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))
+}
+
 // The scheduled snapshot survives an offline peer or interrupted request.
 // Bound the first attempt independently of the periodic recovery worker.
-pub(crate) async fn deliver_site_user_creation() {
+pub(crate) async fn deliver_site_iam_snapshot() {
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         rustfs_site_replication::drain_site_replication_iam_snapshot(&HOST),

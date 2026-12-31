@@ -207,6 +207,43 @@ async fn four_node_site_replication_converges_iam_user_created_on_a_non_coordina
         user_exists(&site_a.cluster, 2, &user).await?,
         "the user must be visible on every site A node"
     );
+
+    let path = format!("/rustfs/admin/v5/users/{user}");
+    let read = |node| node_admin(&site_a.cluster, node, Method::GET, &path, None);
+    let (status, body) = read(2).await?;
+    assert_eq!(status, StatusCode::OK);
+    let initial: Value = serde_json::from_str(&body)?;
+    assert_eq!(initial["status"], "ENABLED");
+    let condition = serde_json::json!({"etag": initial["etag"]}).to_string();
+    let (status, _) = node_admin(&site_a.cluster, 3, Method::POST, &format!("{path}:disable"), Some(condition.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (stale, _) = node_admin(&site_a.cluster, 0, Method::POST, &format!("{path}:enable"), Some(condition)).await?;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    let path_ref = path.as_str();
+    wait_until(
+        Duration::from_secs(90),
+        || async move {
+            let (status, body) = node_admin(site_b_cluster, 1, Method::GET, path_ref, None).await?;
+            Ok(status == StatusCode::OK && serde_json::from_str::<Value>(&body)?["status"] == "DISABLED")
+        },
+        "disabled user on site B",
+    )
+    .await?;
+    let (status, body) = read(0).await?;
+    assert_eq!(status, StatusCode::OK);
+    let disabled: Value = serde_json::from_str(&body)?;
+    assert_eq!(disabled["status"], "DISABLED");
+    let revision = disabled["etag"].as_str().ok_or("missing disabled user revision")?;
+    let deletion = format!("{path}?etag={}", urlencoding::encode(revision));
+    let (status, _) = node_admin(&site_a.cluster, 1, Method::DELETE, &deletion, None).await?;
+    assert!(status.is_success());
+    wait_until(
+        Duration::from_secs(90),
+        || async move { Ok(!user_exists(site_b_cluster, 2, user_ref).await?) },
+        "user tombstone on site B",
+    )
+    .await?;
+    assert!(!user_exists(&site_a.cluster, 3, &user).await?);
     Ok(())
 }
 

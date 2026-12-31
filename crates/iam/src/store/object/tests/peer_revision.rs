@@ -436,6 +436,19 @@ async fn peer_revision_requires_a_distributed_fence_before_any_write() {
     );
     assert!(!changed);
     assert!(
+        iam.prepare_user_change(name, UserChange::Status(rustfs_madmin::AccountStatus::Disabled), |r| r == user)
+            .await
+            .expect("prepare status change")
+            .commit_fenced(&mut changed, site)
+            .await
+            .is_err()
+    );
+    assert!(!changed);
+    assert_eq!(
+        iam.user_status_with_revision(name).await.expect("unchanged status"),
+        (rustfs_madmin::AccountStatus::Enabled, Some(user))
+    );
+    assert!(
         iam.prepare_user_change(name, UserChange::Delete, |r| r == user)
             .await
             .expect("prepare deletion")

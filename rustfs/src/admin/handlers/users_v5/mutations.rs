@@ -126,7 +126,7 @@ impl Operation for UserMutationV5Handler {
             Self::Delete => delete_condition(&req)?,
             Self::Enable | Self::Disable => status_condition(&mut req).await?,
         };
-        let guards = IamWrite::acquire(&req, &store, method, matches!(operation, Self::Delete)).await?;
+        let mut guards = IamWrite::acquire(&req, &store, method, true).await?;
         // Recheck both the caller and the actual operation after any wait,
         // before consulting a receipt, even when the target was deleted.
         let current = authenticate_settings_request(&mut req).await?;
@@ -162,6 +162,7 @@ impl Operation for UserMutationV5Handler {
                 .prepare_user_change(&id, change, |revision| user_etag(store.id, &id, revision) == etag)
                 .await
                 .map_err(write_error)?;
+            guards.prepare_replication().await?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return operation.reply(&id, &value),
                 Admission::Fresh(permit) => permit,
@@ -183,7 +184,7 @@ impl Operation for UserMutationV5Handler {
                 None => json!({}),
             };
             guards
-                .finish(permit, &context, &id, IamCacheRevision::User(next), &receipt)
+                .finish(permit, &context, &id, IamCacheRevision::User(next), &receipt, changed)
                 .await?;
             operation.reply(&id, &receipt)
         })
