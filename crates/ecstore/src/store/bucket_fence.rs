@@ -214,13 +214,11 @@ impl BucketIncarnationFenceGuard {
 
     pub(super) fn ensure_held(&self) -> Result<()> {
         if self.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "bucket_incarnation_validation",
-                bucket: self.bucket.clone(),
-                object: crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT.to_owned(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "bucket_incarnation_validation",
+                &self.bucket,
+                crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT,
+            ));
         }
         Ok(())
     }

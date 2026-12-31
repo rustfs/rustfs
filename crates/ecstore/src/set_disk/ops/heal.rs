@@ -4555,13 +4555,7 @@ fn finalize_object_heal_result(
         result.metadata_repair_verified = false;
         result.legacy_identity_unverified = false;
         *absence = None;
-        error = Some(Error::NamespaceLockQuorumUnavailable {
-            mode: "write",
-            bucket: bucket.to_owned(),
-            object: object.to_owned(),
-            required: 1,
-            achieved: 0,
-        });
+        error = Some(Error::namespace_lock_unavailable("write", bucket, object));
     }
     if error.is_some() {
         result.quorum_selected_data_dir = None;

@@ -5936,13 +5936,11 @@ impl ECStore {
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "copy_object_bucket_generation",
-                bucket: dst_bucket.to_string(),
-                object: dst_object.clone(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "copy_object_bucket_generation",
+                dst_bucket,
+                &dst_object,
+            ));
         }
         if dst_opts.overwrites_existing_version() && !is_meta_bucketname(dst_bucket) {
             let incarnation_id =

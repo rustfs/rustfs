@@ -455,13 +455,7 @@ async fn read_legacy_bucket_record(store: &ECStore, path: &str) -> Result<Option
 /// A lost migration lock is transient: startup retries
 /// `NamespaceLockQuorumUnavailable`, so the node retries the bucket.
 fn migration_locks_lost(bucket: &str, path: &str) -> Error {
-    Error::NamespaceLockQuorumUnavailable {
-        mode: "bucket_metadata_migration",
-        bucket: bucket.to_owned(),
-        object: path.to_owned(),
-        required: 1,
-        achieved: 0,
-    }
+    Error::namespace_lock_unavailable("bucket_metadata_migration", bucket, path)
 }
 
 fn migration_lock_error(

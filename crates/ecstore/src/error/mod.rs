@@ -449,6 +449,18 @@ impl StorageError {
         None
     }
 
+    /// A required lock or fence is unavailable. Keep measured quorum counts
+    /// explicit at acquisition sites.
+    pub(crate) fn namespace_lock_unavailable(mode: &'static str, bucket: &str, object: impl Into<String>) -> Self {
+        Self::NamespaceLockQuorumUnavailable {
+            mode,
+            bucket: bucket.to_owned(),
+            object: object.into(),
+            required: 1,
+            achieved: 0,
+        }
+    }
+
     pub fn other<E>(error: E) -> Self
     where
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
