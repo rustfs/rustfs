@@ -2558,10 +2558,16 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
 
 #[cfg(test)]
 fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool) -> Value {
-    render_deployment_capabilities(enabled, single_node, strict_paths, true)
+    render_deployment_capabilities(enabled, single_node, strict_paths, true, true)
 }
 
-fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool, inactive_site: bool) -> Value {
+fn render_deployment_capabilities(
+    enabled: Vec<&str>,
+    single_node: bool,
+    strict_paths: bool,
+    inactive_site: bool,
+    local_bucket_auth: bool,
+) -> Value {
     let mut views = Vec::new();
     if enabled.contains(&"GetBucketQuota") {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
@@ -2677,7 +2683,7 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
     }
-    if enabled.contains(&"ListBucketSummaries") {
+    if local_bucket_auth && enabled.contains(&"ListBucketSummaries") {
         features.push("BUCKET_KIND_FILTER");
     }
     if ["GetBucketQuota", "UpdateBucketQuota", "ClearBucketQuota"]
@@ -2797,7 +2803,7 @@ impl Operation for GetApiCapabilitiesHandler {
         let credentials = req
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-        authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
         if req.uri().query().is_some_and(|query| !query.is_empty()) {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
@@ -2823,10 +2829,13 @@ impl Operation for GetApiCapabilitiesHandler {
             .and_then(|slot| slot.admin_v5_strict_paths.get())
             .copied()
             .unwrap_or(false);
-        Ok(AdminResponse::new(
-            StatusCode::OK,
-            Body::from(render_deployment_capabilities(methods, single_node, strict_paths, inactive_site).to_string()),
-        ))
+        // Kind filtering needs per-bucket checks. Direct root uses the local
+        // owner path even when other callers rely on an external evaluator.
+        let direct_root = owner && cred.session_token.is_empty() && !cred.is_service_account();
+        let local_bucket_auth =
+            direct_root || !rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::is_policy_plugin_ready();
+        let capabilities = render_deployment_capabilities(methods, single_node, strict_paths, inactive_site, local_bucket_auth);
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(capabilities.to_string())))
     }
 }
 
@@ -3895,7 +3904,7 @@ mod tests {
             "RevokeAccessKeySessions",
         ];
         methods.retain(|method| !requires_inactive_site_replication(method));
-        let doc = render_deployment_capabilities(methods, true, false, false);
+        let doc = render_deployment_capabilities(methods, true, false, false, true);
         assert_eq!(
             doc["methods"],
             json!(["CreateUser", "DeleteUser", "SetUserAccess", "RevokeAccessKeySessions"])
