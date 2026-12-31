@@ -6,9 +6,10 @@
 
 use super::{DirectoryRequest, User, mutations::write_error, user_etag};
 use crate::admin::handlers::iam_directory_v5::IamWrite;
+use crate::admin::handlers::mutation_v5::present_request_id;
 use crate::admin::handlers::{
     admin_v5::{read_limited_json_body, valid_etag},
-    bucket_settings_v5::{authenticate_settings_request, present_request_id, present_value},
+    bucket_settings_v5::{authenticate_settings_request, present_value},
     groups_v5::batch,
     iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id},
     mutation_receipt_v5::{Admission, Request},

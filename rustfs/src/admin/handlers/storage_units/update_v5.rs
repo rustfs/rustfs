@@ -8,8 +8,8 @@ use super::{
     storage_config_error, supervise_admin_mutation,
 };
 use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_json_body_with_validated_query};
-use crate::admin::handlers::bucket_settings_v5::present_request_id;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
+use crate::admin::handlers::mutation_v5::UpdateQuery;
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::config::read_admin_server_config_snapshot;
@@ -38,14 +38,6 @@ fn valid_etag(value: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
     name: String,
@@ -54,7 +46,7 @@ struct Patch {
 }
 
 async fn parse(req: &mut AdminRequest) -> S3Result<(StorageUnitMode, String, Option<String>)> {
-    let query: Query = parse_query(req.uri().query())?;
+    let query: UpdateQuery = parse_query(req.uri().query())?;
     if req.method() != Method::PATCH || query.update_mask != "mode" {
         return Err(s3_error!(InvalidArgument));
     }

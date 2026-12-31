@@ -18,6 +18,7 @@ use super::{
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, valid_etag},
     bucket_settings_v5::present_value,
+    mutation_v5::RequestIdQuery as CreateQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, parse_query},
     site_resync_v5::{check_context, first_page, resource_id},
@@ -41,12 +42,6 @@ use receipt::{Key, Record};
 
 pub(crate) struct CreateSiteResyncV5Handler;
 pub(crate) struct CancelSiteResyncV5Handler;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

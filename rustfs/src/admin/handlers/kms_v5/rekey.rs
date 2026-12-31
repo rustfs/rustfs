@@ -9,10 +9,11 @@ use super::{
     AdminRequest, AdminResponse, KmsAdminSnapshot, KmsServiceStatus, Operation, app_context_from_envelope,
     authenticate_settings_request, owned_json_response,
 };
+use crate::admin::handlers::mutation_v5::present_request_id;
 use crate::admin::{
     handlers::{
         admin_v5::{deployment_methods, read_limited_json_body},
-        bucket_settings_v5::{present_request_id, present_value},
+        bucket_settings_v5::present_value,
         operation_cancel_v5::{authorize_rekey, live_rekey, managed_operation, rekey_view},
         operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, write_operation_record},
         recovery_identity,

@@ -11,9 +11,9 @@ use super::admin_v5::{
     decommission_not_pool_leader, deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query,
     single_node_deployment, supports_revisioned_writes, valid_etag,
 };
-use super::bucket_settings_v5::present_request_id;
 use super::cluster_v5::authorize_with_credentials;
 use super::mutation_receipt_v5::{Admission, Request};
+use super::mutation_v5::present_request_id;
 use super::operation_claims_v5::credential_digest;
 use super::pagination_v5::parse_query;
 use super::pool_inventory_v5::{Inventory, decommission_value, inventory};

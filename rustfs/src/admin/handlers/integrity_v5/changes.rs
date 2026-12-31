@@ -9,6 +9,7 @@ mod receipt;
 use super::*;
 use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::present_value;
+use crate::admin::handlers::mutation_v5::RequestIdQuery;
 use crate::admin::handlers::operation_claims_v5::credential_digest;
 use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
 use crate::storage::storage_api::{ECStore, ecstore_error::Error as StorageError, with_config_object_write_lock};
@@ -22,12 +23,6 @@ pub(in crate::admin::handlers) struct CreateIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct PauseIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct ResumeIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct CancelIntegrityJobV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -104,7 +99,7 @@ fn unavailable() -> S3Error {
 }
 
 fn create_query(raw: Option<&str>) -> S3Result<Option<Uuid>> {
-    let query: CreateQuery = parse_query(raw)?;
+    let query: RequestIdQuery = parse_query(raw)?;
     request_id(query.request_id.as_deref())
 }
 
