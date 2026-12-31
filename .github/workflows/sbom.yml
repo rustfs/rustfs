@@ -1,0 +1,300 @@
+name: SBOM, Sign & Attest
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Source commit SHA or tag"
+        type: string
+        required: false
+        default: ""
+      version:
+        description: "Release version label (e.g. 1.1.0)"
+        type: string
+        required: true
+      release_tag:
+        description: "GitHub Release tag (e.g. v1.1.0 or 1.1.0). Defaults to version if empty"
+        type: string
+        required: false
+        default: ""
+      sbom_path:
+        description: "Optional pre-generated Cargo CycloneDX SBOM path to reuse"
+        type: string
+        required: false
+        default: ""
+      image_name:
+        description: "OCI image repository without tag or digest (e.g. docker.io/rustfs/rustfs)"
+        type: string
+        required: false
+        default: ""
+      image_digest:
+        description: "Multi-arch OCI index digest (format: sha256:...)"
+        type: string
+        required: false
+        default: ""
+      attest_release_packages:
+        description: "Attest release binaries (.tar.gz/.zip) and packages (.deb/.rpm)"
+        type: boolean
+        required: false
+        default: false
+      sign_release_assets:
+        description: "Cosign sign-blob SHA256SUMS, provenance, and SBOM on the GitHub Release"
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 1.1.0)"
+        type: string
+        required: true
+      release_tag:
+        description: "GitHub Release tag (optional)"
+        type: string
+        required: false
+        default: ""
+      image_name:
+        description: "OCI image repository (e.g. docker.io/rustfs/rustfs)"
+        type: string
+        required: false
+        default: ""
+      image_digest:
+        description: "Multi-arch OCI index digest (sha256:...)"
+        type: string
+        required: false
+        default: ""
+      attest_release_packages:
+        description: "Attest release binaries and DEB/RPM packages"
+        type: boolean
+        required: false
+        default: false
+      sign_release_assets:
+        description: "Sign SHA256SUMS, provenance, and SBOM release assets"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-sign-attest-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 1/2 SBOM：Cargo 源码级 CycloneDX SBOM（供二进制、DEB、RPM 共用）
+  cargo-sbom:
+    name: Cargo CycloneDX SBOM
+    if: inputs.sbom_path == ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - name: Generate Cargo CycloneDX SBOM
+        run: |
+          mkdir -p dist/sbom
+          cargo cyclonedx \
+            --format json \
+            --spec-version 1.6 \
+            --describe binaries \
+            --override-filename "rustfs-${{ inputs.version }}.sbom"
+          find . -name "rustfs-*.sbom.cdx.json" -exec mv {} dist/sbom/ \;
+          ls -lh dist/sbom/
+
+      - name: Upload Cargo SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cargo-cyclonedx
+          path: dist/sbom/*.cdx.json
+          retention-days: 30
+
+  # 验真 1/3：Docker/OCI 镜像（镜像级 SBOM + Cosign 签名 + SLSA provenance + SBOM attestation）
+  sign-and-attest-image:
+    name: Sign & Attest OCI Image
+    needs: [cargo-sbom]
+    if: ${{ !cancelled() && inputs.image_name != '' && inputs.image_digest != '' && (needs.cargo-sbom.result == 'success' || needs.cargo-sbom.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      # 2/2 SBOM：OCI 镜像级 CycloneDX SBOM（额外覆盖基础镜像 OS 层依赖）
+      - name: Generate OCI image CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: "${{ inputs.image_name }}@${{ inputs.image_digest }}"
+          format: cyclonedx-json
+          output-file: "rustfs-${{ inputs.version }}-image.cdx.json"
+          artifact-name: sbom-image-cyclonedx
+          registry-username: ${{ secrets.REGISTRY_USERNAME }}
+          registry-password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Login to container registry
+        if: secrets.REGISTRY_USERNAME != '' && secrets.REGISTRY_PASSWORD != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ startsWith(inputs.image_name, 'ghcr.io/') && 'ghcr.io' || 'docker.io' }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Keyless sign multi-arch index digest
+        env:
+          IMAGE_REF: "${{ inputs.image_name }}@${{ inputs.image_digest }}"
+        run: |
+          cosign sign --yes \
+            --annotations "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --annotations "org.opencontainers.image.revision=${{ inputs.ref || github.sha }}" \
+            --annotations "org.opencontainers.image.version=${{ inputs.version }}" \
+            "${IMAGE_REF}"
+
+      - name: Attest SLSA build provenance (GitHub API + OCI registry)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ inputs.image_name }}
+          subject-digest: ${{ inputs.image_digest }}
+          push-to-registry: true
+
+      - name: Attest image SBOM (GitHub API + OCI registry)
+        uses: actions/attest-sbom@v2
+        with:
+          subject-name: ${{ inputs.image_name }}
+          subject-digest: ${{ inputs.image_digest }}
+          sbom-path: "rustfs-${{ inputs.version }}-image.cdx.json"
+          push-to-registry: true
+
+      - name: Attach Cosign CycloneDX attestation
+        env:
+          IMAGE_REF: "${{ inputs.image_name }}@${{ inputs.image_digest }}"
+          SBOM_FILE: "rustfs-${{ inputs.version }}-image.cdx.json"
+        run: |
+          cosign attest --yes \
+            --type cyclonedx \
+            --predicate "${SBOM_FILE}" \
+            "${IMAGE_REF}"
+
+  # 验真 2/3：二进制归档包（.tar.gz / .zip）与 DEB / RPM（批量 provenance + 复用 Cargo SBOM）
+  attest-release-packages:
+    name: Attest Binaries & DEB/RPM Packages
+    needs: [cargo-sbom]
+    if: ${{ !cancelled() && inputs.attest_release_packages && (needs.cargo-sbom.result == 'success' || needs.cargo-sbom.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout source (only when reusing repo-local sbom_path)
+        if: inputs.sbom_path != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Download Cargo SBOM artifact
+        if: inputs.sbom_path == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-cargo-cyclonedx
+          path: dist/sbom
+
+      - name: Resolve SBOM path
+        id: sbom
+        env:
+          CUSTOM_SBOM: ${{ inputs.sbom_path }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "${CUSTOM_SBOM}" ]; then
+            echo "path=${CUSTOM_SBOM}" >> "${GITHUB_OUTPUT}"
+          else
+            FOUND="$(find dist/sbom -maxdepth 1 -name '*.cdx.json' | head -n 1)"
+            test -n "${FOUND}"
+            echo "path=${FOUND}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Download release binaries and DEB/RPM packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || inputs.version }}
+        run: |
+          mkdir -p release-pkgs
+          gh release download "${TAG}" \
+            --pattern "*.tar.gz" \
+            --pattern "*.zip" \
+            --pattern "*.deb" \
+            --pattern "*.rpm" \
+            --dir release-pkgs
+          ls -lh release-pkgs/
+
+      - name: Attest SLSA build provenance for binaries & packages
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-pkgs/*.tar.gz
+            release-pkgs/*.zip
+            release-pkgs/*.deb
+            release-pkgs/*.rpm
+
+      - name: Attest Cargo CycloneDX SBOM for binaries & packages
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: |
+            release-pkgs/*.tar.gz
+            release-pkgs/*.zip
+            release-pkgs/*.deb
+            release-pkgs/*.rpm
+          sbom-path: ${{ steps.sbom.outputs.path }}
+
+  # 验真 3/3：Release 校验与证据文件 Cosign blob 签名
+  sign-release-assets:
+    name: Keyless Sign Release Assets
+    if: inputs.sign_release_assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Download and sign release evidence assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || inputs.version }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p release-assets
+          for f in \
+            "SHA256SUMS" \
+            "rustfs-${VERSION}.provenance.json" \
+            "rustfs-${VERSION}.sbom.cdx.json"; do
+            if gh release download "${TAG}" --pattern "${f}" --dir release-assets; then
+              cosign sign-blob --yes \
+                --bundle "release-assets/${f}.sigstore.json" \
+                "release-assets/${f}"
+              gh release upload "${TAG}" "release-assets/${f}.sigstore.json" --clobber
+            fi
+          done
