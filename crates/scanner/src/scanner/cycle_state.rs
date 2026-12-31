@@ -301,7 +301,8 @@ pub struct ScannerCycleRecoveryStatus {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerUsageStateResetResult {
     pub status: String,
     pub mode: String,
@@ -2593,6 +2594,23 @@ async fn delete_reset_config(
     storeapi.delete_config_object(bucket, path, options).await
 }
 
+impl ScannerUsageStateResetResult {
+    /// Validate a persisted completion before exposing the scanner's reset slots.
+    pub fn is_valid_completion(&self) -> bool {
+        let slots = scanner_usage_state_reset_paths();
+        self.status == "reset"
+            && self.mode == SCANNER_USAGE_STATE_RESET_MODE_FULL_REBUILD
+            && self.usage_state == "bootstrap-pending"
+            && self.reset_paths.first() == slots.first()
+            && self.reset_paths.len() <= slots.len()
+            && self
+                .reset_paths
+                .iter()
+                .enumerate()
+                .all(|(i, path)| slots.contains(path) && !self.reset_paths[..i].contains(path))
+    }
+}
+
 fn scanner_usage_state_reset_paths() -> Vec<String> {
     vec![
         DATA_USAGE_OBJ_NAME_PATH.as_str().to_string(),
@@ -4511,7 +4529,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
         }
         if let Some(path) = invalid_baseline_path {
             return Err(ScannerError::Other(format!(
-                "persisted scanner usage floor from {path} has no authoritative baseline or newer valid backup; recover with POST /rustfs/admin/v3/scanner/usage-state/reset using mode full-rebuild"
+                "persisted scanner usage floor from {path} has no authoritative baseline or newer valid backup; preview POST /rustfs/admin/v5/scanner:resetUsage with a fresh scanner etag before rebuilding"
             )));
         }
         if !allow_missing_for_bootstrap {

@@ -56,6 +56,8 @@ mod admission_log;
 pub mod management;
 mod partial_write;
 use management::{HISTORY_MAX_BYTES, HISTORY_PATHS, HistoryRecords, MrfManagementAction, MrfManagementActionRequest};
+#[cfg(feature = "test-util")]
+pub use partial_write::probe_partial_write_replay;
 pub use partial_write::{MrfLegacyResponsibility, MrfOperatorAcceptance};
 use partial_write::{PartialWrites, ResponsibilityCheckpoint};
 

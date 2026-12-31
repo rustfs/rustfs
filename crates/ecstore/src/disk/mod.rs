@@ -553,7 +553,7 @@ impl Disk {
         }
         match self {
             Self::Local(disk) => {
-                disk.discover_raw_delete_transactions_page(volume, cursor, limit, Some(expected))
+                disk.discover_raw_delete_transactions_page(volume, "", cursor, limit, Some(expected))
                     .await
             }
             Self::Remote(disk) => disk.list_delete_residue_on_disk(volume, expected, cursor, limit).await,
@@ -1083,6 +1083,18 @@ impl Disk {
     }
 }
 
+// Keep calls statically dispatched. Operations with backend-specific behavior match explicitly.
+macro_rules! dispatch_disk {
+    ($disk:expr, |$backend:ident| $call:expr) => {
+        match $disk {
+            Disk::Local($backend) => $call,
+            Disk::Remote($backend) => $call,
+            #[cfg(feature = "dst")]
+            Disk::Sim($backend) => $call,
+        }
+    };
+}
+
 #[async_trait::async_trait]
 impl DiskAPI for Disk {
     async fn list_multipart_index_roots(
@@ -1090,21 +1102,11 @@ impl DiskAPI for Disk {
         bucket: &str,
         marker: Option<&str>,
     ) -> Result<multipart_index::MultipartIndexPage> {
-        match self {
-            Self::Local(disk) => disk.list_multipart_index_roots(bucket, marker).await,
-            Self::Remote(disk) => disk.list_multipart_index_roots(bucket, marker).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.list_multipart_index_roots(bucket, marker).await,
-        }
+        dispatch_disk!(self, |disk| disk.list_multipart_index_roots(bucket, marker).await)
     }
 
     async fn supports_guarded_delete_versions(&self) -> Result<()> {
-        match self {
-            Self::Local(disk) => disk.supports_guarded_delete_versions().await,
-            Self::Remote(disk) => disk.supports_guarded_delete_versions().await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.supports_guarded_delete_versions().await,
-        }
+        dispatch_disk!(self, |disk| disk.supports_guarded_delete_versions().await)
     }
     async fn delete_versions_guarded_recoverable(
         &self,
@@ -1132,20 +1134,10 @@ impl DiskAPI for Disk {
         versions: Vec<FileInfoVersions>,
         opts: DeleteOptions,
     ) -> Vec<Option<DiskError>> {
-        match self {
-            Self::Local(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
-            Self::Remote(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_versions_recoverable(volume, versions, opts).await)
     }
     async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> Result<bool> {
-        match self {
-            Self::Local(disk) => disk.has_delete_transaction_evidence(volume, object).await,
-            Self::Remote(disk) => disk.has_delete_transaction_evidence(volume, object).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.has_delete_transaction_evidence(volume, object).await,
-        }
+        dispatch_disk!(self, |disk| disk.has_delete_transaction_evidence(volume, object).await)
     }
     async fn discover_delete_transactions_bounded(
         &self,
@@ -1153,12 +1145,16 @@ impl DiskAPI for Disk {
         object: &str,
         max_entries: u32,
     ) -> Result<BoundedDeleteRecoveryDiscovery> {
-        match self {
-            Self::Local(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
-            Self::Remote(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
-        }
+        dispatch_disk!(self, |disk| disk.discover_delete_transactions_bounded(volume, object, max_entries).await)
+    }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        dispatch_disk!(self, |disk| disk.discover_delete_prefix_transactions(volume, prefix, cursor, limit).await)
     }
     async fn discover_delete_transactions(
         &self,
@@ -1167,12 +1163,7 @@ impl DiskAPI for Disk {
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
-        match self {
-            Self::Local(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
-            Self::Remote(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
-        }
+        dispatch_disk!(self, |disk| disk.discover_delete_transactions(volume, object, cursor, limit).await)
     }
     async fn settle_delete_transaction_bounded(
         &self,
@@ -1180,12 +1171,9 @@ impl DiskAPI for Disk {
         request: BoundedDeleteRecoverySettlement,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<BoundedDeleteRecoverySettlementReply> {
-        match self {
-            Self::Local(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
-            Self::Remote(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
-        }
+        dispatch_disk!(self, |disk| disk
+            .settle_delete_transaction_bounded(volume, request, namespace_owner)
+            .await)
     }
     async fn inspect_delete_transaction_bounded(
         &self,
@@ -1194,21 +1182,9 @@ impl DiskAPI for Disk {
         transaction: Uuid,
         max_entries: u32,
     ) -> Result<BoundedDeleteRecoveryInspection> {
-        match self {
-            Self::Local(disk) => {
-                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
-                    .await
-            }
-            Self::Remote(disk) => {
-                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
-                    .await
-            }
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => {
-                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
-                    .await
-            }
-        }
+        dispatch_disk!(self, |disk| disk
+            .inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
+            .await)
     }
     async fn inspect_delete_transaction(
         &self,
@@ -1216,12 +1192,7 @@ impl DiskAPI for Disk {
         object: &str,
         transaction: Uuid,
     ) -> Result<DeleteRecoveryInspection> {
-        match self {
-            Self::Local(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
-            Self::Remote(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
-        }
+        dispatch_disk!(self, |disk| disk.inspect_delete_transaction(volume, object, transaction).await)
     }
     async fn settle_delete_transaction(
         &self,
@@ -1231,110 +1202,48 @@ impl DiskAPI for Disk {
         expected_fingerprint: DeleteRecoveryDigest,
         action: DeleteRecoveryAction,
     ) -> Result<DeleteRecoveryInspection> {
-        match self {
-            Self::Local(disk) => {
-                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
-                    .await
-            }
-            Self::Remote(disk) => {
-                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
-                    .await
-            }
-            #[cfg(feature = "dst")]
-            Self::Sim(disk) => {
-                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
-                    .await
-            }
-        }
+        dispatch_disk!(self, |disk| disk
+            .settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
+            .await)
     }
     fn to_string(&self) -> String {
-        match self {
-            Disk::Local(local_disk) => local_disk.to_string(),
-            Disk::Remote(remote_disk) => remote_disk.to_string(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.to_string(),
-        }
+        dispatch_disk!(self, |disk| disk.to_string())
     }
 
     async fn is_online(&self) -> bool {
-        match self {
-            Disk::Local(local_disk) => local_disk.is_online().await,
-            Disk::Remote(remote_disk) => remote_disk.is_online().await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.is_online().await,
-        }
+        dispatch_disk!(self, |disk| disk.is_online().await)
     }
 
     fn is_local(&self) -> bool {
-        match self {
-            Disk::Local(local_disk) => local_disk.is_local(),
-            Disk::Remote(remote_disk) => remote_disk.is_local(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.is_local(),
-        }
+        dispatch_disk!(self, |disk| disk.is_local())
     }
 
     fn host_name(&self) -> String {
-        match self {
-            Disk::Local(local_disk) => local_disk.host_name(),
-            Disk::Remote(remote_disk) => remote_disk.host_name(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.host_name(),
-        }
+        dispatch_disk!(self, |disk| disk.host_name())
     }
 
     fn endpoint(&self) -> Endpoint {
-        match self {
-            Disk::Local(local_disk) => local_disk.endpoint(),
-            Disk::Remote(remote_disk) => remote_disk.endpoint(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.endpoint(),
-        }
+        dispatch_disk!(self, |disk| disk.endpoint())
     }
 
     async fn close(&self) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.close().await,
-            Disk::Remote(remote_disk) => remote_disk.close().await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.close().await,
-        }
+        dispatch_disk!(self, |disk| disk.close().await)
     }
 
     async fn get_disk_id(&self) -> Result<Option<Uuid>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.get_disk_id().await,
-            Disk::Remote(remote_disk) => remote_disk.get_disk_id().await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.get_disk_id().await,
-        }
+        dispatch_disk!(self, |disk| disk.get_disk_id().await)
     }
 
     async fn set_disk_id(&self, id: Option<Uuid>) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.set_disk_id(id).await,
-            Disk::Remote(remote_disk) => remote_disk.set_disk_id(id).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.set_disk_id(id).await,
-        }
+        dispatch_disk!(self, |disk| disk.set_disk_id(id).await)
     }
 
     fn path(&self) -> PathBuf {
-        match self {
-            Disk::Local(local_disk) => local_disk.path(),
-            Disk::Remote(remote_disk) => remote_disk.path(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.path(),
-        }
+        dispatch_disk!(self, |disk| disk.path())
     }
 
     fn get_disk_location(&self) -> DiskLocation {
-        match self {
-            Disk::Local(local_disk) => local_disk.get_disk_location(),
-            Disk::Remote(remote_disk) => remote_disk.get_disk_location(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.get_disk_location(),
-        }
+        dispatch_disk!(self, |disk| disk.get_disk_location())
     }
 
     async fn bucket_creation_witness(&self, volume: &str) -> Result<Option<os::NativeBucketCreationWitness>> {
@@ -1348,61 +1257,31 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn make_volume(&self, volume: &str) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.make_volume(volume).await,
-            Disk::Remote(remote_disk) => remote_disk.make_volume(volume).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.make_volume(volume).await,
-        }
+        dispatch_disk!(self, |disk| disk.make_volume(volume).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn make_volumes(&self, volumes: Vec<&str>) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.make_volumes(volumes).await,
-            Disk::Remote(remote_disk) => remote_disk.make_volumes(volumes).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.make_volumes(volumes).await,
-        }
+        dispatch_disk!(self, |disk| disk.make_volumes(volumes).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_volumes(&self) -> Result<Vec<VolumeInfo>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.list_volumes().await,
-            Disk::Remote(remote_disk) => remote_disk.list_volumes().await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.list_volumes().await,
-        }
+        dispatch_disk!(self, |disk| disk.list_volumes().await)
     }
 
     async fn stat_volume(&self, volume: &str) -> Result<VolumeInfo> {
-        match self {
-            Disk::Local(local_disk) => local_disk.stat_volume(volume).await,
-            Disk::Remote(remote_disk) => remote_disk.stat_volume(volume).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.stat_volume(volume).await,
-        }
+        dispatch_disk!(self, |disk| disk.stat_volume(volume).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.delete_volume(volume, force_delete).await,
-            Disk::Remote(remote_disk) => remote_disk.delete_volume(volume, force_delete).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete_volume(volume, force_delete).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_volume(volume, force_delete).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn walk_dir<W: AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.walk_dir(opts, wr).await,
-            Disk::Remote(remote_disk) => remote_disk.walk_dir(opts, wr).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.walk_dir(opts, wr).await,
-        }
+        dispatch_disk!(self, |disk| disk.walk_dir(opts, wr).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1422,88 +1301,43 @@ impl DiskAPI for Disk {
                     .await;
             }
         }
-        match self {
-            Disk::Local(local_disk) => local_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
-            Disk::Remote(remote_disk) => remote_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_version(volume, path, fi, force_del_marker, opts).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_versions(&self, volume: &str, versions: Vec<FileInfoVersions>, opts: DeleteOptions) -> Vec<Option<Error>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.delete_versions(volume, versions, opts).await,
-            Disk::Remote(remote_disk) => remote_disk.delete_versions(volume, versions, opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete_versions(volume, versions, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_versions(volume, versions, opts).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.delete_paths(volume, paths).await,
-            Disk::Remote(remote_disk) => remote_disk.delete_paths(volume, paths).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete_paths(volume, paths).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_paths(volume, paths).await)
     }
 
     async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> Result<SnapshotLeaseToken> {
-        match self {
-            Disk::Local(local_disk) => local_disk.acquire_snapshot_lease(volume, path).await,
-            Disk::Remote(remote_disk) => remote_disk.acquire_snapshot_lease(volume, path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.acquire_snapshot_lease(volume, path).await,
-        }
+        dispatch_disk!(self, |disk| disk.acquire_snapshot_lease(volume, path).await)
     }
 
     async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.release_snapshot_lease(volume, path, token).await,
-            Disk::Remote(remote_disk) => remote_disk.release_snapshot_lease(volume, path, token).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.release_snapshot_lease(volume, path, token).await,
-        }
+        dispatch_disk!(self, |disk| disk.release_snapshot_lease(volume, path, token).await)
     }
 
     async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> Result<SnapshotLeaseToken> {
-        match self {
-            Disk::Local(local_disk) => local_disk.renew_snapshot_lease(volume, path, token).await,
-            Disk::Remote(remote_disk) => remote_disk.renew_snapshot_lease(volume, path, token).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.renew_snapshot_lease(volume, path, token).await,
-        }
+        dispatch_disk!(self, |disk| disk.renew_snapshot_lease(volume, path, token).await)
     }
 
     async fn delete_data_dir(&self, volume: &str, path: &str, opts: DeleteOptions) -> Result<DataDirDeleteStatus> {
-        match self {
-            Disk::Local(local_disk) => local_disk.delete_data_dir(volume, path, opts).await,
-            Disk::Remote(remote_disk) => remote_disk.delete_data_dir(volume, path, opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete_data_dir(volume, path, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete_data_dir(volume, path, opts).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn write_metadata(&self, _org_volume: &str, volume: &str, path: &str, fi: FileInfo) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.write_metadata(_org_volume, volume, path, fi).await,
-            Disk::Remote(remote_disk) => remote_disk.write_metadata(_org_volume, volume, path, fi).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.write_metadata(_org_volume, volume, path, fi).await,
-        }
+        dispatch_disk!(self, |disk| disk.write_metadata(_org_volume, volume, path, fi).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.update_metadata(volume, path, fi, opts).await,
-            Disk::Remote(remote_disk) => remote_disk.update_metadata(volume, path, fi, opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.update_metadata(volume, path, fi, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.update_metadata(volume, path, fi, opts).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1536,22 +1370,12 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn batch_read_version(&self, req: BatchReadVersionReq) -> Result<Vec<BatchReadVersionResp>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.batch_read_version(req).await,
-            Disk::Remote(remote_disk) => remote_disk.batch_read_version(req).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.batch_read_version(req).await,
-        }
+        dispatch_disk!(self, |disk| disk.batch_read_version(req).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> Result<RawFileInfo> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_xl(volume, path, read_data).await,
-            Disk::Remote(remote_disk) => remote_disk.read_xl(volume, path, read_data).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_xl(volume, path, read_data).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_xl(volume, path, read_data).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1575,93 +1399,46 @@ impl DiskAPI for Disk {
         dst_volume: &str,
         dst_path: &str,
     ) -> Result<RenameDataResp> {
-        match self {
-            Disk::Local(disk) => {
-                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
-                    .await
-            }
-            Disk::Remote(disk) => {
-                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
-                    .await
-            }
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => {
-                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
-                    .await
-            }
-        }
+        dispatch_disk!(self, |disk| disk
+            .rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
+            .await)
     }
 
     async fn undo_pool_meta_write(&self, volume: &str, path: &str, fi: FileInfo, opts: DeleteOptions) -> Result<()> {
-        match self {
-            Disk::Local(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
-            Disk::Remote(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.undo_pool_meta_write(volume, path, fi, opts).await)
     }
 
     async fn recover_multipart_source(
         &self,
         request: multipart_source::MultipartSourceRequest,
     ) -> Result<multipart_source::MultipartSourceResponse> {
-        match self {
-            Disk::Local(disk) => disk.recover_multipart_source(request).await,
-            Disk::Remote(disk) => disk.recover_multipart_source(request).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => disk.recover_multipart_source(request).await,
-        }
+        dispatch_disk!(self, |disk| disk.recover_multipart_source(request).await)
     }
 
     async fn recover_multipart_source_v2(
         &self,
         request: multipart_source::MultipartSourceV2Request,
     ) -> Result<multipart_source::MultipartSourceV2Response> {
-        match self {
-            Disk::Local(disk) => disk.recover_multipart_source_v2(request).await,
-            Disk::Remote(disk) => disk.recover_multipart_source_v2(request).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => disk.recover_multipart_source_v2(request).await,
-        }
+        dispatch_disk!(self, |disk| disk.recover_multipart_source_v2(request).await)
     }
 
     async fn pool_meta_native_recovery(&self, request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
-        match self {
-            Disk::Local(disk) => disk.pool_meta_native_recovery(request).await,
-            Disk::Remote(disk) => disk.pool_meta_native_recovery(request).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => disk.pool_meta_native_recovery(request).await,
-        }
+        dispatch_disk!(self, |disk| disk.pool_meta_native_recovery(request).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_dir(&self, _origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.list_dir(_origvolume, volume, dir_path, count).await,
-            Disk::Remote(remote_disk) => remote_disk.list_dir(_origvolume, volume, dir_path, count).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.list_dir(_origvolume, volume, dir_path, count).await,
-        }
+        dispatch_disk!(self, |disk| disk.list_dir(_origvolume, volume, dir_path, count).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_file(&self, volume: &str, path: &str) -> Result<FileReader> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_file(volume, path).await,
-            Disk::Remote(remote_disk) => remote_disk.read_file(volume, path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_file(volume, path).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_file(volume, path).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_file_stream(volume, path, offset, length).await,
-            Disk::Remote(remote_disk) => remote_disk.read_file_stream(volume, path, offset, length).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_file_stream(volume, path, offset, length).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_file_stream(volume, path, offset, length).await)
     }
 
     async fn read_file_stream_chunks(
@@ -1681,12 +1458,7 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<Bytes> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_file_mmap_copy(volume, path, offset, length).await,
-            Disk::Remote(remote_disk) => remote_disk.read_file_mmap_copy(volume, path, offset, length).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_file_mmap_copy(volume, path, offset, length).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_file_mmap_copy(volume, path, offset, length).await)
     }
 
     async fn read_file_mmap_copy_with_metrics(
@@ -1711,12 +1483,7 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter> {
-        match self {
-            Disk::Local(local_disk) => local_disk.append_file(volume, path).await,
-            Disk::Remote(remote_disk) => remote_disk.append_file(volume, path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.append_file(volume, path).await,
-        }
+        dispatch_disk!(self, |disk| disk.append_file(volume, path).await)
     }
 
     async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
@@ -1730,12 +1497,7 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn create_file(&self, _origvolume: &str, volume: &str, path: &str, _file_size: i64) -> Result<FileWriter> {
-        match self {
-            Disk::Local(local_disk) => local_disk.create_file(_origvolume, volume, path, _file_size).await,
-            Disk::Remote(remote_disk) => remote_disk.create_file(_origvolume, volume, path, _file_size).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.create_file(_origvolume, volume, path, _file_size).await,
-        }
+        dispatch_disk!(self, |disk| disk.create_file(_origvolume, volume, path, _file_size).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1761,45 +1523,21 @@ impl DiskAPI for Disk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
-            Disk::Remote(remote_disk) => remote_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
-        }
+        dispatch_disk!(self, |disk| disk.rename_file(src_volume, src_path, dst_volume, dst_path).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_parts(&self, bucket: &str, paths: &[String]) -> Result<Vec<ObjectPartInfo>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_parts(bucket, paths).await,
-            Disk::Remote(remote_disk) => remote_disk.read_parts(bucket, paths).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_parts(bucket, paths).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_parts(bucket, paths).await)
     }
 
     async fn rename_file_durable(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
-        match self {
-            Disk::Local(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
-            Disk::Remote(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
-        }
+        dispatch_disk!(self, |disk| disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_part(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str, meta: Bytes) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await,
-            Disk::Remote(remote_disk) => {
-                remote_disk
-                    .rename_part(src_volume, src_path, dst_volume, dst_path, meta)
-                    .await
-            }
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await,
-        }
+        dispatch_disk!(self, |disk| disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await)
     }
 
     async fn prepare_part_transaction(
@@ -1810,33 +1548,13 @@ impl DiskAPI for Disk {
         dst_path: &str,
         meta: Bytes,
     ) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => {
-                local_disk
-                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
-                    .await
-            }
-            Disk::Remote(remote_disk) => {
-                remote_disk
-                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
-                    .await
-            }
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => {
-                sim_disk
-                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
-                    .await
-            }
-        }
+        dispatch_disk!(self, |disk| disk
+            .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
+            .await)
     }
 
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.settle_part_transaction(volume, path, action).await,
-            Disk::Remote(remote_disk) => remote_disk.settle_part_transaction(volume, path, action).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.settle_part_transaction(volume, path, action).await,
-        }
+        dispatch_disk!(self, |disk| disk.settle_part_transaction(volume, path, action).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -1847,61 +1565,31 @@ impl DiskAPI for Disk {
                 return disk.delete_with_namespace_owner(volume, path, opt, Some(scope)).await;
             }
         }
-        match self {
-            Disk::Local(local_disk) => local_disk.delete(volume, path, opt).await,
-            Disk::Remote(remote_disk) => remote_disk.delete(volume, path, opt).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.delete(volume, path, opt).await,
-        }
+        dispatch_disk!(self, |disk| disk.delete(volume, path, opt).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn verify_file(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        match self {
-            Disk::Local(local_disk) => local_disk.verify_file(volume, path, fi).await,
-            Disk::Remote(remote_disk) => remote_disk.verify_file(volume, path, fi).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.verify_file(volume, path, fi).await,
-        }
+        dispatch_disk!(self, |disk| disk.verify_file(volume, path, fi).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn check_parts(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        match self {
-            Disk::Local(local_disk) => local_disk.check_parts(volume, path, fi).await,
-            Disk::Remote(remote_disk) => remote_disk.check_parts(volume, path, fi).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.check_parts(volume, path, fi).await,
-        }
+        dispatch_disk!(self, |disk| disk.check_parts(volume, path, fi).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_multiple(&self, req: ReadMultipleReq) -> Result<Vec<ReadMultipleResp>> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_multiple(req).await,
-            Disk::Remote(remote_disk) => remote_disk.read_multiple(req).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_multiple(req).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_multiple(req).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.write_all(volume, path, data).await,
-            Disk::Remote(remote_disk) => remote_disk.write_all(volume, path, data).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.write_all(volume, path, data).await,
-        }
+        dispatch_disk!(self, |disk| disk.write_all(volume, path, data).await)
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
-        match self {
-            Disk::Local(local_disk) => local_disk.write_format_control(path, data).await,
-            Disk::Remote(remote_disk) => remote_disk.write_format_control(path, data).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.write_format_control(path, data).await,
-        }
+        dispatch_disk!(self, |disk| disk.write_format_control(path, data).await)
     }
 
     async fn compare_and_update_file(
@@ -1911,59 +1599,29 @@ impl DiskAPI for Disk {
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> Result<ConditionalFileUpdate> {
-        match self {
-            Disk::Local(local_disk) => local_disk.compare_and_update_file(volume, path, expected, replacement).await,
-            Disk::Remote(remote_disk) => remote_disk.compare_and_update_file(volume, path, expected, replacement).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.compare_and_update_file(volume, path, expected, replacement).await,
-        }
+        dispatch_disk!(self, |disk| disk.compare_and_update_file(volume, path, expected, replacement).await)
     }
 
     fn has_replacement_mount_lease(&self) -> bool {
-        match self {
-            Disk::Local(local_disk) => local_disk.has_replacement_mount_lease(),
-            Disk::Remote(remote_disk) => remote_disk.has_replacement_mount_lease(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.has_replacement_mount_lease(),
-        }
+        dispatch_disk!(self, |disk| disk.has_replacement_mount_lease())
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_all(volume, path).await,
-            Disk::Remote(remote_disk) => remote_disk.read_all(volume, path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_all(volume, path).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_all(volume, path).await)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn disk_info(&self, opts: &DiskInfoOptions) -> Result<DiskInfo> {
-        match self {
-            Disk::Local(local_disk) => local_disk.disk_info(opts).await,
-            Disk::Remote(remote_disk) => remote_disk.disk_info(opts).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.disk_info(opts).await,
-        }
+        dispatch_disk!(self, |disk| disk.disk_info(opts).await)
     }
 
     fn start_scan(&self) -> ScanGuard {
-        match self {
-            Disk::Local(local_disk) => local_disk.start_scan(),
-            Disk::Remote(remote_disk) => remote_disk.start_scan(),
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.start_scan(),
-        }
+        dispatch_disk!(self, |disk| disk.start_scan())
     }
 
     async fn read_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
-        match self {
-            Disk::Local(local_disk) => local_disk.read_metadata(volume, path).await,
-            Disk::Remote(remote_disk) => remote_disk.read_metadata(volume, path).await,
-            #[cfg(feature = "dst")]
-            Disk::Sim(sim_disk) => sim_disk.read_metadata(volume, path).await,
-        }
+        dispatch_disk!(self, |disk| disk.read_metadata(volume, path).await)
     }
 }
 
@@ -2744,6 +2402,17 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     async fn has_delete_transaction_evidence(&self, _volume: &str, _object: &str) -> Result<bool> {
         Err(DiskError::MethodNotAllowed)
     }
+    /// Paginated discovery of logical keys matching a prefix. A caller can
+    /// start legacy bucket discovery if this operation is unsupported.
+    async fn discover_delete_prefix_transactions(
+        &self,
+        _volume: &str,
+        _prefix: &str,
+        _cursor: Option<DeleteRecoveryCursor>,
+        _limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn discover_delete_transactions(
         &self,
         _volume: &str,
@@ -3469,6 +3138,21 @@ pub struct DeleteTransactionId {
     pub transaction: Uuid,
 }
 
+/// Compare a recovery storage key with a logical S3 prefix without changing
+/// the key used for transaction inspection and settlement.
+pub(crate) fn delete_recovery_key_matches_prefix(object: &str, prefix: &str) -> bool {
+    // Strip exactly one marker suffix from a nonempty final component.
+    // A literal __XLDIR__ component and repeated suffixes must be preserved.
+    if let Some(base) = object.strip_suffix(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+        && !base.is_empty()
+        && !base.ends_with('/')
+    {
+        base.starts_with(prefix) || prefix.strip_suffix('/') == Some(base)
+    } else {
+        object.starts_with(prefix)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteRecoveryCursor {
@@ -4167,6 +3851,11 @@ pub enum DeleteRecoveryRpcOperation {
     },
     InspectOrphanDataDir {
         path: String,
+    },
+    DiscoverPrefix {
+        prefix: String,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
     },
     Discover {
         object: Option<String>,

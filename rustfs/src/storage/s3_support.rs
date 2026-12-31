@@ -711,7 +711,7 @@ fn not_modified_error(info: &ObjectInfo, response_etag: Option<&str>) -> S3Resul
     }
     for name in ["cache-control", "content-location", "vary", "expires"] {
         if let Some(value) = info.user_defined.get(name) {
-            headers.insert(name, HeaderValue::from_str(value).map_err(S3Error::internal_error)?);
+            headers.insert(name, HeaderValue::from_bytes(value.as_bytes()).map_err(S3Error::internal_error)?);
         }
     }
     if let Some(expires) = info.expires {

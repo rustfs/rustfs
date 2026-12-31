@@ -1086,10 +1086,12 @@ pub(crate) async fn assert_bucket_durability_strict(
 ) -> TestResult<Vec<Value>> {
     let mut responses = Vec::new();
     for bucket in buckets {
-        let body = cluster_admin_ok(cluster, Method::GET, &format!("/rustfs/admin/v3/bucket-durability/{bucket}"), None).await?;
+        let body = cluster_admin_ok(cluster, Method::GET, &format!("/rustfs/admin/v5/buckets/{bucket}/durability"), None).await?;
         let response: Value = serde_json::from_str(&body)?;
-        if response.get("mode").and_then(Value::as_str) != Some("strict") {
-            return Err(format!("bucket {bucket} does not report an effective strict durability override: {body}").into());
+        if response.get("mode").and_then(Value::as_str) != Some("strict")
+            || response.get("inherited").and_then(Value::as_bool) != Some(false)
+        {
+            return Err(format!("bucket {bucket} does not report an explicit strict durability override: {body}").into());
         }
         responses.push(response);
     }

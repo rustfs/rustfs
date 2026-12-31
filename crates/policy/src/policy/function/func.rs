@@ -21,37 +21,26 @@ use serde::{
 
 use super::{key::Key, key_name::KeyName};
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InnerFunc<T>(pub(crate) Vec<FuncKeyValue<T>>);
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FuncKeyValue<T> {
     pub key: Key,
     pub values: T,
 }
 
-impl<T: Clone> Clone for FuncKeyValue<T> {
-    fn clone(&self) -> Self {
-        Self {
-            key: self.key.clone(),
-            values: self.values.clone(),
-        }
-    }
-}
-
-impl<T: Clone> Clone for InnerFunc<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
 impl<T> InnerFunc<T> {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.0.iter().map(|entry| &entry.key)
+    }
+
     pub fn key_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.0.iter().map(|kv| kv.key.name())
+        self.keys().map(Key::name)
     }
 
     pub fn contains_key_name(&self, key_name: &KeyName) -> bool {
-        self.0.iter().any(|kv| kv.key.is(key_name))
+        self.keys().any(|key| key.is(key_name))
     }
 }
 

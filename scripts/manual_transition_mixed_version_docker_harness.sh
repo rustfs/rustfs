@@ -18,6 +18,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+source "$SCRIPT_DIR/manual_transition_admin.sh"
+
 PROJECT_NAME="${PROJECT_NAME:-rustfs-1508-mixed}"
 OLD_IMAGE="${OLD_IMAGE:-rustfs/rustfs:latest}"
 NEW_IMAGE="${NEW_IMAGE:-rustfs/rustfs:latest}"
@@ -418,7 +420,7 @@ curl_signed() {
   local method="$3"
   local url="$4"
   shift 4
-  curl --noproxy '*' -sS --aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${access_key}:${secret_key}" -X "$method" "$url" "$@"
+  curl --disable --globoff --noproxy '*' -sS --aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${access_key}:${secret_key}" -X "$method" "$url" "$@"
 }
 
 curl_hot() {
@@ -489,27 +491,18 @@ create_bucket() {
 }
 
 add_tier() {
-  local body="${OUT_DIR}/add-tier.json"
-  cat >"$body" <<EOF
-{
-  "type": "rustfs",
-  "rustfs": {
-    "name": "${TIER_NAME}",
-    "endpoint": "http://cold:9000",
-    "accessKey": "${COLD_ACCESS_KEY}",
-    "secretKey": "${COLD_SECRET_KEY}",
-    "bucket": "${TIER_BUCKET}",
-    "prefix": "${TIER_PREFIX}",
-    "region": "us-east-1",
-    "storageClass": ""
-  }
-}
-EOF
-  curl_hot PUT "$(hot_admin_endpoint 2)/rustfs/admin/v3/tier" \
-    -H 'Content-Type: application/json' \
-    --data-binary "@${body}" \
+  local body request_id
+  request_id="$(transition_request_id "$OUT_DIR/add-tier-request-id.txt")" || return
+  body="$(jq -cn --arg bucket "$TIER_BUCKET" --arg prefix "$TIER_PREFIX" \
+    --arg access "$COLD_ACCESS_KEY" --arg secret "$COLD_SECRET_KEY" '
+    {source:{provider:"rustfs", endpoint:"http://cold:9000", bucket:$bucket, prefix:$prefix, region:"us-east-1"},
+     credentials:{accessKey:$access, secretKey:$secret}}')" || return
+  curl_hot POST "$(hot_admin_endpoint 2)/rustfs/admin/v5/tiers?tierId=$(url_encode "$TIER_NAME")&requestId=$request_id" \
+    -H 'Content-Type: application/json' --data-binary "$body" \
     -o "${OUT_DIR}/add-tier.response" \
-    -w "%{http_code}\n" >"${OUT_DIR}/add-tier.http_code"
+    -w "%{http_code}\n" >"${OUT_DIR}/add-tier.http_code" || return
+  [[ "$(cat "$OUT_DIR/add-tier.http_code")" == 2[0-9][0-9] ]] || return 1
+  jq -e --arg tier "$TIER_NAME" '.name == ("tiers/" + $tier)' "$OUT_DIR/add-tier.response" >/dev/null
 }
 
 put_lifecycle() {
@@ -582,19 +575,16 @@ EOF
 }
 
 start_transition_job() {
-  local query response job_id run_http_code
-  query="bucket=$(url_encode "$JOB_BUCKET")"
-  query="${query}&prefix=$(url_encode "${JOB_PREFIX}/")"
-  query="${query}&tier=$(url_encode "$TIER_NAME")"
-  query="${query}&dryRun=false&maxObjects=${OBJECT_COUNT}&mode=async"
-  curl_hot POST "$(hot_admin_endpoint 2)/rustfs/admin/v3/ilm/transition/run?${query}" \
+  local body request_id job_id run_http_code
+  body="$(transition_job_body "$JOB_BUCKET" "${JOB_PREFIX}/" "$TIER_NAME" "$OBJECT_COUNT")" || return
+  request_id="$(transition_request_id "$OUT_DIR/run-request-id.txt")" || return
+  curl_hot POST "$(hot_admin_endpoint 2)/rustfs/admin/v5/transitionJobs?requestId=$request_id" \
+    -H 'Content-Type: application/json' --data-binary "$body" \
     -o "${OUT_DIR}/run-response.json" \
-    -w "%{http_code}\n" >"${OUT_DIR}/run-response.http_code" || true
-  response="$(cat "${OUT_DIR}/run-response.json" 2>/dev/null || true)"
-  run_http_code="$(cat "${OUT_DIR}/run-response.http_code" 2>/dev/null || true)"
-  job_id="$(printf '%s' "$response" | jq -r '.job_id // empty')"
-  if [[ -z "$job_id" ]]; then
-    log_warn "manual transition response omitted job_id, http_code=${run_http_code:-unknown}"
+    -w "%{http_code}\n" >"${OUT_DIR}/run-response.http_code" || return
+  run_http_code="$(cat "$OUT_DIR/run-response.http_code")"
+  if [[ "$run_http_code" != 2[0-9][0-9] ]] || ! job_id="$(transition_job_id <"$OUT_DIR/run-response.json")"; then
+    log_warn "manual transition admission failed, http_code=${run_http_code:-unknown}"
     return 1
   fi
   printf '%s\n' "$job_id" >"${OUT_DIR}/job-id.txt"
@@ -640,11 +630,11 @@ replace_hot_node_with_old_image() {
 poll_terminal_status() {
   local job_id="$1"
   local status_url status_json terminal_state
-  status_url="$(hot_admin_endpoint 3)/rustfs/admin/v3/ilm/transition/jobs/${job_id}"
+  status_url="$(hot_admin_endpoint 3)/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL"
   for _ in $(seq 1 "$POLL_SECONDS"); do
-    status_json="$(curl_hot GET "$status_url")"
+    status_json="$(curl_hot GET "$status_url" --fail)" || return
     printf '%s\n' "$status_json" >"${OUT_DIR}/status-terminal.json"
-    terminal_state="$(printf '%s' "$status_json" | jq -r '.status // ""')"
+    terminal_state="$(transition_job_status "$job_id" <<<"$status_json")" || return
     case "$terminal_state" in
       completed|partial|failed|cancelled|unknown)
         printf '%s\n' "$terminal_state" >"${OUT_DIR}/terminal-state.txt"
@@ -660,14 +650,22 @@ poll_terminal_status() {
 capture_old_node_readback() {
   local job_id="$1"
   local node2_mode="$OLD_ADMIN_MODE"
+  local current="/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL"
+  local old="$current"
+  # Only the explicitly selected old binary exercises the legacy read contract.
+  if [[ "$OLD_IMAGE" != "$NEW_IMAGE" ]]; then
+    old="/rustfs/admin/v3/ilm/transition/jobs/${job_id}"
+  fi
+  local node2_path="$old"
   if [[ "$ROLLBACK_PHASE" == none ]]; then
     node2_mode=dedicated
+    node2_path="$current"
   fi
-  curl_hot GET "$(hot_admin_endpoint 1 "$OLD_ADMIN_MODE")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+  curl_hot GET "$(hot_admin_endpoint 1 "$OLD_ADMIN_MODE")$old" \
     --max-time "$WAIT_TIMEOUT_SECS" \
     -o "${OUT_DIR}/old-node-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/old-node-status.http_code" || true
-  curl_hot GET "$(hot_admin_endpoint 2 "$node2_mode")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+  curl_hot GET "$(hot_admin_endpoint 2 "$node2_mode")$node2_path" \
     --max-time "$WAIT_TIMEOUT_SECS" \
     -o "${OUT_DIR}/rollback-node2-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/rollback-node2-status.http_code" || true
@@ -860,6 +858,7 @@ main() {
   require_cmd docker
   require_cmd curl
   require_cmd jq
+  require_cmd python3
   require_cmd openssl
 
   mkdir -p "$OUT_DIR"

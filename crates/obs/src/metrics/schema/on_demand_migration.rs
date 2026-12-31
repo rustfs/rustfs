@@ -20,8 +20,9 @@
 //! enumerates when a bucket's config disappears, so they must stay in sync
 //! with the runtime's golden JSON.
 
-use crate::{MetricDescriptor, MetricName, new_counter_md, new_gauge_md, subsystems};
-use std::sync::LazyLock;
+#[cfg(test)]
+use crate::MetricDescriptor;
+use crate::subsystems;
 
 /// Bucket the series belongs to.
 pub const BUCKET_L: &str = "bucket";
@@ -106,98 +107,72 @@ const SOURCE_LATENCY_SECONDS_SUM: &str = "source_latency_seconds_sum";
 const SOURCE_LATENCY_SECONDS_COUNT: &str = "source_latency_seconds_count";
 const BREAKER_STATE: &str = "breaker_state";
 
-pub static ODM_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(REQUESTS_TOTAL),
+metric_descriptors! {
+    subsystems::ON_DEMAND_MIGRATION;
+
+    ODM_REQUESTS_TOTAL_MD = new_counter_md(
+        REQUESTS_TOTAL,
         "Total number of requests that entered on-demand migration for a bucket by operation and outcome",
         &[BUCKET_L, OP_L, OUTCOME_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_PULLED_BYTES_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(PULLED_BYTES_TOTAL),
+    ODM_PULLED_BYTES_TOTAL_MD = new_counter_md(
+        PULLED_BYTES_TOTAL,
         "Total number of bytes pulled from the on-demand migration source for a bucket",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_PULLED_OBJECTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(PULLED_OBJECTS_TOTAL),
+    ODM_PULLED_OBJECTS_TOTAL_MD = new_counter_md(
+        PULLED_OBJECTS_TOTAL,
         "Total number of objects pulled from the on-demand migration source and stored locally for a bucket by pull path",
         &[BUCKET_L, PATH_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_PULL_FAILURES_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(PULL_FAILURES_TOTAL),
+    ODM_PULL_FAILURES_TOTAL_MD = new_counter_md(
+        PULL_FAILURES_TOTAL,
         "Total number of on-demand migration pulls that did not produce a local object for a bucket by reason",
         &[BUCKET_L, REASON_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_INFLIGHT_PULLS_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(INFLIGHT_PULLS),
+    ODM_INFLIGHT_PULLS_MD = new_gauge_md(
+        INFLIGHT_PULLS,
         "Current number of on-demand migration pulls holding a pull slot for a bucket",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_QUEUE_DEPTH_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(QUEUE_DEPTH),
+    ODM_QUEUE_DEPTH_MD = new_gauge_md(
+        QUEUE_DEPTH,
         "Current number of on-demand migration pulls waiting for a pull slot for a bucket",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-/// Source latency is exported in the cumulative `le` counter layout used by
-/// the API TTFB distributions: the runtime only exposes pre-aggregated
-/// bucket counts, which the recorder cannot replay as histogram samples.
-pub static ODM_SOURCE_LATENCY_SECONDS_DISTRIBUTION_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(SOURCE_LATENCY_SECONDS_DISTRIBUTION),
+    /// Source latency is exported in the cumulative `le` counter layout used by
+    /// the API TTFB distributions: the runtime only exposes pre-aggregated
+    /// bucket counts, which the recorder cannot replay as histogram samples.
+    ODM_SOURCE_LATENCY_SECONDS_DISTRIBUTION_MD = new_counter_md(
+        SOURCE_LATENCY_SECONDS_DISTRIBUTION,
         "Cumulative number of on-demand migration source calls for a bucket whose latency was at most le seconds",
         &[BUCKET_L, LE_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_SOURCE_LATENCY_SECONDS_SUM_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(SOURCE_LATENCY_SECONDS_SUM),
+    ODM_SOURCE_LATENCY_SECONDS_SUM_MD = new_counter_md(
+        SOURCE_LATENCY_SECONDS_SUM,
         "Total latency in seconds of on-demand migration source calls for a bucket",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_SOURCE_LATENCY_SECONDS_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(SOURCE_LATENCY_SECONDS_COUNT),
+    ODM_SOURCE_LATENCY_SECONDS_COUNT_MD = new_counter_md(
+        SOURCE_LATENCY_SECONDS_COUNT,
         "Total number of on-demand migration source calls observed for a bucket",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BREAKER_STATE_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(BREAKER_STATE),
+    ODM_BREAKER_STATE_MD = new_gauge_md(
+        BREAKER_STATE,
         "State of the on-demand migration source breaker for a bucket: 0 closed, 1 half-open, 2 open",
         &[BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
+}
 
 // backfill_* descriptors (ODM-12, rustfs/backlog#2159). Unlike the request
 // path above, a backfill job runs on exactly one node at a time, so every
@@ -211,68 +186,51 @@ const BACKFILL_SKIPPED_EXISTING_TOTAL: &str = "backfill_skipped_existing_total";
 const BACKFILL_FAILED_TOTAL: &str = "backfill_failed_total";
 const BACKFILL_BYTES_TOTAL: &str = "backfill_bytes_total";
 
-pub static ODM_BACKFILL_JOBS_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(BACKFILL_JOBS),
+metric_descriptors! {
+    subsystems::ON_DEMAND_MIGRATION;
+
+    ODM_BACKFILL_JOBS_MD = new_gauge_md(
+        BACKFILL_JOBS,
         "On-demand migration backfill jobs by server, bucket and state (1 for the bucket's current state)",
         &[SERVER_L, BUCKET_L, STATE_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_LISTED_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_LISTED_TOTAL),
+    ODM_BACKFILL_LISTED_MD = new_counter_md(
+        BACKFILL_LISTED_TOTAL,
         "Source keys listed by the on-demand migration backfill job, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_ENQUEUED_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_ENQUEUED_TOTAL),
+    ODM_BACKFILL_ENQUEUED_MD = new_counter_md(
+        BACKFILL_ENQUEUED_TOTAL,
         "Keys queued for pulling by the on-demand migration backfill job, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_PULLED_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_PULLED_TOTAL),
+    ODM_BACKFILL_PULLED_MD = new_counter_md(
+        BACKFILL_PULLED_TOTAL,
         "Objects stored locally by the on-demand migration backfill job, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_SKIPPED_EXISTING_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_SKIPPED_EXISTING_TOTAL),
+    ODM_BACKFILL_SKIPPED_EXISTING_MD = new_counter_md(
+        BACKFILL_SKIPPED_EXISTING_TOTAL,
         "Keys the on-demand migration backfill job skipped because a local object already existed, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_FAILED_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_FAILED_TOTAL),
+    ODM_BACKFILL_FAILED_MD = new_counter_md(
+        BACKFILL_FAILED_TOTAL,
         "Keys the on-demand migration backfill job could not pull, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
 
-pub static ODM_BACKFILL_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(BACKFILL_BYTES_TOTAL),
+    ODM_BACKFILL_BYTES_MD = new_counter_md(
+        BACKFILL_BYTES_TOTAL,
         "Bytes stored locally by the on-demand migration backfill job, by server and bucket",
         &[SERVER_L, BUCKET_L],
-        subsystems::ON_DEMAND_MIGRATION,
-    )
-});
+    );
+}
 
 #[cfg(test)]
 mod tests {

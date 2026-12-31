@@ -405,32 +405,24 @@ pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: usize = 512;
 
 const COMMIT_LOCK_WAIT_QUEUE_SHARDS: usize = 64;
 
+// Each setting has its own process-wide cache. Tests read through to see temporary environment overrides.
+#[inline]
+fn cached_setting<T: Copy>(cache: &OnceLock<T>, read: impl FnOnce() -> T) -> T {
+    if cfg!(test) { read() } else { *cache.get_or_init(read) }
+}
+
 fn is_commit_lock_local_queue_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
-        })
-    }
+    })
 }
 
 fn get_commit_lock_local_queue_max_waiters() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
-        })
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -1253,6 +1245,8 @@ mod metadata;
 pub(crate) use metadata::KeyAbsence;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
+#[cfg(test)]
+pub(crate) use ops::delete_recovery::discover_scoped;
 pub use ops::delete_recovery::scoped::{
     HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction,
 };
@@ -3431,43 +3425,23 @@ impl SetDisks {
 /// lock acquisition and `std::env::var` takes a process-global lock. In test
 /// builds the env var is read directly so `temp_env` overrides take effect.
 pub fn get_lock_acquire_timeout() -> Duration {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    cached_setting(&CACHED, || {
         Duration::from_secs(rustfs_utils::get_env_u64(
             rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT,
             rustfs_config::DEFAULT_OBJECT_LOCK_ACQUIRE_TIMEOUT,
         ))
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<Duration> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            Duration::from_secs(rustfs_utils::get_env_u64(
-                rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT,
-                rustfs_config::DEFAULT_OBJECT_LOCK_ACQUIRE_TIMEOUT,
-            ))
-        })
-    }
+    })
 }
 
 fn get_put_object_commit_lock_acquire_timeout_override_ms() -> u64 {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<u64> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_u64(
             rustfs_config::ENV_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
             rustfs_config::DEFAULT_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<u64> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_u64(
-                rustfs_config::ENV_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
-                rustfs_config::DEFAULT_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
-            )
-        })
-    }
+    })
 }
 
 fn get_put_object_commit_lock_acquire_timeout(op: &'static str) -> Duration {
@@ -3587,23 +3561,13 @@ pub fn get_object_lock_diag_slow_hold_threshold() -> Duration {
 /// process restart. In test builds the env var is read directly so that
 /// `temp_env` overrides take effect.
 pub fn is_lock_optimization_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE,
             rustfs_config::DEFAULT_OBJECT_LOCK_OPTIMIZATION_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE,
-                rustfs_config::DEFAULT_OBJECT_LOCK_OPTIMIZATION_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 /// Check if deadlock detection is enabled.
@@ -3632,43 +3596,23 @@ pub fn is_deadlock_detection_enabled() -> bool {
 /// When enabled, multipart objects use per-part codec streaming
 /// instead of falling back to the legacy duplex path.
 fn is_codec_streaming_multipart_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn get_codec_streaming_multipart_max_parts() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
-            )
-        })
-    }
+    })
 }
 
 /// Check if metadata early-stop is enabled (base flag).
@@ -3676,17 +3620,10 @@ fn get_codec_streaming_multipart_max_parts() -> usize {
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_get_metadata_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE)
-        })
-    }
+    })
 }
 
 /// Check if version-aware early-stop is enabled.
@@ -3697,83 +3634,43 @@ fn is_get_metadata_early_stop_enabled() -> bool {
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_version_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_data_read_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_non_inline_data_read_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_early_stop_bounded_fanout_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
             DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
-                DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
-            )
-        })
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -3871,23 +3768,13 @@ fn get_metadata_slowtail_fault_delay(bucket: &str, object: &str, disk_index: usi
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_multipart_reader_setup_prefetch_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
             DEFAULT_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
-                DEFAULT_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
-            )
-        })
-    }
+    })
 }
 
 #[allow(
@@ -3953,65 +3840,34 @@ pub fn should_use_metadata_early_stop(bucket: &str, object: &str) -> bool {
 }
 
 fn is_get_codec_streaming_data_blocks_first_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn get_codec_streaming_data_blocks_first_max_size() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
-            )
-        })
-    }
+    })
 }
 
 fn get_object_metadata_cache_max_entries() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
             DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
         )
         .max(1)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
-                DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
-            )
-            .max(1)
-        })
-    }
+    })
 }
 
 pub(crate) fn is_get_object_metadata_cache_distributed_proof_enabled() -> bool {
@@ -4029,37 +3885,20 @@ pub(crate) fn is_get_object_metadata_cache_distributed_proof_enabled() -> bool {
 }
 
 fn is_get_small_object_direct_memory_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY, DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY, DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY)
-        })
-    }
+    })
 }
 
 fn get_small_object_direct_memory_threshold() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
             DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
-                DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
-            )
-        })
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7166,32 +7005,8 @@ async fn build_inline_bitrot_readers_with_frame_size<'a>(
     Ok(readers)
 }
 
-#[allow(dead_code, reason = "compatibility wrapper for the legacy shard geometry")]
 #[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs(
-    files: &[&FileInfo],
-    bucket: &str,
-    object: &str,
-    read_length: usize,
-    shard_size: usize,
-    checksum_algo: &HashAlgorithm,
-    skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    build_inline_bitrot_readers_from_refs_with_frame_size(
-        files,
-        bucket,
-        object,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs_with_frame_size(
+fn build_inline_bitrot_readers_from_refs_with_frame_size(
     files: &[&FileInfo],
     bucket: &str,
     object: &str,
@@ -7200,31 +7015,18 @@ async fn build_inline_bitrot_readers_from_refs_with_frame_size(
     frame_size: usize,
     checksum_algo: &HashAlgorithm,
     skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    let mut readers = Vec::with_capacity(files.len());
-    for file in files {
-        let reader = if let Some(data) = &file.data {
-            crate::io_support::bitrot::create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-                Some(data.clone()),
-                None,
-                bucket,
-                object,
-                0,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo.clone(),
-                skip_verify_bitrot,
-                false,
-                None,
-            )
-            .await?
-        } else {
-            None
-        };
-        readers.push(reader);
-    }
-    Ok(readers)
+) -> impl std::future::Future<Output = disk::error::Result<Vec<Option<InlineBitrotReader>>>> {
+    build_inline_bitrot_readers_with_frame_size(
+        files.iter().copied(),
+        files.len(),
+        bucket,
+        object,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+    )
 }
 
 /// Resolve the bitrot checksum algorithm for one part, honoring the legacy
@@ -8680,7 +8482,12 @@ async fn disks_with_all_parts(
         }
 
         if disk_op.is_none() {
-            meta_errs[index] = Some(DiskError::DiskNotFound);
+            // A successful metadata read can be excluded by the normal quorum filter.
+            meta_errs[index] = Some(if scan_mode == HealScanMode::Normal {
+                DiskError::FileCorrupt
+            } else {
+                DiskError::DiskNotFound
+            });
             continue;
         }
 
@@ -8919,6 +8726,18 @@ fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
     decoded.try_into().ok()
 }
 
+#[cfg(feature = "test-util")]
+pub static HEAL_READ_TIMEOUT: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-util")]
+pub(crate) fn force_shard_timeout(bucket: &str, slot: usize) -> bool {
+    HEAL_READ_TIMEOUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(target, count)| target == bucket && slot < *count)
+}
+
 async fn verify_deep_unsealed_erasure_parts(
     parts_metadata: &[FileInfo],
     online_disks: &[Option<DiskStore>],
@@ -9061,15 +8880,22 @@ async fn verify_deep_unsealed_erasure_parts(
 
             let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
             for (coding_idx, res) in read_results.into_iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                let res =
+                    if matches!(res, Ok(Some(_))) && coding_to_disk[coding_idx].is_some_and(|i| force_shard_timeout(bucket, i)) {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    } else {
+                        res
+                    };
                 match res {
                     Ok(Some(buf)) => {
                         stripe_shards[coding_idx] = Some(buf);
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
                         readers[coding_idx] = None;
                         if let Some(disk_idx) = coding_to_disk[coding_idx] {
-                            part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            part_status[disk_idx] = crate::io_support::shard_integrity::deep_read_status(&error);
                         }
                     }
                 }

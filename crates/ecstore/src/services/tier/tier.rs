@@ -7800,15 +7800,7 @@ impl TierConfigMgr {
         mut options: ObjectOptions,
     ) -> std::result::Result<ObjectInfo, std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         let data = encode_external_tiering_config_blob(self)?;
         let config_file = tier_config_path(TIER_CONFIG_FILE);
@@ -7882,15 +7874,7 @@ impl TierConfigMgr {
         opts: &ObjectOptions,
     ) -> std::result::Result<ObjectInfo, std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         debug!("save tier config:{}", file);
         let mut put_data = PutObjReader::from_vec(data.to_vec());

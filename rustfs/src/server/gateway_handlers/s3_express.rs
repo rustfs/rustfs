@@ -22,7 +22,7 @@
 //! - Directory-bucket execution helpers invoked by the 27 shared gateway handlers without altering
 //!   general-purpose bucket semantics.
 
-use super::{OpRow, Served, row};
+use super::{OpRow, Served, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
 use crate::app::express_usecase::{
@@ -949,108 +949,102 @@ impl Served for dto::CreateSession {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let bucket_or_ap = input.bucket.as_str();
-            let (principal, parent_user, is_root, parent_exp, parent_groups, parent_claims) = caller_session_identity(&envelope);
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let bucket_or_ap = input.bucket.as_str();
+        let (principal, parent_user, is_root, parent_exp, parent_groups, parent_claims) = caller_session_identity(&envelope);
 
-            let requested_mode = input
-                .session_mode
-                .as_ref()
-                .map(|m| SessionMode::parse_header(m.as_str()))
-                .transpose()
-                .map_err(express_err_to_s3_error)?;
+        let requested_mode = input
+            .session_mode
+            .as_ref()
+            .map(|m| SessionMode::parse_header(m.as_str()))
+            .transpose()
+            .map_err(express_err_to_s3_error)?;
 
-            let target = super::resolve_directory_target(ctx_ref, bucket_or_ap)
-                .await?
-                .ok_or_else(|| s3_error!(NoSuchBucket, "Directory bucket '{bucket_or_ap}' not found"))?;
-            let bucket_rec = target.initial_location(ctx_ref).await.map_err(express_err_to_s3_error)?;
+        let target = super::resolve_directory_target(ctx_ref, bucket_or_ap)
+            .await?
+            .ok_or_else(|| s3_error!(NoSuchBucket, "Directory bucket '{bucket_or_ap}' not found"))?;
+        let bucket_rec = target.initial_location(ctx_ref).await.map_err(express_err_to_s3_error)?;
 
-            let can_rw = if is_root {
-                true
-            } else {
-                authorize_express_iam(
-                    ctx_ref,
-                    &envelope,
-                    Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
-                    &target.bucket_name,
-                    Some(&bucket_rec.arn),
-                    "",
-                    Some(&bucket_rec.zone_id),
-                    target.ap_record.as_ref(),
-                    Some("ReadWrite"),
-                )
-                .await
-                .is_ok()
-            };
-            // Always evaluate ReadOnly independently so an explicit Deny on SessionMode="ReadOnly" is honored!
-            let can_ro = if is_root {
-                true
-            } else {
-                authorize_express_iam(
-                    ctx_ref,
-                    &envelope,
-                    Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
-                    &target.bucket_name,
-                    Some(&bucket_rec.arn),
-                    "",
-                    Some(&bucket_rec.zone_id),
-                    target.ap_record.as_ref(),
-                    Some("ReadOnly"),
-                )
-                .await
-                .is_ok()
-            };
-
-            let req_enc = SessionEncryptionSpec {
-                server_side_encryption: input.server_side_encryption.map(|v| v.as_str().to_owned()),
-                kms_key_id: input.ssekms_key_id,
-                kms_context: input.ssekms_encryption_context,
-                bucket_key_enabled: input.bucket_key_enabled,
-            };
-
-            let issued = ExpressUsecase::execute_create_session(
-                envelope,
+        let can_rw = if is_root {
+            true
+        } else {
+            authorize_express_iam(
                 ctx_ref,
-                bucket_or_ap,
-                &principal,
-                parent_user,
-                is_root,
-                parent_groups,
-                parent_claims,
-                parent_exp,
-                requested_mode,
-                can_rw,
-                can_ro,
-                req_enc,
+                &envelope,
+                Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
+                &target.bucket_name,
+                Some(&bucket_rec.arn),
+                "",
+                Some(&bucket_rec.zone_id),
+                target.ap_record.as_ref(),
+                Some("ReadWrite"),
             )
-            .await?;
+            .await
+            .is_ok()
+        };
+        // Always evaluate ReadOnly independently so an explicit Deny on SessionMode="ReadOnly" is honored!
+        let can_ro = if is_root {
+            true
+        } else {
+            authorize_express_iam(
+                ctx_ref,
+                &envelope,
+                Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
+                &target.bucket_name,
+                Some(&bucket_rec.arn),
+                "",
+                Some(&bucket_rec.zone_id),
+                target.ap_record.as_ref(),
+                Some("ReadOnly"),
+            )
+            .await
+            .is_ok()
+        };
 
-            let exp_ts = unix_ts(issued.expiration_unix);
-            let output = dto::CreateSessionOutput {
-                server_side_encryption: issued
-                    .encryption
-                    .server_side_encryption
-                    .map(dto::ServerSideEncryption::custom),
-                ssekms_key_id: issued.encryption.kms_key_id,
-                ssekms_encryption_context: issued.encryption.kms_context,
-                bucket_key_enabled: issued.encryption.bucket_key_enabled,
-                credentials: dto::SessionCredentials {
-                    access_key_id: issued.access_key_id,
-                    secret_access_key: issued.secret_access_key,
-                    session_token: issued.session_token,
-                    expiration: exp_ts,
-                },
-            };
-            Ok(Resp::new(output))
-        })
-    }
+        let req_enc = SessionEncryptionSpec {
+            server_side_encryption: input.server_side_encryption.map(|v| v.as_str().to_owned()),
+            kms_key_id: input.ssekms_key_id,
+            kms_context: input.ssekms_encryption_context,
+            bucket_key_enabled: input.bucket_key_enabled,
+        };
+
+        let issued = ExpressUsecase::execute_create_session(
+            envelope,
+            ctx_ref,
+            bucket_or_ap,
+            &principal,
+            parent_user,
+            is_root,
+            parent_groups,
+            parent_claims,
+            parent_exp,
+            requested_mode,
+            can_rw,
+            can_ro,
+            req_enc,
+        )
+        .await?;
+
+        let exp_ts = unix_ts(issued.expiration_unix);
+        let output = dto::CreateSessionOutput {
+            server_side_encryption: issued
+                .encryption
+                .server_side_encryption
+                .map(dto::ServerSideEncryption::custom),
+            ssekms_key_id: issued.encryption.kms_key_id,
+            ssekms_encryption_context: issued.encryption.kms_context,
+            bucket_key_enabled: issued.encryption.bucket_key_enabled,
+            credentials: dto::SessionCredentials {
+                access_key_id: issued.access_key_id,
+                secret_access_key: issued.secret_access_key,
+                session_token: issued.session_token,
+                expiration: exp_ts,
+            },
+        };
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::ListDirectoryBuckets {
@@ -1094,45 +1088,39 @@ impl Served for dto::ListDirectoryBuckets {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let max_buckets = match input.max_directory_buckets {
-                Some(n) if n <= 0 || n > 1000 => {
-                    return Err(s3_error!(InvalidArgument, "max-directory-buckets must be between 1 and 1000"));
-                }
-                Some(n) => Some(n as usize),
-                None => None,
-            };
-            let requested_region = extract_requested_express_region(&envelope);
-            let (records, next_token) = ExpressUsecase::list_directory_buckets(
-                context.as_deref(),
-                input.continuation_token.as_deref(),
-                max_buckets,
-                requested_region.as_deref(),
-            )
-            .await
-            .map_err(express_err_to_s3_error)?;
-
-            let mut buckets = Vec::with_capacity(records.len());
-            for rec in records {
-                buckets.push(dto::Bucket {
-                    name: dto_values::stored_bucket_name(&rec.name)?,
-                    creation_date: unix_ts(rec.created_at_unix),
-                    bucket_region: Some(rec.region),
-                    bucket_arn: Some(rec.arn),
-                });
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let max_buckets = match input.max_directory_buckets {
+            Some(n) if n <= 0 || n > 1000 => {
+                return Err(s3_error!(InvalidArgument, "max-directory-buckets must be between 1 and 1000"));
             }
-            Ok(Resp::new(dto::ListDirectoryBucketsOutput {
-                buckets: Some(buckets),
-                continuation_token: next_token,
-            }))
-        })
-    }
+            Some(n) => Some(n as usize),
+            None => None,
+        };
+        let requested_region = extract_requested_express_region(&envelope);
+        let (records, next_token) = ExpressUsecase::list_directory_buckets(
+            context.as_deref(),
+            input.continuation_token.as_deref(),
+            max_buckets,
+            requested_region.as_deref(),
+        )
+        .await
+        .map_err(express_err_to_s3_error)?;
+
+        let mut buckets = Vec::with_capacity(records.len());
+        for rec in records {
+            buckets.push(dto::Bucket {
+                name: dto_values::stored_bucket_name(&rec.name)?,
+                creation_date: unix_ts(rec.created_at_unix),
+                bucket_region: Some(rec.region),
+                bucket_arn: Some(rec.arn),
+            });
+        }
+        Ok(Resp::new(dto::ListDirectoryBucketsOutput {
+            buckets: Some(buckets),
+            continuation_token: next_token,
+        }))
+    });
 }
 
 impl Served for dto::RenameObject {
@@ -1142,70 +1130,64 @@ impl Served for dto::RenameObject {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let resolved_source = request
-                .resources()
-                .source()
-                .resolve(request.read_proof())
-                .ok_or_else(|| s3_error!(AccessDenied, "RenameObject source was not authorized"))?;
-            let source_key = resolved_source.key().as_str().to_owned();
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| {
-                    s3_error!(NotImplemented, "RenameObject is only supported on S3 Express One Zone directory buckets")
-                })?;
-            if target.via_access_point {
-                return Err(s3_error!(
-                    NotImplemented,
-                    "RenameObject is not supported via a directory bucket access point"
-                ));
+    execute!(context, envelope, request, {
+        let resolved_source = request
+            .resources()
+            .source()
+            .resolve(request.read_proof())
+            .ok_or_else(|| s3_error!(AccessDenied, "RenameObject source was not authorized"))?;
+        let source_key = resolved_source.key().as_str().to_owned();
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| {
+                s3_error!(NotImplemented, "RenameObject is only supported on S3 Express One Zone directory buckets")
+            })?;
+        if target.via_access_point {
+            return Err(s3_error!(
+                NotImplemented,
+                "RenameObject is not supported via a directory bucket access point"
+            ));
+        }
+        let (principal, _, _, _) = caller_principal(&envelope);
+        let source_conditions = ObjectConditions {
+            if_match: input.source_if_match.map(|e| e.opaque_tag().to_owned()),
+            if_none_match: input.source_if_none_match.map(|e| e.opaque_tag().to_owned()),
+            if_modified_since_unix: input.source_if_modified_since.map(|t| t.secs()),
+            if_unmodified_since_unix: input.source_if_unmodified_since.map(|t| t.secs()),
+            ..Default::default()
+        };
+        let dest_conditions = ObjectConditions {
+            if_match: input.destination_if_match.map(|e| e.opaque_tag().to_owned()),
+            if_none_match: input.destination_if_none_match.map(|e| e.opaque_tag().to_owned()),
+            if_modified_since_unix: input.destination_if_modified_since.map(|t| t.secs()),
+            if_unmodified_since_unix: input.destination_if_unmodified_since.map(|t| t.secs()),
+            ..Default::default()
+        };
+        let client_token = match envelope.headers().get("x-amz-client-token") {
+            Some(hv) => {
+                let raw = hv
+                    .to_str()
+                    .map_err(|_| s3_error!(InvalidArgument, "x-amz-client-token must contain valid ASCII"))?;
+                Some(raw.to_owned())
             }
-            let (principal, _, _, _) = caller_principal(&envelope);
-            let source_conditions = ObjectConditions {
-                if_match: input.source_if_match.map(|e| e.opaque_tag().to_owned()),
-                if_none_match: input.source_if_none_match.map(|e| e.opaque_tag().to_owned()),
-                if_modified_since_unix: input.source_if_modified_since.map(|t| t.secs()),
-                if_unmodified_since_unix: input.source_if_unmodified_since.map(|t| t.secs()),
-                ..Default::default()
-            };
-            let dest_conditions = ObjectConditions {
-                if_match: input.destination_if_match.map(|e| e.opaque_tag().to_owned()),
-                if_none_match: input.destination_if_none_match.map(|e| e.opaque_tag().to_owned()),
-                if_modified_since_unix: input.destination_if_modified_since.map(|t| t.secs()),
-                if_unmodified_since_unix: input.destination_if_unmodified_since.map(|t| t.secs()),
-                ..Default::default()
-            };
-            let client_token = match envelope.headers().get("x-amz-client-token") {
-                Some(hv) => {
-                    let raw = hv
-                        .to_str()
-                        .map_err(|_| s3_error!(InvalidArgument, "x-amz-client-token must contain valid ASCII"))?;
-                    Some(raw.to_owned())
-                }
-                None => input.client_token,
-            };
-            ExpressUsecase::execute_rename_object(
-                envelope,
-                ctx_ref,
-                &target.bucket_name,
-                &principal,
-                client_token,
-                source_key,
-                input.key.as_str().to_owned(),
-                source_conditions,
-                dest_conditions,
-            )
-            .await?;
-            Ok(Resp::new(dto::RenameObjectOutput {}))
-        })
-    }
+            None => input.client_token,
+        };
+        ExpressUsecase::execute_rename_object(
+            envelope,
+            ctx_ref,
+            &target.bucket_name,
+            &principal,
+            client_token,
+            source_key,
+            input.key.as_str().to_owned(),
+            source_conditions,
+            dest_conditions,
+        )
+        .await?;
+        Ok(Resp::new(dto::RenameObjectOutput {}))
+    });
 }
 
 impl Served for dto::PutBucketInventoryConfiguration {
@@ -1215,60 +1197,54 @@ impl Served for dto::PutBucketInventoryConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            let cfg = input.inventory_configuration;
-            if cfg.id != input.id {
-                return Err(s3_error!(InvalidArgument, "Inventory configuration ID in query does not match XML Id"));
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+        let cfg = input.inventory_configuration;
+        if cfg.id != input.id {
+            return Err(s3_error!(InvalidArgument, "Inventory configuration ID in query does not match XML Id"));
+        }
+        let dest = cfg.destination.s3bucket_destination;
+        let destination_encryption = match dest.encryption {
+            None => None,
+            Some(dto::InventoryEncryption {
+                sses3: Some(_),
+                ssekms: None,
+            }) => Some(InventoryEncryption::SseS3),
+            Some(dto::InventoryEncryption {
+                sses3: None,
+                ssekms: Some(kms),
+            }) if !kms.key_id.is_empty() => Some(InventoryEncryption::SseKms(kms.key_id)),
+            Some(_) => {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "Inventory encryption requires one of SSE-S3 or SSE-KMS with KeyId"
+                ));
             }
-            let dest = cfg.destination.s3bucket_destination;
-            let destination_encryption = match dest.encryption {
-                None => None,
-                Some(dto::InventoryEncryption {
-                    sses3: Some(_),
-                    ssekms: None,
-                }) => Some(InventoryEncryption::SseS3),
-                Some(dto::InventoryEncryption {
-                    sses3: None,
-                    ssekms: Some(kms),
-                }) if !kms.key_id.is_empty() => Some(InventoryEncryption::SseKms(kms.key_id)),
-                Some(_) => {
-                    return Err(s3_error!(
-                        InvalidArgument,
-                        "Inventory encryption requires one of SSE-S3 or SSE-KMS with KeyId"
-                    ));
-                }
-            };
-            let record = InventoryConfiguration {
-                id: cfg.id,
-                enabled: cfg.is_enabled,
-                prefix: cfg.filter.map(|f| f.prefix),
-                destination_bucket: dest.bucket,
-                destination_prefix: dest.prefix,
-                destination_account_id: dest.account_id,
-                destination_encryption,
-                included_object_versions: Some(cfg.included_object_versions.as_str().to_owned()),
-                optional_fields: cfg
-                    .optional_fields
-                    .map(|fields| fields.into_iter().map(|field| field.as_str().to_owned()).collect()),
-                format: dest.format.as_str().to_owned(),
-                frequency: cfg.schedule.frequency.as_str().to_owned(),
-                raw_xml: String::new(),
-                version: 0,
-            };
-            ExpressUsecase::execute_put_bucket_inventory(envelope, ctx_ref, &target.bucket_name, record).await?;
-            Ok(Resp::new(dto::PutBucketInventoryConfigurationOutput {}))
-        })
-    }
+        };
+        let record = InventoryConfiguration {
+            id: cfg.id,
+            enabled: cfg.is_enabled,
+            prefix: cfg.filter.map(|f| f.prefix),
+            destination_bucket: dest.bucket,
+            destination_prefix: dest.prefix,
+            destination_account_id: dest.account_id,
+            destination_encryption,
+            included_object_versions: Some(cfg.included_object_versions.as_str().to_owned()),
+            optional_fields: cfg
+                .optional_fields
+                .map(|fields| fields.into_iter().map(|field| field.as_str().to_owned()).collect()),
+            format: dest.format.as_str().to_owned(),
+            frequency: cfg.schedule.frequency.as_str().to_owned(),
+            raw_xml: String::new(),
+            version: 0,
+        };
+        ExpressUsecase::execute_put_bucket_inventory(envelope, ctx_ref, &target.bucket_name, record).await?;
+        Ok(Resp::new(dto::PutBucketInventoryConfigurationOutput {}))
+    });
 }
 
 fn inventory_record_to_dto(rec: &InventoryConfiguration) -> S3Result<dto::InventoryConfiguration> {
@@ -1314,31 +1290,23 @@ impl Served for dto::GetBucketInventoryConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            let id = input.id;
-            let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.inventories.get(&id).cloned())
-                .await
-                .map_err(express_err_to_s3_error)?
-                .ok_or_else(|| {
-                    express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
-                        "Inventory configuration '{id}' not found"
-                    )))
-                })?;
-            Ok(Resp::new(dto::GetBucketInventoryConfigurationOutput {
-                inventory_configuration: Some(inventory_record_to_dto(&rec)?),
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+        let id = input.id;
+        let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.inventories.get(&id).cloned())
+            .await
+            .map_err(express_err_to_s3_error)?
+            .ok_or_else(|| {
+                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!("Inventory configuration '{id}' not found")))
+            })?;
+        Ok(Resp::new(dto::GetBucketInventoryConfigurationOutput {
+            inventory_configuration: Some(inventory_record_to_dto(&rec)?),
+        }))
+    });
 }
 
 impl Served for dto::ListBucketInventoryConfigurations {
@@ -1348,47 +1316,41 @@ impl Served for dto::ListBucketInventoryConfigurations {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
-            let records = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
-                b.inventories
-                    .values()
-                    .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
-                    .take(101)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(express_err_to_s3_error)?;
-            let mut list = Vec::with_capacity(records.len());
-            for rec in &records {
-                list.push(inventory_record_to_dto(rec)?);
-            }
-            let is_truncated = list.len() > 100;
-            let next_token = if is_truncated {
-                list.truncate(100);
-                list.last().map(|c| OpaqueString::from(c.id.clone()))
-            } else {
-                None
-            };
-            Ok(Resp::new(dto::ListBucketInventoryConfigurationsOutput {
-                continuation_token: input.continuation_token,
-                inventory_configuration_list: list,
-                is_truncated: Some(is_truncated),
-                next_continuation_token: next_token,
-            }))
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+        let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
+        let records = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
+            b.inventories
+                .values()
+                .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
+                .take(101)
+                .cloned()
+                .collect::<Vec<_>>()
         })
-    }
+        .await
+        .map_err(express_err_to_s3_error)?;
+        let mut list = Vec::with_capacity(records.len());
+        for rec in &records {
+            list.push(inventory_record_to_dto(rec)?);
+        }
+        let is_truncated = list.len() > 100;
+        let next_token = if is_truncated {
+            list.truncate(100);
+            list.last().map(|c| OpaqueString::from(c.id.clone()))
+        } else {
+            None
+        };
+        Ok(Resp::new(dto::ListBucketInventoryConfigurationsOutput {
+            continuation_token: input.continuation_token,
+            inventory_configuration_list: list,
+            is_truncated: Some(is_truncated),
+            next_continuation_token: next_token,
+        }))
+    });
 }
 
 impl Served for dto::DeleteBucketInventoryConfiguration {
@@ -1398,21 +1360,15 @@ impl Served for dto::DeleteBucketInventoryConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
-            ExpressUsecase::execute_delete_bucket_inventory(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
-            Ok(Resp::with_status(dto::DeleteBucketInventoryConfigurationOutput {}, 204))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+        ExpressUsecase::execute_delete_bucket_inventory(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
+        Ok(Resp::with_status(dto::DeleteBucketInventoryConfigurationOutput {}, 204))
+    });
 }
 
 impl Served for dto::PutBucketMetricsConfiguration {
@@ -1422,52 +1378,46 @@ impl Served for dto::PutBucketMetricsConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            let cfg = input.metrics_configuration;
-            if cfg.id != input.id {
-                return Err(s3_error!(InvalidArgument, "Metrics configuration ID in query does not match XML Id"));
-            }
-            let (prefix, access_point_arn) = match cfg.filter {
-                Some(dto::MetricsFilter::Prefix(p)) => (Some(p), None),
-                Some(dto::MetricsFilter::AccessPointArn(arn)) => (None, Some(arn)),
-                Some(dto::MetricsFilter::And(and)) => {
-                    if !and.tags.is_empty() {
-                        return Err(s3_error!(
-                            InvalidRequest,
-                            "Tag filters are not supported on directory bucket metrics configurations"
-                        ));
-                    }
-                    (and.prefix, and.access_point_arn)
-                }
-                Some(dto::MetricsFilter::Tag(_)) => {
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+        let cfg = input.metrics_configuration;
+        if cfg.id != input.id {
+            return Err(s3_error!(InvalidArgument, "Metrics configuration ID in query does not match XML Id"));
+        }
+        let (prefix, access_point_arn) = match cfg.filter {
+            Some(dto::MetricsFilter::Prefix(p)) => (Some(p), None),
+            Some(dto::MetricsFilter::AccessPointArn(arn)) => (None, Some(arn)),
+            Some(dto::MetricsFilter::And(and)) => {
+                if !and.tags.is_empty() {
                     return Err(s3_error!(
                         InvalidRequest,
                         "Tag filters are not supported on directory bucket metrics configurations"
                     ));
                 }
-                _ => (None, None),
-            };
-            let record = MetricsConfiguration {
-                id: cfg.id,
-                prefix,
-                access_point_arn,
-                raw_xml: String::new(),
-                version: 0,
-            };
-            ExpressUsecase::execute_put_bucket_metrics(envelope, ctx_ref, &target.bucket_name, record).await?;
-            Ok(Resp::new(dto::PutBucketMetricsConfigurationOutput {}))
-        })
-    }
+                (and.prefix, and.access_point_arn)
+            }
+            Some(dto::MetricsFilter::Tag(_)) => {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Tag filters are not supported on directory bucket metrics configurations"
+                ));
+            }
+            _ => (None, None),
+        };
+        let record = MetricsConfiguration {
+            id: cfg.id,
+            prefix,
+            access_point_arn,
+            raw_xml: String::new(),
+            version: 0,
+        };
+        ExpressUsecase::execute_put_bucket_metrics(envelope, ctx_ref, &target.bucket_name, record).await?;
+        Ok(Resp::new(dto::PutBucketMetricsConfigurationOutput {}))
+    });
 }
 
 fn metrics_record_to_dto(rec: &MetricsConfiguration) -> dto::MetricsConfiguration {
@@ -1494,29 +1444,23 @@ impl Served for dto::GetBucketMetricsConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            let id = input.id;
-            let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.metrics_configs.get(&id).cloned())
-                .await
-                .map_err(express_err_to_s3_error)?
-                .ok_or_else(|| {
-                    express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!("Metrics configuration '{id}' not found")))
-                })?;
-            Ok(Resp::new(dto::GetBucketMetricsConfigurationOutput {
-                metrics_configuration: Some(metrics_record_to_dto(&rec)),
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+        let id = input.id;
+        let rec = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| b.metrics_configs.get(&id).cloned())
+            .await
+            .map_err(express_err_to_s3_error)?
+            .ok_or_else(|| {
+                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!("Metrics configuration '{id}' not found")))
+            })?;
+        Ok(Resp::new(dto::GetBucketMetricsConfigurationOutput {
+            metrics_configuration: Some(metrics_record_to_dto(&rec)),
+        }))
+    });
 }
 
 impl Served for dto::ListBucketMetricsConfigurations {
@@ -1526,43 +1470,37 @@ impl Served for dto::ListBucketMetricsConfigurations {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
-            let mut list = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
-                b.metrics_configs
-                    .values()
-                    .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
-                    .take(101)
-                    .map(metrics_record_to_dto)
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(express_err_to_s3_error)?;
-            let is_truncated = list.len() > 100;
-            let next_token = if is_truncated {
-                list.truncate(100);
-                list.last().map(|c| OpaqueString::from(c.id.clone()))
-            } else {
-                None
-            };
-            Ok(Resp::new(dto::ListBucketMetricsConfigurationsOutput {
-                is_truncated: Some(is_truncated),
-                continuation_token: input.continuation_token,
-                next_continuation_token: next_token,
-                metrics_configuration_list: list,
-            }))
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+        let after = input.continuation_token.as_ref().map(|t| t.as_str().to_owned());
+        let mut list = ExpressUsecase::select_active_bucket(ctx_ref, &target.bucket_name, |b| {
+            b.metrics_configs
+                .values()
+                .filter(|rec| !after.as_deref().is_some_and(|tok| rec.id.as_str() <= tok))
+                .take(101)
+                .map(metrics_record_to_dto)
+                .collect::<Vec<_>>()
         })
-    }
+        .await
+        .map_err(express_err_to_s3_error)?;
+        let is_truncated = list.len() > 100;
+        let next_token = if is_truncated {
+            list.truncate(100);
+            list.last().map(|c| OpaqueString::from(c.id.clone()))
+        } else {
+            None
+        };
+        Ok(Resp::new(dto::ListBucketMetricsConfigurationsOutput {
+            is_truncated: Some(is_truncated),
+            continuation_token: input.continuation_token,
+            next_continuation_token: next_token,
+            metrics_configuration_list: list,
+        }))
+    });
 }
 
 impl Served for dto::DeleteBucketMetricsConfiguration {
@@ -1572,21 +1510,15 @@ impl Served for dto::DeleteBucketMetricsConfiguration {
         Box::pin(async move { authorize_express_fallback(envelope, request.context().bucket(), Self::NAME).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let ctx_ref = context.as_deref();
-            let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
-                .await?
-                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
-            ExpressUsecase::execute_delete_bucket_metrics(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
-            Ok(Resp::with_status(dto::DeleteBucketMetricsConfigurationOutput {}, 204))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let ctx_ref = context.as_deref();
+        let target = super::resolve_directory_target(ctx_ref, input.bucket.as_str())
+            .await?
+            .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+        ExpressUsecase::execute_delete_bucket_metrics(envelope, ctx_ref, &target.bucket_name, &input.id).await?;
+        Ok(Resp::with_status(dto::DeleteBucketMetricsConfigurationOutput {}, 204))
+    });
 }
 
 // ============================================================================
@@ -2655,12 +2587,8 @@ pub(super) async fn execute_get_object(
         extra.insert(http::header::ETAG, hv);
     }
     populate_object_checksum_headers(&mut extra, entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let status = if selection.range.is_some() { 206 } else { 200 };
@@ -2673,6 +2601,7 @@ pub(super) async fn execute_get_object(
         selection.content_length.unsigned_abs(),
         started.elapsed().as_micros() as u64,
     );
+    let entry = snapshot.entry;
     let output = dto::GetObjectOutput {
         body: Some(body),
         accept_ranges: Some("bytes".to_owned()),
@@ -2680,10 +2609,11 @@ pub(super) async fn execute_get_object(
         content_length: Some(selection.content_length),
         content_range: selection.content_range,
         parts_count: selection.parts_count,
-        content_type: Some(entry.content_type.clone()),
+        content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
-        ssekms_key_id: entry.kms_key_id.clone(),
+        ssekms_key_id: entry.kms_key_id,
         bucket_key_enabled: (entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms).then_some(entry.bucket_key_enabled),
         ..Default::default()
     };
@@ -2722,12 +2652,8 @@ pub(super) async fn execute_head_object(
     }
     let selection = select_read(&entry, input.range.as_ref().map(|r| r.as_str()), input.part_number)?;
     populate_object_checksum_headers(&mut extra, &entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let output = dto::HeadObjectOutput {
@@ -2737,6 +2663,7 @@ pub(super) async fn execute_head_object(
         content_range: selection.content_range,
         parts_count: selection.parts_count,
         content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
         ssekms_key_id: entry.kms_key_id,

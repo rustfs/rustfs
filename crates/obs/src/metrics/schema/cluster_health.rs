@@ -12,32 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{MetricDescriptor, MetricName, new_gauge_md, subsystems};
-use std::sync::LazyLock;
+use crate::{MetricName, subsystems};
 
-pub static HEALTH_DRIVES_OFFLINE_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+metric_descriptors! {
+    subsystems::CLUSTER_HEALTH;
+
+    HEALTH_DRIVES_OFFLINE_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesOfflineCount,
         "Count of offline drives in the cluster",
         &[],
-        subsystems::CLUSTER_HEALTH,
-    )
-});
+    );
 
-pub static HEALTH_DRIVES_ONLINE_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    HEALTH_DRIVES_ONLINE_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesOnlineCount,
         "Count of online drives in the cluster",
         &[],
-        subsystems::CLUSTER_HEALTH,
-    )
-});
+    );
 
-pub static HEALTH_DRIVES_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    HEALTH_DRIVES_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesCount,
         "Count of all drives in the cluster",
         &[],
-        subsystems::CLUSTER_HEALTH,
-    )
-});
+    );
+}

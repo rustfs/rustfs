@@ -102,6 +102,19 @@ fn admin_v5_account_usage_matches_self_service_visibility_and_rechecks_access() 
         );
         assert!(!measured.to_string().contains("acct-private"));
 
+        let detailed = v5_json(get("view=DETAIL").await, StatusCode::OK);
+        assert_eq!(detailed.as_object().unwrap().len(), 1);
+        let rows = detailed["buckets"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["size"], 0);
+        assert_eq!(rows[2]["size"], 9007199254740993_u64);
+        assert_eq!(rows[2]["usage_value_state"], "certified");
+        assert!(
+            rows.iter()
+                .all(|row| row.get("access").is_none() && row.get("details").is_none())
+        );
+        assert!(!detailed.to_string().contains("acct-private"));
+
         // A cold local index exercises the same bounded identity check as a distributed store.
         let sys = env.ecstore.instance_bucket_metadata_sys().await.unwrap();
         sys.remove("acct-write").await;
@@ -122,6 +135,10 @@ fn admin_v5_account_usage_matches_self_service_visibility_and_rechecks_access() 
             })
         );
 
+        let detail = v5_json(get("view=DETAIL").await, StatusCode::OK);
+        assert_eq!(detail["buckets"][1]["name"], "acct-location");
+        assert!(detail["buckets"][1].get("size").is_none());
+
         let list_only = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListAllMyBuckets","Resource":"arn:aws:s3:::*"}]}"#,
         ).unwrap();
@@ -130,6 +147,7 @@ fn admin_v5_account_usage_matches_self_service_visibility_and_rechecks_access() 
             v5_json(get("").await, StatusCode::OK),
             json!({"name":"account/usage","bucketCount":"0","entries":[]})
         );
+        assert_eq!(v5_json(get("view=DETAIL").await, StatusCode::OK), json!({"buckets":[]}));
         assert_eq!(live_bucket_usage_computations(), scans);
 
         config.admin_v5_disabled_methods = vec!["GetAccountUsage".into()];

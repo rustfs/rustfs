@@ -4895,6 +4895,16 @@ impl ECStore {
         resolve_latest_object_access(bucket, object, info, idx, opts)
     }
 
+    async fn metadata_write_pool_idx(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<usize> {
+        if self.single_pool() {
+            return Ok(0);
+        }
+        let (_, idx) = self
+            .get_latest_accessible_object_info_with_idx(bucket, object, &writer_pool_lookup_opts(opts, opts.no_lock))
+            .await?;
+        Ok(idx)
+    }
+
     pub(crate) async fn select_data_movement_pool_idx(
         &self,
         bucket: &str,
@@ -8307,24 +8317,7 @@ impl ECStore {
             Some(guard)
         };
 
-        if self.single_pool() {
-            let pool = self.pools[0].clone();
-            let capacity_object = object.clone();
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    capacity_object.as_str(),
-                    capacity_object.as_str(),
-                    opts,
-                    |opts| async move { pool.put_object_metadata(bucket, object.as_str(), &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object.as_str(), &writer_pool_lookup_opts(&opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object.as_str(), &opts).await?;
 
         let pool = self.pools[idx].clone();
         let capacity_object = object.clone();
@@ -8370,22 +8363,7 @@ impl ECStore {
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 
-        if self.single_pool() {
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    object_name,
-                    object_name,
-                    opts.clone(),
-                    |opts| async move { self.pools[0].put_object_tags(bucket, object_name, tags, &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object_name, &writer_pool_lookup_opts(opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object_name, opts).await?;
 
         self.run_external_decommission_capacity_object_mutation(
             idx,
@@ -8426,22 +8404,7 @@ impl ECStore {
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 
-        if self.single_pool() {
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    object_name,
-                    object_name,
-                    opts.clone(),
-                    |opts| async move { self.pools[0].delete_object_tags(bucket, object_name, &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object_name, &writer_pool_lookup_opts(opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object_name, opts).await?;
 
         self.run_external_decommission_capacity_object_mutation(
             idx,

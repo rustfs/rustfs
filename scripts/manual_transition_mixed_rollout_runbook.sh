@@ -44,10 +44,10 @@ Usage:
   scripts/manual_transition_mixed_rollout_runbook.sh --endpoint <admin-api> [options]
 
 Required:
-  --endpoint            Admin API base, e.g. https://127.0.0.1:9000
+  --endpoint            Admin API base, e.g. https://127.0.0.1:9001
 
 Optional:
-  --admin-token         Bearer token for admin endpoints
+  --admin-token         Bearer token for a SigV4-signing proxy only. Direct V5 calls require SigV4.
   --access-key          Access key for SigV4-signed admin calls
   --secret-key          Secret key for SigV4-signed admin calls
   --aws-sigv4-scope     curl --aws-sigv4 scope, default aws:amz:us-east-1:s3
@@ -198,11 +198,11 @@ command_template() {
     tier_note="tier=${TIER}"
   fi
   if [[ -n "$ADMIN_TOKEN" ]]; then
-    token_note='export ADMIN_TOKEN=<set by caller>'
+    token_note='Use the configured token only with a SigV4-signing proxy. Set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY for S3.'
   elif [[ -n "$ACCESS_KEY" ]]; then
     token_note='SigV4 credentials embedded in generated runner'
   else
-    token_note='export ADMIN_TOKEN="" or pass --access-key/--secret-key'
+    token_note='Set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY for SigV4.'
   fi
 
   cat >"$RUNBOOK_FILE" <<'RUNBOOK'
@@ -210,16 +210,19 @@ command_template() {
 
 ## Minimum runtime checklist
 
-- endpoint: __ENDPOINT__
+- management endpoint: __ENDPOINT__
+- set S3_ENDPOINT to the S3 listener for bucket, lifecycle and object requests
 - admin token: __TOKEN_NOTE__
 - matrix input: __MATRIX_CSV__
 - read ratio target: __READ_RATIO__%
 - scope: bucket=__JOB_BUCKET__, prefix template starts at __JOB_PREFIX__, __TIER_NOTE__
-- required tools: bash, curl, jq, awk, sed, date, rg
+- required tools: bash, curl, jq, Python 3, openssl, awk, sed, date, rg
 
 ## Commands
 
-Use the commands below directly:
+Direct V5 requests require SigV4. Set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY or supply --access-key and --secret-key at generation. Use --admin-token only with a SigV4-signing proxy.
+
+Each row submits one V5 job. A long observation window still permits a maximum scan budget of 3600 seconds. Keep the request ID file to reconcile uncertain admissions before generating a fresh run. Set MC_ALIAS to the S3 alias for journal audits (Bash 4 or newer and mc required).
 
 - chmod +x __COMMAND_FILE__
 - bash __COMMAND_FILE__
@@ -269,7 +272,7 @@ JOB_PREFIX='__JOB_PREFIX__'
 TIER='__TIER__'
 OUT_DIR='__OUT_DIR__'
 POLL_SECONDS="${POLL_SECONDS:-120}"
-S3_ENDPOINT="${S3_ENDPOINT:-$ENDPOINT}"
+S3_ENDPOINT="${S3_ENDPOINT:?set the S3 endpoint independently of the management endpoint}"
 IN_FLIGHT_ROLLBACK_HOOK="${IN_FLIGHT_ROLLBACK_HOOK:-}"
 
 require_cmd() {
@@ -280,26 +283,15 @@ require_cmd() {
   fi
 }
 
-url_encode() {
-  local value="$1"
-  jq -rn --arg v "$value" '$v|@uri'
-}
-
-curl_admin() {
-  local method="$1"
-  local url="$2"
-  shift 2
-  local args=(-sS -X "$method")
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-  elif [[ -n "$ACCESS_KEY" ]]; then
-    args+=(--aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${ACCESS_KEY}:${SECRET_KEY}")
-  fi
-  curl "${args[@]}" "$url" "$@"
-}
+EOF
+  cat "$SCRIPT_DIR/manual_transition_admin.sh" >>"$COMMAND_FILE"
+  cat >>"$COMMAND_FILE" <<'EOF'
 
 curl_s3() {
-  curl_admin "$@"
+  local method="$1" url="$2"
+  shift 2
+  curl --disable --globoff -sS --aws-sigv4 "$AWS_SIGV4_SCOPE" \
+    --user "${ACCESS_KEY:-${RUSTFS_ACCESS_KEY:?}}:${SECRET_KEY:-${RUSTFS_SECRET_KEY:?}}" -X "$method" "$url" "$@"
 }
 
 is_terminal_status() {
@@ -344,6 +336,7 @@ seed_phase_workload() {
   local prefix="$2"
   local object_count="$3"
   local result_tag="$4"
+  local checksum
   local lifecycle_file="${OUT_DIR}/lifecycle-${result_tag}.xml"
   local object_key="${prefix}/probe-${result_tag}.txt"
 
@@ -365,10 +358,12 @@ seed_phase_workload() {
   </Rule>
 </LifecycleConfiguration>
 XML
-  curl_s3 PUT "${S3_ENDPOINT%/}/${JOB_BUCKET}?lifecycle" -H 'Content-Type: application/xml' --data-binary "@${lifecycle_file}" \
+  checksum="$(openssl dgst -sha256 -binary "$lifecycle_file" | openssl base64 -A)"
+  curl_s3 PUT "${S3_ENDPOINT%/}/${JOB_BUCKET}?lifecycle" -H 'Content-Type: application/xml' \
+    -H "x-amz-checksum-sha256: $checksum" --data-binary "@${lifecycle_file}" --fail \
     -o "${OUT_DIR}/put-lifecycle-${result_tag}.response" -w "%{http_code}\n" >"${OUT_DIR}/put-lifecycle-${result_tag}.http_code"
 
-  curl_s3 PUT "${S3_ENDPOINT%/}/${JOB_BUCKET}/${object_key}" --data-binary "rustfs #1508 ${phase} non-empty transition probe" \
+  curl_s3 PUT "${S3_ENDPOINT%/}/${JOB_BUCKET}/${object_key}" --fail --data-binary "rustfs #1508 ${phase} non-empty transition probe" \
     -o "${OUT_DIR}/put-object-${result_tag}.response" -w "%{http_code}\n" >"${OUT_DIR}/put-object-${result_tag}.http_code"
 
   echo "$object_key" >"${OUT_DIR}/object-key-${result_tag}.txt"
@@ -381,8 +376,8 @@ head_phase_probe() {
   local result_tag="$1"
   local object_key
   object_key="$(cat "${OUT_DIR}/object-key-${result_tag}.txt")"
-  curl_s3 HEAD "${S3_ENDPOINT%/}/${JOB_BUCKET}/${object_key}" -D "${OUT_DIR}/head-object-${result_tag}.headers" \
-    -o /dev/null -w "%{http_code}\n" >"${OUT_DIR}/head-object-${result_tag}.http_code" || true
+  curl_s3 HEAD "${S3_ENDPOINT%/}/${JOB_BUCKET}/${object_key}" --head --fail -D "${OUT_DIR}/head-object-${result_tag}.headers" \
+    -o /dev/null -w "%{http_code}\n" >"${OUT_DIR}/head-object-${result_tag}.http_code"
 }
 
 run_transition() {
@@ -393,7 +388,7 @@ run_transition() {
   local duration_sec
   local object_count
   local prefix
-  local query
+  local request_id body
   local url
   local response
   local job_id
@@ -414,41 +409,34 @@ run_transition() {
 
   prefix="${JOB_PREFIX}/${phase}/${concurrency}c_${object_count_label}o"
   result_tag="${phase}-${concurrency}-${object_count_label}"
+  body="$(transition_job_body "$JOB_BUCKET" "$prefix" "$TIER" "$object_count" "$duration_sec")" || return
+  request_id="$(transition_request_id "$OUT_DIR/request-id-$result_tag.txt")" || return
+  url="${ENDPOINT%/}/rustfs/admin/v5/transitionJobs?requestId=$request_id"
+
   seed_phase_workload "$phase" "$prefix" "$object_count" "$result_tag"
-
-  query="bucket=$(url_encode "$JOB_BUCKET")"
-  query="${query}&prefix=$(url_encode "$prefix")"
-  query="${query}&maxObjects=${object_count}"
-  query="${query}&maxDurationSeconds=${duration_sec}"
-  query="${query}&mode=async"
-  query="${query}&dryRun=false"
-  if [[ -n "$TIER" ]]; then
-    query="${query}&tier=$(url_encode "$TIER")"
-  fi
-
-  url="${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/run?${query}"
-
   echo "==> phase=${phase} concurrency=${concurrency} object_count=${object_count} duration_min=${duration_min}"
-  response="$(curl_admin POST "$url")"
+  response="$(curl_admin POST "$url" -H 'Content-Type: application/json' --data-binary "$body")"
   printf '%s\n' "$response" > "${OUT_DIR}/run-response-${result_tag}.json"
-  job_id="$(printf '%s' "$response" | jq -r '.job_id // empty')"
-  if [[ -z "$job_id" || "$job_id" == "null" ]]; then
-    echo "ERROR: transition run did not return job_id for ${phase}" >&2
+  if ! job_id="$(transition_job_id <<<"$response")"; then
+    echo "ERROR: transition admission did not return a valid job name for ${phase}" >&2
     printf '%s\n' "$response" > "${OUT_DIR}/run-response-missing-job-${result_tag}.json"
     return 1
   fi
 
   echo "job_id=${job_id}"
-  status_url="${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}"
+  status_url="${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL"
   if [[ -n "$IN_FLIGHT_ROLLBACK_HOOK" ]]; then
     "$IN_FLIGHT_ROLLBACK_HOOK" "$phase" "$job_id" "$status_url" "$OUT_DIR"
   fi
-  ./scripts/manual_transition_journal_audit.sh --endpoint "$ENDPOINT" --job-id "$job_id" ${ADMIN_TOKEN:+--admin-token "$ADMIN_TOKEN"} --out-dir "${OUT_DIR}/journal-audit-${phase}-${concurrency}-${object_count_label}" || true
+  if [[ -n "${MC_ALIAS:-}" ]]; then
+    RUSTFS_ACCESS_KEY="${ACCESS_KEY:-${RUSTFS_ACCESS_KEY:-}}" RUSTFS_SECRET_KEY="${SECRET_KEY:-${RUSTFS_SECRET_KEY:-}}" AWS_SIGV4_SCOPE="$AWS_SIGV4_SCOPE" \
+      ./scripts/manual_transition_journal_audit.sh --endpoint "$ENDPOINT" --job-id "$job_id" --mc-alias "$MC_ALIAS" ${ADMIN_TOKEN:+--admin-token "$ADMIN_TOKEN"} --out-dir "${OUT_DIR}/journal-audit-${phase}-${concurrency}-${object_count_label}"
+  fi
   echo "status_url=${status_url}"
   for _ in $(seq 1 "$POLL_SECONDS"); do
     status_json="$(curl_admin GET "$status_url")"
     printf '%s\n' "$status_json" > "${OUT_DIR}/status-${result_tag}.json"
-    status="$(printf '%s' "$status_json" | jq -r '.status // ""')"
+    status="$(transition_job_status "$job_id" <<<"$status_json")"
     if is_terminal_status "$status"; then
       break
     fi
@@ -461,6 +449,8 @@ run_transition() {
 main() {
   require_cmd bash
   require_cmd curl
+  require_cmd python3
+  require_cmd openssl
   require_cmd jq
   require_cmd awk
   require_cmd sed

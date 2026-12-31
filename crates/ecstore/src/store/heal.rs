@@ -988,6 +988,7 @@ impl ECStore {
                 pending: summary.pending,
                 blocked: summary.blocked,
                 failed: summary.failed,
+                dry_run_discovered: opts.dry_run.then_some(summary.discovered),
             };
             if summary.discovered == 0 && !delete_recovery.has_unresolved() {
                 return Ok(None);

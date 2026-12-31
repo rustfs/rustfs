@@ -19,7 +19,6 @@ use crate::metrics::schema::notification_target::{
     NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD, NOTIFICATION_TARGET_QUEUE_LENGTH_MD,
     NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD, NOTIFICATION_TARGET_TOTAL_MESSAGES_MD, SERVER, TARGET_ID, TARGET_TYPE,
 };
-use std::borrow::Cow;
 
 #[derive(Debug, Clone, Default)]
 pub struct NotificationTargetStats {
@@ -37,89 +36,61 @@ pub(crate) struct NotificationTargetRuntimeStats {
     pub(crate) target: NotificationTargetStats,
 }
 
-pub fn collect_notification_target_metrics(stats: &[NotificationTargetStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
+impl NotificationTargetStats {
+    fn append_metrics(&self, metrics: &mut Vec<PrometheusMetric>, server: Option<&str>) {
+        for (value, aggregate, by_server) in [
+            (
+                self.failed_messages,
+                &NOTIFICATION_TARGET_FAILED_MESSAGES_MD,
+                &NOTIFICATION_TARGET_FAILED_MESSAGES_BY_SERVER_MD,
+            ),
+            (
+                self.failed_store_length,
+                &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_MD,
+                &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_BY_SERVER_MD,
+            ),
+            (
+                self.queue_length,
+                &NOTIFICATION_TARGET_QUEUE_LENGTH_MD,
+                &NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD,
+            ),
+            (
+                self.total_messages,
+                &NOTIFICATION_TARGET_TOTAL_MESSAGES_MD,
+                &NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD,
+            ),
+        ] {
+            let metric = match server {
+                Some(server) => {
+                    PrometheusMetric::from_descriptor(by_server, value as f64).with_label_owned(SERVER, server.to_owned())
+                }
+                None => PrometheusMetric::from_descriptor(aggregate, value as f64),
+            };
+            metrics.push(
+                metric
+                    .with_label_owned(TARGET_ID, self.target_id.clone())
+                    .with_label_owned(TARGET_TYPE, self.target_type.clone()),
+            );
+        }
     }
+}
 
+pub fn collect_notification_target_metrics(stats: &[NotificationTargetStats]) -> Vec<PrometheusMetric> {
     let mut metrics = Vec::with_capacity(stats.len() * 8);
     for stat in stats {
-        let target_id: Cow<'static, str> = Cow::Owned(stat.target_id.clone());
-        let target_type: Cow<'static, str> = Cow::Owned(stat.target_type.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_MESSAGES_MD, stat.failed_messages as f64)
-                .with_label(TARGET_ID, target_id.clone())
-                .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_STORE_LENGTH_MD, stat.failed_store_length as f64)
-                .with_label(TARGET_ID, target_id.clone())
-                .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_QUEUE_LENGTH_MD, stat.queue_length as f64)
-                .with_label(TARGET_ID, target_id.clone())
-                .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_TOTAL_MESSAGES_MD, stat.total_messages as f64)
-                .with_label(TARGET_ID, target_id)
-                .with_label(TARGET_TYPE, target_type),
-        );
+        stat.append_metrics(&mut metrics, None);
     }
-
     metrics
 }
 
 pub(crate) fn collect_notification_target_runtime_metrics(stats: &[NotificationTargetRuntimeStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
-    }
-
-    let legacy_stats = stats.iter().map(|stat| stat.target.clone()).collect::<Vec<_>>();
-    let mut metrics = collect_notification_target_metrics(&legacy_stats);
-    metrics.reserve(stats.len() * 4);
+    let mut metrics = Vec::with_capacity(stats.len() * 8);
     for stat in stats {
-        let server: Cow<'static, str> = Cow::Owned(stat.server.clone());
-        let target_id: Cow<'static, str> = Cow::Owned(stat.target.target_id.clone());
-        let target_type: Cow<'static, str> = Cow::Owned(stat.target.target_type.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &NOTIFICATION_TARGET_FAILED_MESSAGES_BY_SERVER_MD,
-                stat.target.failed_messages as f64,
-            )
-            .with_label(SERVER, server.clone())
-            .with_label(TARGET_ID, target_id.clone())
-            .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_BY_SERVER_MD,
-                stat.target.failed_store_length as f64,
-            )
-            .with_label(SERVER, server.clone())
-            .with_label(TARGET_ID, target_id.clone())
-            .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD, stat.target.queue_length as f64)
-                .with_label(SERVER, server.clone())
-                .with_label(TARGET_ID, target_id.clone())
-                .with_label(TARGET_TYPE, target_type.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD,
-                stat.target.total_messages as f64,
-            )
-            .with_label(SERVER, server)
-            .with_label(TARGET_ID, target_id)
-            .with_label(TARGET_TYPE, target_type),
-        );
+        stat.target.append_metrics(&mut metrics, None);
     }
-
+    for stat in stats {
+        stat.target.append_metrics(&mut metrics, Some(&stat.server));
+    }
     metrics
 }
 

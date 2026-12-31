@@ -1,14 +1,15 @@
 # Copyright 2024 RustFS Team
 # SPDX-License-Identifier: Apache-2.0
 
+from hashlib import sha256
 from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 from uuid import UUID
@@ -129,6 +130,49 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(batch.stored_admin(db), (management, deployment))
             self.assertEqual([list(map(tuple, db.execute(f"SELECT * FROM {table}"))) for table in tables], original)
 
+    def test_new_and_unbound_jobs_cannot_use_the_data_listener_for_management(self):
+        preview = ["preview", "--endpoint", SCOPE["endpoint"], "--bucket", SCOPE["bucket"], "--arn", SCOPE["arn"]]
+
+        def refused(args, message):
+            with patch("sys.argv", ["batch", "--state", str(self.state), *args]), \
+                    patch("sys.stderr", new_callable=StringIO) as error, patch.object(batch, "Client") as client:
+                self.assertEqual(batch.main(), 1)
+                self.assertIn(message, error.getvalue())
+                client.assert_not_called()
+
+        refused(preview, "--admin-endpoint")
+        self.import_receipts(receipt("first"))
+        with batch.open_state(self.state) as db, db:
+            batch.save_admin(db, (None, None))
+        refused(preview, "bind-admin")
+        refused(["apply"], "bind-admin")
+
+    def test_signed_evidence_transport_uses_only_the_v5_management_origin(self):
+        transport = batch.Client.__new__(batch.Client)
+        transport.scope = SCOPE
+        transport.admin_endpoint = "https://admin.source.example"
+        transport.source_deployment_id = str(UUID(int=17))
+        transport.session = Mock()
+        transport.pace = Mock()
+        transport._read_report = Mock()
+        # The script-test runner has no AWS SDK. Inspect the actual requests
+        # after substituting only the SDK request and signer.
+        modules = {"botocore.auth": SimpleNamespace(S3SigV4Auth=Mock()),
+                   "botocore.awsrequest": SimpleNamespace(AWSRequest=SimpleNamespace)}
+        with patch.dict("sys.modules", modules):
+            for data in (None, b"original receipt"):
+                transport.inspect("a + b/%", SOURCE, data)
+                request, version = transport._read_report.call_args.args
+                self.assertEqual(version, SOURCE)
+                self.assertEqual(request.get_method(), "GET" if data is None else "POST")
+                self.assertEqual(request.full_url,
+                                 "https://admin.source.example/rustfs/admin/media/v5/replicaRepair"
+                                 f"?bucket=source&key=a%20%2B%20b%2F%25&arn=arn&sourceDeploymentId={transport.source_deployment_id}"
+                                 f"&sourceVersionId={SOURCE}")
+                self.assertEqual(request.data, data)
+                if data is not None:
+                    self.assertEqual(request.get_header(batch.EVIDENCE_DIGEST.capitalize()), sha256(data).hexdigest())
+
     def test_guarded_management_operations_omit_the_unchecked_legacy_version_parameter(self):
         transport = batch.Client.__new__(batch.Client)
         transport.scope = SCOPE
@@ -163,7 +207,7 @@ class BatchTest(unittest.TestCase):
             transport.timeout = 1
             self.client.inspect.side_effect = lambda key, version, evidence=None: transport._read_report(
                 Request(SCOPE["endpoint"]), version)
-            for code in (302, 400, 404, 412):
+            for code in (302, 400, 404, 409, 412):
                 with self.subTest(code=code):
                     transport.opener.open.side_effect = http_denied(code)
                     with self.assertRaisesRegex(batch.BatchError, "guarded source management request rejected"):
@@ -200,6 +244,40 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(batch.action_preview(action, report(target_object_lock_active=True, checksums=[checksum]))[0], "protected")
         self.assertEqual(batch.action_preview(action, report(target_version_id=SOURCE, checksums=[checksum]))[0], "manual")
         self.assertEqual(batch.action_preview(action, report(checksums=[dict(checksum, user_metadata="preserve_same_name")]))[0], "manual")
+
+    def test_lost_reply_rechecks_exact_versions_without_resubmitting_completed_repairs(self):
+        self.import_receipts(receipt("first"), receipt("second", "crc32"))
+        self.client.list_page.return_value = {"IsTruncated": False, "Versions": [
+            {"Key": key, "VersionId": SOURCE, "Size": 7} for key in ("first", "second")
+        ]}
+        with batch.open_state(self.state) as db:
+            crc = {"algorithm": "crc32", "protocol": "match", "user_metadata": "possible_legacy_artifact"}
+            self.client.inspect.side_effect = [report(), report(checksums=[crc])]
+            batch.scan_page(db, self.client, 10)
+            self.client.inspect.side_effect = batch.RequestError("http_503", True)
+            self.assertTrue(batch.apply_batch(db, self.client, 2))
+        with batch.open_state(self.state) as db:
+            self.client.inspect.reset_mock()
+            self.client.inspect.side_effect = [report(tags="equal"), report(checksums=[dict(crc, user_metadata="absent")])]
+            self.assertFalse(batch.apply_batch(db, self.client, 2))
+            self.assertEqual([call.args for call in self.client.inspect.call_args_list], [("first", SOURCE), ("second", SOURCE)])
+            self.assertEqual(batch.summarize_actions(db)["already_consistent"]["count"], 2)
+
+    def test_lost_reply_never_retries_a_changed_target_version(self):
+        self.import_receipts(receipt("first"))
+        self.client.list_page.return_value = {"IsTruncated": False, "Versions": [
+            {"Key": "first", "VersionId": SOURCE, "Size": 7},
+        ]}
+        with batch.open_state(self.state) as db:
+            batch.scan_page(db, self.client, 10)
+            self.client.inspect.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                batch.apply_batch(db, self.client, 1)
+            self.client.inspect.reset_mock()
+            self.client.inspect.side_effect = [report(target_version_id=SOURCE)]
+            self.assertFalse(batch.apply_batch(db, self.client, 1))
+            self.client.inspect.assert_called_once_with("first", SOURCE)
+            self.assertEqual(db.execute("SELECT detail FROM actions").fetchone()[0], "target_version_mapping_changed")
 
     def test_invalid_receipts_rollback_and_scope_cannot_change(self):
         with self.assertRaisesRegex(batch.BatchError, "duplicate evidence"):
@@ -265,7 +343,7 @@ class BatchTest(unittest.TestCase):
             states = [tuple(row) for row in db.execute("SELECT status,detail FROM actions ORDER BY id")]
             self.assertEqual(states, [("verified", "server_verified_exact_version"), ("retry", "http_503"),
                                       ("ready", "target_version_assigned")])
-            opening.side_effect = [http_response(repaired), http_response(repaired)]
+            opening.side_effect = [http_response(report()), http_response(repaired), http_response(repaired)]
             self.assertFalse(batch.apply_batch(db, self.client, 3))
             self.assertEqual(batch.summarize_actions(db)["verified"]["count"], 3)
 

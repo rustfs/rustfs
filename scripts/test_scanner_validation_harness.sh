@@ -10,29 +10,11 @@ BIN_DIR="$TMP_DIR/bin"
 OUT_DIR="$TMP_DIR/out"
 mkdir -p "$BIN_DIR"
 
-cat >"$BIN_DIR/mc" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-
-printf '%s\n' "$*" >>"${MC_LOG:?}"
-if [[ "${CONFIG_EXIT_CODE:-0}" != "0" ]]; then
-  exit "$CONFIG_EXIT_CODE"
-fi
-if [[ "$*" == "admin config get rustfs-local scanner" ]]; then
-  printf 'scanner delay="30" max_wait="15"\n'
-elif [[ "$*" == "admin config get rustfs-local heal" ]]; then
-  printf 'heal bitrot_cycle="2592000"\n'
-else
-  printf 'unexpected mc args: %s\n' "$*" >&2
-  exit 1
-fi
-STUB
-
 cat >"$BIN_DIR/awscurl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -n "${SCANNER_CAPTURE_CHILD_MODE:-}" && "$*" == */scanner/status* ]]; then
+if [[ -n "${SCANNER_CAPTURE_CHILD_MODE:-}" && "$*" == *"/v5/scanner?view=DETAIL"* ]]; then
   exec "${SCANNER_TEST_PYTHON:?}" - <<'PY'
 import json, os, pathlib, signal, subprocess, sys, time
 root = pathlib.Path(os.environ["SCANNER_CAPTURE_CHILD_DIR"])
@@ -47,7 +29,7 @@ time.sleep(120)
 PY
 fi
 
-if [[ "${SCANNER_STATUS_EXIT_CODE:-0}" != "0" && "$*" == */scanner/status* ]]; then
+if [[ "${SCANNER_STATUS_EXIT_CODE:-0}" != "0" && "$*" == *"/v5/scanner?view=DETAIL"* ]]; then
   for attempt in {1..100}; do
     [[ -s "${IOSTAT_PID_FILE:?}" ]] && break
     sleep 0.05
@@ -65,9 +47,20 @@ printf 'access-env-present=%s\n' "${AWS_ACCESS_KEY_ID:+yes}" >>"${AWSCURL_LOG:?}
 printf 'secret-env-present=%s\n' "${AWS_SECRET_ACCESS_KEY:+yes}" >>"${AWSCURL_LOG:?}"
 
 url="${*: -1}"
-if [[ "$url" == *"/rustfs/admin/v3/background-heal/status" ]]; then
-  cat <<'JSON'
+[[ "$*" == *"--fail-with-body"* && "$*" == *"--request GET"* ]]
+if [[ "$url" == */rustfs/admin/v5/configSections/* ]]; then
+  if [[ "${CONFIG_EXIT_CODE:-0}" != 0 ]]; then exit "$CONFIG_EXIT_CODE"; fi
+  case "$url" in
+    */scanner) echo '{"name":"configSections/scanner","values":{"delay":"30","max_wait":"15"}}' ;;
+    */heal) echo '{"name":"configSections/heal","values":{"bitrot_cycle":"2592000"}}' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+if [[ "$url" == *"/rustfs/admin/v5/healSummary?view=DETAIL" ]]; then
+  cat <<JSON
 {
+  "clusterStatusComplete": ${HEAL_COMPLETE:-true},
   "healQueueLength": 4,
   "healActiveTasks": 1,
   "healOperations": {
@@ -103,7 +96,7 @@ JSON
   exit 0
 fi
 
-if [[ "$url" == *"/rustfs/admin/v3/realtime?types=1&by-host=true&n=1" ]]; then
+if [[ "$url" == *"/rustfs/admin/media/v5/realtime?types=1&by-host=true&n=1" ]]; then
   if [[ -n "${SCANNER_CAPTURE_BARRIER:-}" ]]; then
     case "$url" in
       *node-a*) touch "$SCANNER_CAPTURE_BARRIER/node-a" ;;
@@ -129,7 +122,7 @@ JSON
   exit 0
 fi
 
-if [[ "$url" != *"/rustfs/admin/v3/scanner/status" ]]; then
+if [[ "$url" != *"/rustfs/admin/v5/scanner?view=DETAIL" ]]; then
   printf 'unexpected admin URL: %s\n' "$url" >&2
   exit 1
 fi
@@ -203,67 +196,25 @@ cat >"$BIN_DIR/mpstat" <<'STUB'
 printf 'mpstat sample\n'
 STUB
 
-cat >"$BIN_DIR/jq" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
+chmod +x "$BIN_DIR/uname" "$BIN_DIR/awscurl" "$BIN_DIR/pidof" "$BIN_DIR/iostat" "$BIN_DIR/mpstat"
 
-if [[ "$1" == "." ]]; then
-  cat
-  exit 0
-fi
-
-if [[ "$1" == "-s" ]]; then
-  cat <<'JSON'
-{
-  "healOperations": {
-    "queueLength": 8,
-    "activeTasks": 2,
-    "queuedBySource": {
-      "scanner": 4,
-      "admin": 2,
-      "autoHeal": 2,
-      "internal": 0
-    }
-  }
-}
-JSON
-  exit 0
-fi
-
-if [[ "$1" == "-r" ]]; then
-  while [[ $# -gt 0 ]]; do
-    if [[ "$1" == "--arg" && "${2:-}" == "ts" ]]; then
-      printf '"%s","active_scans",5,2,"success","","",0,0,2,3,1,1,1,"success",1800000003,9,11,13,5,8,2,4,2,2\n' "$3"
-      exit 0
-    fi
-    shift
-  done
-fi
-
-printf 'unexpected jq args: %s\n' "$*" >&2
-exit 1
-STUB
-
-chmod +x "$BIN_DIR/uname" "$BIN_DIR/mc" "$BIN_DIR/awscurl" "$BIN_DIR/pidof" "$BIN_DIR/iostat" "$BIN_DIR/mpstat" "$BIN_DIR/jq"
-
-mc_log="$TMP_DIR/mc.log"
 awscurl_log="$TMP_DIR/awscurl.log"
-RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
+RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
   --alias rustfs-local \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin \
   --deployment single-disk \
   --workload-label small-object-idle \
-  --metrics-endpoints http://node-a:9000,http://node-b:9000 \
+  --metrics-endpoints http://node-a:9001,http://node-b:9001 \
   --samples 2 \
   --interval-secs 0 \
   --out-dir "$OUT_DIR" \
   --skip-host-telemetry
 
-test -s "$OUT_DIR/scanner-config.before.txt"
-test -s "$OUT_DIR/heal-config.before.txt"
-grep -q 'scanner delay="30" max_wait="15"' "$OUT_DIR/scanner-config.before.txt"
-grep -q 'heal bitrot_cycle="2592000"' "$OUT_DIR/heal-config.before.txt"
+test -s "$OUT_DIR/scanner-config.before.json"
+test -s "$OUT_DIR/heal-config.before.json"
+jq -e '.values.delay == "30" and .values.max_wait == "15"' "$OUT_DIR/scanner-config.before.json"
+jq -e '.values.bitrot_cycle == "2592000"' "$OUT_DIR/heal-config.before.json"
 
 status_count=$(find "$OUT_DIR/status" -type f -name 'scanner-status.*.json' | wc -l | tr -d ' ')
 if [[ "$status_count" != "2" ]]; then
@@ -291,38 +242,46 @@ fi
 grep -q 'current_cycle_usage_saves,last_cycle_usage_saves,usage_dirty_pending_buckets' "$OUT_DIR/scanner-summary.csv"
 grep -q 'life_time_scan_cycle,life_time_scan_bucket_drive,life_time_scan_object,life_time_save_usage' "$OUT_DIR/scanner-summary.csv"
 grep -q 'heal_queue_length,heal_active_tasks,heal_scanner_queued,heal_admin_queued,heal_auto_heal_queued' "$OUT_DIR/scanner-summary.csv"
-grep -q '"active_scans",5,2,"success","","",0,0,2,3,1,1,1,"success",1800000003,9,11,13,5,8,2,4,2,2' "$OUT_DIR/scanner-summary.csv"
+grep -q '"active_scans",5,2,"success","","",0,0,2,3,1,1,1,"success",1800000003,9,11,13,5,4,1,2,1,1' "$OUT_DIR/scanner-summary.csv"
 
 grep -q '^deployment=single-disk$' "$OUT_DIR/run-metadata.env"
 grep -q '^workload_label=small-object-idle$' "$OUT_DIR/run-metadata.env"
-grep -q '^metrics_endpoints=http://node-a:9000,http://node-b:9000$' "$OUT_DIR/run-metadata.env"
+grep -q '^metrics_endpoints=http://node-a:9001,http://node-b:9001$' "$OUT_DIR/run-metadata.env"
 grep -q '## Scanner Validation Report' "$OUT_DIR/scanner-validation-report.md"
 grep -q 'Distributed admin metrics snapshots: 4' "$OUT_DIR/scanner-validation-report.md"
 grep -q 'Background heal status snapshots: 4' "$OUT_DIR/scanner-validation-report.md"
 grep -q 'Usage freshness summary:' "$OUT_DIR/scanner-validation-report.md"
-grep -q 'admin config get rustfs-local scanner' "$mc_log"
-grep -q 'admin config get rustfs-local heal' "$mc_log"
+grep -q 'http://127.0.0.1:9001/rustfs/admin/v5/configSections/scanner' "$awscurl_log"
+grep -q 'http://127.0.0.1:9001/rustfs/admin/v5/configSections/heal' "$awscurl_log"
 grep -q -- '--request GET' "$awscurl_log"
-grep -q -- '--request POST' "$awscurl_log"
+if grep -q -- '--request POST' "$awscurl_log"; then exit 1; fi
 grep -q -- 'access-env-present=yes' "$awscurl_log"
 grep -q -- 'secret-env-present=yes' "$awscurl_log"
 if grep -q -- '--secret_key' "$awscurl_log"; then
   echo "Expected awscurl to receive the secret through the environment, not argv" >&2
   exit 1
 fi
-grep -q -- 'http://127.0.0.1:9000/rustfs/admin/v3/scanner/status' "$awscurl_log"
-grep -q -- 'http://node-a:9000/rustfs/admin/v3/background-heal/status' "$awscurl_log"
-grep -q -- 'http://node-b:9000/rustfs/admin/v3/background-heal/status' "$awscurl_log"
-grep -q -- 'http://node-a:9000/rustfs/admin/v3/realtime?types=1&by-host=true&n=1' "$awscurl_log"
-grep -q -- 'http://node-b:9000/rustfs/admin/v3/realtime?types=1&by-host=true&n=1' "$awscurl_log"
+grep -q -- 'http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL' "$awscurl_log"
+grep -q -- 'http://node-a:9001/rustfs/admin/v5/healSummary?view=DETAIL' "$awscurl_log"
+grep -q -- 'http://node-b:9001/rustfs/admin/v5/healSummary?view=DETAIL' "$awscurl_log"
+grep -q -- 'http://node-a:9001/rustfs/admin/media/v5/realtime?types=1&by-host=true&n=1' "$awscurl_log"
+grep -q -- 'http://node-b:9001/rustfs/admin/media/v5/realtime?types=1&by-host=true&n=1' "$awscurl_log"
+
+if HEAL_COMPLETE=false RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
+  --alias rustfs-local --admin-endpoint http://127.0.0.1:9001 --access-key rustfsadmin \
+  --samples 1 --interval-secs 0 --out-dir "$TMP_DIR/partial-out" --skip-host-telemetry 2>"$TMP_DIR/partial.log"; then
+  echo "Accepted a partial cluster heal snapshot" >&2
+  exit 1
+fi
+grep -q 'incomplete cluster heal status' "$TMP_DIR/partial.log"
 
 parallel_out="$TMP_DIR/parallel-out"
 parallel_barrier="$TMP_DIR/parallel-barrier"
 mkdir "$parallel_barrier"
-SCANNER_CAPTURE_BARRIER="$parallel_barrier" RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" \
+SCANNER_CAPTURE_BARRIER="$parallel_barrier" RUSTFS_SECRET_KEY=rustfsadmin \
   AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
-  --alias rustfs-local --endpoint http://127.0.0.1:9000 --access-key rustfsadmin \
-  --metrics-endpoints http://node-a:9000,http://node-b:9000 \
+  --alias rustfs-local --endpoint http://127.0.0.1:9001 --access-key rustfsadmin \
+  --metrics-endpoints http://node-a:9001,http://node-b:9001 \
   --samples 1 --interval-secs 0 --out-dir "$parallel_out" --skip-host-telemetry
 "$ROOT_DIR/scripts/python_bin.sh" - "$parallel_out" <<'PY'
 import json
@@ -349,9 +308,9 @@ failed_parallel_barrier="$TMP_DIR/failed-parallel-barrier"
 mkdir "$failed_parallel_barrier"
 parallel_status=0
 SCANNER_CAPTURE_BARRIER="$failed_parallel_barrier" SCANNER_CAPTURE_FAIL=true \
-  RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" \
-  "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 --access-key rustfsadmin \
-  --metrics-endpoints http://node-a:9000,http://node-b:9000 --samples 1 --interval-secs 0 \
+  RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" \
+  "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 --access-key rustfsadmin \
+  --metrics-endpoints http://node-a:9001,http://node-b:9001 --samples 1 --interval-secs 0 \
   --out-dir "$failed_parallel_out" --skip-host-telemetry >"$TMP_DIR/failed-parallel.log" 2>&1 || parallel_status=$?
 if [[ "$parallel_status" != 74 ]]; then
   cat "$TMP_DIR/failed-parallel.log" >&2
@@ -369,7 +328,7 @@ assert len(records) == 5, records
 assert sorted(row["exit_status"] for row in records) == [0, 0, 0, 0, 74]
 PY
 
-RUSTFS_ACCESS_KEY=rustfsadmin RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
+RUSTFS_ACCESS_KEY=rustfsadmin RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
   SCANNER_TEST_PYTHON="$ROOT_DIR/scripts/python_bin.sh" PATH="$BIN_DIR:$PATH" \
   "$ROOT_DIR/scripts/python_bin.sh" - "$ROOT_DIR" "$TMP_DIR" <<'PY'
 import json
@@ -400,7 +359,7 @@ for mode in ("failure", "cancel"):
         if mode == "failure":
             with (folder / "collector.log").open("w") as log:
                 result = subprocess.run([str(root / "scripts/run_scanner_validation_harness.sh"),
-                    "--alias", "rustfs-local", "--endpoint", "http://127.0.0.1:9000", "--samples", "1",
+                    "--alias", "rustfs-local", "--endpoint", "http://127.0.0.1:9001", "--samples", "1",
                     "--interval-secs", "0", "--out-dir", str(folder / "telemetry"), "--skip-host-telemetry"],
                     stdout=log, stderr=log, timeout=30)
             assert result.returncode == 74, result.returncode
@@ -417,8 +376,8 @@ for mode in ("failure", "cancel"):
                 resumers.append(subprocess.Popen([sys.executable, "-c",
                     "import os,signal,sys,time; time.sleep(0.25); os.kill(int(sys.argv[1]),signal.SIGCONT)", str(owner)]))
                 raise RuntimeError("cancel measurement fixture")
-            prepared = {"collector": {"alias": "rustfs-local", "endpoint": "http://127.0.0.1:9000",
-                                      "metrics_endpoints": "http://node-a:9000,http://node-b:9000"}}
+            prepared = {"collector": {"alias": "rustfs-local", "endpoint": "http://127.0.0.1:9001",
+                                      "metrics_endpoints": "http://node-a:9001,http://node-b:9001"}}
             with patch.object(harness, "invoke", side_effect=cancel_measurement):
                 try:
                     harness.collect_live(prepared, {"duration_seconds": 0}, folder / "request.json", Path("unused"))
@@ -450,9 +409,9 @@ assert not failures, failures
 PY
 
 missing_pid_out="$TMP_DIR/out-missing-pid"
-RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
+RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" PATH="$BIN_DIR:$PATH" "$SCRIPT" \
   --alias rustfs-local \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin \
   --deployment single-disk \
   --workload-label missing-pid \
@@ -468,8 +427,8 @@ grep -q 'iostat args: -xz 1 1' "$missing_pid_out/iostat.txt"
 
 for platform in Darwin Linux; do
   platform_out="$TMP_DIR/out-$platform"
-  TEST_UNAME="$platform" RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
-    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 \
+  TEST_UNAME="$platform" RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
+    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 \
     --access-key rustfsadmin --samples 1 --interval-secs 1 --out-dir "$platform_out"
   if [[ "$platform" == Darwin ]]; then
     grep -q 'iostat args: -d -w 1 -c 1' "$platform_out/iostat.txt"
@@ -485,8 +444,8 @@ cp "$TMP_DIR/out-Linux/iostat.txt" "$TMP_DIR/out-Linux/mpstat.txt" \
   "$TMP_DIR/out-Linux/host-telemetry-status.tsv" "$failed_config_out/"
 printf 'previous pidstat sample\n' >"$failed_config_out/pidstat.txt"
 config_status=0
-CONFIG_EXIT_CODE=43 RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
-  PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 \
+CONFIG_EXIT_CODE=43 RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
+  PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin --samples 1 --interval-secs 1 --out-dir "$failed_config_out" \
   >"$TMP_DIR/failed-config.log" 2>&1 || config_status=$?
 test "$config_status" -eq 43
@@ -508,8 +467,8 @@ for status_sink in file directory; do
   request_status=0
   SCANNER_STATUS_EXIT_CODE=42 IOSTAT_PID_FILE="$collector_pid_file" \
     SCANNER_STATUS_WRITE_FAIL_FILE="$status_write_fail_file" \
-    RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
-    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 \
+    RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
+    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 \
     --access-key rustfsadmin --samples 1 --interval-secs 1 --out-dir "$failed_request_out" \
     >"$TMP_DIR/failed-request-$status_sink.log" 2>&1 || request_status=$?
   test "$request_status" -eq 42
@@ -536,8 +495,8 @@ for platform in Darwin Linux; do
     disabled_args=(--interval-secs 0)
   fi
   printf 'previous pidstat sample\n' >"$platform_out/pidstat.txt"
-  TEST_UNAME="$platform" RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
-    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 \
+  TEST_UNAME="$platform" RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
+    PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 \
     --access-key rustfsadmin --samples 1 "${disabled_args[@]}" --out-dir "$platform_out"
   if [[ "$(cat "$platform_out/host-telemetry-status.tsv")" != $'collector\texit_status' ]]; then
     echo "Expected disabled collection to reset the previous run's collector statuses" >&2
@@ -550,8 +509,8 @@ for platform in Darwin Linux; do
 done
 
 failed_collector_out="$TMP_DIR/out-failed-collector"
-IOSTAT_EXIT_CODE=7 RUSTFS_SECRET_KEY=rustfsadmin MC_LOG="$mc_log" AWSCURL_LOG="$awscurl_log" \
-  PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9000 \
+IOSTAT_EXIT_CODE=7 RUSTFS_SECRET_KEY=rustfsadmin AWSCURL_LOG="$awscurl_log" \
+  PATH="$BIN_DIR:$PATH" "$SCRIPT" --alias rustfs-local --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin --samples 1 --interval-secs 1 --out-dir "$failed_collector_out" \
   2>"$TMP_DIR/collector-warning.txt"
 grep -q $'iostat\t7' "$failed_collector_out/host-telemetry-status.tsv"
@@ -569,7 +528,7 @@ grep -q -- '--alias, --endpoint, and RUSTFS_ACCESS_KEY (or --access-key) are req
 missing_secret_log="$TMP_DIR/missing-secret.log"
 if PATH="$BIN_DIR:$PATH" "$SCRIPT" \
   --alias rustfs-local \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin >"$missing_secret_log" 2>&1; then
   echo "Expected missing RUSTFS_SECRET_KEY to fail" >&2
   exit 1
@@ -580,7 +539,7 @@ grep -q -- 'RUSTFS_SECRET_KEY is required for scanner status requests' "$missing
 invalid_secret_env_log="$TMP_DIR/invalid-secret-env.log"
 if PATH="$BIN_DIR:$PATH" "$SCRIPT" \
   --alias rustfs-local \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://127.0.0.1:9001 \
   --access-key rustfsadmin \
   --secret-key-env 'not-valid!' >"$invalid_secret_env_log" 2>&1; then
   echo "Expected invalid --secret-key-env to fail" >&2

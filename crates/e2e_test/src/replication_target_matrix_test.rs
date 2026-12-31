@@ -478,7 +478,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         let (status, body) = admin_request(
             &source.management_url()?,
             http::Method::GET,
-            "/rustfs/admin/v3/scanner/status",
+            "/rustfs/admin/v5/scanner?view=DETAIL",
             None,
             &source.access_key,
             &source.secret_key,

@@ -161,31 +161,36 @@ If the version keys are empty while `transitioned-version-state` is absent, the 
 
 ## Manual transition run
 
+Point the scripts at the management listener and export `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for direct SigV4 requests. Use `--admin-token` only with a proxy that signs requests to RustFS. The mixed rollout runner also needs `S3_ENDPOINT` and SigV4 credentials for bucket and object operations.
+
 Manual transition run is an operator trigger for the existing lifecycle transition evaluator. It does not force objects that are not due under the bucket lifecycle rule, and it does not bypass versioning, replication, delete-marker, directory-marker, tier, or in-flight transition checks.
 
 ```text
-POST /rustfs/admin/v3/ilm/transition/run?bucket=<bucket>&prefix=<prefix>&tier=<tier>&dryRun=true&maxObjects=10000&maxDurationSeconds=30
+POST /rustfs/admin/v5/transitionJobs?requestId=<new-uuid>
+Content-Type: application/json
+
+{"bucket":"mybucket","prefix":"logs/","tier":"COLD","mode":"ASYNC","dryRun":true,"maxObjects":10000,"maxDurationSeconds":30}
 ```
+
+Send the signed JSON request to the management listener. The V5 job is durable. Pass `mode: "ASYNC"` and a bucket, then narrow its scope with an optional prefix and tier. Omit the tier when no tier filter is required. Start with `dryRun: true` to check eligibility. For an approved live run use `dryRun: false` and a new request ID.
 
 | Parameter | Contract |
 |---|---|
-| `bucket` | Required. |
-| `prefix`, `tier`, `dryRun` | Narrow the run. |
-| `mode` | `enqueue_only` by default; set `async` for a durable background job. |
-| `async` | Compatibility boolean for selecting durable async mode. It must not conflict with `mode`. |
-| `maxObjects` | Defaults to `10000`, capped at `100000`. |
-| `maxDurationSeconds` | Optional, capped at `3600`; a best-effort budget checked between listed object versions and pages. An in-flight listing call is not cancelled. |
+| `maxObjects` | Defaults to 10000. Valid range is 1 to 100000. |
+| `maxDurationSeconds` | Optional budget of 1 to 3600 seconds, checked between object versions and pages. A listing already in flight can finish later. |
 
-In the default `enqueue_only` mode, the response reports what this bounded scan evaluated and enqueued into the in-memory transition queue. `state=completed` means the bounded scan reached the end of its current scope without queue pressure or budget truncation; it does not mean every remote tier PUT has completed. `state=partial` means the run stopped early on `maxObjects`, `maxDurationSeconds`, or queue pressure (`skipped_queue_full`, `skipped_queue_closed`, or `skipped_queue_timeout`). Its response omits job endpoints.
+The generated mixed rollout and nightly runners reserve a request ID for each row. Keep the evidence directory and resolve an uncertain result before a new submission. A long observation window still has a single-job scan limit of 3600 seconds. For mixed rollout, set `S3_ENDPOINT` separately for seeding and checking objects. Use the management address for `--endpoint`.
 
-With `mode=async` or `async=true`, a successful request returns `202 Accepted`, `mode=durable_job`, a UUID `job_id`, and status/cancel endpoints. Durable mode provides bucket-level persisted admission, restart recovery, a lease-fenced listing checkpoint, task-before-enqueue records, worker-result records, and persisted cancellation. It still delegates each object to the normal lifecycle evaluator and transition transaction; a job never bypasses object eligibility or owns remote deletion.
+A successful admission returns `name` in the form `transitionJobs/<job-id>`. Inspect the detailed report and queue snapshot before judging completion. A partial scan can reflect a budget limit or queue pressure. Use the ordinary job resource to obtain the latest ETag before requesting cancellation.
 
 ```text
-GET    /rustfs/admin/v3/ilm/transition/jobs/<job-id>
-DELETE /rustfs/admin/v3/ilm/transition/jobs/<job-id>
+GET  /rustfs/admin/v5/transitionJobs/<job-id>?view=DETAIL
+GET  /rustfs/admin/v5/transitionJobs/<job-id>
+POST /rustfs/admin/v5/transitionJobs/<job-id>:cancel
+{"etag":"<exact etag from the job resource>","requestId":"<new-uuid>"}
 ```
 
-GET returns the durable job state and report. DELETE persists `cancel_requested`, which stops new scan work for an active executor. Startup recovery reconciles task/results first only when `scan_completed = true`. An expired job whose scan is incomplete and cancellation is requested is directly CAS-terminalized as `cancelled`, so its stored counters may be stale; scope release follows as a best-effort exact delete. Non-cancelled recovery instead CAS-takes over the lease, replaces the scope admission, replays pending tasks, and resumes object-version scanning from the persisted token. A conflicting live durable job for the same bucket and run/dry-run class returns the active job and its endpoint. The async endpoint itself does not query a fleet capability gate and a direct request proceeds to durable job creation. Before enabling durable mode across a mixed fleet, caller/operator orchestration must check the `manual_transition_jobs` runtime capability on every required node and fail closed if any response is unknown or unsupported.
+Cancellation persists `cancel_requested` and stops new work for the active scanner. Startup recovery reconciles tasks and results first only when `scan_completed = true`. An expired job with an incomplete scan and a cancellation request can reach `cancelled` with stale counters. Otherwise recovery takes over the lease conditionally and resumes listing from its checkpoint. Before a mixed rollout, check the `manual_transition_jobs` capability on all required nodes. The mixed-version harness reads the legacy status route only on a designated older image.
 
 The persisted states, ownership and recovery rules are specified in [../architecture/ilm-tiering-persistence-contracts.md](../architecture/ilm-tiering-persistence-contracts.md). Terminal job/task/result history currently has no automatic retention bound, so status data remains available until a future protocol-level collector is defined.
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::harness::{NODE_COUNT, TestResult, wait_until};
-use super::scanner_peer_bucket_fixture::PeerBucketRun;
+use super::scanner_peer_bucket_fixture::{PeerBucketRun, PeerRead};
 use crate::common::init_logging;
 use futures::future::try_join_all;
 use serde_json::Value;
@@ -10,11 +10,10 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-const CLUSTER_SCANNER: &str = "/rustfs/admin/v3/realtime?n=1&types=1&scope=cluster";
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(35);
 
 async fn scanner_frames(run: &PeerBucketRun) -> TestResult<Vec<Value>> {
-    try_join_all((0..NODE_COUNT).map(|node| run.admin_json(node, CLUSTER_SCANNER))).await
+    try_join_all((0..NODE_COUNT).map(|node| run.admin_json(node, PeerRead::ClusterScanner))).await
 }
 
 fn full_sample(frame: &Value) -> bool {

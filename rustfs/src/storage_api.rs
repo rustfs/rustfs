@@ -370,7 +370,7 @@ pub(crate) mod server {
     }
 
     pub(crate) mod runtime_sources {
-        pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools};
+        pub(crate) use crate::storage::storage_api::ECStore;
     }
 }
 
@@ -514,6 +514,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        pub(crate) use crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
         #[cfg(test)]

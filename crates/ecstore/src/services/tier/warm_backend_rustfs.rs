@@ -16,25 +16,23 @@
 #![allow(unused_mut)]
 #![allow(unused_assignments)]
 
-use std::collections::HashMap;
-
 use crate::services::tier::{
     tier_config::TierRustFS,
     warm_backend::{
         ProbeDeleteGuard, S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, ValidationProbe,
-        WarmBackend, WarmBackendGetOpts, build_transition_put_options, new_s3_compatible_warm_backend, optimal_part_size,
+        WarmBackend, WarmBackendGetOpts, impl_s3_compatible_warm_backend, new_s3_compatible_warm_backend,
+        put_s3_compatible_with_meta,
     },
     warm_backend_s3::{RemoteBucketVersioning, WarmBackendS3},
 };
 use bytes::Bytes;
 use rustfs_s3_client::api_list::ListObjectsOptions;
-use rustfs_s3_client::transition_api::{BucketLookupType, ReadCloser, ReaderImpl, UploadInfo};
+use rustfs_s3_client::transition_api::{BucketLookupType, ReaderImpl};
 #[cfg(test)]
 use rustfs_utils::egress::{OutboundPolicy, OutboundPolicyError};
+use std::collections::HashMap;
 use tokio::io::AsyncReadExt;
 
-const _MAX_PART_SIZE: i64 = 1024 * 1024 * 1024 * 5;
-const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
 // Debug-only opt-in for single-host test/dev setups; release builds always reject loopback.
 const ALLOW_LOOPBACK_TIER_ENDPOINT_ENV: &str = "RUSTFS_TIER_RUSTFS_ALLOW_LOOPBACK_ENDPOINT";
 
@@ -116,29 +114,9 @@ impl WarmBackendRustFS {
         }
         Ok(())
     }
-
-    async fn upload(
-        &self,
-        object: &str,
-        r: ReaderImpl,
-        length: i64,
-        meta: HashMap<String, String>,
-    ) -> std::io::Result<UploadInfo> {
-        let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
-        let client = self.0.client.clone();
-        client
-            .put_object(&self.0.bucket, &self.0.get_dest(object), r, length, &{
-                let mut opts = build_transition_put_options(self.0.storage_class.clone(), meta);
-                opts.part_size = part_size as u64;
-                opts.disable_content_sha256 = true;
-                opts
-            })
-            .await
-    }
 }
 
-#[async_trait::async_trait]
-impl WarmBackend for WarmBackendRustFS {
+impl_s3_compatible_warm_backend!(WarmBackendRustFS, {
     fn has_guarded_validation_probe(&self) -> bool {
         true
     }
@@ -159,9 +137,8 @@ impl WarmBackend for WarmBackendRustFS {
     async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> std::io::Result<ValidationProbe> {
         // Make the ETag specific to this write, including on unversioned destinations.
         let payload = Bytes::copy_from_slice(nonce.as_bytes());
-        let response = self
-            .upload(object, ReaderImpl::Body(payload.clone()), 16, HashMap::new())
-            .await?;
+        let response =
+            put_s3_compatible_with_meta(&self.0, object, ReaderImpl::Body(payload.clone()), 16, HashMap::new()).await?;
         let guard = match response.version_id.as_str() {
             // A suspended bucket can replace its null version without changing the ID.
             "" | "null" if response.etag.is_empty() => return Err(std::io::ErrorKind::InvalidData.into()),
@@ -219,37 +196,7 @@ impl WarmBackend for WarmBackendRustFS {
         }
         Ok(())
     }
-
-    async fn put_with_meta(
-        &self,
-        object: &str,
-        r: ReaderImpl,
-        length: i64,
-        meta: HashMap<String, String>,
-    ) -> Result<String, std::io::Error> {
-        Ok(self.upload(object, r, length, meta).await?.version_id)
-    }
-
-    async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
-        self.put_with_meta(object, r, length, HashMap::new()).await
-    }
-
-    async fn get(&self, object: &str, rv: &str, opts: WarmBackendGetOpts) -> Result<ReadCloser, std::io::Error> {
-        self.0.get(object, rv, opts).await
-    }
-
-    async fn remove(&self, object: &str, rv: &str) -> Result<(), std::io::Error> {
-        self.0.remove(object, rv).await
-    }
-
-    async fn probe_transition_candidate(&self, object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
-        self.0.probe_transition_candidate(object).await
-    }
-
-    async fn in_use(&self) -> Result<bool, std::io::Error> {
-        self.0.in_use().await
-    }
-}
+});
 
 #[async_trait::async_trait]
 impl crate::services::tier::warm_backend::TransitionCandidateReconciler for WarmBackendRustFS {

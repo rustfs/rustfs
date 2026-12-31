@@ -463,21 +463,7 @@ where
     let object = tier_mutation_intent_record_object_name_with_prefix(prefix, intent.mutation_id)
         .map_err(tier_mutation_intent_store_error)?;
     let data = intent.encode().map_err(tier_mutation_intent_store_error)?;
-    com::save_config_with_opts_quiet(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
+    com::save_config_with_opts_quiet(api, &object, data, &ObjectOptions::record_write_if_absent()).await
 }
 
 pub(crate) async fn load_tier_mutation_intent_record<S>(api: Arc<S>, mutation_id: Uuid) -> EcstoreResult<TierMutationIntent>
@@ -560,21 +546,7 @@ where
     let object = tier_mutation_intent_record_object_name_with_prefix(prefix, intent.mutation_id)
         .map_err(tier_mutation_intent_store_error)?;
     let data = intent.encode().map_err(tier_mutation_intent_store_error)?;
-    com::save_config_with_opts_quiet(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(current_etag.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
+    com::save_config_with_opts_quiet(api, &object, data, &ObjectOptions::record_write_if_match(current_etag.to_string())).await
 }
 
 #[cfg(test)]
