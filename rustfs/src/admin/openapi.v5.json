@@ -16921,6 +16921,23 @@
                 }
               }
             },
+            "measurements": {
+              "description": "EXECUTION observations for authorized objects in non-root jobs. The digest binds the compact JSON array of the bucket, object and raw version ID, as in REPAIR. Before and after contain only drive states, never addresses or paths.",
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["targetDigest", "objectSize", "before", "after"],
+                "properties": {
+                  "targetDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "objectSize": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+                  "before": {"type": "array", "maxItems": 256, "items": {"enum": ["OK", "ISSUE", "UNKNOWN"]}},
+                  "after": {"type": "array", "maxItems": 256, "items": {"enum": ["OK", "ISSUE", "UNKNOWN"]}}
+                }
+              }
+            },
+            "measurementsTruncated": {"type": "boolean", "description": "True when filtering, retention or the 64 KiB measurement budget omitted object observations."},
             "resultsTruncated": {"type":"boolean","readOnly":true},
             "settings": {"type":"object","readOnly":true,"description":"Effective traversal options observed by the coordinator."},
             "outcome": {"$ref":"#/components/schemas/HealExecutionOutcome"},
