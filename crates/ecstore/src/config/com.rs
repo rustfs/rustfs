@@ -15,15 +15,14 @@
 use crate::config::{audit, heal, notify, oidc, scanner, storageclass};
 use crate::disk::{MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
 use crate::error::{Error, Result};
-use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
+use crate::object_api::{ObjectInfo, ObjectOptions, PutObjReader};
 use crate::runtime::sources as runtime_sources;
 use crate::set_disk::get_lock_acquire_timeout;
 use crate::storage_api_contracts::{
     admin::StorageAdminApi,
     heal::HealOperations,
     namespace::NamespaceLocking,
-    object::{DeletedObject, EcstoreObjectIO, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete},
-    range::HTTPRangeSpec,
+    object::{EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions},
 };
 use crate::store::ECStore;
 use http::HeaderMap;
@@ -44,7 +43,6 @@ use rustfs_config::{
     COMMENT_KEY, DEFAULT_DELIMITER, ENABLE_KEY, EnableState, HEAL_KEYS, HEAL_SUB_SYS, RUSTFS_REGION, SCANNER_KEYS,
     SCANNER_SUB_SYS,
 };
-use rustfs_filemeta::FileInfo;
 use rustfs_heal_contracts::heal_channel::{HealOpts, HealScanMode};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -387,15 +385,7 @@ fn config_trace_file(file: &str) -> &str {
 #[instrument(level = "trace", skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn read_config<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let (data, _obj) = read_config_with_metadata(api, file, &ObjectOptions::default()).await?;
     Ok(data)
@@ -465,15 +455,7 @@ where
 
 pub async fn read_config_no_lock<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let (data, _obj) = read_config_with_metadata(
         api,
@@ -528,15 +510,7 @@ where
 
 pub async fn read_config_with_metadata<S>(api: Arc<S>, file: &str, opts: &ObjectOptions) -> Result<(Vec<u8>, ObjectInfo)>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     read_config_with_metadata_inner(api, file, opts, false, None).await
 }
@@ -597,15 +571,7 @@ where
 #[instrument(skip(api, file, data), fields(file = %config_trace_file(file)))]
 pub async fn save_config<S>(api: Arc<S>, file: &str, data: Vec<u8>) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     save_config_with_opts(
         api,
@@ -626,15 +592,7 @@ pub async fn save_config_no_lock<S>(
     guard: &crate::object_api::WriteCommitGuard,
 ) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let mut opts = ObjectOptions {
         max_parity: true,
@@ -650,14 +608,7 @@ where
 /// where the locked variant would self-deadlock.
 pub async fn delete_config_no_lock<S>(api: Arc<S>, file: &str) -> Result<()>
 where
-    S: ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
+    S: EcstoreObjectOperations,
 {
     match api
         .delete_object(
@@ -686,14 +637,7 @@ where
 #[instrument(skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn delete_config<S>(api: Arc<S>, file: &str) -> Result<()>
 where
-    S: ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
+    S: EcstoreObjectOperations,
 {
     match api
         .delete_object(
@@ -720,15 +664,7 @@ where
 
 pub async fn save_config_with_opts<S>(api: Arc<S>, file: &str, data: Vec<u8>, opts: &ObjectOptions) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     save_config_with_opts_inner(api, file, data, opts, true).await.map(|_| ())
 }
@@ -736,15 +672,7 @@ where
 /// Saves a configuration object without logging an error for a retryable caller-owned failure.
 pub async fn save_config_with_opts_quiet<S>(api: Arc<S>, file: &str, data: Vec<u8>, opts: &ObjectOptions) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     save_config_with_opts_inner(api, file, data, opts, false).await.map(|_| ())
 }
@@ -2196,22 +2124,9 @@ fn is_object_not_found(err: &Error) -> bool {
 
 pub async fn try_migrate_server_config<S>(api: Arc<S>, decrypt_fn: Option<crate::bucket::migration::LegacyBlobDecryptFn>)
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO
+        + EcstoreObjectOperations
+        + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     if let Some(decrypt) = &decrypt_fn {
         register_server_config_decrypt_fn(decrypt.clone());
@@ -2354,15 +2269,7 @@ fn handle_config_read_error<T>(err: Error, file_path: &str) -> Result<T> {
 
 pub async fn read_config_without_migrate<S>(api: Arc<S>) -> Result<Config>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + StorageAdminApi,
+    S: EcstoreObjectIO + StorageAdminApi,
     S: NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     read_config_without_migrate_inner(api, None).await
@@ -2373,16 +2280,7 @@ where
 /// no-lock save path and therefore cannot recursively acquire the same lock.
 pub async fn read_config_without_migrate_no_lock<S>(api: Arc<S>, guard: &crate::object_api::WriteCommitGuard) -> Result<Config>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + StorageAdminApi
-        + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + StorageAdminApi + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     read_config_without_migrate_inner(api, Some(guard)).await
 }
@@ -2641,15 +2539,7 @@ fn fallback_server_config_after_corruption(err: Error, config_file: &str, recove
 
 pub async fn save_server_config<S>(api: Arc<S>, cfg: &Config) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     let snapshot = read_server_config_snapshot(api.clone()).await?;
     save_server_config_snapshot(api, cfg, &snapshot).await.map(|_| ())
@@ -2668,15 +2558,7 @@ pub async fn read_server_config_with_generation(api: Arc<ECStore>) -> Result<(Co
 /// lock or creating a missing object. Other read/decode failures remain errors.
 pub async fn read_optional_server_config<S>(api: Arc<S>) -> Result<Option<Config>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     Ok(read_optional_server_config_with_generation(api)
         .await?
@@ -2694,15 +2576,7 @@ pub struct PersistedServerConfig {
 /// An existing object without a usable generation is distinct from an absent object.
 pub async fn read_optional_server_config_with_generation<S>(api: Arc<S>) -> Result<Option<PersistedServerConfig>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     match read_config_with_metadata_inner(api, &server_config_path(), &ObjectOptions::default(), true, None).await {
         Ok((raw, info)) => Ok(Some(PersistedServerConfig {
@@ -2778,15 +2652,7 @@ impl StorageUnitModePatch<'_> {
     /// Returns storage failures, including lost locks and concurrent writes.
     pub async fn save<S>(self, api: Arc<S>) -> Result<ServerConfigSaveResult>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         save_server_config_snapshot_bytes(api, self.data, self.snapshot).await
     }
@@ -2853,15 +2719,7 @@ impl ServerConfigSaveResult {
 /// state is reloaded from the durable object after this guard is released.
 pub async fn read_server_config_snapshot<S>(api: Arc<S>) -> Result<ServerConfigSnapshot>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     let config_file = server_config_path();
     let local_guard = SERVER_CONFIG_LOCK.clone().write_owned().await;
@@ -2903,15 +2761,7 @@ where
 /// unfenced overwrite.
 pub async fn save_server_config_snapshot<S>(api: Arc<S>, cfg: &Config, snapshot: &ServerConfigSnapshot) -> Result<bool>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     save_server_config_snapshot_with_generation(api, cfg, snapshot)
         .await
@@ -2924,15 +2774,7 @@ pub async fn save_server_config_snapshot_with_generation<S>(
     snapshot: &ServerConfigSnapshot,
 ) -> Result<ServerConfigSaveResult>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     snapshot.ensure_lock_held()?;
     if let Some(seed) = snapshot.seed.as_deref()
@@ -3003,15 +2845,7 @@ where
 /// lock for [`SERVER_CONFIG_OBJECT`].
 pub async fn save_server_config_no_lock<S>(api: Arc<S>, cfg: &Config, guard: &crate::object_api::WriteCommitGuard) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     save_server_config_inner(api, cfg, guard).await
 }

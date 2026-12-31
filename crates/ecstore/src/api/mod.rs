@@ -750,6 +750,7 @@ pub mod object {
         take_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
         with_get_object_read_condition,
     };
+    pub use crate::storage_api_contracts::object::{EcstoreObjectIO, EcstoreObjectOperations};
     pub use crate::store::{
         ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
         SelectObjectSnapshot, SelectObjectSnapshotReadError, SnapshotConsistencyError,
