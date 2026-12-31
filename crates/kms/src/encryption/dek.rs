@@ -19,14 +19,13 @@
 //! operations so that different backends can share the same encryption logic.
 
 use crate::error::{KmsError, Result};
-use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
+use crate::persisted_observability::UnknownFieldSummary;
 use async_trait::async_trait;
 use jiff::ZonedDateTime;
 use rand::Rng;
-use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 impl UnknownFieldSummary {
@@ -167,143 +166,20 @@ pub fn envelope_aad_write_enabled() -> bool {
     }
 }
 
-impl<'de> Deserialize<'de> for DataKeyEnvelope {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        enum Field {
-            KeyId,
-            MasterKeyId,
-            KeySpec,
-            EncryptedKey,
-            Nonce,
-            EncryptionContext,
-            CreatedAt,
-            MasterKeyVersion,
-            ContextBinding,
-            Unknown(BoundedUnknownFieldName),
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a KMS data-key envelope field name")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match value {
-                            "key_id" => Field::KeyId,
-                            "master_key_id" => Field::MasterKeyId,
-                            "key_spec" => Field::KeySpec,
-                            "encrypted_key" => Field::EncryptedKey,
-                            "nonce" => Field::Nonce,
-                            "encryption_context" => Field::EncryptionContext,
-                            "created_at" => Field::CreatedAt,
-                            "master_key_version" => Field::MasterKeyVersion,
-                            "context_binding" => Field::ContextBinding,
-                            _ => Field::Unknown(BoundedUnknownFieldName::new(value)),
-                        })
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        #[derive(Deserialize)]
-        struct ZonedValue(#[serde(with = "crate::time_serde::zoned")] ZonedDateTime);
-
-        struct DataKeyEnvelopeVisitor;
-
-        impl<'de> Visitor<'de> for DataKeyEnvelopeVisitor {
-            type Value = DataKeyEnvelope;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a KMS data-key envelope")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                macro_rules! read_field {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                let mut key_id = None;
-                let mut master_key_id = None;
-                let mut key_spec = None;
-                let mut encrypted_key = None;
-                let mut nonce = None;
-                let mut encryption_context = None;
-                let mut created_at: Option<ZonedValue> = None;
-                let mut master_key_version = None;
-                let mut context_binding = None;
-                let mut unknown_fields = UnknownFieldSummary::default();
-
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::KeyId => read_field!(key_id, "key_id"),
-                        Field::MasterKeyId => read_field!(master_key_id, "master_key_id"),
-                        Field::KeySpec => read_field!(key_spec, "key_spec"),
-                        Field::EncryptedKey => read_field!(encrypted_key, "encrypted_key"),
-                        Field::Nonce => read_field!(nonce, "nonce"),
-                        Field::EncryptionContext => read_field!(encryption_context, "encryption_context"),
-                        Field::CreatedAt => read_field!(created_at, "created_at"),
-                        Field::MasterKeyVersion => read_field!(master_key_version, "master_key_version"),
-                        Field::ContextBinding => read_field!(context_binding, "context_binding"),
-                        Field::Unknown(field) => {
-                            let _: IgnoredAny = map.next_value()?;
-                            unknown_fields.observe(field);
-                        }
-                    }
-                }
-
-                let envelope = DataKeyEnvelope {
-                    key_id: key_id.ok_or_else(|| de::Error::missing_field("key_id"))?,
-                    master_key_id: master_key_id.ok_or_else(|| de::Error::missing_field("master_key_id"))?,
-                    key_spec: key_spec.ok_or_else(|| de::Error::missing_field("key_spec"))?,
-                    encrypted_key: encrypted_key.ok_or_else(|| de::Error::missing_field("encrypted_key"))?,
-                    nonce: nonce.ok_or_else(|| de::Error::missing_field("nonce"))?,
-                    encryption_context: encryption_context.ok_or_else(|| de::Error::missing_field("encryption_context"))?,
-                    created_at: created_at.ok_or_else(|| de::Error::missing_field("created_at"))?.0,
-                    master_key_version: master_key_version.unwrap_or(None),
-                    context_binding: context_binding.unwrap_or(None),
-                };
-                unknown_fields.record_for_data_key_envelope();
-                Ok(envelope)
-            }
-        }
-
-        const FIELDS: &[&str] = &[
-            "key_id",
-            "master_key_id",
-            "key_spec",
-            "encrypted_key",
-            "nonce",
-            "encryption_context",
-            "created_at",
-            "master_key_version",
-            "context_binding",
-        ];
-        deserializer.deserialize_struct("DataKeyEnvelope", FIELDS, DataKeyEnvelopeVisitor)
+crate::persisted_record::deserialize_record! {
+    DataKeyEnvelope,
+    "a KMS data-key envelope",
+    "a KMS data-key envelope field name",
+    record_for_data_key_envelope {
+        KeyId => key_id,
+        MasterKeyId => master_key_id,
+        KeySpec => key_spec,
+        EncryptedKey => encrypted_key,
+        Nonce => nonce,
+        EncryptionContext => encryption_context,
+        CreatedAt => created_at via crate::time_serde::ZonedValue,
+        MasterKeyVersion => master_key_version = None,
+        ContextBinding => context_binding = None,
     }
 }
 
