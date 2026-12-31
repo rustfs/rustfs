@@ -6818,13 +6818,10 @@ fn classify_decommission_free_version_attempt(result: Result<()>) -> Decommissio
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "terminal-state classification asserted by this file's tests (backlog#1823)"
-)]
 enum DecommissionTerminalState {
     Completed,
     Failed,
+    Canceled,
 }
 
 #[allow(
@@ -11694,6 +11691,49 @@ impl PoolMeta {
         Ok(())
     }
 
+    fn finish_decommission_at(
+        &mut self,
+        idx: usize,
+        state: DecommissionTerminalState,
+        now: OffsetDateTime,
+        rebalance_meta: Option<&RebalanceMeta>,
+    ) -> bool {
+        use DecommissionTerminalState::{Canceled, Completed, Failed};
+
+        let Some(current) = self.pools.get(idx).and_then(|pool| pool.decommission.as_ref()) else {
+            return false;
+        };
+        let active = is_decommission_active(current.complete, current.failed, current.canceled);
+        let (allowed, reason) = match state {
+            Canceled => (!current.canceled, DECOMMISSION_CAPACITY_RELEASE_CANCELED),
+            Failed => (active, DECOMMISSION_CAPACITY_RELEASE_FAILED),
+            Completed => (active, DECOMMISSION_CAPACITY_RELEASE_COMPLETED),
+        };
+        if !allowed {
+            return false;
+        }
+
+        let last_update = self.next_scanner_data_movement_update(now, rebalance_meta);
+        let mut next = current.clone();
+        next.canceled = state == Canceled;
+        next.failed = state == Failed;
+        next.complete = state == Completed;
+        if !next.complete {
+            next.start_time = None;
+        }
+        next.terminal_reload_attempt_at = None;
+        next.terminal_reload_failures.clear();
+        next.capacity_blocked_reason = None;
+        release_decommission_capacity_reservation(&mut next, reason, last_update);
+
+        let Some(pool) = self.pools.get_mut(idx) else {
+            return false;
+        };
+        pool.last_update = last_update;
+        pool.decommission = Some(next);
+        true
+    }
+
     pub fn decommission_cancel(&mut self, idx: usize) -> bool {
         self.decommission_cancel_at(idx, OffsetDateTime::now_utc(), None)
     }
@@ -11709,31 +11749,9 @@ impl PoolMeta {
     }
 
     fn decommission_cancel_at(&mut self, idx: usize, now: OffsetDateTime, rebalance_meta: Option<&RebalanceMeta>) -> bool {
-        let Some(d) = self.pools.get(idx).and_then(|stats| stats.decommission.as_ref()) else {
-            return false;
-        };
-        if d.canceled {
-            return false;
-        }
-
-        let last_update = self.next_scanner_data_movement_update(now, rebalance_meta);
-        let mut pd = d.clone();
-        pd.canceled = true;
-        pd.failed = false;
-        pd.complete = false;
-        pd.start_time = None;
-        pd.terminal_reload_attempt_at = None;
-        pd.terminal_reload_failures.clear();
-        pd.capacity_blocked_reason = None;
-        release_decommission_capacity_reservation(&mut pd, DECOMMISSION_CAPACITY_RELEASE_CANCELED, last_update);
-
-        let Some(stats) = self.pools.get_mut(idx) else {
-            return false;
-        };
-        stats.last_update = last_update;
-        stats.decommission = Some(pd);
-        true
+        self.finish_decommission_at(idx, DecommissionTerminalState::Canceled, now, rebalance_meta)
     }
+
     pub fn decommission_failed(&mut self, idx: usize) -> bool {
         self.decommission_failed_at(idx, OffsetDateTime::now_utc(), None)
     }
@@ -11749,30 +11767,7 @@ impl PoolMeta {
     }
 
     fn decommission_failed_at(&mut self, idx: usize, now: OffsetDateTime, rebalance_meta: Option<&RebalanceMeta>) -> bool {
-        let Some(d) = self.pools.get(idx).and_then(|stats| stats.decommission.as_ref()) else {
-            return false;
-        };
-        if !is_decommission_active(d.complete, d.failed, d.canceled) {
-            return false;
-        }
-
-        let last_update = self.next_scanner_data_movement_update(now, rebalance_meta);
-        let mut pd = d.clone();
-        pd.canceled = false;
-        pd.failed = true;
-        pd.complete = false;
-        pd.start_time = None;
-        pd.terminal_reload_attempt_at = None;
-        pd.terminal_reload_failures.clear();
-        pd.capacity_blocked_reason = None;
-        release_decommission_capacity_reservation(&mut pd, DECOMMISSION_CAPACITY_RELEASE_FAILED, last_update);
-
-        let Some(stats) = self.pools.get_mut(idx) else {
-            return false;
-        };
-        stats.last_update = last_update;
-        stats.decommission = Some(pd);
-        true
+        self.finish_decommission_at(idx, DecommissionTerminalState::Failed, now, rebalance_meta)
     }
 
     pub fn clear_decommission(&mut self, idx: usize) -> Result<bool> {
@@ -11839,30 +11834,9 @@ impl PoolMeta {
     }
 
     fn decommission_complete_at(&mut self, idx: usize, now: OffsetDateTime, rebalance_meta: Option<&RebalanceMeta>) -> bool {
-        let Some(d) = self.pools.get(idx).and_then(|stats| stats.decommission.as_ref()) else {
-            return false;
-        };
-        if !is_decommission_active(d.complete, d.failed, d.canceled) {
-            return false;
-        }
-
-        let last_update = self.next_scanner_data_movement_update(now, rebalance_meta);
-        let mut pd = d.clone();
-        pd.canceled = false;
-        pd.failed = false;
-        pd.complete = true;
-        pd.terminal_reload_attempt_at = None;
-        pd.terminal_reload_failures.clear();
-        pd.capacity_blocked_reason = None;
-        release_decommission_capacity_reservation(&mut pd, DECOMMISSION_CAPACITY_RELEASE_COMPLETED, last_update);
-
-        let Some(stats) = self.pools.get_mut(idx) else {
-            return false;
-        };
-        stats.last_update = last_update;
-        stats.decommission = Some(pd);
-        true
+        self.finish_decommission_at(idx, DecommissionTerminalState::Completed, now, rebalance_meta)
     }
+
     fn set_decommission_state_at(
         &mut self,
         idx: usize,
