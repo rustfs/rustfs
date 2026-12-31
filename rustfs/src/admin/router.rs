@@ -1521,6 +1521,8 @@ fn dispatch_with_v5_errors<T: OwnedOperation>(
     })
 }
 
+pub(super) type AdminRoute = (Method, &'static str, &'static dyn OwnedOperation);
+
 /// Registers one owned admin operation with the legacy router. The router
 /// converts the request and response at its edge, so the operation never sees
 /// an s3s type.

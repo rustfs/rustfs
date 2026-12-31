@@ -34,7 +34,7 @@ use crate::{
     },
     admin::{
         auth::authorize_admin_envelope,
-        router::{AdminOperation, S3Router},
+        router::{AdminOperation, AdminRoute, S3Router},
         storage_api::runtime::{EndpointServerPools, PeerRestClient},
     },
     error::ApiError,
@@ -495,21 +495,22 @@ fn has_duplicate_indices(indices: &[usize]) -> bool {
 }
 
 pub fn register_pool_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/pools/list", AdminOperation(&ListPools {})),
-        (Method::GET, "/v3/pools/status", AdminOperation(&StatusPool {})),
-        (Method::GET, "/v3/decommission/status", AdminOperation(&StatusDecommission {})),
-        (Method::POST, "/v3/pools/decommission", AdminOperation(&StartDecommission {})),
-        (Method::POST, "/v3/pools/cancel", AdminOperation(&CancelDecommission {})),
-        (Method::POST, "/v3/pools/clear", AdminOperation(&ClearDecommission {})),
-        (Method::GET, "/v3/pools/maintenance/status", AdminOperation(&MaintenanceStatusPool {})),
-        (Method::POST, "/v3/pools/maintenance/enter", AdminOperation(&EnterPoolMaintenance {})),
-        (Method::POST, "/v3/pools/maintenance/exit", AdminOperation(&ExitPoolMaintenance {})),
-        (Method::POST, "/v3/pools/config/check", AdminOperation(&CheckPoolConfig {})),
-        (Method::POST, "/v3/pools/preflight", AdminOperation(&PreflightPoolReload {})),
-        (Method::POST, "/v3/pools/reload", AdminOperation(&ReloadPools {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v3/pools/list", &ListPools {}),
+        (Method::GET, "/v3/pools/status", &StatusPool {}),
+        (Method::GET, "/v3/decommission/status", &StatusDecommission {}),
+        (Method::POST, "/v3/pools/decommission", &StartDecommission {}),
+        (Method::POST, "/v3/pools/cancel", &CancelDecommission {}),
+        (Method::POST, "/v3/pools/clear", &ClearDecommission {}),
+        (Method::GET, "/v3/pools/maintenance/status", &MaintenanceStatusPool {}),
+        (Method::POST, "/v3/pools/maintenance/enter", &EnterPoolMaintenance {}),
+        (Method::POST, "/v3/pools/maintenance/exit", &ExitPoolMaintenance {}),
+        (Method::POST, "/v3/pools/config/check", &CheckPoolConfig {}),
+        (Method::POST, "/v3/pools/preflight", &PreflightPoolReload {}),
+        (Method::POST, "/v3/pools/reload", &ReloadPools {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

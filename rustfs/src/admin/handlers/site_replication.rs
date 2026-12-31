@@ -14,7 +14,7 @@
 
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{
     app_context_from_envelope, current_deployment_id, current_iam_handle, current_object_store_handle, current_oidc_config_query,
     current_region, current_replication_pool_handle, current_replication_stats_handle, current_server_config,
@@ -546,156 +546,81 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     crate::site_replication_reconcile::register_site_replication_reconciler(reconcile_site_replication_wiring);
     crate::site_replication_reconcile::register_site_replication_retry_drainer(reconcile_site_replication_retry_drain);
 
-    for (method, path, operation) in [
+    for (method, path, handler) in [
         (
             Method::GET,
             "/peer/v5/siteReplication/removalCapabilities",
-            AdminOperation(&SiteRemovalV2CapabilitiesHandler),
+            &SiteRemovalV2CapabilitiesHandler,
         ),
-        (
-            Method::PUT,
-            "/peer/v5/siteReplication/removeMember",
-            AdminOperation(&SiteRemovalV2PeerHandler),
-        ),
-        (
-            Method::GET,
-            "/peer/v5/siteReplication/metadata",
-            AdminOperation(&SiteReplicationMetaInfoHandler {}),
-        ),
-        (
-            Method::POST,
-            "/peer/v5/siteReplication/speedTest",
-            AdminOperation(&SiteReplicationDevNullHandler {}),
-        ),
-        (Method::PUT, "/peer/v5/siteReplication/join", AdminOperation(&SRPeerJoinHandler {})),
-        (
-            Method::PUT,
-            "/peer/v5/siteReplication/bucketOperations",
-            AdminOperation(&SRPeerBucketOpsHandler {}),
-        ),
-        (
-            Method::PUT,
-            "/peer/v5/siteReplication/iamItem",
-            AdminOperation(&SRPeerReplicateIAMItemHandler {}),
-        ),
+        (Method::PUT, "/peer/v5/siteReplication/removeMember", &SiteRemovalV2PeerHandler),
+        (Method::GET, "/peer/v5/siteReplication/metadata", &SiteReplicationMetaInfoHandler {}),
+        (Method::POST, "/peer/v5/siteReplication/speedTest", &SiteReplicationDevNullHandler {}),
+        (Method::PUT, "/peer/v5/siteReplication/join", &SRPeerJoinHandler {}),
+        (Method::PUT, "/peer/v5/siteReplication/bucketOperations", &SRPeerBucketOpsHandler {}),
+        (Method::PUT, "/peer/v5/siteReplication/iamItem", &SRPeerReplicateIAMItemHandler {}),
         (
             Method::PUT,
             "/peer/v5/siteReplication/bucketMetadata",
-            AdminOperation(&SRPeerReplicateBucketItemHandler {}),
+            &SRPeerReplicateBucketItemHandler {},
         ),
         (
             Method::GET,
             "/peer/v5/siteReplication/identityProviderSettings",
-            AdminOperation(&SRPeerGetIDPSettingsHandler {}),
+            &SRPeerGetIDPSettingsHandler {},
         ),
         (
             Method::PUT,
             "/peer/v5/siteReplication/editCapabilities",
-            AdminOperation(&SRPeerEditCapabilitiesHandler {}),
+            &SRPeerEditCapabilitiesHandler {},
         ),
-        (Method::PUT, "/peer/v5/siteReplication/edit", AdminOperation(&SRPeerEditHandler {})),
-        (Method::PUT, "/peer/v5/siteReplication/remove", AdminOperation(&SRPeerRemoveHandler {})),
-        (Method::PUT, "/v3/site-replication/add", AdminOperation(&SiteReplicationAddHandler {})),
+        (Method::PUT, "/peer/v5/siteReplication/edit", &SRPeerEditHandler {}),
+        (Method::PUT, "/peer/v5/siteReplication/remove", &SRPeerRemoveHandler {}),
+        (Method::PUT, "/v3/site-replication/add", &SiteReplicationAddHandler {}),
         (
             Method::GET,
             "/v3/site-replication/admin-endpoint",
-            AdminOperation(&admin_endpoint::GetSiteAdminEndpointHandler),
+            &admin_endpoint::GetSiteAdminEndpointHandler,
         ),
         (
             Method::PUT,
             "/v3/site-replication/admin-endpoint",
-            AdminOperation(&admin_endpoint::SiteAdminEndpointHandler),
+            &admin_endpoint::SiteAdminEndpointHandler,
         ),
-        (
-            Method::PUT,
-            "/v3/site-replication/remove",
-            AdminOperation(&SiteReplicationRemoveHandler {}),
-        ),
-        (Method::PUT, "/v3/site-replication/remove-v2", AdminOperation(&SiteRemovalV2Handler)),
+        (Method::PUT, "/v3/site-replication/remove", &SiteReplicationRemoveHandler {}),
+        (Method::PUT, "/v3/site-replication/remove-v2", &SiteRemovalV2Handler),
         (
             Method::GET,
             "/v3/site-replication/remove-v2/capabilities",
-            AdminOperation(&SiteRemovalV2CapabilitiesHandler),
+            &SiteRemovalV2CapabilitiesHandler,
         ),
-        (
-            Method::PUT,
-            "/v3/site-replication/peer/remove-v2",
-            AdminOperation(&SiteRemovalV2PeerHandler),
-        ),
-        (Method::GET, "/v3/site-replication/info", AdminOperation(&SiteReplicationInfoHandler {})),
-        (
-            Method::GET,
-            "/v3/site-replication/metainfo",
-            AdminOperation(&SiteReplicationMetaInfoHandler {}),
-        ),
-        (
-            Method::GET,
-            "/v3/site-replication/status",
-            AdminOperation(&SiteReplicationStatusHandler {}),
-        ),
-        (
-            Method::POST,
-            "/v3/site-replication/devnull",
-            AdminOperation(&SiteReplicationDevNullHandler {}),
-        ),
-        (
-            Method::POST,
-            "/v3/site-replication/netperf",
-            AdminOperation(&SiteReplicationNetPerfHandler {}),
-        ),
-        (Method::PUT, "/v3/site-replication/join", AdminOperation(&SRPeerJoinHandler {})),
-        (Method::PUT, "/v3/site-replication/peer/join", AdminOperation(&SRPeerJoinHandler {})),
-        (
-            Method::PUT,
-            "/v3/site-replication/peer/bucket-ops",
-            AdminOperation(&SRPeerBucketOpsHandler {}),
-        ),
-        (
-            Method::PUT,
-            "/v3/site-replication/peer/iam-item",
-            AdminOperation(&SRPeerReplicateIAMItemHandler {}),
-        ),
-        (
-            Method::PUT,
-            "/v3/site-replication/peer/bucket-meta",
-            AdminOperation(&SRPeerReplicateBucketItemHandler {}),
-        ),
-        (
-            Method::GET,
-            "/v3/site-replication/peer/idp-settings",
-            AdminOperation(&SRPeerGetIDPSettingsHandler {}),
-        ),
-        (Method::PUT, "/v3/site-replication/edit", AdminOperation(&SiteReplicationEditHandler {})),
+        (Method::PUT, "/v3/site-replication/peer/remove-v2", &SiteRemovalV2PeerHandler),
+        (Method::GET, "/v3/site-replication/info", &SiteReplicationInfoHandler {}),
+        (Method::GET, "/v3/site-replication/metainfo", &SiteReplicationMetaInfoHandler {}),
+        (Method::GET, "/v3/site-replication/status", &SiteReplicationStatusHandler {}),
+        (Method::POST, "/v3/site-replication/devnull", &SiteReplicationDevNullHandler {}),
+        (Method::POST, "/v3/site-replication/netperf", &SiteReplicationNetPerfHandler {}),
+        (Method::PUT, "/v3/site-replication/join", &SRPeerJoinHandler {}),
+        (Method::PUT, "/v3/site-replication/peer/join", &SRPeerJoinHandler {}),
+        (Method::PUT, "/v3/site-replication/peer/bucket-ops", &SRPeerBucketOpsHandler {}),
+        (Method::PUT, "/v3/site-replication/peer/iam-item", &SRPeerReplicateIAMItemHandler {}),
+        (Method::PUT, "/v3/site-replication/peer/bucket-meta", &SRPeerReplicateBucketItemHandler {}),
+        (Method::GET, "/v3/site-replication/peer/idp-settings", &SRPeerGetIDPSettingsHandler {}),
+        (Method::PUT, "/v3/site-replication/edit", &SiteReplicationEditHandler {}),
         (
             Method::PUT,
             "/v3/site-replication/peer/edit-capabilities",
-            AdminOperation(&SRPeerEditCapabilitiesHandler {}),
+            &SRPeerEditCapabilitiesHandler {},
         ),
-        (Method::PUT, "/v3/site-replication/peer/edit", AdminOperation(&SRPeerEditHandler {})),
-        (Method::PUT, "/v3/site-replication/peer/remove", AdminOperation(&SRPeerRemoveHandler {})),
-        (
-            Method::PUT,
-            "/v3/site-replication/resync/op",
-            AdminOperation(&SiteReplicationResyncOpHandler {}),
-        ),
-        (Method::PUT, "/v3/site-replication/state/edit", AdminOperation(&SRStateEditHandler {})),
-        (
-            Method::PUT,
-            "/v3/site-replication/repair",
-            AdminOperation(&SiteReplicationRepairHandler {}),
-        ),
-        (
-            Method::GET,
-            "/v3/site-replication/repair/status",
-            AdminOperation(&SiteReplicationRepairStatusHandler {}),
-        ),
-        (
-            Method::POST,
-            "/v3/site-replication/rotate-svc-acct",
-            AdminOperation(&SRRotateServiceAccountHandler {}),
-        ),
-    ] {
-        r.insert(method, format!("{ADMIN_PREFIX}{path}").as_str(), operation)?;
+        (Method::PUT, "/v3/site-replication/peer/edit", &SRPeerEditHandler {}),
+        (Method::PUT, "/v3/site-replication/peer/remove", &SRPeerRemoveHandler {}),
+        (Method::PUT, "/v3/site-replication/resync/op", &SiteReplicationResyncOpHandler {}),
+        (Method::PUT, "/v3/site-replication/state/edit", &SRStateEditHandler {}),
+        (Method::PUT, "/v3/site-replication/repair", &SiteReplicationRepairHandler {}),
+        (Method::GET, "/v3/site-replication/repair/status", &SiteReplicationRepairStatusHandler {}),
+        (Method::POST, "/v3/site-replication/rotate-svc-acct", &SRRotateServiceAccountHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, format!("{ADMIN_PREFIX}{path}").as_str(), AdminOperation(handler))?;
     }
 
     Ok(())

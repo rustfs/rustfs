@@ -15,7 +15,7 @@
 use super::profile::authorize_profile_envelope;
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
 use crate::server::ADMIN_PREFIX;
 use bytes::Bytes;
@@ -49,16 +49,17 @@ struct ProfileStatus {
 }
 
 pub fn register_profiling_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/debug/pprof/profile", AdminOperation(&ProfileHandler {})),
-        (Method::GET, "/debug/pprof/status", AdminOperation(&ProfileStatusHandler {})),
+    for (method, path, handler) in [
+        (Method::GET, "/debug/pprof/profile", &ProfileHandler {}),
+        (Method::GET, "/debug/pprof/status", &ProfileStatusHandler {}),
         // MinIO-compatible profiling / trace family (#606).
-        (Method::POST, "/v3/profiling/start", AdminOperation(&ProfilingStartHandler {})),
-        (Method::GET, "/v3/profiling/download", AdminOperation(&ProfilingDownloadHandler {})),
-        (Method::POST, "/v3/profile", AdminOperation(&ProfileControlHandler {})),
-        (Method::GET, "/v3/trace", AdminOperation(&TraceHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+        (Method::POST, "/v3/profiling/start", &ProfilingStartHandler {}),
+        (Method::GET, "/v3/profiling/download", &ProfilingDownloadHandler {}),
+        (Method::POST, "/v3/profile", &ProfileControlHandler {}),
+        (Method::GET, "/v3/trace", &TraceHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

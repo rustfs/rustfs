@@ -15,21 +15,22 @@
 use super::account::SetUserSecretKeyHandler;
 use super::user::{AddUser, GetUserInfo, ListUsers, RemoveUser, SetUserStatus};
 use crate::{
-    admin::router::{AdminOperation, S3Router},
+    admin::router::{AdminOperation, AdminRoute, S3Router},
     server::ADMIN_PREFIX,
 };
 use hyper::Method;
 
 pub fn register_user_lifecycle_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/list-users", AdminOperation(&ListUsers {})),
-        (Method::GET, "/v3/user-info", AdminOperation(&GetUserInfo {})),
-        (Method::DELETE, "/v3/remove-user", AdminOperation(&RemoveUser {})),
-        (Method::PUT, "/v3/add-user", AdminOperation(&AddUser {})),
-        (Method::PUT, "/v3/set-user-status", AdminOperation(&SetUserStatus {})),
-        (Method::PUT, "/v3/set-user-secret-key", AdminOperation(&SetUserSecretKeyHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v3/list-users", &ListUsers {}),
+        (Method::GET, "/v3/user-info", &GetUserInfo {}),
+        (Method::DELETE, "/v3/remove-user", &RemoveUser {}),
+        (Method::PUT, "/v3/add-user", &AddUser {}),
+        (Method::PUT, "/v3/set-user-status", &SetUserStatus {}),
+        (Method::PUT, "/v3/set-user-secret-key", &SetUserSecretKeyHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

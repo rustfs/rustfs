@@ -22,7 +22,7 @@ use crate::admin::auth::{
 use crate::admin::handlers::realtime::cluster_scanner;
 use crate::admin::handlers::supervise_admin_mutation;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{
     app_context_from_envelope, current_app_context, current_object_store_handle_for_context, current_scanner_metrics_report,
     object_store_from_envelope,
@@ -993,29 +993,22 @@ fn scanner_config_response(can_update: bool, summary: &cluster_scanner::Summary)
 }
 
 pub fn register_scanner_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/scanner/status", AdminOperation(&ScannerStatusHandler {})),
-        (Method::GET, "/v3/scanner/progress", AdminOperation(&ScannerProgressHandler {})),
-        (Method::GET, "/v3/scanner/config", AdminOperation(&ScannerConfigHandler {})),
-        (Method::PUT, "/v3/scanner/config", AdminOperation(&ScannerConfigUpdateHandler {})),
-        (
-            Method::POST,
-            "/v3/scanner/cycle-state/reset",
-            AdminOperation(&ScannerCycleStateResetHandler {}),
-        ),
-        (
-            Method::POST,
-            "/v3/scanner/usage-state/reset",
-            AdminOperation(&ScannerUsageStateResetHandler {}),
-        ),
+    for (method, path, handler) in [
+        (Method::GET, "/v3/scanner/status", &ScannerStatusHandler {}),
+        (Method::GET, "/v3/scanner/progress", &ScannerProgressHandler {}),
+        (Method::GET, "/v3/scanner/config", &ScannerConfigHandler {}),
+        (Method::PUT, "/v3/scanner/config", &ScannerConfigUpdateHandler {}),
+        (Method::POST, "/v3/scanner/cycle-state/reset", &ScannerCycleStateResetHandler {}),
+        (Method::POST, "/v3/scanner/usage-state/reset", &ScannerUsageStateResetHandler {}),
         (
             Method::GET,
             "/v3/scanner/usage-state/recovery-intents/{intent_id}",
-            AdminOperation(&ScannerUsageStateRecoveryIntentStatusHandler {}),
+            &ScannerUsageStateRecoveryIntentStatusHandler {},
         ),
-        (Method::GET, "/v3/ilm/expiry/status", AdminOperation(&IlmExpiryStatusHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+        (Method::GET, "/v3/ilm/expiry/status", &IlmExpiryStatusHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

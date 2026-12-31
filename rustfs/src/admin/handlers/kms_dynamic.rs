@@ -17,7 +17,7 @@
 use super::kms_audit::{KmsAdminAudit, KmsAdminOperation};
 use crate::admin::auth::validate_admin_request;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{
     AppContext, app_context_from_envelope, current_app_context, current_kms_runtime_service_manager,
     current_notification_system_for_context, current_object_store_handle_for_context,
@@ -888,15 +888,16 @@ fn with_node_local_backend_warning(message: String, warning: Option<&'static str
 }
 
 pub fn register_kms_dynamic_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/kms/configure", AdminOperation(&ConfigureKmsHandler {})),
-        (Method::POST, "/v3/kms/start", AdminOperation(&StartKmsHandler {})),
-        (Method::POST, "/v3/kms/stop", AdminOperation(&StopKmsHandler {})),
-        (Method::GET, "/v3/kms/service-status", AdminOperation(&GetKmsStatusHandler {})),
-        (Method::POST, "/v3/kms/reconfigure", AdminOperation(&ReconfigureKmsHandler {})),
-        (Method::POST, "/v3/kms/reload", AdminOperation(&ReloadKmsHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/kms/configure", &ConfigureKmsHandler {}),
+        (Method::POST, "/v3/kms/start", &StartKmsHandler {}),
+        (Method::POST, "/v3/kms/stop", &StopKmsHandler {}),
+        (Method::GET, "/v3/kms/service-status", &GetKmsStatusHandler {}),
+        (Method::POST, "/v3/kms/reconfigure", &ReconfigureKmsHandler {}),
+        (Method::POST, "/v3/kms/reload", &ReloadKmsHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

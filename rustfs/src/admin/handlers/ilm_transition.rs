@@ -14,7 +14,7 @@
 
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{current_action_credentials, object_store_from_envelope};
 use crate::admin::storage_api::bucket::{is_reserved_or_invalid_bucket, utils::is_valid_object_prefix};
 use crate::admin::storage_api::error::StorageError;
@@ -236,56 +236,41 @@ struct ManualTransitionJobConflictResponse {
 }
 
 pub fn register_ilm_transition_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/ilm/transition/run", AdminOperation(&ManualTransitionRunHandler {})),
-        (
-            Method::GET,
-            "/v3/ilm/transition/jobs/{job_id}",
-            AdminOperation(&ManualTransitionJobStatusHandler {}),
-        ),
-        (
-            Method::DELETE,
-            "/v3/ilm/transition/jobs/{job_id}",
-            AdminOperation(&ManualTransitionJobCancelHandler {}),
-        ),
+    for (method, path, handler) in [
+        (Method::POST, "/v3/ilm/transition/run", &ManualTransitionRunHandler {}),
+        (Method::GET, "/v3/ilm/transition/jobs/{job_id}", &ManualTransitionJobStatusHandler {}),
+        (Method::DELETE, "/v3/ilm/transition/jobs/{job_id}", &ManualTransitionJobCancelHandler {}),
         (
             Method::GET,
             "/v3/ilm/transition/reconcile/{transaction_id}",
-            AdminOperation(&TransitionReconcileInspectHandler {}),
+            &TransitionReconcileInspectHandler {},
         ),
         (
             Method::POST,
             "/v3/ilm/transition/reconcile/{transaction_id}",
-            AdminOperation(&TransitionReconcileApplyHandler {}),
+            &TransitionReconcileApplyHandler {},
         ),
-        (Method::GET, "/v3/ilm/recovery/records", AdminOperation(&IlmRecoveryControlListHandler {})),
-        (
-            Method::GET,
-            "/v3/ilm/recovery/records/{control_id}",
-            AdminOperation(&IlmRecoveryControlInspectHandler {}),
-        ),
+        (Method::GET, "/v3/ilm/recovery/records", &IlmRecoveryControlListHandler {}),
+        (Method::GET, "/v3/ilm/recovery/records/{control_id}", &IlmRecoveryControlInspectHandler {}),
         (
             Method::POST,
             "/v3/ilm/recovery/records/{control_id}",
-            AdminOperation(&IlmRecoveryRecordMutationHandler {}),
+            &IlmRecoveryRecordMutationHandler {},
         ),
-        (
-            Method::GET,
-            "/v3/ilm/recovery/exports/{export_id}",
-            AdminOperation(&IlmRecoveryExportDownloadHandler {}),
-        ),
+        (Method::GET, "/v3/ilm/recovery/exports/{export_id}", &IlmRecoveryExportDownloadHandler {}),
         (
             Method::GET,
             "/v3/ilm/transition/state/reconcile",
-            AdminOperation(&LegacyTransitionStateReconcileInspectHandler {}),
+            &LegacyTransitionStateReconcileInspectHandler {},
         ),
         (
             Method::POST,
             "/v3/ilm/transition/state/reconcile",
-            AdminOperation(&LegacyTransitionStateReconcileApplyHandler {}),
+            &LegacyTransitionStateReconcileApplyHandler {},
         ),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

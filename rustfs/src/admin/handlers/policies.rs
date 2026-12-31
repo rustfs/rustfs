@@ -22,7 +22,7 @@ use crate::{
     admin::{
         auth::authorize_admin_envelope,
         handlers::site_replication::site_replication_iam_change_hook,
-        router::{AdminOperation, S3Router},
+        router::{AdminOperation, AdminRoute, S3Router},
         utils::{encode_compatible_admin_payload, has_space_be, read_compatible_admin_body},
     },
     server::ADMIN_PREFIX,
@@ -56,22 +56,19 @@ const LOG_SUBSYSTEM_POLICY: &str = "policy";
 const EVENT_ADMIN_POLICY_STATE: &str = "admin_policy_state";
 
 pub fn register_iam_policy_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/list-canned-policies", AdminOperation(&ListCannedPolicies {})),
-        (Method::GET, "/v3/info-canned-policy", AdminOperation(&InfoCannedPolicy {})),
-        (Method::PUT, "/v3/add-canned-policy", AdminOperation(&AddCannedPolicy {})),
-        (Method::DELETE, "/v3/remove-canned-policy", AdminOperation(&RemoveCannedPolicy {})),
-        (Method::PUT, "/v3/set-user-or-group-policy", AdminOperation(&SetPolicyForUserOrGroup {})),
-        (Method::PUT, "/v3/set-policy", AdminOperation(&SetPolicyForUserOrGroup {})),
-        (Method::POST, "/v3/idp/builtin/policy/attach", AdminOperation(&AttachPolicyBuiltin {})),
-        (Method::POST, "/v3/idp/builtin/policy/detach", AdminOperation(&DetachPolicyBuiltin {})),
-        (
-            Method::GET,
-            "/v3/idp/builtin/policy-entities",
-            AdminOperation(&ListPolicyEntitiesBuiltin {}),
-        ),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v3/list-canned-policies", &ListCannedPolicies {}),
+        (Method::GET, "/v3/info-canned-policy", &InfoCannedPolicy {}),
+        (Method::PUT, "/v3/add-canned-policy", &AddCannedPolicy {}),
+        (Method::DELETE, "/v3/remove-canned-policy", &RemoveCannedPolicy {}),
+        (Method::PUT, "/v3/set-user-or-group-policy", &SetPolicyForUserOrGroup {}),
+        (Method::PUT, "/v3/set-policy", &SetPolicyForUserOrGroup {}),
+        (Method::POST, "/v3/idp/builtin/policy/attach", &AttachPolicyBuiltin {}),
+        (Method::POST, "/v3/idp/builtin/policy/detach", &DetachPolicyBuiltin {}),
+        (Method::GET, "/v3/idp/builtin/policy-entities", &ListPolicyEntitiesBuiltin {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

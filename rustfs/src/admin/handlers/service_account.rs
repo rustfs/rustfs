@@ -24,7 +24,7 @@ use crate::admin::utils::{encode_compatible_admin_payload, has_space_be, is_comp
 use crate::auth::{constant_time_eq, get_condition_values_with_client_info, get_session_token};
 use crate::server::ADMIN_PREFIX;
 use crate::{
-    admin::router::{AdminOperation, S3Router},
+    admin::router::{AdminOperation, AdminRoute, S3Router},
     auth::check_key_valid,
 };
 use futures::future::BoxFuture;
@@ -362,19 +362,20 @@ fn service_account_update_replication_change(
 }
 
 pub fn register_service_account_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/update-service-account", AdminOperation(&UpdateServiceAccount {})),
-        (Method::GET, "/v3/info-service-account", AdminOperation(&InfoServiceAccount {})),
-        (Method::GET, "/v3/temporary-account-info", AdminOperation(&TemporaryAccountInfo {})),
-        (Method::GET, "/v3/info-access-key", AdminOperation(&InfoAccessKey {})),
-        (Method::GET, "/v3/list-service-accounts", AdminOperation(&ListServiceAccount {})),
-        (Method::GET, "/v3/list-access-keys-bulk", AdminOperation(&ListAccessKeysBulk {})),
-        (Method::DELETE, "/v3/delete-service-accounts", AdminOperation(&DeleteServiceAccount {})),
-        (Method::DELETE, "/v3/delete-service-account", AdminOperation(&DeleteServiceAccount {})),
-        (Method::PUT, "/v3/add-service-accounts", AdminOperation(&AddServiceAccount {})),
-        (Method::PUT, "/v3/add-service-account", AdminOperation(&AddServiceAccount {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/update-service-account", &UpdateServiceAccount {}),
+        (Method::GET, "/v3/info-service-account", &InfoServiceAccount {}),
+        (Method::GET, "/v3/temporary-account-info", &TemporaryAccountInfo {}),
+        (Method::GET, "/v3/info-access-key", &InfoAccessKey {}),
+        (Method::GET, "/v3/list-service-accounts", &ListServiceAccount {}),
+        (Method::GET, "/v3/list-access-keys-bulk", &ListAccessKeysBulk {}),
+        (Method::DELETE, "/v3/delete-service-accounts", &DeleteServiceAccount {}),
+        (Method::DELETE, "/v3/delete-service-account", &DeleteServiceAccount {}),
+        (Method::PUT, "/v3/add-service-accounts", &AddServiceAccount {}),
+        (Method::PUT, "/v3/add-service-account", &AddServiceAccount {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

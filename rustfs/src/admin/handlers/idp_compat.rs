@@ -45,7 +45,7 @@ use crate::admin::handlers::policies::{ListPolicyEntitiesBuiltin, handle_builtin
 use crate::admin::handlers::service_account::AddServiceAccount;
 use crate::admin::handlers::user::ImportIam;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{current_app_context, current_ready_iam_handle, current_server_config_for_context};
 use crate::admin::utils::is_compat_admin_request;
 use crate::auth::{check_key_valid, get_session_token};
@@ -78,33 +78,26 @@ const IDP_TYPE_OPENID: &str = "openid";
 const IDP_TYPE_LDAP: &str = "ldap";
 
 pub fn register_idp_compat_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
+    for (method, path, handler) in [
         // ---- rustfs/backlog#609 ----
-        (Method::PUT, "/v3/import-iam-v2", AdminOperation(&ImportIamV2 {})),
-        (Method::POST, "/v3/revoke-tokens/{user_provider}", AdminOperation(&RevokeTokens {})),
+        (Method::PUT, "/v3/import-iam-v2", &ImportIamV2 {}),
+        (Method::POST, "/v3/revoke-tokens/{user_provider}", &RevokeTokens {}),
         // ---- rustfs/backlog#610 ----
-        (Method::GET, "/v3/idp-config/{idp_type}", AdminOperation(&ListIdpConfig {})),
-        (Method::GET, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&GetIdpConfig {})),
-        (Method::PUT, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&SetIdpConfig {})),
-        (Method::POST, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&SetIdpConfig {})),
-        (Method::DELETE, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&DeleteIdpConfig {})),
+        (Method::GET, "/v3/idp-config/{idp_type}", &ListIdpConfig {}),
+        (Method::GET, "/v3/idp-config/{idp_type}/{name}", &GetIdpConfig {}),
+        (Method::PUT, "/v3/idp-config/{idp_type}/{name}", &SetIdpConfig {}),
+        (Method::POST, "/v3/idp-config/{idp_type}/{name}", &SetIdpConfig {}),
+        (Method::DELETE, "/v3/idp-config/{idp_type}/{name}", &DeleteIdpConfig {}),
         // ---- rustfs/backlog#616 ----
-        (Method::PUT, "/v3/idp/ldap/add-service-account", AdminOperation(&AddServiceAccountLdap {})),
-        (Method::GET, "/v3/idp/ldap/list-access-keys", AdminOperation(&ListAccessKeysLdap {})),
-        (
-            Method::GET,
-            "/v3/idp/ldap/list-access-keys-bulk",
-            AdminOperation(&LIST_ACCESS_KEYS_LDAP_BULK),
-        ),
-        (Method::GET, "/v3/idp/ldap/policy-entities", AdminOperation(&ListPolicyEntitiesBuiltin {})),
-        (Method::POST, "/v3/idp/ldap/policy/{operation}", AdminOperation(&PolicyOperationLdap {})),
-        (
-            Method::GET,
-            "/v3/idp/openid/list-access-keys-bulk",
-            AdminOperation(&LIST_ACCESS_KEYS_OPENID_BULK),
-        ),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+        (Method::PUT, "/v3/idp/ldap/add-service-account", &AddServiceAccountLdap {}),
+        (Method::GET, "/v3/idp/ldap/list-access-keys", &ListAccessKeysLdap {}),
+        (Method::GET, "/v3/idp/ldap/list-access-keys-bulk", &LIST_ACCESS_KEYS_LDAP_BULK),
+        (Method::GET, "/v3/idp/ldap/policy-entities", &ListPolicyEntitiesBuiltin {}),
+        (Method::POST, "/v3/idp/ldap/policy/{operation}", &PolicyOperationLdap {}),
+        (Method::GET, "/v3/idp/openid/list-access-keys-bulk", &LIST_ACCESS_KEYS_OPENID_BULK),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

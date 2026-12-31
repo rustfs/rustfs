@@ -43,7 +43,7 @@
 use super::kms_audit::{KmsAdminAudit, KmsAdminOperation};
 use crate::admin::auth::validate_admin_request;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{current_deployment_id, current_kms_runtime_service_manager};
 use crate::admin::utils::owned_json_response;
 use crate::auth::{check_key_valid, get_session_token};
@@ -1030,14 +1030,15 @@ fn finish(audit: &KmsAdminAudit, operation: KmsAdminOperation, action: &str, bun
 }
 
 pub fn register_kms_backup_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/kms/backup", AdminOperation(&KmsBackupStatusHandler {})),
-        (Method::POST, "/v3/kms/backup", AdminOperation(&KmsBackupHandler {})),
-        (Method::POST, "/v3/kms/restore/dry-run", AdminOperation(&KmsRestoreDryRunHandler {})),
-        (Method::POST, "/v3/kms/restore", AdminOperation(&KmsRestoreHandler {})),
-        (Method::POST, "/v3/kms/restore/abort", AdminOperation(&KmsRestoreAbortHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v3/kms/backup", &KmsBackupStatusHandler {}),
+        (Method::POST, "/v3/kms/backup", &KmsBackupHandler {}),
+        (Method::POST, "/v3/kms/restore/dry-run", &KmsRestoreDryRunHandler {}),
+        (Method::POST, "/v3/kms/restore", &KmsRestoreHandler {}),
+        (Method::POST, "/v3/kms/restore/abort", &KmsRestoreAbortHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

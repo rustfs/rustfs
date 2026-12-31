@@ -39,7 +39,7 @@ use crate::admin::{
         PluginContractDomain, PluginInstanceDetail, PluginInstanceDiagnostic, PluginInstanceDiagnosticCode,
         PluginInstanceDiagnosticCount, PluginInstanceEntry, PluginInstanceSource, PluginInstancesResponse,
     },
-    router::{AdminOperation, S3Router},
+    router::{AdminOperation, AdminRoute, S3Router},
     runtime_sources::{app_context_from_envelope, current_object_store_handle_for_context},
     storage_api::config::{read_admin_server_config_snapshot, read_admin_server_config_with_generation},
     storage_api::s3::{self, S3ErrorCode},
@@ -66,17 +66,14 @@ use tracing::warn;
 use url::form_urlencoded;
 
 pub fn register_plugin_instance_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v4/plugins/instances", AdminOperation(&ListPluginInstancesHandler {})),
-        (Method::GET, "/v4/plugins/instances/{id}", AdminOperation(&GetPluginInstanceHandler {})),
-        (Method::PUT, "/v4/plugins/instances/{id}", AdminOperation(&PutPluginInstanceHandler {})),
-        (
-            Method::DELETE,
-            "/v4/plugins/instances/{id}",
-            AdminOperation(&DeletePluginInstanceHandler {}),
-        ),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v4/plugins/instances", &ListPluginInstancesHandler {}),
+        (Method::GET, "/v4/plugins/instances/{id}", &GetPluginInstanceHandler {}),
+        (Method::PUT, "/v4/plugins/instances/{id}", &PutPluginInstanceHandler {}),
+        (Method::DELETE, "/v4/plugins/instances/{id}", &DeletePluginInstanceHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

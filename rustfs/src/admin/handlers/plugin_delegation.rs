@@ -6,7 +6,7 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::{
     auth::{AdminResourceScope, check_admin_key_valid_with_context, validate_admin_action_with_bucket_object_for_iam},
     plugin_runner::{self, ObjectReference, SubmitRequest},
-    router::{AdminOperation, S3Router},
+    router::{AdminOperation, AdminRoute, S3Router},
     runtime_sources,
     storage_api::s3::{self, S3Error, S3ErrorCode, S3Result},
 };
@@ -21,18 +21,19 @@ use serde::Deserialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn register_plugin_delegation_route(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/plugin-delegations", AdminOperation(&Create)),
-        (Method::GET, "/v3/plugin-delegations/{id}", AdminOperation(&Get)),
-        (Method::POST, "/v3/plugin-delegations/{id}/revoke", AdminOperation(&Revoke)),
-        (Method::POST, "/v3/plugin-delegations/{id}/submit", AdminOperation(&Submit)),
-        (Method::POST, "/v3/plugin-delegations/{id}/runs/query", AdminOperation(&QueryRun)),
-        (Method::POST, "/v3/plugin-delegations/{id}/runs/history", AdminOperation(&HistoryRun)),
-        (Method::POST, "/v3/plugin-delegations/{id}/runs/cancel", AdminOperation(&CancelRun)),
-        (Method::POST, "/v3/plugin-delegations/{id}/runs/page", AdminOperation(&PageRuns)),
-        (Method::POST, "/v3/plugin-delegations/{id}/runs/replay", AdminOperation(&ReplayRun)),
-    ] {
-        router.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/plugin-delegations", &Create),
+        (Method::GET, "/v3/plugin-delegations/{id}", &Get),
+        (Method::POST, "/v3/plugin-delegations/{id}/revoke", &Revoke),
+        (Method::POST, "/v3/plugin-delegations/{id}/submit", &Submit),
+        (Method::POST, "/v3/plugin-delegations/{id}/runs/query", &QueryRun),
+        (Method::POST, "/v3/plugin-delegations/{id}/runs/history", &HistoryRun),
+        (Method::POST, "/v3/plugin-delegations/{id}/runs/cancel", &CancelRun),
+        (Method::POST, "/v3/plugin-delegations/{id}/runs/page", &PageRuns),
+        (Method::POST, "/v3/plugin-delegations/{id}/runs/replay", &ReplayRun),
+    ] as [AdminRoute; _]
+    {
+        router.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

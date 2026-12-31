@@ -18,7 +18,7 @@ use super::kms_dynamic::current_kms_config_fingerprint;
 use super::kms_keys::{CreateKeyHandler, DescribeKeyHandler, GenerateDataKeyHandler, ListKeysHandler};
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{
     current_kms_runtime_service_manager, current_notification_system, current_or_init_kms_runtime_service_manager,
 };
@@ -210,19 +210,20 @@ pub struct KmsConfigResponse {
 }
 
 pub fn register_kms_management_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/kms/create-key", AdminOperation(&CreateKeyHandler {})),
-        (Method::POST, "/v3/kms/key/create", AdminOperation(&CreateKeyHandler {})),
-        (Method::GET, "/v3/kms/describe-key", AdminOperation(&DescribeKeyHandler {})),
-        (Method::GET, "/v3/kms/key/status", AdminOperation(&DescribeKeyHandler {})),
-        (Method::GET, "/v3/kms/list-keys", AdminOperation(&ListKeysHandler {})),
-        (Method::POST, "/v3/kms/generate-data-key", AdminOperation(&GenerateDataKeyHandler {})),
-        (Method::GET, "/v3/kms/status", AdminOperation(&KmsStatusHandler {})),
-        (Method::POST, "/v3/kms/status", AdminOperation(&KmsStatusHandler {})),
-        (Method::GET, "/v3/kms/config", AdminOperation(&KmsConfigHandler {})),
-        (Method::POST, "/v3/kms/clear-cache", AdminOperation(&KmsClearCacheHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/kms/create-key", &CreateKeyHandler {}),
+        (Method::POST, "/v3/kms/key/create", &CreateKeyHandler {}),
+        (Method::GET, "/v3/kms/describe-key", &DescribeKeyHandler {}),
+        (Method::GET, "/v3/kms/key/status", &DescribeKeyHandler {}),
+        (Method::GET, "/v3/kms/list-keys", &ListKeysHandler {}),
+        (Method::POST, "/v3/kms/generate-data-key", &GenerateDataKeyHandler {}),
+        (Method::GET, "/v3/kms/status", &KmsStatusHandler {}),
+        (Method::POST, "/v3/kms/status", &KmsStatusHandler {}),
+        (Method::GET, "/v3/kms/config", &KmsConfigHandler {}),
+        (Method::POST, "/v3/kms/clear-cache", &KmsClearCacheHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

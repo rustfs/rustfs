@@ -39,7 +39,7 @@ use crate::{
             AdminResourceScope, authenticate_envelope_credentials_with_context,
             authorize_authenticated_admin_envelope_with_context_and_scope,
         },
-        router::{AdminOperation, S3Router},
+        router::{AdminOperation, AdminRoute, S3Router},
     },
     server::ADMIN_PREFIX,
 };
@@ -352,13 +352,14 @@ pub struct ExportBucketMetadataQuery {
 pub struct ExportBucketMetadata {}
 
 pub fn register_bucket_meta_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/export-bucket-metadata", AdminOperation(&ExportBucketMetadata {})),
-        (Method::GET, "/v3/export-bucket-metadata", AdminOperation(&ExportBucketMetadata {})),
-        (Method::PUT, "/import-bucket-metadata", AdminOperation(&ImportBucketMetadata {})),
-        (Method::PUT, "/v3/import-bucket-metadata", AdminOperation(&ImportBucketMetadata {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/export-bucket-metadata", &ExportBucketMetadata {}),
+        (Method::GET, "/v3/export-bucket-metadata", &ExportBucketMetadata {}),
+        (Method::PUT, "/import-bucket-metadata", &ImportBucketMetadata {}),
+        (Method::PUT, "/v3/import-bucket-metadata", &ImportBucketMetadata {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

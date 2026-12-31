@@ -17,7 +17,7 @@
 use super::kms_audit::{KmsAdminAudit, KmsAdminOperation};
 use crate::admin::auth::{validate_admin_request, validate_admin_request_with_kms_key};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::runtime_sources::{current_kms_runtime_service_manager, current_or_init_kms_runtime_service_manager};
 use crate::admin::storage_api::s3;
 use crate::admin::utils::extract_query_params;
@@ -309,18 +309,15 @@ fn kms_delete_key_actions() -> Vec<Action> {
 }
 
 pub fn register_kms_key_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/kms/keys", AdminOperation(&CreateKmsKeyHandler {})),
-        (Method::DELETE, "/v3/kms/keys/delete", AdminOperation(&DeleteKmsKeyHandler {})),
-        (
-            Method::POST,
-            "/v3/kms/keys/cancel-deletion",
-            AdminOperation(&CancelKmsKeyDeletionHandler {}),
-        ),
-        (Method::GET, "/v3/kms/keys", AdminOperation(&ListKmsKeysHandler {})),
-        (Method::GET, "/v3/kms/keys/{key_id}", AdminOperation(&DescribeKmsKeyHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/kms/keys", &CreateKmsKeyHandler {}),
+        (Method::DELETE, "/v3/kms/keys/delete", &DeleteKmsKeyHandler {}),
+        (Method::POST, "/v3/kms/keys/cancel-deletion", &CancelKmsKeyDeletionHandler {}),
+        (Method::GET, "/v3/kms/keys", &ListKmsKeysHandler {}),
+        (Method::GET, "/v3/kms/keys/{key_id}", &DescribeKmsKeyHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

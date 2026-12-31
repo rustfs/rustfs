@@ -19,7 +19,7 @@ use crate::{
     admin::{
         auth::authorize_admin_envelope,
         handlers::site_replication::site_replication_iam_change_hook,
-        router::{AdminOperation, S3Router},
+        router::{AdminOperation, AdminRoute, S3Router},
         utils::has_space_be,
     },
     auth::constant_time_eq,
@@ -44,14 +44,15 @@ const LOG_SUBSYSTEM_GROUP: &str = "group";
 const EVENT_ADMIN_GROUP_STATE: &str = "admin_group_state";
 
 pub fn register_group_management_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/groups", AdminOperation(&ListGroups {})),
-        (Method::GET, "/v3/group", AdminOperation(&GetGroup {})),
-        (Method::DELETE, "/v3/group/{group}", AdminOperation(&DeleteGroup {})),
-        (Method::PUT, "/v3/set-group-status", AdminOperation(&SetGroupStatus {})),
-        (Method::PUT, "/v3/update-group-members", AdminOperation(&UpdateGroupMembers {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::GET, "/v3/groups", &ListGroups {}),
+        (Method::GET, "/v3/group", &GetGroup {}),
+        (Method::DELETE, "/v3/group/{group}", &DeleteGroup {}),
+        (Method::PUT, "/v3/set-group-status", &SetGroupStatus {}),
+        (Method::PUT, "/v3/update-group-members", &UpdateGroupMembers {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

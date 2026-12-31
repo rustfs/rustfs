@@ -24,7 +24,7 @@ use crate::admin::{
         target_mutation_block_reason as shared_target_mutation_block_reason,
     },
     handlers::target_read::{collect_notification_runtime_statuses, load_target_read_snapshot},
-    router::{AdminOperation, S3Router},
+    router::{AdminOperation, AdminRoute, S3Router},
     runtime_sources::object_store_from_envelope,
     runtime_sources::{AppContext, app_context_from_envelope},
     service::config::{preflight_dynamic_config_reload_for_context, signal_dynamic_config_reload_checked_for_context},
@@ -217,32 +217,25 @@ macro_rules! log_notification_target_request_failed {
 }
 
 pub fn register_notification_target_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::GET, "/v3/target/list", AdminOperation(&ListNotificationTargets {})),
-        (
-            Method::PUT,
-            "/v3/target/{target_type}/{target_name}",
-            AdminOperation(&NotificationTarget {}),
-        ),
-        (
-            Method::DELETE,
-            "/v3/target/{target_type}/{target_name}",
-            AdminOperation(&RemoveNotificationTarget {}),
-        ),
+    for (method, path, handler) in [
+        (Method::GET, "/v3/target/list", &ListNotificationTargets {}),
+        (Method::PUT, "/v3/target/{target_type}/{target_name}", &NotificationTarget {}),
+        (Method::DELETE, "/v3/target/{target_type}/{target_name}", &RemoveNotificationTarget {}),
         // Legacy spelling kept for consoles that still call the reset suffix.
         (
             Method::DELETE,
             "/v3/target/{target_type}/{target_name}/reset",
-            AdminOperation(&RemoveNotificationTarget {}),
+            &RemoveNotificationTarget {},
         ),
-        (Method::GET, "/v3/target/arns", AdminOperation(&ListTargetsArns {})),
+        (Method::GET, "/v3/target/arns", &ListTargetsArns {}),
         (
             Method::GET,
             "/v3/target/{target_type}/{target_name}/subscriptions",
-            AdminOperation(&ListTargetSubscriptions {}),
+            &ListTargetSubscriptions {},
         ),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }

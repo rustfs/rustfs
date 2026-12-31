@@ -40,7 +40,7 @@ use crate::admin::auth::{
     authorize_authenticated_admin_envelope_with_context_and_scope,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::router::{AdminOperation, S3Router};
+use crate::admin::router::{AdminOperation, AdminRoute, S3Router};
 use crate::admin::utils::{extract_query_params, owned_json_response, read_compatible_admin_body};
 use crate::server::ADMIN_PREFIX;
 use futures::future::BoxFuture;
@@ -175,14 +175,15 @@ struct ListBatchJobsResult {
 }
 
 pub fn register_batch_job_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, operation) in [
-        (Method::POST, "/v3/start-job", AdminOperation(&StartBatchJobHandler {})),
-        (Method::GET, "/v3/list-jobs", AdminOperation(&ListBatchJobsHandler {})),
-        (Method::GET, "/v3/status-job", AdminOperation(&StatusBatchJobHandler {})),
-        (Method::GET, "/v3/describe-job", AdminOperation(&DescribeBatchJobHandler {})),
-        (Method::DELETE, "/v3/cancel-job", AdminOperation(&CancelBatchJobHandler {})),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    for (method, path, handler) in [
+        (Method::POST, "/v3/start-job", &StartBatchJobHandler {}),
+        (Method::GET, "/v3/list-jobs", &ListBatchJobsHandler {}),
+        (Method::GET, "/v3/status-job", &StatusBatchJobHandler {}),
+        (Method::GET, "/v3/describe-job", &DescribeBatchJobHandler {}),
+        (Method::DELETE, "/v3/cancel-job", &CancelBatchJobHandler {}),
+    ] as [AdminRoute; _]
+    {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), AdminOperation(handler))?;
     }
     Ok(())
 }
