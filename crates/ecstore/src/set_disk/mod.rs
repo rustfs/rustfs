@@ -7168,32 +7168,8 @@ async fn build_inline_bitrot_readers_with_frame_size<'a>(
     Ok(readers)
 }
 
-#[allow(dead_code, reason = "compatibility wrapper for the legacy shard geometry")]
 #[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs(
-    files: &[&FileInfo],
-    bucket: &str,
-    object: &str,
-    read_length: usize,
-    shard_size: usize,
-    checksum_algo: &HashAlgorithm,
-    skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    build_inline_bitrot_readers_from_refs_with_frame_size(
-        files,
-        bucket,
-        object,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs_with_frame_size(
+fn build_inline_bitrot_readers_from_refs_with_frame_size(
     files: &[&FileInfo],
     bucket: &str,
     object: &str,
@@ -7202,31 +7178,18 @@ async fn build_inline_bitrot_readers_from_refs_with_frame_size(
     frame_size: usize,
     checksum_algo: &HashAlgorithm,
     skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    let mut readers = Vec::with_capacity(files.len());
-    for file in files {
-        let reader = if let Some(data) = &file.data {
-            crate::io_support::bitrot::create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-                Some(data.clone()),
-                None,
-                bucket,
-                object,
-                0,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo.clone(),
-                skip_verify_bitrot,
-                false,
-                None,
-            )
-            .await?
-        } else {
-            None
-        };
-        readers.push(reader);
-    }
-    Ok(readers)
+) -> impl std::future::Future<Output = disk::error::Result<Vec<Option<InlineBitrotReader>>>> {
+    build_inline_bitrot_readers_with_frame_size(
+        files.iter().copied(),
+        files.len(),
+        bucket,
+        object,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+    )
 }
 
 /// Resolve the bitrot checksum algorithm for one part, honoring the legacy
