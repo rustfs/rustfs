@@ -264,6 +264,15 @@ impl MaintenanceSource {
         resource: &'a VectorMaintenanceResourceV1,
         actions: &'a [S3VectorsAction],
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        async move { self.authorized_resource(expected, resource, actions).await.map(|_| ()) }.boxed()
+    }
+
+    pub(super) fn authorized_resource<'a>(
+        &'a self,
+        expected: &'a VectorMaintenanceExecutionIdentityV1,
+        resource: &'a VectorMaintenanceResourceV1,
+        actions: &'a [S3VectorsAction],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceAuthorizationSnapshot>> {
         async move {
             self.check_admission(expected).await?;
             let identity = resource.identity()?;
@@ -275,7 +284,8 @@ impl MaintenanceSource {
                 Catalog::read_vector_maintenance_authorization_for_worker(&self.backend, &bucket, &identity, &namespace, &name)
                     .await?;
             self.authorize_snapshot(expected, &snapshot, lifecycle.bucket_lifecycle_guard()?, actions)
-                .await
+                .await?;
+            Ok(snapshot)
         }
         .boxed()
     }
