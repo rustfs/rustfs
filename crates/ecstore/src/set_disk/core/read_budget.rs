@@ -60,17 +60,10 @@ pub(crate) fn is_in_flight_read_budget_exhausted(err: &crate::disk::error::DiskE
 /// process-global environment locks; read directly in test builds so `temp_env`
 /// overrides take effect immediately.
 pub(crate) fn object_mmap_read_max_inflight_bytes() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    crate::set_disk::cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, DEFAULT_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, DEFAULT_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES)
-        })
-    }
+    })
 }
 
 /// Returns the process-wide in-flight read memory budget.

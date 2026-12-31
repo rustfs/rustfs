@@ -191,43 +191,21 @@ pub(super) fn metadata_distribution_key(bucket: &str, object: &str) -> String {
 }
 
 fn read_version_coalescing_enabled() -> bool {
-    let enabled = || {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::set_disk::cached_setting(&ENABLED, || {
         rustfs_utils::get_env_opt_str(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE)
             .is_some_and(|value| value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("on"))
-    };
-
-    #[cfg(test)]
-    {
-        enabled()
-    }
-
-    #[cfg(not(test))]
-    {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(enabled)
-    }
+    })
 }
 
 fn read_version_coalescing_delay() -> Duration {
-    #[cfg(test)]
-    {
-        let micros = rustfs_utils::get_env_u64(
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    crate::set_disk::cached_setting(&DELAY, || {
+        Duration::from_micros(rustfs_utils::get_env_u64(
             ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
             DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
-        );
-        Duration::from_micros(micros)
-    }
-
-    #[cfg(not(test))]
-    {
-        static DELAY: OnceLock<Duration> = OnceLock::new();
-        *DELAY.get_or_init(|| {
-            Duration::from_micros(rustfs_utils::get_env_u64(
-                ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
-                DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
-            ))
-        })
-    }
+        ))
+    })
 }
 
 struct CoalescedReadVersionRequest {
