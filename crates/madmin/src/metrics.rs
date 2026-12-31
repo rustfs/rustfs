@@ -129,86 +129,59 @@ pub struct LastMinute {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerSourceCycleSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "cycles", default)]
     pub cycles: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerCheckpointReport {
-    #[serde(rename = "version", default)]
     pub version: u16,
-    #[serde(rename = "resume_after", default)]
     pub resume_after: String,
-    #[serde(rename = "reason", default)]
     pub reason: String,
-    #[serde(rename = "last_event", default)]
     pub last_event: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerSourceWorkSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "checked", default)]
     pub checked: u64,
-    #[serde(rename = "queued", default)]
     pub queued: u64,
-    #[serde(rename = "executed", default)]
     pub executed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
-    #[serde(rename = "skipped", default)]
     pub skipped: u64,
-    #[serde(rename = "missed", default)]
     pub missed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerReplicationRepairSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "kind", default)]
     pub kind: String,
-    #[serde(rename = "scanner_role", default)]
     pub scanner_role: String,
-    #[serde(rename = "execution_owner", default)]
     pub execution_owner: String,
-    #[serde(rename = "checked", default)]
     pub checked: u64,
-    #[serde(rename = "queued", default)]
     pub queued: u64,
-    #[serde(rename = "executed", default)]
     pub executed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
-    #[serde(rename = "skipped", default)]
     pub skipped: u64,
-    #[serde(rename = "missed", default)]
     pub missed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerMaintenanceSourceSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "state", default)]
     pub state: String,
-    #[serde(rename = "reason", default)]
     pub reason: String,
-    #[serde(rename = "backlog", default)]
     pub backlog: u64,
-    #[serde(rename = "current_checked", default)]
     pub current_checked: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_missed", default)]
     pub current_missed: u64,
-    #[serde(rename = "lifetime_missed", default)]
     pub lifetime_missed: u64,
-    #[serde(rename = "partial_cycles", default)]
     pub partial_cycles: u64,
 }
 
@@ -293,59 +266,35 @@ impl ScannerMaintenanceControlSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerUsageFreshnessSnapshot {
-    #[serde(rename = "dirty_pending_buckets", default)]
     pub dirty_pending_buckets: u64,
-    #[serde(rename = "last_dirty_mark_unix_secs", default)]
     pub last_dirty_mark_unix_secs: u64,
-    #[serde(rename = "last_dirty_clear_unix_secs", default)]
     pub last_dirty_clear_unix_secs: u64,
-    #[serde(rename = "last_cycle_dirty_buckets", default)]
     pub last_cycle_dirty_buckets: u64,
-    #[serde(rename = "last_cycle_cleared_dirty_buckets", default)]
     pub last_cycle_cleared_dirty_buckets: u64,
-    #[serde(rename = "last_usage_save_unix_secs", default)]
     pub last_usage_save_unix_secs: u64,
-    #[serde(rename = "last_usage_save_result", default)]
     pub last_usage_save_result: String,
-    #[serde(rename = "last_usage_save_result_code", default)]
     pub last_usage_save_result_code: u64,
-    #[serde(rename = "last_durable_success_unix_secs", default)]
     pub last_durable_success_unix_secs: u64,
-    #[serde(rename = "last_publication_unix_secs", default)]
     pub last_publication_unix_secs: u64,
-    #[serde(rename = "last_publication_state", default)]
     pub last_publication_state: String,
-    #[serde(rename = "last_publication_reason", default)]
     pub last_publication_reason: String,
-    #[serde(rename = "deferred_pending", default)]
     pub deferred_pending: bool,
-    #[serde(rename = "deferred_total", default)]
     pub deferred_total: u64,
-    #[serde(rename = "last_deferred_unix_secs", default)]
     pub last_deferred_unix_secs: u64,
-    #[serde(rename = "last_deferred_reason", default)]
     pub last_deferred_reason: String,
     /// Cluster-activity guardrail vetoes, attributed as `<field>@<host>`.
-    #[serde(rename = "guardrail_veto_total", default)]
     pub guardrail_veto_total: u64,
-    #[serde(rename = "last_guardrail_veto_unix_secs", default)]
     pub last_guardrail_veto_unix_secs: u64,
-    #[serde(rename = "last_guardrail_veto_reason", default)]
     pub last_guardrail_veto_reason: String,
     /// Cycles eligible for a dirty-bucket scope that walked the whole
     /// namespace instead; the reason names the scope precondition that failed.
-    #[serde(rename = "scope_fallback_total", default)]
     pub scope_fallback_total: u64,
-    #[serde(rename = "last_scope_fallback_unix_secs", default)]
     pub last_scope_fallback_unix_secs: u64,
-    #[serde(rename = "last_scope_fallback_reason", default)]
     pub last_scope_fallback_reason: String,
-    #[serde(rename = "disk_io_budget_wait_events", default)]
     pub disk_io_budget_wait_events: u64,
-    #[serde(rename = "disk_io_budget_wait_millis", default)]
     pub disk_io_budget_wait_millis: u64,
-    #[serde(rename = "last_disk_io_budget_wait_unix_secs", default)]
     pub last_disk_io_budget_wait_unix_secs: u64,
 }
 
@@ -543,26 +492,17 @@ impl ScannerPacingPressureSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerLifecycleExpirySnapshot {
-    #[serde(rename = "current_queue_capacity", default)]
     pub current_queue_capacity: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_active", default)]
     pub current_active: u64,
-    #[serde(rename = "current_workers", default)]
     pub current_workers: u64,
-    #[serde(rename = "queue_missed", default)]
     pub queue_missed: u64,
-    #[serde(rename = "scanner_queued", default)]
     pub scanner_queued: u64,
-    #[serde(rename = "scanner_missed", default)]
     pub scanner_missed: u64,
-    #[serde(rename = "scanner_blocked", default)]
     pub scanner_blocked: u64,
-    #[serde(rename = "scanner_not_enqueued", default)]
     pub scanner_not_enqueued: u64,
-    #[serde(rename = "delete_failed", default)]
     pub delete_failed: u64,
 }
 
@@ -582,32 +522,20 @@ impl ScannerLifecycleExpirySnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerLifecycleTransitionSnapshot {
-    #[serde(rename = "current_queue_capacity", default)]
     pub current_queue_capacity: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_active", default)]
     pub current_active: u64,
-    #[serde(rename = "current_workers", default)]
     pub current_workers: u64,
-    #[serde(rename = "queue_full", default)]
     pub queue_full: u64,
-    #[serde(rename = "queue_send_timeout", default)]
     pub queue_send_timeout: u64,
-    #[serde(rename = "compensation_scheduled", default)]
     pub compensation_scheduled: u64,
-    #[serde(rename = "compensation_pending", default)]
     pub compensation_pending: u64,
-    #[serde(rename = "compensation_running", default)]
     pub compensation_running: u64,
-    #[serde(rename = "scanner_queued", default)]
     pub scanner_queued: u64,
-    #[serde(rename = "scanner_missed", default)]
     pub scanner_missed: u64,
-    #[serde(rename = "completed", default)]
     pub completed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
 }
 
