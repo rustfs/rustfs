@@ -592,13 +592,7 @@ impl<E> Target<E> for WebhookTarget<E>
 where
     E: PluginEvent,
 {
-    fn replays_queued_payload(&self) -> bool {
-        true
-    }
-
-    fn id(&self) -> TargetID {
-        self.id.clone()
-    }
+    single_queue_target_methods!(clone_box);
 
     async fn is_active(&self) -> Result<bool, TargetError> {
         if !self.args.enable {
@@ -709,15 +703,6 @@ where
         Ok(())
     }
 
-    fn store(&self) -> Option<&(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync)> {
-        // Returns the reference to the internal store
-        self.store.as_deref()
-    }
-
-    fn clone_dyn(&self) -> Box<dyn Target<E> + Send + Sync> {
-        self.clone_box()
-    }
-
     async fn init(&self) -> Result<(), TargetError> {
         if !self.is_enabled() {
             debug!(
@@ -731,22 +716,6 @@ where
             return Ok(());
         }
         self.init_inner().await
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.args.enable
-    }
-
-    fn delivery_snapshot(&self) -> TargetDeliverySnapshot {
-        self.delivery_counters.snapshot(
-            self.store.as_deref().map_or(0, |store| store.len() as u64),
-            // Webhook targets record no terminal failures and keep no failed store.
-            0,
-        )
-    }
-
-    fn record_final_failure(&self) {
-        self.delivery_counters.record_final_failure();
     }
 }
 

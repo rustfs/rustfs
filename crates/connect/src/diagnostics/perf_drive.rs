@@ -23,7 +23,6 @@
 //! observations are not evidence of an active read/write benchmark.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,7 +35,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -69,7 +68,7 @@ const OUTPUT_MODE: u32 = 0o600;
 const SCRATCH_MODE: u32 = 0o700;
 const SCRATCH_PREFIX: &str = ".rustfs-connect-drive-";
 
-static DRIVE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub CollectorLease, DRIVE_COLLECTOR_ACTIVE, DrivePerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -192,40 +191,16 @@ pub struct DrivePerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    provenance: DriveProvenance,
-    coverage: DriveCoverage,
-    data: Option<DrivePerformanceData>,
-}
-
-impl DriveDiagnosticResult {
-    pub fn outcome(&self) -> DriveOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> DriveReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&DrivePerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    DriveDiagnosticResult(request: &DrivePerformanceRequest) {
+        schema_version: DRIVE_SCHEMA_VERSION,
+        tool_id: DRIVE_TOOL_ID,
+        capability: DRIVE_CAPABILITY,
+        outcome: DriveOutcome,
+        reason_code: DriveReasonCode,
+        provenance: DriveProvenance,
+        coverage: pub DriveCoverage { requested_units: 1, unit: "WINDOW" },
+        data: DrivePerformanceData,
     }
 }
 
@@ -303,15 +278,7 @@ pub enum DrivePerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for DrivePerformanceError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(DrivePerformanceError);
 
 pub fn measure_drive<'a>(
     request: &'a DrivePerformanceRequest,
@@ -494,44 +461,13 @@ pub fn save_signed_drive_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(DrivePerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(DrivePerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(DrivePerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(DrivePerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(DrivePerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(DrivePerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedDriveExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl DrivePerformanceRequest {
@@ -802,23 +738,6 @@ impl Drop for ScratchGuard {
     }
 }
 
-pub struct CollectorLease;
-
-impl CollectorLease {
-    pub fn acquire() -> Result<Self, DrivePerformanceError> {
-        DRIVE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| DrivePerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        DRIVE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
 fn success_measurement(request: &DrivePerformanceRequest, elapsed: Duration, sample: BenchmarkSample) -> DriveMeasurement {
     let duration_millis = elapsed_millis(elapsed);
     let data = DrivePerformanceData {
@@ -931,32 +850,6 @@ fn target_units() -> DriveTargetUnits {
     }
 }
 
-fn result(
-    request: &DrivePerformanceRequest,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<DrivePerformanceData>,
-) -> DriveDiagnosticResult {
-    DriveDiagnosticResult {
-        schema_version: DRIVE_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: DRIVE_TOOL_ID,
-        capability: DRIVE_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: DriveCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
 pub fn classify_io(error: &std::io::Error) -> DriveTargetReasonCode {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => DriveTargetReasonCode::PermissionDenied,
@@ -1011,20 +904,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
     }
     value
-}
-
-fn map_create_error(error: std::io::Error) -> DrivePerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        DrivePerformanceError::AlreadyExists
-    } else {
-        DrivePerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> DrivePerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        DrivePerformanceError::AlreadyExists
-    } else {
-        DrivePerformanceError::Io(error)
-    }
 }

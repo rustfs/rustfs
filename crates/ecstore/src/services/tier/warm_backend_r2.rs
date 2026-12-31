@@ -18,38 +18,22 @@
 
 use crate::services::tier::{
     tier_config::TierR2,
-    warm_backend::{
-        S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, impl_s3_compatible_warm_backend,
-        new_s3_compatible_warm_backend,
-    },
+    warm_backend::{TierEndpointPolicy, TransitionCandidateProbe, impl_s3_compatible_warm_backend},
     warm_backend_s3::WarmBackendS3,
 };
 use rustfs_s3_client::transition_api::BucketLookupType;
 
 pub struct WarmBackendR2(WarmBackendS3);
 
-impl WarmBackendR2 {
-    pub async fn new(conf: &TierR2, tier: &str) -> Result<Self, std::io::Error> {
-        Ok(Self(
-            new_s3_compatible_warm_backend(S3CompatibleWarmBackendParams {
-                endpoint: &conf.endpoint,
-                access_key: &conf.access_key,
-                secret_key: &conf.secret_key,
-                bucket: &conf.bucket,
-                prefix: &conf.prefix,
-                region: &conf.region,
-                // R2 tier endpoints are commonly path-style, so bucket addressing stays on
-                // `BucketLookupAuto`; pinning DNS here would break those deployments.
-                bucket_lookup: BucketLookupType::BucketLookupAuto,
-                provider_tag: "r2",
-                endpoint_policy: TierEndpointPolicy::PublicOnly,
-            })
-            .await?,
-        ))
-    }
-}
-
-impl_s3_compatible_warm_backend!(WarmBackendR2);
+// R2 tier endpoints are commonly path-style, so bucket addressing stays on
+// `BucketLookupAuto`; pinning DNS here would break those deployments.
+impl_s3_compatible_warm_backend!(
+    WarmBackendR2,
+    TierR2,
+    "r2",
+    BucketLookupType::BucketLookupAuto,
+    TierEndpointPolicy::PublicOnly,
+);
 
 #[async_trait::async_trait]
 impl crate::services::tier::warm_backend::TransitionCandidateReconciler for WarmBackendR2 {

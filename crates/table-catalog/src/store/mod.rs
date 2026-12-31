@@ -177,8 +177,44 @@ fn direct_namespace_children(
     Ok(children.into_values().collect())
 }
 
-#[async_trait::async_trait]
-pub trait TableCatalogStore: Send + Sync {
+// Keep the store contract and configured dispatch together. Even methods with
+// default bodies must reach the selected backend's implementation.
+// Pass parameter tokens through unchanged so async_trait recognizes borrowed
+// inputs. Only the call needs to extract argument names.
+macro_rules! define_table_catalog_store {
+    (@call $store:ident, $method:ident $(, $arg:ident: $ty:ty)* $(,)?) => {
+        $store.$method($($arg),*)
+    };
+    ($(
+        $(#[$attr:meta])*
+        async fn $method:ident(&$this:ident $($params:tt)*) -> TableCatalogStoreResult<$out:ty> $body:tt
+    )+) => {
+        #[async_trait::async_trait]
+        pub trait TableCatalogStore: Send + Sync {
+            $(
+                $(#[$attr])*
+                async fn $method(&$this $($params)*) -> TableCatalogStoreResult<$out> $body
+            )+
+        }
+
+        #[async_trait::async_trait]
+        impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
+        where
+            B: TableCatalogObjectBackend,
+        {
+            $(
+                $(#[$attr])*
+                async fn $method(&$this $($params)*) -> TableCatalogStoreResult<$out> {
+                    match $this {
+                        Self::ObjectBacked(store) => define_table_catalog_store!(@call store, $method $($params)*).await,
+                    }
+                }
+            )+
+        }
+    };
+}
+
+define_table_catalog_store! {
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>>;
 
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()>;
@@ -1919,355 +1955,6 @@ where
                     .retain_recent_metadata_files),
             }
         })
-    }
-}
-
-#[async_trait::async_trait]
-impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
-where
-    B: TableCatalogObjectBackend,
-{
-    async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_table_bucket(table_bucket).await,
-        }
-    }
-
-    async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.put_table_bucket(entry).await,
-        }
-    }
-
-    async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.ensure_table_bucket(entry).await,
-        }
-    }
-
-    async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.retire_empty_table_bucket(entry).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.disable_empty_table_bucket(entry).await,
-        }
-    }
-
-    async fn create_namespace(&self, entry: NamespaceEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_namespace(entry).await,
-        }
-    }
-
-    async fn list_namespaces(&self, table_bucket: &str) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces(table_bucket).await,
-        }
-    }
-
-    async fn list_namespaces_under(&self, table_bucket: &str, parent: &str) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces_under(table_bucket, parent).await,
-        }
-    }
-
-    async fn list_namespace_children(
-        &self,
-        table_bucket: &str,
-        parent: Option<&str>,
-    ) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespace_children(table_bucket, parent).await,
-        }
-    }
-
-    async fn list_namespace_children_page(
-        &self,
-        table_bucket: &str,
-        parent: Option<&str>,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespace_children_page(table_bucket, parent, cursor, limit).await,
-        }
-    }
-
-    async fn list_namespaces_page(
-        &self,
-        table_bucket: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces_page(table_bucket, cursor, limit).await,
-        }
-    }
-
-    async fn get_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Option<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_namespace(table_bucket, namespace).await,
-        }
-    }
-
-    async fn update_namespace_properties(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        update: NamespacePropertiesUpdate,
-    ) -> TableCatalogStoreResult<NamespacePropertiesUpdateResult> {
-        match self {
-            Self::ObjectBacked(store) => store.update_namespace_properties(table_bucket, namespace, update).await,
-        }
-    }
-
-    async fn drop_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_namespace(table_bucket, namespace).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn create_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_table(entry).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn register_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.register_table(entry).await,
-        }
-    }
-
-    async fn register_table_with_publication(
-        &self,
-        entry: TableEntry,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.register_table_with_publication(entry, publication).await,
-        }
-    }
-
-    async fn list_tables(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Vec<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_tables(table_bucket, namespace).await,
-        }
-    }
-
-    async fn list_all_tables(&self, table_bucket: &str) -> TableCatalogStoreResult<Vec<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_all_tables(table_bucket).await,
-        }
-    }
-
-    async fn ensure_table_warehouse_location_available(&self, candidate: &TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.ensure_table_warehouse_location_available(candidate).await,
-        }
-    }
-
-    async fn list_tables_page(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_tables_page(table_bucket, namespace, cursor, limit).await,
-        }
-    }
-
-    async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.load_table(table_bucket, namespace, table).await,
-        }
-    }
-
-    async fn rename_table(
-        &self,
-        table_bucket: &str,
-        source_namespace: &str,
-        source_table: &str,
-        destination_namespace: &str,
-        destination_table: &str,
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .rename_table(table_bucket, source_namespace, source_table, destination_namespace, destination_table)
-                    .await
-            }
-        }
-    }
-
-    async fn resolve_table_data_plane_resource(
-        &self,
-        table_bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
-        match self {
-            Self::ObjectBacked(store) => store.resolve_table_data_plane_resource(table_bucket, object).await,
-        }
-    }
-
-    async fn resolve_table_metadata_data_plane_resource(
-        &self,
-        table_bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
-        match self {
-            Self::ObjectBacked(store) => store.resolve_table_metadata_data_plane_resource(table_bucket, object).await,
-        }
-    }
-
-    async fn commit_prepared(&self, prepared: PreparedCatalogCommit) -> TableCatalogStoreResult<TableCommitResult> {
-        match self {
-            Self::ObjectBacked(store) => store.commit_prepared(prepared).await,
-        }
-    }
-
-    async fn commit_prepared_with_publication(
-        &self,
-        prepared: PreparedCatalogCommit,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<TableCommitResult> {
-        match self {
-            Self::ObjectBacked(store) => store.commit_prepared_with_publication(prepared, publication).await,
-        }
-    }
-
-    async fn drop_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_table(table_bucket, namespace, table).await,
-        }
-    }
-
-    async fn create_view(&self, entry: ViewEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_view(entry).await,
-        }
-    }
-
-    async fn create_view_with_publication(
-        &self,
-        entry: ViewEntry,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_view_with_publication(entry, publication).await,
-        }
-    }
-
-    async fn list_views(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Vec<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_views(table_bucket, namespace).await,
-        }
-    }
-
-    async fn list_views_page(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_views_page(table_bucket, namespace, cursor, limit).await,
-        }
-    }
-
-    async fn load_view(&self, table_bucket: &str, namespace: &str, view: &str) -> TableCatalogStoreResult<Option<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.load_view(table_bucket, namespace, view).await,
-        }
-    }
-
-    async fn drop_view(&self, table_bucket: &str, namespace: &str, view: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_view(table_bucket, namespace, view).await,
-        }
-    }
-
-    async fn get_commit_by_id(
-        &self,
-        table_bucket: &str,
-        table_id: &str,
-        commit_id: &str,
-    ) -> TableCatalogStoreResult<Option<CommitLogEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_commit_by_id(table_bucket, table_id, commit_id).await,
-        }
-    }
-
-    async fn get_commit_by_idempotency_key(
-        &self,
-        table_bucket: &str,
-        table_id: &str,
-        idempotency_key: &str,
-    ) -> TableCatalogStoreResult<Option<CommitLogEntry>> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .get_commit_by_idempotency_key(table_bucket, table_id, idempotency_key)
-                    .await
-            }
-        }
-    }
-
-    async fn acquire_rest_idempotency_lease(
-        &self,
-        table_bucket: &str,
-        principal_scope: &str,
-        idempotency_key: &str,
-        now_unix_secs: i64,
-    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .acquire_rest_idempotency_lease(table_bucket, principal_scope, idempotency_key, now_unix_secs)
-                    .await
-            }
-        }
-    }
-
-    async fn finalize_rest_idempotency_receipt(
-        &self,
-        lease: RestIdempotencyLease,
-        receipt: RestMutationIdempotencyReceipt,
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.finalize_rest_idempotency_receipt(lease, receipt).await,
-        }
-    }
-
-    async fn reap_expired_rest_idempotency_receipts(
-        &self,
-        table_bucket: &str,
-        now_unix_secs: i64,
-        max_delete: usize,
-    ) -> TableCatalogStoreResult<usize> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .reap_expired_rest_idempotency_receipts(table_bucket, now_unix_secs, max_delete)
-                    .await
-            }
-        }
-    }
-
-    async fn purge_rest_idempotency_receipts(&self, table_bucket: &str) -> TableCatalogStoreResult<usize> {
-        match self {
-            Self::ObjectBacked(store) => store.purge_rest_idempotency_receipts(table_bucket).await,
-        }
     }
 }
 

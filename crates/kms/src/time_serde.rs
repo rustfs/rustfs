@@ -1,6 +1,12 @@
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use serde::{Deserialize, Deserializer, Serializer};
 
+#[derive(Deserialize)]
+pub(crate) struct ZonedValue(#[serde(with = "zoned")] pub(crate) ZonedDateTime);
+
+#[derive(Deserialize)]
+pub(crate) struct OptionalZonedValue(#[serde(with = "option_zoned")] pub(crate) Option<ZonedDateTime>);
+
 pub(crate) mod zoned {
     use super::*;
 

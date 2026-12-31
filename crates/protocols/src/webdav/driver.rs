@@ -195,279 +195,8 @@ struct WebDavWriteState {
     completed: bool,
 }
 
-async fn authorize_webdav_op<S>(
-    storage: &S,
-    session_context: &SessionContext,
-    action: S3Action,
-    bucket: &str,
-    key: &str,
-) -> FsResult<()>
-where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
-    storage
-        .authorize_operation(session_context, &action, bucket, Some(key))
-        .await
-        .map_err(|_| FsError::Forbidden)
-}
-
-async fn abort_webdav_multipart<S>(
-    storage: &S,
-    session_context: &SessionContext,
-    bucket: &str,
-    key: &str,
-    upload_id: &str,
-) -> bool
-where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
-    let cleanup = async {
-        authorize_webdav_op(storage, session_context, S3Action::AbortMultipartUpload, bucket, key).await?;
-        let input = AbortMultipartUploadInput::builder()
-            .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-            .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-            .build();
-        storage
-            .abort_multipart_upload(MultipartRequest::abort(input, upload_id.to_owned()), session_context.credentials())
-            .await
-            .map_err(|_| FsError::GeneralFailure)?;
-        Ok::<(), FsError>(())
-    };
-    if matches!(tokio::time::timeout(WEBDAV_ABORT_TIMEOUT, cleanup).await, Ok(Ok(()))) {
-        return true;
-    }
-    warn!(
-        event = EVENT_WEBDAV_MULTIPART_CLEANUP,
-        component = LOG_COMPONENT_PROTOCOLS,
-        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-        result = "abort_failed",
-        bucket = %bucket,
-        object = %key,
-        "WebDAV incomplete multipart upload requires lifecycle cleanup"
-    );
-    false
-}
-
-async fn fail_webdav_multipart<S>(
-    storage: &S,
-    session_context: &SessionContext,
-    bucket: &str,
-    key: &str,
-    state: &mut WebDavWriteState,
-) where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
-    state.failed = true;
-    state.buffer.clear();
-    // Keep upload_id in the shared state until the abort completes: if this
-    // future is cancelled mid-abort, WebDavFile::drop must still see the
-    // pending upload and retry cleanup instead of leaking an orphan upload.
-    if let Some(upload_id) = state.upload_id.clone()
-        && abort_webdav_multipart(storage, session_context, bucket, key, &upload_id).await
-        && state.upload_id.as_deref() == Some(upload_id.as_str())
-    {
-        state.upload_id = None;
-    }
-}
-
-async fn upload_webdav_part<S>(
-    storage: &S,
-    session_context: &SessionContext,
-    bucket: &str,
-    key: &str,
-    state: &mut WebDavWriteState,
-) -> FsResult<()>
-where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
-    if state.failed || state.completed {
-        return Err(FsError::GeneralFailure);
-    }
-    if state.buffer.is_empty() {
-        return Ok(());
-    }
-    if state.parts.len() >= WEBDAV_MAX_MULTIPART_PARTS {
-        fail_webdav_multipart(storage, session_context, bucket, key, state).await;
-        return Err(FsError::TooLarge);
-    }
-    // Poison before taking the buffered bytes or awaiting storage: a
-    // cancelled upload_part must leave the handle visibly failed so Drop
-    // aborts the retained upload instead of flushing partial data.
-    state.failed = true;
-    let part_data = std::mem::take(&mut state.buffer);
-
-    if state.upload_id.is_none() {
-        if authorize_webdav_op(storage, session_context, S3Action::CreateMultipartUpload, bucket, key)
-            .await
-            .is_err()
-        {
-            state.failed = true;
-            return Err(FsError::Forbidden);
-        }
-        let input = CreateMultipartUploadInput::builder()
-            .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-            .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-            .build();
-        match storage.create_multipart_upload(input, session_context.credentials()).await {
-            Ok(output) if !output.upload_id.is_empty() => state.upload_id = Some(output.upload_id),
-            Ok(_) => {
-                error!(
-                    event = EVENT_WEBDAV_MULTIPART_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                    result = "upload_id_missing",
-                    bucket = %bucket,
-                    object = %key,
-                    "WebDAV multipart create returned no upload id"
-                );
-                state.failed = true;
-                return Err(FsError::GeneralFailure);
-            }
-            Err(err) => {
-                error!(
-                    event = EVENT_WEBDAV_MULTIPART_STATE,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                    state = "create_failed",
-                    bucket = %bucket,
-                    object = %key,
-                    error = %err,
-                    "WebDAV multipart create failed"
-                );
-                state.failed = true;
-                return Err(FsError::GeneralFailure);
-            }
-        }
-    }
-
-    let upload_id = state.upload_id.clone().expect("upload id was just established");
-    let part_number = match i32::try_from(state.parts.len() + 1) {
-        Ok(number) if (1..=WEBDAV_MAX_MULTIPART_PARTS as i32).contains(&number) => number,
-        _ => {
-            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
-            return Err(FsError::TooLarge);
-        }
-    };
-    if authorize_webdav_op(storage, session_context, S3Action::UploadPart, bucket, key)
-        .await
-        .is_err()
-    {
-        fail_webdav_multipart(storage, session_context, bucket, key, state).await;
-        return Err(FsError::Forbidden);
-    }
-    let part_len = i64::try_from(part_data.len()).map_err(|_| FsError::TooLarge)?;
-    let input = UploadPartInput::builder()
-        .bucket(BucketName::new(bucket.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-        .key(ObjectKey::new(key.to_owned()).map_err(|_| FsError::GeneralFailure)?)
-        .part_number(part_number)
-        .content_length(part_len)
-        .body(ByteStream::from_bytes(Bytes::from(part_data)))
-        .build();
-    match storage
-        .upload_part(MultipartRequest::upload_part(input, upload_id), session_context.credentials())
-        .await
-    {
-        Ok(output) if output.e_tag != ETag::default() => {
-            state.parts.push(CompletedPart {
-                e_tag: Some(output.e_tag),
-                part_number,
-                ..Default::default()
-            });
-            state.failed = false;
-            Ok(())
-        }
-        Ok(_) => {
-            error!(
-                event = EVENT_WEBDAV_MULTIPART_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                state = "upload_part_missing_etag",
-                bucket = %bucket,
-                object = %key,
-                part_number,
-                "WebDAV multipart upload part returned no ETag"
-            );
-            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
-            Err(FsError::GeneralFailure)
-        }
-        Err(err) => {
-            error!(
-                event = EVENT_WEBDAV_MULTIPART_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                state = "upload_part_failed",
-                bucket = %bucket,
-                object = %key,
-                part_number,
-                error = %err,
-                "WebDAV multipart upload part failed"
-            );
-            fail_webdav_multipart(storage, session_context, bucket, key, state).await;
-            Err(FsError::GeneralFailure)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn append_webdav_data<S>(
-    storage: &S,
-    session_context: &SessionContext,
-    bucket: &str,
-    key: &str,
-    state: &Arc<Mutex<WebDavWriteState>>,
-    position: &Arc<RwLock<u64>>,
-    max_body_size: u64,
-    part_size: usize,
-    data: &[u8],
-) -> FsResult<()>
-where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
-    if data.is_empty() {
-        return Ok(());
-    }
-    let part_size = part_size.max(1);
-    let mut state = state.lock().await;
-    if state.failed || state.completed {
-        return Err(FsError::GeneralFailure);
-    }
-    let current_position = *position.read().await;
-    if current_position != state.total_size {
-        return Err(FsError::GeneralFailure);
-    }
-    let new_total = match state.total_size.checked_add(data.len() as u64) {
-        Some(total) if total <= max_body_size => total,
-        _ => {
-            if state.upload_id.is_some() {
-                fail_webdav_multipart(storage, session_context, bucket, key, &mut state).await;
-            } else {
-                state.failed = true;
-                state.buffer.clear();
-            }
-            return Err(FsError::TooLarge);
-        }
-    };
-    state.total_size = new_total;
-
-    let mut offset = 0;
-    while offset < data.len() {
-        if state.buffer.len() >= part_size {
-            upload_webdav_part(storage, session_context, bucket, key, &mut state).await?;
-        }
-        let capacity = part_size - state.buffer.len();
-        let take = capacity.min(data.len() - offset);
-        state.buffer.extend_from_slice(&data[offset..offset + take]);
-        offset += take;
-    }
-    *position.write().await = state.total_size;
-    Ok(())
-}
-
-/// WebDAV file implementation for reading/writing
-pub struct WebDavFile<S>
-where
-    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
-{
+#[derive(Clone)]
+struct WebDavObject<S> {
     /// Storage backend
     storage: S,
     /// Session context for authorization
@@ -476,6 +205,239 @@ where
     bucket: String,
     /// Object key
     key: String,
+}
+
+impl<S> WebDavObject<S>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    async fn authorize(&self, action: S3Action) -> FsResult<()> {
+        self.storage
+            .authorize_operation(&self.session_context, &action, &self.bucket, Some(&self.key))
+            .await
+            .map_err(|_| FsError::Forbidden)
+    }
+
+    async fn abort_multipart(&self, upload_id: &str) -> bool {
+        let cleanup = async {
+            self.authorize(S3Action::AbortMultipartUpload).await?;
+            let input = AbortMultipartUploadInput::builder()
+                .bucket(BucketName::new(self.bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                .key(ObjectKey::new(self.key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                .build();
+            self.storage
+                .abort_multipart_upload(MultipartRequest::abort(input, upload_id.to_owned()), self.session_context.credentials())
+                .await
+                .map_err(|_| FsError::GeneralFailure)?;
+            Ok::<(), FsError>(())
+        };
+        if matches!(tokio::time::timeout(WEBDAV_ABORT_TIMEOUT, cleanup).await, Ok(Ok(()))) {
+            return true;
+        }
+        warn!(
+            event = EVENT_WEBDAV_MULTIPART_CLEANUP,
+            component = LOG_COMPONENT_PROTOCOLS,
+            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+            result = "abort_failed",
+            bucket = %self.bucket,
+            object = %self.key,
+            "WebDAV incomplete multipart upload requires lifecycle cleanup"
+        );
+        false
+    }
+
+    async fn fail_multipart(&self, state: &mut WebDavWriteState) {
+        state.failed = true;
+        state.buffer.clear();
+        // Keep upload_id in the shared state until the abort completes: if this
+        // future is cancelled mid-abort, WebDavFile::drop must still see the
+        // pending upload and retry cleanup instead of leaking an orphan upload.
+        if let Some(upload_id) = state.upload_id.clone()
+            && self.abort_multipart(&upload_id).await
+            && state.upload_id.as_deref() == Some(upload_id.as_str())
+        {
+            state.upload_id = None;
+        }
+    }
+
+    async fn upload_part(&self, state: &mut WebDavWriteState) -> FsResult<()> {
+        if state.failed || state.completed {
+            return Err(FsError::GeneralFailure);
+        }
+        if state.buffer.is_empty() {
+            return Ok(());
+        }
+        if state.parts.len() >= WEBDAV_MAX_MULTIPART_PARTS {
+            self.fail_multipart(state).await;
+            return Err(FsError::TooLarge);
+        }
+        // Poison before taking the buffered bytes or awaiting storage: a
+        // cancelled upload_part must leave the handle visibly failed so Drop
+        // aborts the retained upload instead of flushing partial data.
+        state.failed = true;
+        let part_data = std::mem::take(&mut state.buffer);
+
+        if state.upload_id.is_none() {
+            if self.authorize(S3Action::CreateMultipartUpload).await.is_err() {
+                state.failed = true;
+                return Err(FsError::Forbidden);
+            }
+            let input = CreateMultipartUploadInput::builder()
+                .bucket(BucketName::new(self.bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                .key(ObjectKey::new(self.key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                .build();
+            match self
+                .storage
+                .create_multipart_upload(input, self.session_context.credentials())
+                .await
+            {
+                Ok(output) if !output.upload_id.is_empty() => state.upload_id = Some(output.upload_id),
+                Ok(_) => {
+                    error!(
+                        event = EVENT_WEBDAV_MULTIPART_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                        result = "upload_id_missing",
+                        bucket = %self.bucket,
+                        object = %self.key,
+                        "WebDAV multipart create returned no upload id"
+                    );
+                    state.failed = true;
+                    return Err(FsError::GeneralFailure);
+                }
+                Err(err) => {
+                    error!(
+                        event = EVENT_WEBDAV_MULTIPART_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                        state = "create_failed",
+                        bucket = %self.bucket,
+                        object = %self.key,
+                        error = %err,
+                        "WebDAV multipart create failed"
+                    );
+                    state.failed = true;
+                    return Err(FsError::GeneralFailure);
+                }
+            }
+        }
+
+        let upload_id = state.upload_id.clone().expect("upload id was just established");
+        let part_number = match i32::try_from(state.parts.len() + 1) {
+            Ok(number) if (1..=WEBDAV_MAX_MULTIPART_PARTS as i32).contains(&number) => number,
+            _ => {
+                self.fail_multipart(state).await;
+                return Err(FsError::TooLarge);
+            }
+        };
+        if self.authorize(S3Action::UploadPart).await.is_err() {
+            self.fail_multipart(state).await;
+            return Err(FsError::Forbidden);
+        }
+        let part_len = i64::try_from(part_data.len()).map_err(|_| FsError::TooLarge)?;
+        let input = UploadPartInput::builder()
+            .bucket(BucketName::new(self.bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+            .key(ObjectKey::new(self.key.clone()).map_err(|_| FsError::GeneralFailure)?)
+            .part_number(part_number)
+            .content_length(part_len)
+            .body(ByteStream::from_bytes(Bytes::from(part_data)))
+            .build();
+        match self
+            .storage
+            .upload_part(MultipartRequest::upload_part(input, upload_id), self.session_context.credentials())
+            .await
+        {
+            Ok(output) if output.e_tag != ETag::default() => {
+                state.parts.push(CompletedPart {
+                    e_tag: Some(output.e_tag),
+                    part_number,
+                    ..Default::default()
+                });
+                state.failed = false;
+                Ok(())
+            }
+            Ok(_) => {
+                error!(
+                    event = EVENT_WEBDAV_MULTIPART_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                    state = "upload_part_missing_etag",
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    part_number,
+                    "WebDAV multipart upload part returned no ETag"
+                );
+                self.fail_multipart(state).await;
+                Err(FsError::GeneralFailure)
+            }
+            Err(err) => {
+                error!(
+                    event = EVENT_WEBDAV_MULTIPART_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                    state = "upload_part_failed",
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    part_number,
+                    error = %err,
+                    "WebDAV multipart upload part failed"
+                );
+                self.fail_multipart(state).await;
+                Err(FsError::GeneralFailure)
+            }
+        }
+    }
+
+    async fn append(
+        &self,
+        state: &Mutex<WebDavWriteState>,
+        position: &RwLock<u64>,
+        max_body_size: u64,
+        part_size: usize,
+        data: &[u8],
+    ) -> FsResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let part_size = part_size.max(1);
+        let mut state = state.lock().await;
+        if state.failed || state.completed {
+            return Err(FsError::GeneralFailure);
+        }
+        let current_position = *position.read().await;
+        if current_position != state.total_size {
+            return Err(FsError::GeneralFailure);
+        }
+        let new_total = match state.total_size.checked_add(data.len() as u64) {
+            Some(total) if total <= max_body_size => total,
+            _ => {
+                self.fail_multipart(&mut state).await;
+                return Err(FsError::TooLarge);
+            }
+        };
+        state.total_size = new_total;
+
+        let mut offset = 0;
+        while offset < data.len() {
+            if state.buffer.len() >= part_size {
+                self.upload_part(&mut state).await?;
+            }
+            let capacity = part_size - state.buffer.len();
+            let take = capacity.min(data.len() - offset);
+            state.buffer.extend_from_slice(&data[offset..offset + take]);
+            offset += take;
+        }
+        *position.write().await = state.total_size;
+        Ok(())
+    }
+}
+
+/// WebDAV file implementation for reading/writing
+pub struct WebDavFile<S>
+where
+    S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
+{
+    target: WebDavObject<S>,
     /// Current position in file (using RwLock for interior mutability in async)
     position: Arc<RwLock<u64>>,
     /// File size (known after metadata or head fetch)
@@ -515,10 +477,12 @@ where
         max_body_size: u64,
     ) -> Self {
         Self {
-            storage,
-            session_context,
-            bucket,
-            key,
+            target: WebDavObject {
+                storage,
+                session_context,
+                bucket,
+                key,
+            },
             position: Arc::new(RwLock::new(0)),
             size: Arc::new(RwLock::new(None)),
             write_state: Arc::new(Mutex::new(WebDavWriteState::default())),
@@ -532,6 +496,34 @@ where
     pub(crate) fn with_rejected_partial_writes(mut self, reject: bool) -> Self {
         self.reject_partial_writes = reject;
         self
+    }
+
+    fn write_chunks(&self, mut buf: impl bytes::Buf + Send + 'static) -> FsFuture<'_, ()> {
+        let target = self.target.clone();
+        let write_state = self.write_state.clone();
+        let position = self.position.clone();
+        let is_write = self.is_write;
+        let max_body_size = self.max_body_size;
+        let part_size = self.part_size;
+        let reject_partial_writes = self.reject_partial_writes;
+        async move {
+            if !is_write {
+                return Err(FsError::Forbidden);
+            }
+            if reject_partial_writes {
+                return Err(FsError::NotImplemented);
+            }
+            while buf.has_remaining() {
+                let chunk = buf.chunk();
+                let len = chunk.len();
+                target
+                    .append(&write_state, &position, max_body_size, part_size, chunk)
+                    .await?;
+                buf.advance(len);
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -560,10 +552,7 @@ where
         };
 
         let state = Arc::clone(&self.write_state);
-        let storage = self.storage.clone();
-        let session_context = Arc::clone(&self.session_context);
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
+        let target = self.target.clone();
         let (Ok(runtime), Ok(permit)) = (
             tokio::runtime::Handle::try_current(),
             Arc::clone(&WEBDAV_ABORT_PERMITS).try_acquire_owned(),
@@ -588,7 +577,7 @@ where
                 None
             };
             if let Some(upload_id) = upload_id {
-                abort_webdav_multipart(&storage, &session_context, &bucket, &key, &upload_id).await;
+                target.abort_multipart(&upload_id).await;
             }
         });
     }
@@ -600,8 +589,8 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebDavFile")
-            .field("bucket", &self.bucket)
-            .field("key", &self.key)
+            .field("bucket", &self.target.bucket)
+            .field("key", &self.target.key)
             .field("position", &"<locked>")
             .finish()
     }
@@ -612,14 +601,15 @@ where
     S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
 {
     fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
+        let target = self.target.clone();
         let size_state = self.size.clone();
 
         async move {
-            match storage.head_object(&bucket, &key, session_context.credentials()).await {
+            match target
+                .storage
+                .head_object(&target.bucket, &target.key, target.session_context.credentials())
+                .await
+            {
                 Ok(output) => {
                     let size = output.content_length.unwrap_or(0).max(0) as u64;
                     *size_state.write().await = Some(size);
@@ -642,8 +632,8 @@ where
                         event = EVENT_WEBDAV_OBJECT_METADATA_FAILED,
                         component = LOG_COMPONENT_PROTOCOLS,
                         subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                        bucket = %bucket,
-                        object = %key,
+                        bucket = %target.bucket,
+                        object = %target.key,
                         error = %e,
                         "webdav object metadata failed"
                     );
@@ -654,91 +644,23 @@ where
         .boxed()
     }
 
-    fn write_buf(&mut self, mut buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
-        let write_state = self.write_state.clone();
-        let position = self.position.clone();
-        let is_write = self.is_write;
-        let max_body_size = self.max_body_size;
-        let part_size = self.part_size;
-        let reject_partial_writes = self.reject_partial_writes;
-        async move {
-            if !is_write {
-                return Err(FsError::Forbidden);
-            }
-            if reject_partial_writes {
-                return Err(FsError::NotImplemented);
-            }
-            while buf.has_remaining() {
-                let chunk = buf.chunk();
-                let len = chunk.len();
-                append_webdav_data(
-                    &storage,
-                    &session_context,
-                    &bucket,
-                    &key,
-                    &write_state,
-                    &position,
-                    max_body_size,
-                    part_size,
-                    chunk,
-                )
-                .await?;
-                buf.advance(len);
-            }
-            Ok(())
-        }
-        .boxed()
+    fn write_buf(&mut self, buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
+        self.write_chunks(buf)
     }
 
     fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
-        let write_state = self.write_state.clone();
-        let position = self.position.clone();
-        let is_write = self.is_write;
-        let max_body_size = self.max_body_size;
-        let part_size = self.part_size;
-        let reject_partial_writes = self.reject_partial_writes;
-        async move {
-            if !is_write {
-                return Err(FsError::Forbidden);
-            }
-            if reject_partial_writes {
-                return Err(FsError::NotImplemented);
-            }
-            append_webdav_data(
-                &storage,
-                &session_context,
-                &bucket,
-                &key,
-                &write_state,
-                &position,
-                max_body_size,
-                part_size,
-                &buf,
-            )
-            .await
-        }
-        .boxed()
+        self.write_chunks(buf)
     }
 
     fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
+        let target = self.target.clone();
         let position = self.position.clone();
 
         async move {
             let start_pos = *position.read().await;
-            match storage
-                .get_object_range(&bucket, &key, session_context.credentials(), start_pos, count as u64)
+            match target
+                .storage
+                .get_object_range(&target.bucket, &target.key, target.session_context.credentials(), start_pos, count as u64)
                 .await
             {
                 Ok(output) => {
@@ -754,8 +676,8 @@ where
                                         event = EVENT_WEBDAV_STREAM_READ_FAILED,
                                         component = LOG_COMPONENT_PROTOCOLS,
                                         subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                                        bucket = %bucket,
-                                        object = %key,
+                                        bucket = %target.bucket,
+                                        object = %target.key,
                                         error = %e,
                                         "webdav stream read failed"
                                     );
@@ -776,8 +698,8 @@ where
                         event = EVENT_WEBDAV_OBJECT_READ_FAILED,
                         component = LOG_COMPONENT_PROTOCOLS,
                         subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                        bucket = %bucket,
-                        object = %key,
+                        bucket = %target.bucket,
+                        object = %target.key,
                         start_pos,
                         read_len = count,
                         error = %e,
@@ -791,10 +713,7 @@ where
     }
 
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
+        let target = self.target.clone();
         let position = self.position.clone();
         let size_state = self.size.clone();
         let write_state = self.write_state.clone();
@@ -833,9 +752,10 @@ where
                 match cached {
                     Some(size) => size,
                     None => {
-                        authorize_webdav_op(&storage, &session_context, S3Action::HeadObject, &bucket, &key).await?;
-                        let output = storage
-                            .head_object(&bucket, &key, session_context.credentials())
+                        target.authorize(S3Action::HeadObject).await?;
+                        let output = target
+                            .storage
+                            .head_object(&target.bucket, &target.key, target.session_context.credentials())
                             .await
                             .map_err(|_| FsError::NotFound)?;
                         let size = output.content_length.unwrap_or(0).max(0) as u64;
@@ -871,10 +791,7 @@ where
     }
 
     fn flush(&mut self) -> FsFuture<'_, ()> {
-        let storage = self.storage.clone();
-        let session_context = self.session_context.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
+        let target = self.target.clone();
         let write_state = self.write_state.clone();
         let is_write = self.is_write;
         let reject_partial_writes = self.reject_partial_writes;
@@ -898,18 +815,15 @@ where
 
             if state.upload_id.is_some() {
                 if !state.buffer.is_empty() {
-                    upload_webdav_part(&storage, &session_context, &bucket, &key, &mut state).await?;
+                    target.upload_part(&mut state).await?;
                 }
                 let upload_id = state.upload_id.clone().ok_or(FsError::GeneralFailure)?;
                 if state.parts.is_empty() {
-                    fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                    target.fail_multipart(&mut state).await;
                     return Err(FsError::GeneralFailure);
                 }
-                if authorize_webdav_op(&storage, &session_context, S3Action::CompleteMultipartUpload, &bucket, &key)
-                    .await
-                    .is_err()
-                {
-                    fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                if target.authorize(S3Action::CompleteMultipartUpload).await.is_err() {
+                    target.fail_multipart(&mut state).await;
                     return Err(FsError::Forbidden);
                 }
                 // Poison before moving completed parts into the completion
@@ -919,12 +833,13 @@ where
                 let parts = std::mem::take(&mut state.parts);
                 let part_count = parts.len();
                 let input = CompleteMultipartUploadInput::builder()
-                    .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
-                    .key(ObjectKey::new(key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .bucket(BucketName::new(target.bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .key(ObjectKey::new(target.key.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .multipart_upload(CompletedMultipartUpload { parts })
                     .build();
-                match storage
-                    .complete_multipart_upload(MultipartRequest::complete(input, upload_id), session_context.credentials())
+                match target
+                    .storage
+                    .complete_multipart_upload(MultipartRequest::complete(input, upload_id), target.session_context.credentials())
                     .await
                 {
                     Ok(_) => {
@@ -938,8 +853,8 @@ where
                             component = LOG_COMPONENT_PROTOCOLS,
                             subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
                             state = "flushed_multipart",
-                            bucket = %bucket,
-                            object = %key,
+                            bucket = %target.bucket,
+                            object = %target.key,
                             file_size,
                             part_count,
                             "WebDAV multipart flush completed"
@@ -953,13 +868,13 @@ where
                             component = LOG_COMPONENT_PROTOCOLS,
                             subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
                             state = "complete_multipart_failed",
-                            bucket = %bucket,
-                            object = %key,
+                            bucket = %target.bucket,
+                            object = %target.key,
                             part_count,
                             error = %err,
                             "WebDAV multipart complete failed"
                         );
-                        fail_webdav_multipart(&storage, &session_context, &bucket, &key, &mut state).await;
+                        target.fail_multipart(&mut state).await;
                         Err(FsError::GeneralFailure)
                     }
                 }
@@ -973,13 +888,17 @@ where
 
                 let streaming_blob = ByteStream::from_bytes(data_bytes);
                 let put_input = PutObjectInput::builder()
-                    .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
-                    .key(ObjectKey::new(key.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .bucket(BucketName::new(target.bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
+                    .key(ObjectKey::new(target.key.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .content_length(file_size as i64)
                     .body(streaming_blob)
                     .build();
 
-                match storage.put_object(put_input, session_context.credentials()).await {
+                match target
+                    .storage
+                    .put_object(put_input, target.session_context.credentials())
+                    .await
+                {
                     Ok(_) => {
                         state.failed = false;
                         state.completed = true;
@@ -989,8 +908,8 @@ where
                             component = LOG_COMPONENT_PROTOCOLS,
                             subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
                             state = "flushed",
-                            bucket = %bucket,
-                            object = %key,
+                            bucket = %target.bucket,
+                            object = %target.key,
                             file_size,
                             "WebDAV object flush completed"
                         );
@@ -1005,8 +924,8 @@ where
                             component = LOG_COMPONENT_PROTOCOLS,
                             subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
                             state = "flush_failed",
-                            bucket = %bucket,
-                            object = %key,
+                            bucket = %target.bucket,
+                            object = %target.key,
                             file_size,
                             error = %e,
                             "WebDAV object flush failed"

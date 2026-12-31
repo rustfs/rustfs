@@ -19,8 +19,8 @@
 //! rule conclusions defined by the Connect Inspect contract.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::{self, OpenOptions};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,7 +35,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
@@ -52,7 +52,7 @@ const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024;
 const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-static INSPECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, INSPECT_ACTIVE, InspectError);
 
 #[derive(Clone, Debug)]
 pub struct InspectRequest {
@@ -303,15 +303,7 @@ pub enum InspectError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for InspectError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(InspectError);
 
 pub fn export_inspect_summary(
     request: &InspectRequest,
@@ -1034,41 +1026,13 @@ pub fn save_signed_inspect_export(
     if !uuid7(&export.artifact_uid) {
         return Err(InspectError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(InspectError::InvalidRequest)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(InspectError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(InspectError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(InspectError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(InspectError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedInspectExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| InspectError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl InspectRequest {
@@ -1137,23 +1101,6 @@ impl InspectRequest {
             return Err(InspectError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, InspectError> {
-        INSPECT_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| InspectError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        INSPECT_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -1245,22 +1192,6 @@ impl Architecture {
         } else {
             Self::Other
         }
-    }
-}
-
-fn map_create_error(error: std::io::Error) -> InspectError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        InspectError::AlreadyExists
-    } else {
-        InspectError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> InspectError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        InspectError::AlreadyExists
-    } else {
-        InspectError::Io(error)
     }
 }
 

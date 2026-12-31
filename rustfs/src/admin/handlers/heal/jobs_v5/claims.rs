@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::write_bounded_operation_record;
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
+use crate::admin::handlers::operation_claims_v5::{
+    read_bounded_operation_record, record_write_preconditions, write_bounded_operation_record,
 };
 use rustfs_s3_types::s3_error;
 
@@ -49,21 +48,7 @@ impl Key {
     }
 
     pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Claim, String)>> {
-        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD,
-        )
-        .await
-        {
-            Ok(parts) => parts,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let claim: Claim = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        claim.validate(self)?;
-        Ok(Some((claim, info.etag.filter(|value| !value.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD, unavailable, |claim: &Claim| claim.validate(self)).await
     }
 }
 
@@ -254,11 +239,7 @@ impl Claim {
         if guard.is_lock_lost() || self.key.deployment != store.id {
             return Err(unavailable());
         }
-        let conditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(revision);
         write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECORD)
             .await
             .map_err(|_| unavailable())?;

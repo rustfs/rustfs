@@ -18,8 +18,6 @@
 //! Raw frames stay local: the exported summary contains nonce-bound symbol IDs
 //! and counts only, never symbol text, paths, addresses, or thread metadata.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,7 +29,7 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -48,7 +46,7 @@ pub const MAX_BUILD_FEATURES: usize = 64;
 pub const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 pub const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
-static PROFILE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub(super) CollectorLease, PROFILE_COLLECTOR_ACTIVE, ProfileError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ProfileTool {
@@ -531,15 +529,7 @@ pub enum ProfileError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for ProfileError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(ProfileError);
 
 pub fn capture_cpu_profile<'a>(
     request: &'a ProfileCaptureRequest,
@@ -1069,44 +1059,13 @@ pub fn save_signed_profile_export(
     cancel: &CancellationToken,
 ) -> Result<SavedProfileExport, ProfileError> {
     check_cancel(cancel)?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(ProfileError::InvalidRequest)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let result = (|| {
-        file.write_all(&export.archive_bytes).map_err(ProfileError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ProfileError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(ProfileError::DurabilityAfterCommit(error));
-        }
-        #[cfg(unix)]
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            return Err(ProfileError::DurabilityAfterCommit(error));
-        }
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedProfileExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    })
 }
 
 impl ProfileCaptureRequest {
@@ -1153,23 +1112,6 @@ impl ProfileCaptureRequest {
     }
 }
 
-pub(super) struct CollectorLease;
-
-impl CollectorLease {
-    pub(super) fn acquire() -> Result<Self, ProfileError> {
-        PROFILE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| ProfileError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        PROFILE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
 fn timestamp(unix: i64) -> Result<String, ProfileError> {
     OffsetDateTime::from_unix_timestamp(unix)
         .map_err(|_| ProfileError::InvalidRequest)?
@@ -1199,20 +1141,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
     }
     value
-}
-
-fn map_create_error(error: std::io::Error) -> ProfileError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ProfileError::AlreadyExists
-    } else {
-        ProfileError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ProfileError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ProfileError::AlreadyExists
-    } else {
-        ProfileError::Io(error)
-    }
 }

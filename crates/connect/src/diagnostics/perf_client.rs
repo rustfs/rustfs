@@ -18,9 +18,9 @@
 //! bounded RustFS admin speedtest endpoint. It never reads or writes customer
 //! objects and keeps deployment credentials local to the invoking process.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +37,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -59,7 +59,7 @@ const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 const CLIENT_SPEEDTEST_PATH: &str = "/rustfs/admin/media/v5/speedTest";
 const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
 
-static CLIENT_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, CLIENT_COLLECTOR_ACTIVE, ClientPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -187,40 +187,16 @@ pub struct ClientPerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    provenance: ClientProvenance,
-    coverage: ClientCoverage,
-    data: Option<ClientPerformanceData>,
-}
-
-impl ClientDiagnosticResult {
-    pub fn outcome(&self) -> ClientOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> ClientReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&ClientPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    ClientDiagnosticResult(request: &ClientPerformanceRequest) {
+        schema_version: CLIENT_SCHEMA_VERSION,
+        tool_id: CLIENT_TOOL_ID,
+        capability: CLIENT_CAPABILITY,
+        outcome: ClientOutcome,
+        reason_code: ClientReasonCode,
+        provenance: ClientProvenance,
+        coverage: ClientCoverage { requested_units: 1, unit: "WINDOW" },
+        data: ClientPerformanceData,
     }
 }
 
@@ -512,15 +488,7 @@ pub enum ClientPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for ClientPerformanceError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(ClientPerformanceError);
 
 pub fn measure_client<'a>(
     request: &'a ClientPerformanceRequest,
@@ -529,13 +497,7 @@ pub fn measure_client<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ClientMeasurement, ClientPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if CLIENT_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ClientPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -667,44 +629,13 @@ pub fn save_signed_client_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(ClientPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(ClientPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(ClientPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(ClientPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedClientExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| ClientPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_client_limits(duration: Duration, traffic_bytes: u64) -> Result<(), ClientPerformanceError> {
@@ -740,7 +671,7 @@ pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>
         if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(ClientPerformanceError::InvalidCredential);
         }
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         let mut file = options.open(path).map_err(ClientPerformanceError::Io)?;
         let opened = file.metadata().map_err(ClientPerformanceError::Io)?;
@@ -751,7 +682,7 @@ pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>
     }
     #[cfg(not(unix))]
     {
-        let mut file = File::open(path).map_err(ClientPerformanceError::Io)?;
+        let mut file = fs::File::open(path).map_err(ClientPerformanceError::Io)?;
         read_credential_value(&mut file)
     }
 }
@@ -827,14 +758,6 @@ impl ClientPerformanceRequest {
             return Err(ClientPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        CLIENT_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -936,32 +859,6 @@ fn target_units() -> ClientTargetUnits {
     }
 }
 
-fn result(
-    request: &ClientPerformanceRequest,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<ClientPerformanceData>,
-) -> ClientDiagnosticResult {
-    ClientDiagnosticResult {
-        schema_version: CLIENT_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: CLIENT_TOOL_ID,
-        capability: CLIENT_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: ClientCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
 fn deployment_endpoint(value: &str) -> Result<Url, ClientPerformanceError> {
     let mut url = Url::parse(value).map_err(|_| ClientPerformanceError::InvalidEndpoint)?;
     let local_http = url.scheme() == "http"
@@ -1040,20 +937,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded
-}
-
-fn map_create_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
-    }
 }

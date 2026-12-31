@@ -147,6 +147,22 @@ const EVENT_REMOTE_DISK_RPC: &str = "remote_disk_rpc";
 const SNAPSHOT_LEASE_PROTOCOL_VERSION: u32 = 1;
 pub const REMOTE_SNAPSHOT_LEASE_TTL: Duration = Duration::from_secs(60);
 
+// Keep each RPC's own callsite and evaluate its fields only when tracing is enabled.
+macro_rules! trace_rpc_start {
+    ($disk:expr, $op:expr $(, $field:ident $(= $value:expr)?)* $(,)?) => {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %$disk.endpoint,
+            $($field $(= $value)?,)*
+            op = $op,
+            state = "started",
+            "Remote disk RPC started"
+        )
+    };
+}
+
 fn decode_delete_versions_errors(response: DeleteVersionsResponse, expected_len: usize) -> Vec<Option<Error>> {
     if !response.item_errors.is_empty() {
         if response.item_errors.len() != expected_len {
@@ -832,23 +848,11 @@ impl<T> Drop for AbortOnDropTask<T> {
     }
 }
 
-fn retry_cutoff_elapsed(
-    initial_read_timeout: &mut Option<Duration>,
-    cutoff: &mut Option<Pin<Box<time::Sleep>>>,
-    cx: &mut Context<'_>,
-) -> bool {
-    if cutoff.is_none()
-        && let Some(timeout) = initial_read_timeout.take()
-    {
-        *cutoff = Some(Box::pin(time::sleep(timeout)));
-    }
-    cutoff.as_mut().is_some_and(|cutoff| cutoff.as_mut().poll(cx).is_ready())
-}
+type RetryingRemoteReader = RetryingRemoteRead<FileReader, FileReader>;
+type RetryingRemoteChunkReader = RetryingRemoteRead<rustfs_rio::ChunkReaderBox, Option<rustfs_rio::ChunkReaderBox>>;
 
-type ReadResumeFuture = AbortOnDropTask<Result<FileReader>>;
-
-struct RetryingRemoteReader {
-    reader: Option<FileReader>,
+struct RetryingRemoteRead<R, Fresh> {
+    reader: Option<R>,
     transport: Arc<dyn InternodeDataTransport>,
     request: ReadStreamRequest,
     background: bool,
@@ -857,12 +861,15 @@ struct RetryingRemoteReader {
     initial_read_timeout: Option<Duration>,
     retry_cutoff: Option<Pin<Box<time::Sleep>>>,
     recovery_timeout: Option<Duration>,
-    resume: Option<ReadResumeFuture>,
+    resume: Option<AbortOnDropTask<Result<Fresh>>>,
 }
 
-impl RetryingRemoteReader {
+impl<R, Fresh> RetryingRemoteRead<R, Fresh>
+where
+    Fresh: Into<Option<R>> + Send + 'static,
+{
     fn new_with_timeouts(
-        reader: FileReader,
+        reader: R,
         transport: Arc<dyn InternodeDataTransport>,
         request: ReadStreamRequest,
         initial_read_timeout: Option<Duration>,
@@ -882,7 +889,13 @@ impl RetryingRemoteReader {
         }
     }
 
-    fn start_resume(&mut self) -> io::Result<()> {
+    fn start_resume<F>(
+        &mut self,
+        open: impl FnOnce(Arc<dyn InternodeDataTransport>, ReadStreamRequest, Option<Duration>) -> F,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = Result<Fresh>> + Send + 'static,
+    {
         if self.request.length != 0 && self.emitted >= self.request.length {
             self.reader = None;
             return Ok(());
@@ -892,13 +905,46 @@ impl RetryingRemoteReader {
         let transport = Arc::clone(&self.transport);
         self.resume = Some(AbortOnDropTask::new(tokio::spawn(with_rpc_background_request(
             self.background,
-            async move { with_remote_read_recovery_timeout(recovery_timeout, transport.open_read_fresh(request)).await },
+            open(transport, request, recovery_timeout),
         ))));
         Ok(())
     }
 
+    // A speculative open races the original reader. Ignore a failed open
+    // while the original is still available, but surface it after a body error.
+    fn poll_resume(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        let Some(resume) = self.resume.as_mut() else {
+            return Ok(false);
+        };
+        let result = match Pin::new(resume).poll(cx) {
+            Poll::Pending => return Ok(true),
+            Poll::Ready(result) => result,
+        };
+        self.resume = None;
+        match result {
+            Ok(Ok(opened)) => match opened.into() {
+                Some(reader) => self.reader = Some(reader),
+                None if self.reader.is_none() => {
+                    return Err(remote_terminal_message_to_io("remote resume transport did not provide a chunk reader"));
+                }
+                None => {}
+            },
+            Ok(Err(error)) if self.reader.is_none() => return Err(remote_read_error_to_io(error)),
+            Err(error) if self.reader.is_none() => return Err(remote_terminal_task_error_to_io(error)),
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn retry_cutoff_elapsed(&mut self, cx: &mut Context<'_>) -> bool {
-        retry_cutoff_elapsed(&mut self.initial_read_timeout, &mut self.retry_cutoff, cx)
+        if self.retry_cutoff.is_none()
+            && let Some(timeout) = self.initial_read_timeout.take()
+        {
+            self.retry_cutoff = Some(Box::pin(time::sleep(timeout)));
+        }
+        self.retry_cutoff
+            .as_mut()
+            .is_some_and(|cutoff| cutoff.as_mut().poll(cx).is_ready())
     }
 }
 
@@ -907,40 +953,15 @@ impl AsyncRead for RetryingRemoteReader {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let open = |transport: Arc<dyn InternodeDataTransport>, request, timeout| async move {
+            with_remote_read_recovery_timeout(timeout, transport.open_read_fresh(request)).await
+        };
         loop {
             // After the absolute cutoff, let initial progress win over a stale fresh-open.
-            let resume_pending = if let Some(resume) = self.resume.as_mut() {
-                match Pin::new(resume).poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Ok(Ok(reader))) => {
-                        self.resume = None;
-                        self.reader = Some(reader);
-                        false
-                    }
-                    Poll::Ready(Ok(Err(error))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_read_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_task_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-
+            let resume_pending = self.poll_resume(cx)?;
             if !self.retried && self.retry_cutoff_elapsed(cx) {
                 self.retried = true;
-                if let Err(resume_error) = self.start_resume() {
-                    return Poll::Ready(Err(resume_error));
-                }
+                self.start_resume(open)?;
                 continue;
             }
 
@@ -977,9 +998,7 @@ impl AsyncRead for RetryingRemoteReader {
                 Poll::Ready(Err(error)) if !self.retried && is_retryable_remote_body_error(&error) => {
                     self.retried = true;
                     self.reader = None;
-                    if let Err(resume_error) = self.start_resume() {
-                        return Poll::Ready(Err(resume_error));
-                    }
+                    self.start_resume(open)?;
                     continue;
                 }
                 Poll::Ready(Err(error)) if resume_pending && is_retryable_remote_body_error(&error) => {
@@ -992,63 +1011,6 @@ impl AsyncRead for RetryingRemoteReader {
                 }
             }
         }
-    }
-}
-
-type ChunkResumeFuture = AbortOnDropTask<Result<Option<rustfs_rio::ChunkReaderBox>>>;
-
-struct RetryingRemoteChunkReader {
-    reader: Option<rustfs_rio::ChunkReaderBox>,
-    transport: Arc<dyn InternodeDataTransport>,
-    request: ReadStreamRequest,
-    background: bool,
-    emitted: usize,
-    retried: bool,
-    initial_read_timeout: Option<Duration>,
-    retry_cutoff: Option<Pin<Box<time::Sleep>>>,
-    recovery_timeout: Option<Duration>,
-    resume: Option<ChunkResumeFuture>,
-}
-
-impl RetryingRemoteChunkReader {
-    fn new_with_timeouts(
-        reader: rustfs_rio::ChunkReaderBox,
-        transport: Arc<dyn InternodeDataTransport>,
-        request: ReadStreamRequest,
-        initial_read_timeout: Option<Duration>,
-        recovery_timeout: Option<Duration>,
-    ) -> Self {
-        Self {
-            reader: Some(reader),
-            transport,
-            request,
-            background: current_rpc_background_request(),
-            emitted: 0,
-            retried: false,
-            initial_read_timeout,
-            retry_cutoff: None,
-            recovery_timeout,
-            resume: None,
-        }
-    }
-
-    fn start_resume(&mut self) -> io::Result<()> {
-        if self.request.length != 0 && self.emitted >= self.request.length {
-            self.reader = None;
-            return Ok(());
-        }
-        let request = resumed_read_request(&self.request, self.emitted)?;
-        let recovery_timeout = self.recovery_timeout;
-        let transport = Arc::clone(&self.transport);
-        self.resume = Some(AbortOnDropTask::new(tokio::spawn(with_rpc_background_request(
-            self.background,
-            async move { with_remote_read_recovery_timeout(recovery_timeout, transport.open_read_chunks_fresh(request)).await },
-        ))));
-        Ok(())
-    }
-
-    fn retry_cutoff_elapsed(&mut self, cx: &mut Context<'_>) -> bool {
-        retry_cutoff_elapsed(&mut self.initial_read_timeout, &mut self.retry_cutoff, cx)
     }
 }
 
@@ -1071,48 +1033,14 @@ impl AsyncRead for RetryingRemoteChunkReader {
 
 impl rustfs_rio::ChunkReader for RetryingRemoteChunkReader {
     fn poll_read_chunk(mut self: Pin<&mut Self>, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        let open = |transport: Arc<dyn InternodeDataTransport>, request, timeout| async move {
+            with_remote_read_recovery_timeout(timeout, transport.open_read_chunks_fresh(request)).await
+        };
         loop {
-            let resume_pending = if let Some(resume) = self.resume.as_mut() {
-                match Pin::new(resume).poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Ok(Ok(Some(reader)))) => {
-                        self.resume = None;
-                        self.reader = Some(reader);
-                        false
-                    }
-                    Poll::Ready(Ok(Ok(None))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_message_to_io(
-                                "remote resume transport did not provide a chunk reader",
-                            )));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Ok(Err(error))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_read_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_task_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-
+            let resume_pending = self.poll_resume(cx)?;
             if !self.retried && self.retry_cutoff_elapsed(cx) {
                 self.retried = true;
-                if let Err(resume_error) = self.start_resume() {
-                    return Poll::Ready(Err(resume_error));
-                }
+                self.start_resume(open)?;
                 continue;
             }
 
@@ -1158,9 +1086,7 @@ impl rustfs_rio::ChunkReader for RetryingRemoteChunkReader {
                 Poll::Ready(Err(error)) if !self.retried && is_retryable_remote_body_error(&error) => {
                     self.retried = true;
                     self.reader = None;
-                    if let Err(resume_error) = self.start_resume() {
-                        return Poll::Ready(Err(resume_error));
-                    }
+                    self.start_resume(open)?;
                     continue;
                 }
                 Poll::Ready(Err(error)) if resume_pending && is_retryable_remote_body_error(&error) => {
@@ -4402,19 +4328,10 @@ impl RemoteDisk {
     /// using the metadata timeout and full `RemoteDisk` timeout/grey-failure accounting,
     /// avoiding bulk-channel queuing and 30s bulk timeouts on small multipart metadata probes.
     pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "read_all_control_metadata",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "read_all_control_metadata";
+        trace_rpc_start!(self, OP, volume, path);
         self.execute_read_with_retry(
-            "read_all_control_metadata",
+            OP,
             || async {
                 let disk = self.disk_ref().await;
                 let mut client = self.get_client().await.inspect_err(|_| {
@@ -4435,19 +4352,10 @@ impl RemoteDisk {
     /// metadata timeout and full `RemoteDisk` timeout/grey-failure accounting
     /// (including `PeerHealthState` fast-fail).
     pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "read_part_integrity_header",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "read_part_integrity_header";
+        trace_rpc_start!(self, OP, volume, path);
         self.execute_with_timeout_for_op(
-            "read_part_integrity_header",
+            OP,
             || async {
                 let mut reader = self
                     .open_file_range(self.data_transport.clone(), volume, path, 0, length)
@@ -5382,25 +5290,14 @@ impl RemoteDisk {
         {
             return RenameDataObservation::unknown(Err(DiskError::UnsupportedDisk));
         }
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            src_volume,
-            src_path,
-            dst_volume,
-            dst_path,
-            op = "rename_data",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "rename_data";
+        trace_rpc_start!(self, OP, src_volume, src_path, dst_volume, dst_path);
 
         let mut dispatch_expired = false;
         let post_dispatch_deadline = dispatch_deadline.clone();
         let result = Self::execute_with_timeout_for_op(
             self,
-            "rename_data",
+            OP,
             || async {
                 let prepare_started = rustfs_io_metrics::put_stage_timer();
                 let collect_prepare_timing = prepare_started.is_some();
@@ -5651,19 +5548,15 @@ impl RemoteDisk {
         opt: DeleteOptions,
         scanner_publication_lease_token: Option<Uuid>,
     ) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
+        const OP: &str = "delete";
+        trace_rpc_start!(
+            self,
+            OP,
             volume,
             path,
             recursive = opt.recursive,
             immediate = opt.immediate,
-            fenced = scanner_publication_lease_token.is_some(),
-            op = "delete",
-            state = "started",
-            "Remote disk RPC started"
+            fenced = scanner_publication_lease_token.is_some()
         );
 
         self.execute_with_timeout(
@@ -5688,7 +5581,7 @@ impl RemoteDisk {
                         canonical_body.map_err(|_| Error::other("delete request length cannot be represented"))?;
                     crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &canonical_body).map_err(Error::other)?;
                 } else {
-                    attach_mutation_body_digest(&mut request, canonical_body, "delete")?;
+                    attach_mutation_body_digest(&mut request, canonical_body, OP)?;
                 }
 
                 let response = if request.get_ref().bucket_incarnation_id.is_empty() {
@@ -5726,17 +5619,8 @@ impl RemoteDisk {
         }
         record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_ATTEMPT);
 
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            item_count = req.items.len(),
-            batch_metadata_rpc_mode = mode.as_str(),
-            op = "batch_read_version",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "batch_read_version";
+        trace_rpc_start!(self, OP, item_count = req.items.len(), batch_metadata_rpc_mode = mode.as_str());
         let batch_result = {
             let _bulk_body = self.acquire_bulk_body().await?;
             let batch_read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
@@ -5744,7 +5628,7 @@ impl RemoteDisk {
             let batch_read_version_req_bin = Bytes::from(encode_msgpack(&req)?);
             record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_ENCODE, encode_started);
             self.execute_with_timeout_for_op(
-                "batch_read_version",
+                OP,
                 || async {
                     let mut uuid_buffer = Uuid::encode_buffer();
                     let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
@@ -5830,7 +5714,7 @@ impl RemoteDisk {
                         subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
                         endpoint = %self.endpoint,
                         batch_metadata_rpc_mode = mode.as_str(),
-                        op = "batch_read_version",
+                        op = OP,
                         state = "fallback_unimplemented",
                         "Remote disk BatchReadVersion unsupported; falling back to unary read_version"
                     );
@@ -5846,7 +5730,7 @@ impl RemoteDisk {
                     subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
                     endpoint = %self.endpoint,
                     batch_metadata_rpc_mode = mode.as_str(),
-                    op = "batch_read_version",
+                    op = OP,
                     state = "unsupported_no_fallback",
                     "Remote disk BatchReadVersion unsupported and explicit batch RPC mode forbids fallback"
                 );
@@ -6058,16 +5942,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn make_volume(&self, volume: &str) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            op = "make_volume",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "make_volume";
+        trace_rpc_start!(self, OP, volume);
 
         self.execute_with_timeout(
             || async {
@@ -6077,7 +5953,7 @@ impl DiskAPI for RemoteDisk {
                     volume: volume.to_string(),
                 });
                 let canonical_body = rustfs_protos::canonical_make_volume_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "make_volume")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.make_volume(request).await?.into_inner();
 
@@ -6094,16 +5970,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn make_volumes(&self, volumes: Vec<&str>) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume_count = volumes.len(),
-            op = "make_volumes",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "make_volumes";
+        trace_rpc_start!(self, OP, volume_count = volumes.len());
 
         self.execute_with_timeout(
             || async {
@@ -6113,7 +5981,7 @@ impl DiskAPI for RemoteDisk {
                     volumes: volumes.iter().map(|s| (*s).to_string()).collect(),
                 });
                 let canonical_body = rustfs_protos::canonical_make_volumes_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "make_volumes")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.make_volumes(request).await?.into_inner();
 
@@ -6130,15 +5998,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_volumes(&self) -> Result<Vec<VolumeInfo>> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            op = "list_volumes",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "list_volumes");
 
         self.execute_with_timeout(
             || async {
@@ -6164,19 +6024,11 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn stat_volume(&self, volume: &str) -> Result<VolumeInfo> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            op = "stat_volume",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "stat_volume";
+        trace_rpc_start!(self, OP, volume);
 
         self.execute_with_timeout_for_op(
-            "stat_volume",
+            OP,
             || async {
                 let mut client = self.get_client().await?;
                 let request = Request::new(StatVolumeRequest {
@@ -6201,16 +6053,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            op = "delete_volume",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "delete_volume";
+        trace_rpc_start!(self, OP, volume);
 
         self.execute_with_timeout(
             || async {
@@ -6221,7 +6065,7 @@ impl DiskAPI for RemoteDisk {
                     force: force_delete,
                 });
                 let canonical_body = rustfs_protos::canonical_delete_volume_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "delete_volume")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.delete_volume(request).await?.into_inner();
 
@@ -6245,17 +6089,7 @@ impl DiskAPI for RemoteDisk {
         force_del_marker: bool,
         opts: DeleteOptions,
     ) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "delete_version",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "delete_version", volume, path);
 
         self.execute_with_timeout(
             || async {
@@ -6357,17 +6191,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_versions(&self, volume: &str, versions: Vec<FileInfoVersions>, opts: DeleteOptions) -> Vec<Option<Error>> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            version_count = versions.len(),
-            op = "delete_versions",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "delete_versions";
+        trace_rpc_start!(self, OP, volume, version_count = versions.len());
 
         if self.health.is_faulty() {
             return vec![Some(DiskError::FaultyDisk); versions.len()];
@@ -6390,7 +6215,7 @@ impl DiskAPI for RemoteDisk {
 
         let mut request = Request::new(request);
         let canonical_body = rustfs_protos::canonical_delete_versions_request_body(request.get_ref());
-        if let Err(err) = attach_mutation_body_digest(&mut request, canonical_body, "delete_versions") {
+        if let Err(err) = attach_mutation_body_digest(&mut request, canonical_body, OP) {
             let mut errors = Vec::with_capacity(versions.len());
             for _ in 0..versions.len() {
                 errors.push(Some(err.clone()));
@@ -6434,17 +6259,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path_count = paths.len(),
-            op = "delete_paths",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "delete_paths";
+        trace_rpc_start!(self, OP, volume, path_count = paths.len());
         let paths = paths.to_owned();
 
         self.execute_with_timeout(
@@ -6456,7 +6272,7 @@ impl DiskAPI for RemoteDisk {
                     paths: paths.clone(),
                 });
                 let canonical_body = rustfs_protos::canonical_delete_paths_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "delete_paths")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.delete_paths(request).await?.into_inner();
 
@@ -6553,21 +6369,12 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn write_metadata(&self, _org_volume: &str, volume: &str, path: &str, fi: FileInfo) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "write_metadata",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "write_metadata";
+        trace_rpc_start!(self, OP, volume, path);
         let file_info_bin = Bytes::from(encode_file_info_msgpack(&fi)?);
 
         self.execute_with_timeout_for_op(
-            "write_metadata",
+            OP,
             move || async move {
                 let disk = self.disk_ref().await;
                 let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
@@ -6646,22 +6453,13 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "update_metadata",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "update_metadata";
+        trace_rpc_start!(self, OP, volume, path);
         let file_info_bin = Bytes::from(encode_file_info_msgpack(&fi)?);
         let opts_bin = Bytes::from(encode_update_metadata_options_msgpack(opts)?);
 
         self.execute_with_timeout_for_op(
-            "update_metadata",
+            OP,
             move || async move {
                 let disk = self.disk_ref().await;
                 let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
@@ -6712,18 +6510,8 @@ impl DiskAPI for RemoteDisk {
         version_id: &str,
         opts: &ReadOptions,
     ) -> Result<FileInfo> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            version_id,
-            op = "read_version",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "read_version";
+        trace_rpc_start!(self, OP, volume, path, version_id);
         let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let encode_started = read_version_stage_timer(read_version_attribution_enabled);
         let encoding = encode_read_version_options(opts)?;
@@ -6748,7 +6536,7 @@ impl DiskAPI for RemoteDisk {
         // quorum (see issue #2761). The request payload is rebuilt (cloned) per attempt so the
         // operation closure stays re-invocable (`Fn`).
         self.execute_read_with_retry(
-            "read_version",
+            OP,
             || async {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
@@ -6865,18 +6653,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> Result<RawFileInfo> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            read_data,
-            op = "read_xl",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "read_xl", volume, path, read_data);
 
         self.execute_with_timeout(
             || async {
@@ -7058,16 +6835,12 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn walk_dir<W: AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            bucket = %opts.bucket,
-            base_dir = %opts.base_dir,
-            op = "walk_dir",
-            state = "started",
-            "Remote disk RPC started"
+        const OP: &str = "walk_dir";
+        trace_rpc_start!(
+            self,
+            OP,
+            bucket = tracing::field::display(&opts.bucket),
+            base_dir = tracing::field::display(&opts.base_dir)
         );
 
         let mut observation = RemoteWalkGuard::start();
@@ -7092,7 +6865,7 @@ impl DiskAPI for RemoteDisk {
         let mut failure_reason = None;
         let result = self
             .execute_with_timeout_for_op_and_health_action(
-                "walk_dir",
+                OP,
                 || async {
                     let mut last_err = None;
 
@@ -7242,17 +7015,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "append_file",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "append_file", volume, path);
 
         if self.health.is_faulty() {
             return Err(DiskError::FaultyDisk);
@@ -7302,19 +7065,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            src_volume,
-            src_path,
-            dst_volume,
-            dst_path,
-            op = "rename_file",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "rename_file", src_volume, src_path, dst_volume, dst_path);
 
         self.rename_file_with_durability(src_volume, src_path, dst_volume, dst_path, false)
             .await
@@ -7327,22 +7078,11 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_part(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str, meta: Bytes) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            src_volume,
-            src_path,
-            dst_volume,
-            dst_path,
-            op = "rename_part",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "rename_part";
+        trace_rpc_start!(self, OP, src_volume, src_path, dst_volume, dst_path);
 
         self.execute_with_timeout_for_op(
-            "rename_part",
+            OP,
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(RenamePartRequest {
@@ -7354,7 +7094,7 @@ impl DiskAPI for RemoteDisk {
                     meta,
                 });
                 let canonical_body = rustfs_protos::canonical_rename_part_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "rename_part")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.rename_part(request).await?.into_inner();
 
@@ -7378,21 +7118,10 @@ impl DiskAPI for RemoteDisk {
         dst_path: &str,
         meta: Bytes,
     ) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            src_volume,
-            src_path,
-            dst_volume,
-            dst_path,
-            op = "prepare_part_transaction",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "prepare_part_transaction";
+        trace_rpc_start!(self, OP, src_volume, src_path, dst_volume, dst_path);
         self.execute_with_timeout_for_op(
-            "prepare_part_transaction",
+            OP,
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(PreparePartTransactionRequest {
@@ -7404,7 +7133,7 @@ impl DiskAPI for RemoteDisk {
                     meta,
                 });
                 let canonical_body = rustfs_protos::canonical_prepare_part_transaction_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "prepare_part_transaction")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.prepare_part_transaction(request).await?.into_inner();
                 if !response.success {
@@ -7698,19 +7427,10 @@ impl DiskAPI for RemoteDisk {
     }
 
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "settle_part_transaction",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "settle_part_transaction";
+        trace_rpc_start!(self, OP, volume, path);
         self.execute_with_timeout_for_op(
-            "settle_part_transaction",
+            OP,
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(SettlePartTransactionRequest {
@@ -7720,7 +7440,7 @@ impl DiskAPI for RemoteDisk {
                     rollback: action == PartTransactionAction::Rollback,
                 });
                 let canonical_body = rustfs_protos::canonical_settle_part_transaction_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "settle_part_transaction")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.settle_part_transaction(request).await?.into_inner();
                 if !response.success {
@@ -7740,34 +7460,14 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn verify_file(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "verify_file",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "verify_file", volume, path);
 
         self.verify_file_rpc(volume, path, fi, None).await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_parts(&self, bucket: &str, paths: &[String]) -> Result<Vec<ObjectPartInfo>> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            bucket,
-            path_count = paths.len(),
-            op = "read_parts",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "read_parts", bucket, path_count = paths.len());
         self.execute_with_timeout(
             || async {
                 let mut client = self.get_client().await?;
@@ -7793,17 +7493,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn check_parts(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "check_parts",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        trace_rpc_start!(self, "check_parts", volume, path);
 
         self.execute_with_timeout(
             || async {
@@ -7833,16 +7523,11 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_multiple(&self, req: ReadMultipleReq) -> Result<Vec<ReadMultipleResp>> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            bucket = %req.bucket,
-            prefix = %req.prefix,
-            op = "read_multiple",
-            state = "started",
-            "Remote disk RPC started"
+        trace_rpc_start!(
+            self,
+            "read_multiple",
+            bucket = tracing::field::display(&req.bucket),
+            prefix = tracing::field::display(&req.prefix)
         );
 
         let _bulk_body = self.acquire_bulk_body().await?;
@@ -7889,18 +7574,8 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            bytes = data.len(),
-            op = "write_all",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "write_all";
+        trace_rpc_start!(self, OP, volume, path, bytes = data.len());
 
         let _bulk_body = self.acquire_bulk_body().await?;
         self.execute_with_timeout(
@@ -7917,7 +7592,7 @@ impl DiskAPI for RemoteDisk {
                     data,
                 });
                 let canonical_body = rustfs_protos::canonical_write_all_request_body(request.get_ref());
-                attach_mutation_body_digest(&mut request, canonical_body, "write_all")?;
+                attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_write_all_request();
                 let response = match measure_client_rpc(INTERNODE_OPERATION_GRPC_WRITE_ALL, client.write_all(request)).await {
@@ -8021,24 +7696,15 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            op = "read_all",
-            state = "started",
-            "Remote disk RPC started"
-        );
+        const OP: &str = "read_all";
+        trace_rpc_start!(self, OP, volume, path);
 
         // Idempotent full read: eligible for the bounded transient-network retry so a single
         // reset-by-peer during the read-after-write window does not erode the read quorum
         // (see issue #2761).
         let _bulk_body = self.acquire_bulk_body().await?;
         self.execute_read_with_retry(
-            "read_all",
+            OP,
             || async {
                 let disk = self.disk_ref().await;
                 let mut client = self.get_bulk_client().await.inspect_err(|_| {

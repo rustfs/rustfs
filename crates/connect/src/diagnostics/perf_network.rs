@@ -14,9 +14,7 @@
 
 //! Consent-bound inter-node network performance results.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::Write as _;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +28,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -52,7 +50,7 @@ const MAX_BUILD_FEATURES: usize = 64;
 const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
-static NETWORK_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -157,40 +155,16 @@ pub struct NetworkPerformanceData {
     pub peer_count: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    provenance: NetworkProvenance,
-    coverage: NetworkCoverage,
-    data: Option<NetworkPerformanceData>,
-}
-
-impl NetworkDiagnosticResult {
-    pub fn outcome(&self) -> NetworkOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> NetworkReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&NetworkPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    NetworkDiagnosticResult(request: &NetworkPerformanceRequest) {
+        schema_version: NETWORK_SCHEMA_VERSION,
+        tool_id: NETWORK_TOOL_ID,
+        capability: NETWORK_CAPABILITY,
+        outcome: NetworkOutcome,
+        reason_code: NetworkReasonCode,
+        provenance: NetworkProvenance,
+        coverage: pub NetworkCoverage { requested_units: request.peer_aliases.len() as u32, unit: "OPERATION" },
+        data: NetworkPerformanceData,
     }
 }
 
@@ -283,15 +257,7 @@ pub enum NetworkPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for NetworkPerformanceError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(NetworkPerformanceError);
 
 /// Return the current native capability state without generating test traffic.
 pub fn measure_network<'a>(
@@ -535,44 +501,13 @@ pub fn save_signed_network_export(
     if !uuid7(&export.artifact_uid) {
         return Err(NetworkPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(NetworkPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(NetworkPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(NetworkPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(NetworkPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(NetworkPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedNetworkExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl NetworkPerformanceRequest {
@@ -641,23 +576,6 @@ impl NetworkPerformanceRequest {
     }
 }
 
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, NetworkPerformanceError> {
-        NETWORK_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| NetworkPerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        NETWORK_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
 fn terminal_measurement(
     request: &NetworkPerformanceRequest,
     outcome: NetworkOutcome,
@@ -685,32 +603,6 @@ fn cancelled_measurement(
             None,
         ),
         peers,
-    }
-}
-
-fn result(
-    request: &NetworkPerformanceRequest,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<NetworkPerformanceData>,
-) -> NetworkDiagnosticResult {
-    NetworkDiagnosticResult {
-        schema_version: NETWORK_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: NETWORK_TOOL_ID,
-        capability: NETWORK_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: NetworkCoverage {
-            requested_units: request.peer_aliases.len() as u32,
-            completed_units,
-            unit: "OPERATION",
-        },
-        data,
     }
 }
 
@@ -778,20 +670,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
     }
     value
-}
-
-fn map_create_error(error: std::io::Error) -> NetworkPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        NetworkPerformanceError::AlreadyExists
-    } else {
-        NetworkPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> NetworkPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        NetworkPerformanceError::AlreadyExists
-    } else {
-        NetworkPerformanceError::Io(error)
-    }
 }

@@ -35,18 +35,40 @@ use std::{
 };
 use tokio::sync::RwLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IlmAction {
-    NoneAction = 0,
-    DeleteAction,
-    DeleteVersionAction,
-    TransitionAction,
-    TransitionVersionAction,
-    DeleteRestoredAction,
-    DeleteRestoredVersionAction,
-    DeleteAllVersionsAction,
-    DelMarkerDeleteAllVersionsAction,
-    ActionCount,
+// The declaration order is the counter index. Keep the labels and reverse
+// lookups in the same order, including each series' boundary markers.
+macro_rules! scanner_series {
+    (pub enum $name:ident { $($variant:ident => $label:literal,)+ }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl $name {
+            const ALL: &[Self] = &[$(Self::$variant,)+];
+            const LABELS: &[&str] = &[$($label,)+];
+
+            /// Label used in scanner reports.
+            pub fn as_str(&self) -> &'static str {
+                Self::LABELS[*self as usize]
+            }
+        }
+    };
+}
+
+scanner_series! {
+    pub enum IlmAction {
+        NoneAction => "none",
+        DeleteAction => "delete",
+        DeleteVersionAction => "delete_version",
+        TransitionAction => "transition",
+        TransitionVersionAction => "transition_version",
+        DeleteRestoredAction => "delete_restored",
+        DeleteRestoredVersionAction => "delete_restored_version",
+        DeleteAllVersionsAction => "delete_all_versions",
+        DelMarkerDeleteAllVersionsAction => "del_marker_delete_all_versions",
+        ActionCount => "action_count",
+    }
 }
 
 impl IlmAction {
@@ -72,35 +94,9 @@ impl IlmAction {
             || *self == Self::DelMarkerDeleteAllVersionsAction
     }
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::NoneAction => "none",
-            Self::DeleteAction => "delete",
-            Self::DeleteVersionAction => "delete_version",
-            Self::TransitionAction => "transition",
-            Self::TransitionVersionAction => "transition_version",
-            Self::DeleteRestoredAction => "delete_restored",
-            Self::DeleteRestoredVersionAction => "delete_restored_version",
-            Self::DeleteAllVersionsAction => "delete_all_versions",
-            Self::DelMarkerDeleteAllVersionsAction => "del_marker_delete_all_versions",
-            Self::ActionCount => "action_count",
-        }
-    }
-
+    /// ActionCount remains addressable even though it has no counter.
     pub fn from_index(i: usize) -> Option<Self> {
-        match i {
-            0 => Some(Self::NoneAction),
-            1 => Some(Self::DeleteAction),
-            2 => Some(Self::DeleteVersionAction),
-            3 => Some(Self::TransitionAction),
-            4 => Some(Self::TransitionVersionAction),
-            5 => Some(Self::DeleteRestoredAction),
-            6 => Some(Self::DeleteRestoredVersionAction),
-            7 => Some(Self::DeleteAllVersionsAction),
-            8 => Some(Self::DelMarkerDeleteAllVersionsAction),
-            9 => Some(Self::ActionCount),
-            _ => None,
-        }
+        Self::ALL.get(i).copied()
     }
 }
 
@@ -116,121 +112,57 @@ pub fn global_metrics() -> &'static Arc<Metrics> {
     GLOBAL_METRICS.get_or_init(|| Arc::new(Metrics::new()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Metric {
-    // START Realtime metrics, that only records
-    // last minute latencies and total operation count.
-    ReadMetadata = 0,
-    CheckMissing,
-    SaveUsage,
-    ApplyAll,
-    ApplyVersion,
-    TierObjSweep,
-    HealCheck,
-    Ilm,
-    CheckReplication,
-    Yield,
-    ThrottleSleep,
-    CleanAbandoned,
-    ApplyNonCurrent,
-    HealAbandonedVersion,
+scanner_series! {
+    pub enum Metric {
+        // Realtime metrics record last-minute latency and lifetime counts.
+        ReadMetadata => "read_metadata",
+        CheckMissing => "check_missing",
+        SaveUsage => "save_usage",
+        ApplyAll => "apply_all",
+        ApplyVersion => "apply_version",
+        TierObjSweep => "tier_obj_sweep",
+        HealCheck => "heal_check",
+        Ilm => "ilm",
+        CheckReplication => "check_replication",
+        Yield => "yield",
+        ThrottleSleep => "throttle_sleep",
+        CleanAbandoned => "clean_abandoned",
+        ApplyNonCurrent => "apply_non_current",
+        HealAbandonedVersion => "heal_abandoned_version",
 
-    // Quota metrics:
-    QuotaCheck,
-    QuotaViolation,
-    QuotaSync,
+        // Quota metrics
+        QuotaCheck => "quota_check",
+        QuotaViolation => "quota_violation",
+        QuotaSync => "quota_sync",
 
-    // START Trace metrics:
-    StartTrace,
-    ScanObject, // Scan object. All operations included.
-    HealAbandonedObject,
+        // Trace metrics
+        StartTrace => "start_trace",
+        ScanObject => "scan_object", // Scan object. All operations included.
+        HealAbandonedObject => "heal_abandoned_object",
 
-    // END realtime metrics:
-    LastRealtime,
+        // End of the realtime latency slots.
+        LastRealtime => "last_realtime",
 
-    // Trace only metrics:
-    ScanFolder,      // Scan a folder on disk, recursively.
-    ScanCycle,       // Full cycle, cluster global.
-    ScanBucketDrive, // Single bucket on one drive.
-    CompactFolder,   // Folder compacted.
-    ScanBucketDriveStart,
-    ScanBucketDriveFailure,
+        // Trace-only metrics
+        ScanFolder => "scan_folder", // Scan a folder on disk, recursively.
+        ScanCycle => "scan_cycle", // Full cycle, cluster global.
+        ScanBucketDrive => "scan_bucket_drive", // Single bucket on one drive.
+        CompactFolder => "compact_folder", // Folder compacted.
+        ScanBucketDriveStart => "scan_bucket_drive_start",
+        ScanBucketDriveFailure => "scan_bucket_drive_failure",
 
-    // Must be last:
-    Last,
+        // Must be last.
+        Last => "last",
+    }
 }
 
 impl Metric {
-    /// Convert to string representation for metrics
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ReadMetadata => "read_metadata",
-            Self::CheckMissing => "check_missing",
-            Self::SaveUsage => "save_usage",
-            Self::ApplyAll => "apply_all",
-            Self::ApplyVersion => "apply_version",
-            Self::TierObjSweep => "tier_obj_sweep",
-            Self::HealCheck => "heal_check",
-            Self::Ilm => "ilm",
-            Self::CheckReplication => "check_replication",
-            Self::Yield => "yield",
-            Self::ThrottleSleep => "throttle_sleep",
-            Self::CleanAbandoned => "clean_abandoned",
-            Self::ApplyNonCurrent => "apply_non_current",
-            Self::HealAbandonedVersion => "heal_abandoned_version",
-            Self::QuotaCheck => "quota_check",
-            Self::QuotaViolation => "quota_violation",
-            Self::QuotaSync => "quota_sync",
-            Self::StartTrace => "start_trace",
-            Self::ScanObject => "scan_object",
-            Self::HealAbandonedObject => "heal_abandoned_object",
-            Self::LastRealtime => "last_realtime",
-            Self::ScanFolder => "scan_folder",
-            Self::ScanCycle => "scan_cycle",
-            Self::ScanBucketDrive => "scan_bucket_drive",
-            Self::CompactFolder => "compact_folder",
-            Self::ScanBucketDriveStart => "scan_bucket_drive_start",
-            Self::ScanBucketDriveFailure => "scan_bucket_drive_failure",
-            Self::Last => "last",
-        }
-    }
-
-    /// Convert from index back to enum (safe version)
+    /// The trailing count marker has no slot. LastRealtime is itself a lifetime slot.
     pub fn from_index(index: usize) -> Option<Self> {
         if index >= Self::Last as usize {
             return None;
         }
-        match index {
-            0 => Some(Self::ReadMetadata),
-            1 => Some(Self::CheckMissing),
-            2 => Some(Self::SaveUsage),
-            3 => Some(Self::ApplyAll),
-            4 => Some(Self::ApplyVersion),
-            5 => Some(Self::TierObjSweep),
-            6 => Some(Self::HealCheck),
-            7 => Some(Self::Ilm),
-            8 => Some(Self::CheckReplication),
-            9 => Some(Self::Yield),
-            10 => Some(Self::ThrottleSleep),
-            11 => Some(Self::CleanAbandoned),
-            12 => Some(Self::ApplyNonCurrent),
-            13 => Some(Self::HealAbandonedVersion),
-            14 => Some(Self::QuotaCheck),
-            15 => Some(Self::QuotaViolation),
-            16 => Some(Self::QuotaSync),
-            17 => Some(Self::StartTrace),
-            18 => Some(Self::ScanObject),
-            19 => Some(Self::HealAbandonedObject),
-            20 => Some(Self::LastRealtime),
-            21 => Some(Self::ScanFolder),
-            22 => Some(Self::ScanCycle),
-            23 => Some(Self::ScanBucketDrive),
-            24 => Some(Self::CompactFolder),
-            25 => Some(Self::ScanBucketDriveStart),
-            26 => Some(Self::ScanBucketDriveFailure),
-            27 => Some(Self::Last),
-            _ => None,
-        }
+        Self::ALL.get(index).copied()
     }
 }
 
@@ -2448,66 +2380,41 @@ impl Metrics {
     /// Return a closure that records one observation of `metric` (with
     /// optional caller-supplied metadata).  Call it once the operation ends.
     pub fn log(metric: Metric) -> impl Fn(&HashMap<String, String>) {
-        let metric_idx = metric as usize;
         let start = SystemTime::now();
         move |_custom: &HashMap<String, String>| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            let m = global_metrics();
-            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            m.record_source_work_for_metric(metric, 1);
-            if metric_idx < Metric::LastRealtime as usize {
-                m.latency[metric_idx].add(duration);
-            }
+            Self::inc_time(metric, duration);
         }
     }
 
     /// Return a closure that records one observation of `metric` together with
     /// a byte count.  Call `done(size_bytes)` when the operation ends.
     pub fn time_size(metric: Metric) -> impl Fn(u64) {
-        let metric_idx = metric as usize;
         let start = SystemTime::now();
         move |size: u64| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            let m = global_metrics();
-            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            m.record_source_work_for_metric(metric, 1);
-            if metric_idx < Metric::LastRealtime as usize {
-                m.latency[metric_idx].add_size(duration, size);
-            }
+            Self::record_timing(metric, 1, duration, size);
         }
     }
 
     /// Return a closure that records one observation of `metric`.
     /// Call `done()` when the operation ends.
     pub fn time(metric: Metric) -> impl Fn() {
-        let metric_idx = metric as usize;
         let start = SystemTime::now();
         move || {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            let m = global_metrics();
-            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            m.record_source_work_for_metric(metric, 1);
-            if metric_idx < Metric::LastRealtime as usize {
-                m.latency[metric_idx].add(duration);
-            }
+            Self::inc_time(metric, duration);
         }
     }
 
     /// Return a two-stage closure: first call takes an item count, second call
     /// (returned closure) fires when the batch of `count` operations ends.
     pub fn time_n(metric: Metric) -> Box<dyn Fn(usize) -> Box<dyn Fn() + Send + Sync> + Send + Sync> {
-        let metric_idx = metric as usize;
         let start = SystemTime::now();
         Box::new(move |count: usize| {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-                let count = usize_to_u64_saturated(count);
-                let m = global_metrics();
-                m.operations[metric_idx].fetch_add(count, Ordering::Relaxed);
-                m.record_source_work_for_metric(metric, count);
-                if metric_idx < Metric::LastRealtime as usize {
-                    m.latency[metric_idx].add(duration);
-                }
+                Self::record_timing(metric, usize_to_u64_saturated(count), duration, 0);
             })
         })
     }
@@ -2535,12 +2442,17 @@ impl Metrics {
     /// Record a single observation of `metric` with a caller-supplied duration.
     /// No longer async — nothing inside requires it.
     pub fn inc_time(metric: Metric, duration: Duration) {
-        let metric_idx = metric as usize;
-        let m = global_metrics();
-        m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-        m.record_source_work_for_metric(metric, 1);
-        if metric_idx < Metric::LastRealtime as usize {
-            m.latency[metric_idx].add(duration);
+        Self::record_timing(metric, 1, duration, 0);
+    }
+
+    // A batch contributes its item count to operations and exactly one latency sample.
+    fn record_timing(metric: Metric, count: u64, duration: Duration, size: u64) {
+        let index = metric as usize;
+        let metrics = global_metrics();
+        metrics.operations[index].fetch_add(count, Ordering::Relaxed);
+        metrics.record_source_work_for_metric(metric, count);
+        if index < Metric::LastRealtime as usize {
+            metrics.latency[index].add_size(duration, size);
         }
     }
 
@@ -4061,64 +3973,45 @@ impl Metrics {
             self.scanner_replication_repair_work_counter_snapshots(&self.scanner_replication_repair_work.total);
         m.partial_cycles = self.partial_scan_cycles.load(Ordering::Relaxed);
 
-        // Lifetime operation counts
-        for (i, operation) in self.operations.iter().enumerate().take(Metric::Last as usize) {
-            let count = operation.load(Ordering::Relaxed);
-            if count > 0
-                && let Some(metric) = Metric::from_index(i)
-            {
-                m.life_time_ops.insert(metric.as_str().to_string(), count);
-            }
-        }
-
-        // Last-minute stats for realtime metrics — now plain sync calls
-        for (i, latency) in self.latency.iter().enumerate().take(Metric::LastRealtime as usize) {
-            let last_min = latency.total();
-            if last_min.n > 0
-                && let Some(metric) = Metric::from_index(i)
-            {
-                m.last_minute.actions.insert(
-                    metric.as_str().to_string(),
-                    ScannerTimedAction {
-                        count: last_min.n,
-                        acc_time: last_min.total,
-                        bytes: last_min.size,
-                    },
-                );
-            }
-        }
-
-        // Lifetime ILM counts
-        for (i, action_count) in self.actions.iter().enumerate().take(IlmAction::ActionCount as usize) {
-            let count = action_count.load(Ordering::Relaxed);
-            if count > 0
-                && let Some(action) = IlmAction::from_index(i)
-            {
-                m.life_time_ilm.insert(action.as_str().to_string(), count);
-            }
-        }
-
-        // Last-minute ILM latency — plain sync calls
-        for (i, action_latency) in self.actions_latency.iter().enumerate().take(IlmAction::ActionCount as usize) {
-            let last_min = action_latency.total();
-            if last_min.n > 0
-                && let Some(action) = IlmAction::from_index(i)
-            {
-                m.last_minute.ilm.insert(
-                    action.as_str().to_string(),
-                    ScannerTimedAction {
-                        count: last_min.n,
-                        acc_time: last_min.total,
-                        bytes: last_min.size,
-                    },
-                );
-            }
-        }
+        collect_lifetime(&Metric::LABELS[..Metric::Last as usize], &self.operations, &mut m.life_time_ops);
+        collect_last_minute(
+            &Metric::LABELS[..Metric::LastRealtime as usize],
+            &self.latency,
+            &mut m.last_minute.actions,
+        );
+        let ilm = &IlmAction::LABELS[..IlmAction::ActionCount as usize];
+        collect_lifetime(ilm, &self.actions, &mut m.life_time_ilm);
+        collect_last_minute(ilm, &self.actions_latency, &mut m.last_minute.ilm);
 
         m.pacing_pressure = scanner_pacing_pressure(&m);
         m.maintenance_control = scanner_maintenance_control(&m);
 
         (m, runtime_details)
+    }
+}
+
+fn collect_lifetime(labels: &[&str], counts: &[AtomicU64], report: &mut HashMap<String, u64>) {
+    for (&label, counter) in labels.iter().zip(counts) {
+        let count = counter.load(Ordering::Relaxed);
+        if count > 0 {
+            report.insert(label.to_owned(), count);
+        }
+    }
+}
+
+fn collect_last_minute(labels: &[&str], latencies: &[LockedLastMinuteLatency], report: &mut HashMap<String, ScannerTimedAction>) {
+    for (&label, latency) in labels.iter().zip(latencies) {
+        let sample = latency.total();
+        if sample.n > 0 {
+            report.insert(
+                label.to_owned(),
+                ScannerTimedAction {
+                    count: sample.n,
+                    acc_time: sample.total,
+                    bytes: sample.size,
+                },
+            );
+        }
     }
 }
 
