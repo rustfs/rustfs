@@ -4929,6 +4929,12 @@
           "description": "Local observations in sequence order. Requires admin:GetMetrics. Sample local realtime counters on demand, at most once a second. No sample is synthesized for an earlier window. Missing fields produce no row. The default window ends now and spans one minute. The maximum is five minutes. A gap marks a possibly incomplete interval. A continuation is bound to this node, caller, selection and snapshot for one minute. Lost continuations return 409 OBSERVATION_GAP with startTime and endTime in ErrorInfo metadata.",
           "parameters": [
             {
+              "name": "view",
+              "in": "query",
+              "description": "DETAIL reads the current local HTTP request counters grouped by method, operation and outcome. Send it alone. No sampled history, filters or pagination apply to this view.",
+              "schema": {"type": "string", "enum": ["DETAIL"]}
+            },
+            {
               "name": "startTime",
               "in": "query",
               "schema": {
@@ -4974,7 +4980,10 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListMetricSamplesResponse"
+                    "oneOf": [
+                      {"$ref": "#/components/schemas/ListMetricSamplesResponse"},
+                      {"$ref": "#/components/schemas/HttpMetricsDetail"}
+                    ]
                   }
                 }
               }
@@ -17456,6 +17465,35 @@
             },
             "gap": {
               "$ref": "#/components/schemas/ObservationGap"
+            }
+          }
+        },
+        "HttpMetricsDetail": {
+          "type": "object",
+          "required": ["http"],
+          "additionalProperties": false,
+          "properties": {
+            "http": {
+              "type": "object",
+              "required": ["collected", "requests"],
+              "additionalProperties": false,
+              "properties": {
+                "collected": {"type": "string", "format": "date-time"},
+                "requests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["method", "operation", "outcome", "total"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "method": {"type": "string"},
+                      "operation": {"type": "string"},
+                      "outcome": {"type": "string"},
+                      "total": {"type": "integer", "minimum": 0}
+                    }
+                  }
+                }
+              }
             }
           }
         },

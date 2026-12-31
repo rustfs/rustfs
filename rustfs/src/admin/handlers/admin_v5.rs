@@ -2590,6 +2590,7 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
         "GetHealthReport",
         "GetScanner",
         "GetExpiryStatus",
+        "ListMetricSamples",
         "GetPoolMaintenance",
         "GetDataUsage",
         "GetReplicationMetrics",

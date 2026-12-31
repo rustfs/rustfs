@@ -1647,6 +1647,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             features.push("CREATE_USER_INITIAL_ACCESS");
         }
         assert_eq!(capabilities["features"], json!(features));
+        assert_eq!(
+            capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+                "method": "ListMetricSamples", "views": ["DETAIL"]
+            })),
+            methods.iter().any(|method| method == "ListMetricSamples")
+        );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]
         })));
