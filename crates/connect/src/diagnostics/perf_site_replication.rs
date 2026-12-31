@@ -20,9 +20,9 @@
 //! unique task key on both sites and deletes every version, including versions
 //! that arrive after cancellation or timeout during a bounded grace window.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +39,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
 
@@ -667,15 +667,7 @@ pub enum SiteReplicationPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for SiteReplicationPerformanceError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(SiteReplicationPerformanceError);
 
 pub fn measure_site_replication<'a>(
     request: &'a SiteReplicationPerformanceRequest,
@@ -848,46 +840,14 @@ pub fn save_signed_site_replication_export(
     {
         return Err(SiteReplicationPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(SiteReplicationPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes)
-            .map_err(SiteReplicationPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(SiteReplicationPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(SiteReplicationPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(SiteReplicationPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedSiteReplicationExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len())
                 .map_err(|_| SiteReplicationPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_site_replication_limits(
@@ -920,7 +880,7 @@ pub fn read_protected_site_replication_credential(path: &Path) -> Result<Zeroizi
         if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(SiteReplicationPerformanceError::InvalidCredential);
         }
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         let mut file = options.open(path).map_err(SiteReplicationPerformanceError::Io)?;
         let opened = file.metadata().map_err(SiteReplicationPerformanceError::Io)?;
@@ -931,7 +891,7 @@ pub fn read_protected_site_replication_credential(path: &Path) -> Result<Zeroizi
     }
     #[cfg(not(unix))]
     {
-        read_credential(&mut File::open(path).map_err(SiteReplicationPerformanceError::Io)?)
+        read_credential(&mut fs::File::open(path).map_err(SiteReplicationPerformanceError::Io)?)
     }
 }
 
@@ -1176,22 +1136,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), SiteReplicationPerform
         Err(SiteReplicationPerformanceError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-fn map_create_error(error: std::io::Error) -> SiteReplicationPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        SiteReplicationPerformanceError::AlreadyExists
-    } else {
-        SiteReplicationPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> SiteReplicationPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        SiteReplicationPerformanceError::AlreadyExists
-    } else {
-        SiteReplicationPerformanceError::Io(error)
     }
 }
 

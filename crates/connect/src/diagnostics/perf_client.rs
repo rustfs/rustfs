@@ -18,9 +18,9 @@
 //! bounded RustFS admin speedtest endpoint. It never reads or writes customer
 //! objects and keeps deployment credentials local to the invoking process.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +37,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact;
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -512,15 +512,7 @@ pub enum ClientPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-impl From<ArtifactError> for ClientPerformanceError {
-    fn from(error: ArtifactError) -> Self {
-        match error {
-            ArtifactError::Signing => Self::Signing,
-            ArtifactError::Encoding => Self::Encoding,
-            ArtifactError::Io(error) => Self::Io(error),
-        }
-    }
-}
+artifact::impl_export_errors!(ClientPerformanceError);
 
 pub fn measure_client<'a>(
     request: &'a ClientPerformanceRequest,
@@ -667,44 +659,13 @@ pub fn save_signed_client_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(ClientPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(ClientPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(artifact::OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(ClientPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(ClientPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedClientExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| ClientPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_client_limits(duration: Duration, traffic_bytes: u64) -> Result<(), ClientPerformanceError> {
@@ -740,7 +701,7 @@ pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>
         if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(ClientPerformanceError::InvalidCredential);
         }
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         let mut file = options.open(path).map_err(ClientPerformanceError::Io)?;
         let opened = file.metadata().map_err(ClientPerformanceError::Io)?;
@@ -751,7 +712,7 @@ pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>
     }
     #[cfg(not(unix))]
     {
-        let mut file = File::open(path).map_err(ClientPerformanceError::Io)?;
+        let mut file = fs::File::open(path).map_err(ClientPerformanceError::Io)?;
         read_credential_value(&mut file)
     }
 }
@@ -1040,20 +1001,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded
-}
-
-fn map_create_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
-    }
 }
