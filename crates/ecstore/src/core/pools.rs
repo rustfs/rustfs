@@ -13236,26 +13236,22 @@ fn ensure_exact_delete_capacity_namespace_fences(opts: &ObjectOptions, bucket: &
         decommission_capacity_blocked_error("exact delete capacity reconciliation requires an object namespace fence")
     })?;
     if object_fence.is_lock_lost() {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "exact_delete_capacity_reconciliation",
-            bucket: bucket.to_string(),
-            object: decode_dir_object(object),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(
+            "exact_delete_capacity_reconciliation",
+            bucket,
+            decode_dir_object(object),
+        ));
     }
     if opts
         .bucket_lifecycle_lock_fence
         .as_ref()
         .is_some_and(crate::object_api::NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "exact_delete_capacity_bucket_generation",
-            bucket: bucket.to_string(),
-            object: decode_dir_object(object),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(
+            "exact_delete_capacity_bucket_generation",
+            bucket,
+            decode_dir_object(object),
+        ));
     }
     Ok(())
 }
@@ -25115,13 +25111,7 @@ impl ECStore {
             let lifecycle_guard = self.acquire_bucket_lifecycle_write_lock(bucket).await?;
             let check_fence = || {
                 if lifecycle_guard.is_lock_lost() {
-                    return Err(Error::NamespaceLockQuorumUnavailable {
-                        mode: "decommission_multipart_drain",
-                        bucket: bucket.to_owned(),
-                        object: String::new(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(Error::namespace_lock_unavailable("decommission_multipart_drain", bucket, String::new()));
                 }
                 Ok(())
             };

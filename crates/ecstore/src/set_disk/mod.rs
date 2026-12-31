@@ -277,13 +277,11 @@ fn ensure_decommission_tier_free_version_commit_fence(bucket: &str, object: &str
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "decommission_tier_free_version_commit",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(
+            "decommission_tier_free_version_commit",
+            bucket,
+            object,
+        ));
     }
 
     Ok(())
@@ -7948,13 +7946,7 @@ fn ensure_delete_commit_locks_held(
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "delete_object_commit",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable("delete_object_commit", bucket, object));
     }
 
     Ok(())
@@ -8323,13 +8315,11 @@ impl SetDisks {
                 .is_some_and(NamespaceLockFence::is_lock_lost)
             || bucket_lifecycle_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "decommission_tiered_object_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "decommission_tiered_object_commit",
+                bucket,
+                object,
+            ));
         }
         // Rebuilt tiered metadata starts with index zero, but shuffling validates
         // each source slot before assigning the shuffled index below.

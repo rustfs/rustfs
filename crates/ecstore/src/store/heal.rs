@@ -54,13 +54,7 @@ fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -
 
 /// The retryable refusal of a bucket heal whose lifecycle writer lost its quorum.
 fn bucket_heal_lifecycle_writer_lost_error(bucket: &str) -> Error {
-    StorageError::NamespaceLockQuorumUnavailable {
-        mode: "bucket_heal_lifecycle_write",
-        bucket: bucket.to_string(),
-        object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
-        required: 1,
-        achieved: 0,
-    }
+    StorageError::namespace_lock_unavailable("bucket_heal_lifecycle_write", bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
 }
 
 /// Convert a peer's bucket heal error. A lost lifecycle writer crosses the

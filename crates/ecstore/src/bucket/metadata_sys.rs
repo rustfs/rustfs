@@ -1560,13 +1560,11 @@ fn validate_quota_fleet_proof(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
 ) -> Result<()> {
     if !crate::services::notification_sys::cross_pool_fence_fleet_proof_matches(proof) {
-        return Err(Error::NamespaceLockQuorumUnavailable {
-            mode: "quota_capability",
-            bucket: bucket.to_string(),
-            object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(Error::namespace_lock_unavailable(
+            "quota_capability",
+            bucket,
+            rustfs_config::QUOTA_CONFIG_FILE,
+        ));
     }
     Ok(())
 }
@@ -1633,15 +1631,11 @@ pub(crate) async fn replace_quota_if_current(
         if quota.uses_sharded_reservations() && current.config.reservation_protocol != quota.reservation_protocol {
             let _ = fleet::acquire_or_probe_sharded_quota_fleet_proof().await;
         }
-        Some(fleet::acquire_or_probe_cross_pool_fence_fleet_proof().await.ok_or_else(|| {
-            Error::NamespaceLockQuorumUnavailable {
-                mode: "quota_capability",
-                bucket: bucket.to_string(),
-                object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
-                required: 1,
-                achieved: 0,
-            }
-        })?)
+        Some(
+            fleet::acquire_or_probe_cross_pool_fence_fleet_proof()
+                .await
+                .ok_or_else(|| Error::namespace_lock_unavailable("quota_capability", bucket, rustfs_config::QUOTA_CONFIG_FILE))?,
+        )
     } else {
         None
     };
@@ -5275,13 +5269,7 @@ impl BucketMetadataSys {
         if selects_sharded && !was_sharded {
             return crate::services::notification_sys::acquire_sharded_quota_activation()
                 .map(Some)
-                .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
-                    mode: "quota_sharded_capability",
-                    bucket: bucket.to_owned(),
-                    object: config_file.to_owned(),
-                    required: 1,
-                    achieved: 0,
-                });
+                .ok_or_else(|| Error::namespace_lock_unavailable("quota_sharded_capability", bucket, config_file));
         }
         Ok(None)
     }

@@ -638,13 +638,11 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                     || shard_guard.is_lock_lost()
                     || metadata_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                 {
-                    return Err(StorageError::NamespaceLockQuorumUnavailable {
-                        mode: "quota_sharded_reservation",
-                        bucket: data.bucket.clone(),
-                        object: data.shard_object.clone(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(StorageError::namespace_lock_unavailable(
+                        "quota_sharded_reservation",
+                        &data.bucket,
+                        &data.shard_object,
+                    ));
                 }
                 Ok(())
             };
@@ -1116,13 +1114,7 @@ pub(crate) fn begin<'a>(
         );
         let lock_lost_check_started = rustfs_io_metrics::put_stage_timer();
         if metadata_guard.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_config",
-                bucket: bucket.to_string(),
-                object: ledger_object(bucket),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("quota_config", bucket, ledger_object(bucket)));
         }
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_LOCK_LOST_CHECK,
@@ -1349,13 +1341,11 @@ impl V1LedgerRequest {
                     return Err(StorageError::OperationCanceled);
                 }
                 if data.operation_guard.is_lock_lost() || self.metadata_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-                    return Err(StorageError::NamespaceLockQuorumUnavailable {
-                        mode: "quota_reservation",
-                        bucket: data.bucket.clone(),
-                        object: data.ledger_object.clone(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(StorageError::namespace_lock_unavailable(
+                        "quota_reservation",
+                        &data.bucket,
+                        &data.ledger_object,
+                    ));
                 }
                 let reconcile = || {
                     ReconcileJob::new(Arc::clone(&data.store), data.bucket.clone(), *bucket_incarnation, *quota_revision)
@@ -1642,13 +1632,11 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             .flatten()
         {
             if guard.is_lock_lost() {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "quota_ledger_retirement",
-                    bucket: RUSTFS_META_BUCKET.to_string(),
+                return Err(StorageError::namespace_lock_unavailable(
+                    "quota_ledger_retirement",
+                    RUSTFS_META_BUCKET,
                     object,
-                    required: 1,
-                    achieved: 0,
-                });
+                ));
             }
             let control = reconcile_control_object(&object, retired);
             match store
@@ -1675,13 +1663,11 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             return Ok(());
         }
         if guard.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_ledger_retirement",
-                bucket: RUSTFS_META_BUCKET.to_string(),
+            return Err(StorageError::namespace_lock_unavailable(
+                "quota_ledger_retirement",
+                RUSTFS_META_BUCKET,
                 object,
-                required: 1,
-                achieved: 0,
-            });
+            ));
         }
         let mut options = ObjectOptions {
             no_lock: true,
@@ -2664,13 +2650,7 @@ fn save_allocator_locked<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         if guard.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_allocator",
-                bucket: RUSTFS_META_BUCKET.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("quota_allocator", RUSTFS_META_BUCKET, object));
         }
         let mut opts = ObjectOptions {
             max_parity: true,
@@ -2693,13 +2673,7 @@ fn save_shard_locked<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         if guard.is_lock_lost() || allocator_guard.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_shard",
-                bucket: RUSTFS_META_BUCKET.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("quota_shard", RUSTFS_META_BUCKET, object));
         }
         let mut opts = ObjectOptions {
             max_parity: true,
@@ -2716,13 +2690,7 @@ fn save_shard_locked<'a>(
 
 fn check_allocator_lock(guard: &NamespaceLockGuard, object: &str) -> Result<()> {
     if guard.is_lock_lost() {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "quota_allocator",
-            bucket: RUSTFS_META_BUCKET.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable("quota_allocator", RUSTFS_META_BUCKET, object));
     }
     Ok(())
 }
@@ -3260,13 +3228,7 @@ fn refill_sharded_credit<'a>(
                         check_allocator_lock(allocator_guard, &data.allocator_object)?;
                         let (shard, created) = load(&object, index, MissingShard::Recover(&data.bucket)).await?;
                         if guard.is_lock_lost() {
-                            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                mode: "quota_shard",
-                                bucket: RUSTFS_META_BUCKET.to_string(),
-                                object,
-                                required: 1,
-                                achieved: 0,
-                            });
+                            return Err(StorageError::namespace_lock_unavailable("quota_shard", RUSTFS_META_BUCKET, object));
                         }
                         Ok::<_, StorageError>((index, object, shard, created))
                     }
@@ -3664,13 +3626,11 @@ fn update_sharded(data: &Arc<ShardedReservationData>, kind: LedgerUpdateKind) ->
             let allocator_guard =
                 lock_ledger(store, &data.allocator_object, allocator_op, LockType::Shared, get_lock_acquire_timeout()).await?;
             if allocator_guard.is_lock_lost() {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "quota_allocator",
-                    bucket: RUSTFS_META_BUCKET.to_string(),
-                    object: data.allocator_object.clone(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable(
+                    "quota_allocator",
+                    RUSTFS_META_BUCKET,
+                    &data.allocator_object,
+                ));
             }
             let allocator = load_allocator_locked(Arc::clone(store), &data.allocator_object).await?;
             if !allocator.matches(data.bucket_incarnation, data.quota_revision, data.quota_limit) {
@@ -3691,13 +3651,7 @@ fn update_sharded(data: &Arc<ShardedReservationData>, kind: LedgerUpdateKind) ->
             .await?;
             fence_namespace_mutations(store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
             if allocator_guard.is_lock_lost() || shard_guard.is_lock_lost() {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode,
-                    bucket: data.bucket.clone(),
-                    object: data.shard_object.clone(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable(mode, &data.bucket, &data.shard_object));
             }
             match kind {
                 LedgerUpdateKind::MarkCommitStarted if data.ledger_unchanged => {
@@ -3828,13 +3782,11 @@ fn save_ledger_locked<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         if ledger_guard.is_lock_lost() {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_ledger",
-                bucket: RUSTFS_META_BUCKET.to_string(),
-                object: ledger_object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "quota_ledger",
+                RUSTFS_META_BUCKET,
+                ledger_object,
+            ));
         }
         #[cfg(any(test, feature = "test-util"))]
         if FAIL_NEXT_LEDGER_SAVE.swap(false, std::sync::atomic::Ordering::SeqCst) {

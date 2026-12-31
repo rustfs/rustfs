@@ -464,13 +464,7 @@ where
 }
 
 fn bucket_recovery_lock_unavailable(bucket: &str, object: &str) -> StorageError {
-    StorageError::NamespaceLockQuorumUnavailable {
-        mode: "write",
-        bucket: bucket.to_string(),
-        object: object.to_string(),
-        required: 1,
-        achieved: 0,
-    }
+    StorageError::namespace_lock_unavailable("write", bucket, object)
 }
 
 async fn await_orphan_bucket_recovery<T, F>(
