@@ -73,57 +73,30 @@ impl ProfileTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl ProfileOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    #[derive(Deserialize)]
+    pub enum ProfileOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    UnsupportedTool,
-    UnsupportedVersion,
-    UnsupportedPlatform,
-    Cancelled,
-    CounterReset,
-    InvalidInput,
-    CollectionFailed,
-}
-
-impl ProfileReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::UnsupportedVersion => "UNSUPPORTED_VERSION",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::Cancelled => "CANCELLED",
-            Self::CounterReset => "COUNTER_RESET",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    #[derive(Deserialize)]
+    pub enum ProfileReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        UnsupportedVersion => "UNSUPPORTED_VERSION",
+        UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
+        Cancelled => "CANCELLED",
+        CounterReset => "COUNTER_RESET",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 

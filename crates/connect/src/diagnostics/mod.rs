@@ -37,6 +37,28 @@ macro_rules! define_collector_lease {
     };
 }
 
+// Keep the serialized code and the const string used by diagnostic consumers in one place.
+macro_rules! define_diagnostic_codes {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $code:literal,)+ }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+        pub enum $name {
+            $(
+                #[serde(rename = $code)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+        }
+    };
+}
+
 mod artifact;
 mod health;
 mod inspect;

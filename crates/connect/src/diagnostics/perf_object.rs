@@ -62,59 +62,28 @@ const EVENT_OBJECT_CLEANUP_FAILED: &str = "connect_object_cleanup_failed";
 
 define_collector_lease!(ActiveGuard, OBJECT_COLLECTOR_ACTIVE, ObjectPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectOperation {
-    GetObject,
-    PutObject,
-}
-
-impl ObjectOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetObject => "GET_OBJECT",
-            Self::PutObject => "PUT_OBJECT",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectOperation {
+        GetObject => "GET_OBJECT",
+        PutObject => "PUT_OBJECT",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl ObjectOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectReasonCode {
-    Complete,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl ObjectReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectReasonCode {
+        Complete => "COMPLETE",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
