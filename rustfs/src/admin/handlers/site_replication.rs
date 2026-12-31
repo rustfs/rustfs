@@ -4980,14 +4980,16 @@ fn drive_pending_remove<'a>(
                         .map(|stamp| stamp.unix_timestamp_nanos())
                         .unwrap_or_default()
                 );
-                if let Err(err) = PeerAdminRequest::put(
-                    &runtime_peer_admin_connection(peer).await?,
-                    &remove_path,
-                    &pending_remove.service_account_access_key,
-                )
-                .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
-                .await
-                {
+                // A removed site can lose its registration to the deployment
+                // that replaced it. The other peers must still be notified.
+                let notified = async {
+                    let connection = runtime_peer_admin_connection(peer).await?;
+                    PeerAdminRequest::put(&connection, &remove_path, &pending_remove.service_account_access_key)
+                        .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
+                        .await
+                }
+                .await;
+                if let Err(err) = notified {
                     let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,

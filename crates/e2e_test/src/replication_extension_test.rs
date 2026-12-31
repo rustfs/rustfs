@@ -2725,6 +2725,154 @@ async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_repli
     Ok(())
 }
 
+/// Wait until a site holds the object itself. An ordinary read of an object that
+/// has not arrived is answered from a peer; the proxy marker prevents that.
+async fn wait_for_own_object(client: &Client, bucket: &str, key: &str, limit: Duration) -> TestResult {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let read = client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .customize()
+            .mutate_request(|req| {
+                req.headers_mut().insert("x-minio-source-proxy-request", "true");
+            })
+            .send()
+            .await;
+        match read {
+            Ok(object) => {
+                assert_eq!(object.body.collect().await?.into_bytes().as_ref(), key.as_bytes());
+                return Ok(());
+            }
+            Err(error) if tokio::time::Instant::now() >= deadline => {
+                return Err(format!("{bucket}/{key} did not arrive within {limit:?}: {:?}", error.code()).into());
+            }
+            Err(_) => sleep(Duration::from_millis(250)).await,
+        }
+    }
+}
+
+/// A site that lost all its data comes back as a new deployment. Removing the
+/// old one must free its address, and only then.
+#[tokio::test]
+async fn test_site_replication_wiped_site_rejoins_at_its_address_real_three_node() -> TestResult {
+    init_logging();
+    let mut a = RustFSTestEnvironment::new_with_management().await?;
+    let mut b = RustFSTestEnvironment::new_with_management().await?;
+    let mut c = RustFSTestEnvironment::new_with_management().await?;
+    let mut env = replication_fast_env();
+    env.extend_from_slice(FAST_SCANNER_ENV);
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    a.start_rustfs_server_with_env(vec![], &env).await?;
+    b.start_rustfs_server_without_cleanup_with_env(&env).await?;
+    c.start_rustfs_server_without_cleanup_with_env(&env).await?;
+    site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
+    wait_for_site_replication_enabled(&a, 3).await?;
+
+    let (ca, cb, cc) = (a.create_s3_client(), b.create_s3_client(), c.create_s3_client());
+    let bucket = "wiped-site-rejoins";
+    ca.create_bucket().bucket(bucket).send().await?;
+    wait_for_bucket_on_target(&cb, bucket).await?;
+    wait_for_bucket_on_target(&cc, bucket).await?;
+    for (client, key) in [(&ca, "from-a"), (&cb, "from-b"), (&cc, "from-c")] {
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(key.as_bytes()))
+            .send()
+            .await?;
+        for site in [&ca, &cb, &cc] {
+            wait_for_own_object(site, bucket, key, Duration::from_secs(20)).await?;
+        }
+    }
+
+    // A legacy removal stays pending, because the lost site cannot confirm it.
+    // The legacy add supersedes it, so it must not keep the address occupied.
+    for decommission in [false, true] {
+        let lost = site_replication_info(&c)
+            .await?
+            .sites
+            .into_iter()
+            .find(|peer| peer.name == "c")
+            .ok_or("site c is missing")?;
+        c.stop_server();
+        tokio::fs::remove_dir_all(&c.temp_dir).await?;
+        tokio::fs::create_dir_all(&c.temp_dir).await?;
+        c.start_rustfs_server_without_cleanup_with_env(&env).await?;
+
+        for member in [&a, &b] {
+            let (status, body) = site_endpoints::try_register(member, &c).await?;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "the address of a member was given away: {body}");
+        }
+
+        if decommission {
+            let mut request = rustfs_madmin::SRRemoveV2Req {
+                mode: "dry-run".to_string(),
+                sites: vec!["c".to_string()],
+                ..Default::default()
+            };
+            let preview = decommission_site_v2(&a, &request).await?;
+            request.mode = "execute".to_string();
+            request.operation_id = Some(preview.operation_id);
+            request.preflight_token = Some(preview.preflight_token);
+            let removed = decommission_site_v2(&a, &request).await?;
+            assert_eq!(removed.status, "success", "{removed:?}");
+        } else {
+            let request = SRRemoveReq {
+                site_names: vec!["c".to_string()],
+                ..Default::default()
+            };
+            site_replication_remove(&a, &request).await?;
+            assert!(site_replication_info(&a).await?.pending_operation.is_some());
+        }
+        for member in [&a, &b] {
+            let left = wait_for_site_replication_enabled(member, 2).await?;
+            assert!(left.sites.iter().all(|peer| peer.deployment_id != lost.deployment_id));
+        }
+
+        let sites = [("a", &a), ("b", &b), ("c", &c)];
+        if decommission {
+            site_endpoints::join_single_nodes(&sites).await?;
+        } else {
+            let sites = site_endpoints::register_single_nodes(&sites).await?;
+            let added = legacy_tls_site_replication_add(&a, &sites).await?;
+            assert!(added.success, "{added:?}");
+        }
+        let joined = wait_for_site_replication_enabled(&a, 3).await?;
+        assert!(joined.pending_operation.is_none(), "{:?}", joined.pending_operation);
+        let back = joined
+            .sites
+            .iter()
+            .find(|peer| peer.name == "c")
+            .ok_or("site c did not come back")?;
+        assert_eq!(back.endpoint, lost.endpoint);
+        assert_ne!(back.deployment_id, lost.deployment_id);
+
+        if !decommission {
+            // Site a never stopped calling the lost site. The rebuilt one has just
+            // refused the shared account and remembers that for up to a minute,
+            // which can hold up its initial sync.
+            continue;
+        }
+        for key in ["from-a", "from-b", "from-c"] {
+            wait_for_own_object(&cc, bucket, key, Duration::from_secs(60)).await?;
+        }
+        let key = "from-the-rebuilt-site";
+        cc.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(key.as_bytes()))
+            .send()
+            .await?;
+        for site in [&ca, &cb] {
+            wait_for_own_object(site, bucket, key, Duration::from_secs(60)).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn site_replication_state_edit(
     env: &RustFSTestEnvironment,
     body: &rustfs_madmin::SRStateEditReq,
