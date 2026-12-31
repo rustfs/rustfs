@@ -561,6 +561,30 @@ pub(super) async fn put_s3_compatible_with_meta(
 /// future `#[fundamental]` wrapper/blanket impls inside `rustfs-ecstore` and leaks the private
 /// trait into downstream diagnostics.
 macro_rules! impl_s3_compatible_warm_backend {
+    ($ty:ty, $config:ty, $provider:literal, $bucket_lookup:expr, $endpoint_policy:expr $(,)?) => {
+        impl $ty {
+            pub async fn new(conf: &$config, _tier: &str) -> Result<Self, std::io::Error> {
+                use $crate::services::tier::warm_backend::{S3CompatibleWarmBackendParams, new_s3_compatible_warm_backend};
+
+                Ok(Self(
+                    new_s3_compatible_warm_backend(S3CompatibleWarmBackendParams {
+                        endpoint: &conf.endpoint,
+                        access_key: &conf.access_key,
+                        secret_key: &conf.secret_key,
+                        bucket: &conf.bucket,
+                        prefix: &conf.prefix,
+                        region: &conf.region,
+                        bucket_lookup: $bucket_lookup,
+                        provider_tag: $provider,
+                        endpoint_policy: $endpoint_policy,
+                    })
+                    .await?,
+                ))
+            }
+        }
+
+        impl_s3_compatible_warm_backend!($ty);
+    };
     ($ty:ty) => {
         #[async_trait::async_trait]
         impl $crate::services::tier::warm_backend::WarmBackend for $ty {

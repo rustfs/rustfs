@@ -18,35 +18,20 @@
 
 use crate::services::tier::{
     tier_config::TierHuaweicloud,
-    warm_backend::{
-        S3CompatibleWarmBackendParams, TierEndpointPolicy, impl_s3_compatible_warm_backend, new_s3_compatible_warm_backend,
-    },
+    warm_backend::{TierEndpointPolicy, impl_s3_compatible_warm_backend},
     warm_backend_s3::WarmBackendS3,
 };
 use rustfs_s3_client::transition_api::BucketLookupType;
 
 pub struct WarmBackendHuaweicloud(WarmBackendS3);
 
-impl WarmBackendHuaweicloud {
-    pub async fn new(conf: &TierHuaweicloud, tier: &str) -> Result<Self, std::io::Error> {
-        Ok(Self(
-            new_s3_compatible_warm_backend(S3CompatibleWarmBackendParams {
-                endpoint: &conf.endpoint,
-                access_key: &conf.access_key,
-                secret_key: &conf.secret_key,
-                bucket: &conf.bucket,
-                prefix: &conf.prefix,
-                region: &conf.region,
-                bucket_lookup: BucketLookupType::BucketLookupDNS,
-                provider_tag: "huaweicloud",
-                endpoint_policy: TierEndpointPolicy::PublicOnly,
-            })
-            .await?,
-        ))
-    }
-}
-
-impl_s3_compatible_warm_backend!(WarmBackendHuaweicloud);
+impl_s3_compatible_warm_backend!(
+    WarmBackendHuaweicloud,
+    TierHuaweicloud,
+    "huaweicloud",
+    BucketLookupType::BucketLookupDNS,
+    TierEndpointPolicy::PublicOnly,
+);
 
 #[cfg(test)]
 mod tests {
