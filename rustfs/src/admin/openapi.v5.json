@@ -7613,6 +7613,28 @@
         }
       }
     },
+    "/accessKeys:revokeSessions": {
+      "post": {
+        "operationId": "RevokeAccessKeySessions",
+        "description": "Revoke temporary sessions for one parent and provider. Requires admin:RemoveServiceAccount, plus admin:ListUsers outside the caller's own provider and parent. Service accounts are unaffected.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object", "additionalProperties": false, "required": ["provider", "parent"],
+            "properties": {
+              "provider": {"type": "string", "enum": ["builtin", "ldap", "openid"]},
+              "parent": {"type": "string", "minLength": 1}
+            }
+          }}}
+        },
+        "responses": {
+          "200": {"description": "Number of sessions revoked.", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["revokedCount"], "properties": {"revokedCount": {"type": "string", "pattern": "^[0-9]+$"}}
+          }}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/accessKeys:search": {
       "post": {
         "operationId": "SearchAccessKeys",

@@ -137,6 +137,57 @@ fn access_key_rows(
         .collect()
 }
 
+pub(super) struct RevokeAccessKeySessionsV5Handler;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeSessions {
+    provider: String,
+    parent: String,
+}
+
+#[async_trait::async_trait]
+impl Operation for RevokeAccessKeySessionsV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let input: RevokeSessions = super::admin_v5::read_json_body(&mut req).await?;
+        if !valid_provider(&input.provider) || !valid_principal(&input.parent) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        super::supervise_admin_mutation("revoke temporary sessions", async move {
+            let directory = DirectoryRequest::resolve(&req).await?;
+            directory.require(AdminAction::RemoveServiceAccountAdminAction, None).await?;
+            if input.parent != directory.parent_key() || input.provider != directory.access_key_provider() {
+                directory.require(AdminAction::ListUsersAdminAction, None).await?;
+            }
+            let app = directory.shared_context()?;
+            if !super::admin_v5::deployment_methods(&req, &app.object_store())
+                .await
+                .contains(&"RevokeAccessKeySessions")
+            {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            let iam = directory.context()?.iam().handle();
+            let mut keys = Vec::new();
+            let committed = iam
+                .revoke_parent_sessions_tracked(
+                    &input.parent,
+                    |account| guess_sts_user_provider(account) == input.provider,
+                    &mut keys,
+                )
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable));
+            let count = super::iam_directory_v5::confirm_iam_change(
+                committed,
+                !keys.is_empty(),
+                crate::app::express_usecase::revoke_express_principal_cluster_wide(Some(&app), keys.iter().map(String::as_str)),
+            )
+            .await?;
+            metadata_response(&serde_json::json!({"revokedCount":count.to_string()}))
+        })
+        .await
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for ListAccessKeysV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -287,11 +338,18 @@ impl Operation for GetAccessKeyV5Handler {
 
 #[cfg(test)]
 mod tests {
-    use super::SearchQuery;
+    use super::{RevokeSessions, SearchQuery};
     use proptest::prelude::*;
     use serde_json::json;
 
     proptest! {
+        #[test]
+        fn revocation_rejects_extra_fields(field in "[a-z]{1,24}") {
+            prop_assume!(field != "parent" && field != "provider");
+            let body = serde_json::json!({"provider":"builtin", "parent":"alice", (field):true});
+            prop_assert!(serde_json::from_value::<RevokeSessions>(body).is_err());
+        }
+
         #[test]
         fn access_key_search_rejects_unknown_fields(value in any::<String>()) {
             let body = json!({"provider":"builtin","principals":[],"extra":value});

@@ -9,7 +9,9 @@ use super::config_admin::directives_v5::UpdateConfigurationDirectivesHandler;
 use super::delete_residue_v5::InspectDeleteResidueV5Handler;
 use super::integrity_v5::CreateIntegrityJobFromManifestV5Handler;
 use super::{
-    access_keys_v5::{GetAccessKeyV5Handler, ListAccessKeysV5Handler, SearchAccessKeysV5Handler},
+    access_keys_v5::{
+        GetAccessKeyV5Handler, ListAccessKeysV5Handler, RevokeAccessKeySessionsV5Handler, SearchAccessKeysV5Handler,
+    },
     account::{ChangeOwnPasswordHandler, GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
@@ -603,6 +605,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         (Method::GET, "/v5/accessKeys", AdminOperation(&ListAccessKeysV5Handler)),
         (Method::GET, "/v5/accessKeys/{key}", AdminOperation(&GetAccessKeyV5Handler)),
         (Method::POST, "/v5/accessKeys:search", AdminOperation(&SearchAccessKeysV5Handler)),
+        (
+            Method::POST,
+            "/v5/accessKeys:revokeSessions",
+            AdminOperation(&RevokeAccessKeySessionsV5Handler),
+        ),
         (
             Method::GET,
             "/v5/temporaryAccounts/{temporary_account}",
@@ -1635,6 +1642,7 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListAccessKeys",
         "GetAccessKey",
         "SearchAccessKeys",
+        "RevokeAccessKeySessions",
         "GetTemporaryAccount",
         "GetOidcRuntime",
         "ListIdentityProviders",
@@ -2168,6 +2176,10 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateDecommission"
                     | "CancelDecommission"
                     | "ClearDecommission"
+                    | "ListAccessKeys"
+                    | "GetAccessKey"
+                    | "SearchAccessKeys"
+                    | "RevokeAccessKeySessions"
                     | "ListUsers"
                     | "GetUser"
                     | "ListPolicies"
@@ -2609,6 +2621,7 @@ fn is_iam_write(method: &str) -> bool {
             | "CreateIdentityProvider"
             | "UpdateIdentityProvider"
             | "DeleteIdentityProvider"
+            | "RevokeAccessKeySessions"
             | "RevokeIdentityProviderTokens"
             | "UpdateServiceAccount"
             | "RotateServiceAccountSecret"
@@ -2626,7 +2639,9 @@ fn is_iam_write(method: &str) -> bool {
 }
 
 fn requires_inactive_site_replication(method: &str) -> bool {
-    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_iam_write(method)
+    method == "ProvisionBucket"
+        || super::groups_v5::is_group_write(method)
+        || (is_iam_write(method) && method != "RevokeAccessKeySessions")
 }
 
 #[async_trait::async_trait]
@@ -3152,6 +3167,7 @@ mod tests {
             assert!(is_iam_write(method));
             assert!(requires_inactive_site_replication(method));
         }
+        assert!(!requires_inactive_site_replication("RevokeAccessKeySessions"));
         assert!(!requires_inactive_site_replication("GetUser"));
         assert!(!local_methods(&["GetUserMfa".into()]).contains(&"ResetUserMfa"));
         assert!(local_methods(&["ResetUserMfa".into()]).contains(&"GetUserMfa"));

@@ -669,6 +669,11 @@ async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
     let probes = vec![
         (
             http::Method::POST,
+            "/rustfs/admin/v5/accessKeys:revokeSessions".into(),
+            Some(json!({"provider":"builtin","parent":other}).to_string()),
+        ),
+        (
+            http::Method::POST,
             "/rustfs/admin/v5/users?userId=peri2evil".into(),
             Some(json!({"secretKey":"evilsecret123"}).to_string()),
         ),
