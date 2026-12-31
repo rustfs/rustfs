@@ -44,6 +44,7 @@ pub mod expiration;
 pub mod expiration_worker;
 pub mod formpost;
 pub mod handler;
+mod large_object;
 pub mod metadata_update;
 pub mod object;
 pub mod quota;

@@ -19,7 +19,7 @@
 //! how segments are assembled on download.
 
 use super::handler::SwiftRequestBody;
-use super::storage_api::large_object::HTTPRangeSpec;
+use super::large_object::{Segment, generate_trans_id, segment_body};
 use super::{SwiftError, SwiftResult, object};
 use axum::http::{HeaderMap, Response, StatusCode};
 use md5::{Digest as Md5Digest, Md5};
@@ -196,11 +196,6 @@ pub async fn is_slo_object(
 
     let info = object::head_object(account, container, object, creds).await?;
     Ok(info.user_defined.get("x-swift-slo").map(|v| v == "true").unwrap_or(false))
-}
-
-/// Generate transaction ID for response headers
-fn generate_trans_id() -> String {
-    format!("tx{}", uuid::Uuid::new_v4().as_simple())
 }
 
 /// Calculate which segments and byte ranges to fetch for a given range request
@@ -460,7 +455,28 @@ async fn handle_slo_get_internal(
     };
 
     // 3. Create streaming body for segments
-    let segment_stream = create_slo_stream(account, &manifest, credentials, range).await?;
+    let segments_to_fetch = if let Some((start, end)) = range {
+        calculate_segments_for_range(&manifest, start, end)?
+    } else {
+        // All segments, full range
+        manifest
+            .segments
+            .iter()
+            .enumerate()
+            // Skip empty segments so `s.size_bytes - 1` cannot underflow; they carry no bytes.
+            .filter(|(_, s)| s.size_bytes > 0)
+            .map(|(i, s)| (i, 0, s.size_bytes - 1, s.clone()))
+            .collect()
+    };
+    let body = segment_body(account, creds, segments_to_fetch, |segment| {
+        let (container, name) = parse_segment_path(&segment.path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        Ok(Segment {
+            container,
+            name,
+            size: segment.size_bytes,
+        })
+    });
 
     // 4. Build response
     let trans_id = generate_trans_id();
@@ -485,84 +501,9 @@ async fn handle_slo_get_internal(
             .header("content-length", total_size.to_string());
     }
 
-    // The segment fetches hold storage futures that are Send but not Sync.
-    let body = Body::from_stream(sync_wrapper::SyncStream::new(segment_stream));
-
     response
         .body(body)
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
-}
-
-/// Create streaming body that chains segment readers without buffering
-async fn create_slo_stream(
-    account: &str,
-    manifest: &SLOManifest,
-    credentials: &Option<Credentials>,
-    range: Option<(u64, u64)>,
-) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>, SwiftError> {
-    use futures::stream::{self, StreamExt, TryStreamExt};
-
-    // Require credentials
-    let creds = credentials
-        .as_ref()
-        .ok_or_else(|| SwiftError::Unauthorized("Credentials required".to_string()))?
-        .clone();
-
-    // Determine which segments to fetch based on range
-    let segments_to_fetch = if let Some((start, end)) = range {
-        calculate_segments_for_range(manifest, start, end)?
-    } else {
-        // All segments, full range
-        manifest
-            .segments
-            .iter()
-            .enumerate()
-            // Skip empty segments so `s.size_bytes - 1` cannot underflow; they carry no bytes.
-            .filter(|(_, s)| s.size_bytes > 0)
-            .map(|(i, s)| (i, 0, s.size_bytes - 1, s.clone()))
-            .collect()
-    };
-
-    let account = account.to_string();
-    let kms_facts = super::sse::current_request_facts();
-
-    // Create stream that fetches and streams segments on-demand while retaining
-    // the originating request's KMS policy facts after the outer handler returns.
-    let stream = stream::iter(segments_to_fetch)
-        .then(move |(_seg_idx, byte_start, byte_end, segment)| {
-            let account = account.clone();
-            let creds = creds.clone();
-            let kms_facts = std::sync::Arc::clone(&kms_facts);
-
-            async move {
-                let (container, object_name) = parse_segment_path(&segment.path)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-
-                // Fetch segment with range
-                let range_spec = if byte_start > 0 || byte_end < segment.size_bytes - 1 {
-                    Some(HTTPRangeSpec {
-                        is_suffix_length: false,
-                        start: byte_start as i64,
-                        end: byte_end as i64,
-                    })
-                } else {
-                    None
-                };
-
-                let reader = super::sse::scope_request_facts(
-                    kms_facts,
-                    object::get_object(&account, &container, &object_name, &creds, range_spec),
-                )
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-                // Convert AsyncRead to Stream using ReaderStream
-                Ok::<_, std::io::Error>(tokio_util::io::ReaderStream::new(reader.stream))
-            }
-        })
-        .try_flatten();
-
-    Ok(Box::pin(stream))
 }
 
 /// Handle GET /v1/{account}/{container}/{object}?multipart-manifest=get (return manifest JSON)
