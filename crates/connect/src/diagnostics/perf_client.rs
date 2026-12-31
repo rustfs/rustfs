@@ -187,40 +187,16 @@ pub struct ClientPerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    provenance: ClientProvenance,
-    coverage: ClientCoverage,
-    data: Option<ClientPerformanceData>,
-}
-
-impl ClientDiagnosticResult {
-    pub fn outcome(&self) -> ClientOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> ClientReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&ClientPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    ClientDiagnosticResult(request: &ClientPerformanceRequest) {
+        schema_version: CLIENT_SCHEMA_VERSION,
+        tool_id: CLIENT_TOOL_ID,
+        capability: CLIENT_CAPABILITY,
+        outcome: ClientOutcome,
+        reason_code: ClientReasonCode,
+        provenance: ClientProvenance,
+        coverage: ClientCoverage { requested_units: 1, unit: "WINDOW" },
+        data: ClientPerformanceData,
     }
 }
 
@@ -880,32 +856,6 @@ fn target_units() -> ClientTargetUnits {
         duration: "MILLISECOND",
         latency: "MICROSECOND",
         operation_count: "OPERATION",
-    }
-}
-
-fn result(
-    request: &ClientPerformanceRequest,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<ClientPerformanceData>,
-) -> ClientDiagnosticResult {
-    ClientDiagnosticResult {
-        schema_version: CLIENT_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: CLIENT_TOOL_ID,
-        capability: CLIENT_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: ClientCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
     }
 }
 

@@ -48,6 +48,7 @@ mod perf_drive;
 mod perf_network;
 mod perf_object;
 mod perf_site_replication;
+mod performance;
 mod profile_cpu;
 mod profile_memory;
 mod profile_threads;

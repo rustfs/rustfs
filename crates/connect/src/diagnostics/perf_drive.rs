@@ -191,40 +191,16 @@ pub struct DrivePerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    provenance: DriveProvenance,
-    coverage: DriveCoverage,
-    data: Option<DrivePerformanceData>,
-}
-
-impl DriveDiagnosticResult {
-    pub fn outcome(&self) -> DriveOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> DriveReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&DrivePerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    DriveDiagnosticResult(request: &DrivePerformanceRequest) {
+        schema_version: DRIVE_SCHEMA_VERSION,
+        tool_id: DRIVE_TOOL_ID,
+        capability: DRIVE_CAPABILITY,
+        outcome: DriveOutcome,
+        reason_code: DriveReasonCode,
+        provenance: DriveProvenance,
+        coverage: pub DriveCoverage { requested_units: 1, unit: "WINDOW" },
+        data: DrivePerformanceData,
     }
 }
 
@@ -871,32 +847,6 @@ fn target_units() -> DriveTargetUnits {
         duration: "MILLISECOND",
         latency: "MICROSECOND",
         io_count: "OPERATION",
-    }
-}
-
-fn result(
-    request: &DrivePerformanceRequest,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<DrivePerformanceData>,
-) -> DriveDiagnosticResult {
-    DriveDiagnosticResult {
-        schema_version: DRIVE_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: DRIVE_TOOL_ID,
-        capability: DRIVE_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: DriveCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
     }
 }
 

@@ -155,40 +155,16 @@ pub struct NetworkPerformanceData {
     pub peer_count: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    provenance: NetworkProvenance,
-    coverage: NetworkCoverage,
-    data: Option<NetworkPerformanceData>,
-}
-
-impl NetworkDiagnosticResult {
-    pub fn outcome(&self) -> NetworkOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> NetworkReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&NetworkPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    NetworkDiagnosticResult(request: &NetworkPerformanceRequest) {
+        schema_version: NETWORK_SCHEMA_VERSION,
+        tool_id: NETWORK_TOOL_ID,
+        capability: NETWORK_CAPABILITY,
+        outcome: NetworkOutcome,
+        reason_code: NetworkReasonCode,
+        provenance: NetworkProvenance,
+        coverage: pub NetworkCoverage { requested_units: request.peer_aliases.len() as u32, unit: "OPERATION" },
+        data: NetworkPerformanceData,
     }
 }
 
@@ -627,32 +603,6 @@ fn cancelled_measurement(
             None,
         ),
         peers,
-    }
-}
-
-fn result(
-    request: &NetworkPerformanceRequest,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<NetworkPerformanceData>,
-) -> NetworkDiagnosticResult {
-    NetworkDiagnosticResult {
-        schema_version: NETWORK_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: NETWORK_TOOL_ID,
-        capability: NETWORK_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: NetworkCoverage {
-            requested_units: request.peer_aliases.len() as u32,
-            completed_units,
-            unit: "OPERATION",
-        },
-        data,
     }
 }
 
