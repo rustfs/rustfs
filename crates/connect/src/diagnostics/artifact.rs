@@ -116,7 +116,7 @@ pub(super) fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Resul
 #[derive(Debug)]
 pub(super) enum PublishError {
     InvalidRequest,
-    AlreadyExists,
+    AlreadyExists(io::Error),
     Cancelled,
     Io(io::Error),
     DurabilityAfterCommit(io::Error),
@@ -125,7 +125,7 @@ pub(super) enum PublishError {
 // Only creation and the no-clobber link report a name collision.
 fn create_error(error: io::Error) -> PublishError {
     if error.kind() == io::ErrorKind::AlreadyExists {
-        PublishError::AlreadyExists
+        PublishError::AlreadyExists(error)
     } else {
         PublishError::Io(error)
     }
@@ -195,7 +195,7 @@ macro_rules! impl_export_errors {
                 use $crate::diagnostics::artifact::PublishError;
                 match error {
                     PublishError::InvalidRequest => Self::InvalidRequest,
-                    PublishError::AlreadyExists => Self::AlreadyExists,
+                    PublishError::AlreadyExists(_) => Self::AlreadyExists,
                     PublishError::Cancelled => Self::Cancelled,
                     PublishError::Io(error) => Self::Io(error),
                     PublishError::DurabilityAfterCommit(error) => Self::DurabilityAfterCommit(error),

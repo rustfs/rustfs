@@ -14,7 +14,6 @@
 
 //! Shared bounded result/export contract and the `top.api` producer.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write as _};
 use std::path::Path;
 use std::time::Duration;
@@ -38,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, PublishError};
 use super::validation::{build_feature, lower_hex, uuid7};
 use crate::identity::DeviceIdentity;
 
@@ -289,6 +289,18 @@ pub enum TopCaptureError {
     Io(std::io::ErrorKind),
     #[error("connect_top_export_durability_failed_after_commit: {0:?}")]
     DurabilityAfterCommit(std::io::ErrorKind),
+}
+
+impl From<PublishError> for TopCaptureError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::InvalidRequest => Self::Scope,
+            PublishError::AlreadyExists(_) => Self::AlreadyExists,
+            PublishError::Cancelled => Self::Cancelled,
+            PublishError::Io(error) => Self::Io(error.kind()),
+            PublishError::DurabilityAfterCommit(error) => Self::DurabilityAfterCommit(error.kind()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -662,47 +674,13 @@ pub fn save_top_archive(
     {
         return Err(TopCaptureError::Result);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(TopCaptureError::Scope)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let result = (|| {
-        file.write_all(archive_bytes).map_err(io_error)?;
-        if cancel.is_cancelled() {
-            return Err(TopCaptureError::Cancelled);
-        }
-        file.sync_all().map_err(io_error)?;
-        if cancel.is_cancelled() {
-            return Err(TopCaptureError::Cancelled);
-        }
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(TopCaptureError::DurabilityAfterCommit(error.kind()));
-        }
-        #[cfg(unix)]
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            return Err(TopCaptureError::DurabilityAfterCommit(error.kind()));
-        }
+    artifact::publish(output, artifact_uid, archive_bytes, cancel, || {
         Ok(SavedTopExport {
             artifact_uid: artifact_uid.to_owned(),
             archive_size_bytes: archive_bytes.len() as u64,
             archive_sha256: archive_sha256.to_owned(),
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    })
 }
 
 impl TopCaptureRequest {
@@ -970,22 +948,6 @@ fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, 
         .finish()
         .map(|cursor| cursor.into_inner())
         .map_err(|_| TopCaptureError::Serialization)
-}
-
-fn map_create_error(error: std::io::Error) -> TopCaptureError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TopCaptureError::AlreadyExists
-    } else {
-        io_error(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> TopCaptureError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TopCaptureError::AlreadyExists
-    } else {
-        io_error(error)
-    }
 }
 
 fn io_error(error: std::io::Error) -> TopCaptureError {
