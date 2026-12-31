@@ -483,6 +483,43 @@ impl ScannerSourceWorkUpdate {
     }
 }
 
+// Each series is indexed by its source or repair kind for the lifetime of Metrics.
+struct ScannerWorkSeries {
+    total: Vec<ScannerSourceWorkCounters>,
+    start: Vec<ScannerSourceWorkCounters>,
+    last: Vec<ScannerSourceWorkCounters>,
+}
+
+impl ScannerWorkSeries {
+    fn new(count: usize) -> Self {
+        let counters = || (0..count).map(|_| ScannerSourceWorkCounters::default()).collect();
+        Self {
+            total: counters(),
+            start: counters(),
+            last: counters(),
+        }
+    }
+
+    fn totals(&self) -> Vec<ScannerSourceWorkValues> {
+        self.total.iter().map(ScannerSourceWorkCounters::values).collect()
+    }
+
+    fn current(&self) -> Vec<ScannerSourceWorkValues> {
+        // Read the entire baseline before sampling any live counter.
+        let mut work: Vec<_> = self.start.iter().map(ScannerSourceWorkCounters::values).collect();
+        for (value, total) in work.iter_mut().zip(&self.total) {
+            *value = total.values().saturating_sub(*value);
+        }
+        work
+    }
+}
+
+fn store_work(counters: &[ScannerSourceWorkCounters], values: &[ScannerSourceWorkValues]) {
+    for (counter, value) in counters.iter().zip(values) {
+        counter.store(*value);
+    }
+}
+
 impl ScannerSourceWorkCounters {
     fn add(&self, work: ScannerSourceWorkUpdate) {
         self.checked.fetch_add(work.checked, Ordering::Relaxed);
@@ -1008,22 +1045,7 @@ pub struct Metrics {
     // Cycle transitions take cycle_info before this lock; never hold it across awaits
     // or while acquiring another metrics lock. Workers update their own handle directly.
     remote_scan_progress: Mutex<Arc<RemoteScanProgress>>,
-    current_scan_cycle_objects_start: AtomicU64,
-    current_scan_cycle_directories_start: AtomicU64,
-    current_scan_cycle_bucket_drive_scans_start: AtomicU64,
-    current_scan_cycle_bucket_drive_failures_start: AtomicU64,
-    current_scan_cycle_yield_events_start: AtomicU64,
-    current_scan_cycle_yield_duration_millis_start: AtomicU64,
-    current_scan_cycle_throttle_sleep_events_start: AtomicU64,
-    current_scan_cycle_throttle_sleep_duration_millis_start: AtomicU64,
-    current_scan_cycle_disk_io_budget_wait_events_start: AtomicU64,
-    current_scan_cycle_disk_io_budget_wait_duration_millis_start: AtomicU64,
-    current_scan_cycle_ilm_actions_start: AtomicU64,
-    current_scan_cycle_lifecycle_expiry_actions_start: AtomicU64,
-    current_scan_cycle_lifecycle_transition_actions_start: AtomicU64,
-    current_scan_cycle_heal_objects_start: AtomicU64,
-    current_scan_cycle_replication_checks_start: AtomicU64,
-    current_scan_cycle_usage_saves_start: AtomicU64,
+    current_scan_cycle_work_start: ScanCycleWorkCounters,
     scanner_set_scan_concurrency_limit: AtomicU64,
     last_scan_cycle_set_scan_concurrency_limit: AtomicU64,
     scanner_set_scans_queued: AtomicU64,
@@ -1040,27 +1062,12 @@ pub struct Metrics {
     scanner_leader_lock_last_update_unix_secs: AtomicU64,
     last_scan_cycle: Mutex<LastScanCycle>,
     last_scan_cycle_end_unix_secs: AtomicU64,
-    last_scan_cycle_objects_scanned: AtomicU64,
-    last_scan_cycle_directories_scanned: AtomicU64,
+    last_scan_cycle_work: ScanCycleWorkCounters,
     /// Lifetime count of object versions walked by the data scanner, counted
     /// for every version regardless of whether any lifecycle rule applies.
     /// This is the honest source for `rustfs_scanner_versions_scanned_total`;
     /// ILM-checked versions are tracked separately on the `Lifecycle` source.
     lifetime_versions_scanned: AtomicU64,
-    last_scan_cycle_bucket_drive_scans: AtomicU64,
-    last_scan_cycle_bucket_drive_failures: AtomicU64,
-    last_scan_cycle_yield_events: AtomicU64,
-    last_scan_cycle_yield_duration_millis: AtomicU64,
-    last_scan_cycle_throttle_sleep_events: AtomicU64,
-    last_scan_cycle_throttle_sleep_duration_millis: AtomicU64,
-    last_scan_cycle_disk_io_budget_wait_events: AtomicU64,
-    last_scan_cycle_disk_io_budget_wait_duration_millis: AtomicU64,
-    last_scan_cycle_ilm_actions: AtomicU64,
-    last_scan_cycle_lifecycle_expiry_actions: AtomicU64,
-    last_scan_cycle_lifecycle_transition_actions: AtomicU64,
-    last_scan_cycle_heal_objects: AtomicU64,
-    last_scan_cycle_replication_checks: AtomicU64,
-    last_scan_cycle_usage_saves: AtomicU64,
     completed_scan_cycles: AtomicU64,
     failed_scan_cycles: AtomicU64,
     superseded_scan_cycles: AtomicU64,
@@ -1156,12 +1163,8 @@ pub struct Metrics {
     scanner_usage_deferred_total: AtomicU64,
     scanner_usage_last_deferred_unix_secs: AtomicU64,
     scanner_usage_last_deferred_reason: Mutex<String>,
-    scanner_source_work: Vec<ScannerSourceWorkCounters>,
-    current_scan_cycle_source_work_start: Vec<ScannerSourceWorkCounters>,
-    last_scan_cycle_source_work: Vec<ScannerSourceWorkCounters>,
-    scanner_replication_repair_work: Vec<ScannerSourceWorkCounters>,
-    current_scan_cycle_replication_repair_work_start: Vec<ScannerSourceWorkCounters>,
-    last_scan_cycle_replication_repair_work: Vec<ScannerSourceWorkCounters>,
+    scanner_source_work: ScannerWorkSeries,
+    scanner_replication_repair_work: ScannerWorkSeries,
     partial_scan_cycles: AtomicU64,
 }
 
@@ -1290,24 +1293,59 @@ pub struct CurrentCycle {
     pub started: Timestamp,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScanCycleWorkSnapshot {
-    objects_scanned: u64,
-    directories_scanned: u64,
-    bucket_drive_scans: u64,
-    bucket_drive_failures: u64,
-    yield_events: u64,
-    yield_duration_millis: u64,
-    throttle_sleep_events: u64,
-    throttle_sleep_duration_millis: u64,
-    disk_io_budget_wait_events: u64,
-    disk_io_budget_wait_duration_millis: u64,
-    ilm_actions: u64,
-    lifecycle_expiry_actions: u64,
-    lifecycle_transition_actions: u64,
-    heal_objects: u64,
-    replication_checks: u64,
-    usage_saves: u64,
+// The cycle baseline and the completed cycle use the same counters. Keep their
+// field order, relaxed accesses and saturating deltas tied to the public snapshot.
+macro_rules! scan_cycle_work {
+    ($($field:ident,)+) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct ScanCycleWorkSnapshot {
+            $($field: u64,)+
+        }
+
+        impl ScanCycleWorkSnapshot {
+            fn saturating_sub(self, start: Self) -> Self {
+                Self {
+                    $($field: self.$field.saturating_sub(start.$field),)+
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct ScanCycleWorkCounters {
+            $($field: AtomicU64,)+
+        }
+
+        impl ScanCycleWorkCounters {
+            fn load(&self) -> ScanCycleWorkSnapshot {
+                ScanCycleWorkSnapshot {
+                    $($field: self.$field.load(Ordering::Relaxed),)+
+                }
+            }
+
+            fn store(&self, work: ScanCycleWorkSnapshot) {
+                $(self.$field.store(work.$field, Ordering::Relaxed);)+
+            }
+        }
+    };
+}
+
+scan_cycle_work! {
+    objects_scanned,
+    directories_scanned,
+    bucket_drive_scans,
+    bucket_drive_failures,
+    yield_events,
+    yield_duration_millis,
+    throttle_sleep_events,
+    throttle_sleep_duration_millis,
+    disk_io_budget_wait_events,
+    disk_io_budget_wait_duration_millis,
+    ilm_actions,
+    lifecycle_expiry_actions,
+    lifecycle_transition_actions,
+    heal_objects,
+    replication_checks,
+    usage_saves,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2282,22 +2320,7 @@ impl Metrics {
             current_scan_mode: AtomicU8::new(HealScanMode::Unknown as u8),
             current_scan_cycle_work_active: AtomicBool::new(false),
             remote_scan_progress: Mutex::new(Arc::new(RemoteScanProgress::default())),
-            current_scan_cycle_objects_start: AtomicU64::new(0),
-            current_scan_cycle_directories_start: AtomicU64::new(0),
-            current_scan_cycle_bucket_drive_scans_start: AtomicU64::new(0),
-            current_scan_cycle_bucket_drive_failures_start: AtomicU64::new(0),
-            current_scan_cycle_yield_events_start: AtomicU64::new(0),
-            current_scan_cycle_yield_duration_millis_start: AtomicU64::new(0),
-            current_scan_cycle_throttle_sleep_events_start: AtomicU64::new(0),
-            current_scan_cycle_throttle_sleep_duration_millis_start: AtomicU64::new(0),
-            current_scan_cycle_disk_io_budget_wait_events_start: AtomicU64::new(0),
-            current_scan_cycle_disk_io_budget_wait_duration_millis_start: AtomicU64::new(0),
-            current_scan_cycle_ilm_actions_start: AtomicU64::new(0),
-            current_scan_cycle_lifecycle_expiry_actions_start: AtomicU64::new(0),
-            current_scan_cycle_lifecycle_transition_actions_start: AtomicU64::new(0),
-            current_scan_cycle_heal_objects_start: AtomicU64::new(0),
-            current_scan_cycle_replication_checks_start: AtomicU64::new(0),
-            current_scan_cycle_usage_saves_start: AtomicU64::new(0),
+            current_scan_cycle_work_start: ScanCycleWorkCounters::default(),
             scanner_set_scan_concurrency_limit: AtomicU64::new(0),
             last_scan_cycle_set_scan_concurrency_limit: AtomicU64::new(0),
             scanner_set_scans_queued: AtomicU64::new(0),
@@ -2314,23 +2337,8 @@ impl Metrics {
             scanner_leader_lock_last_update_unix_secs: AtomicU64::new(0),
             last_scan_cycle: Mutex::new(LastScanCycle::default()),
             last_scan_cycle_end_unix_secs: AtomicU64::new(0),
-            last_scan_cycle_objects_scanned: AtomicU64::new(0),
-            last_scan_cycle_directories_scanned: AtomicU64::new(0),
+            last_scan_cycle_work: ScanCycleWorkCounters::default(),
             lifetime_versions_scanned: AtomicU64::new(0),
-            last_scan_cycle_bucket_drive_scans: AtomicU64::new(0),
-            last_scan_cycle_bucket_drive_failures: AtomicU64::new(0),
-            last_scan_cycle_yield_events: AtomicU64::new(0),
-            last_scan_cycle_yield_duration_millis: AtomicU64::new(0),
-            last_scan_cycle_throttle_sleep_events: AtomicU64::new(0),
-            last_scan_cycle_throttle_sleep_duration_millis: AtomicU64::new(0),
-            last_scan_cycle_disk_io_budget_wait_events: AtomicU64::new(0),
-            last_scan_cycle_disk_io_budget_wait_duration_millis: AtomicU64::new(0),
-            last_scan_cycle_ilm_actions: AtomicU64::new(0),
-            last_scan_cycle_lifecycle_expiry_actions: AtomicU64::new(0),
-            last_scan_cycle_lifecycle_transition_actions: AtomicU64::new(0),
-            last_scan_cycle_heal_objects: AtomicU64::new(0),
-            last_scan_cycle_replication_checks: AtomicU64::new(0),
-            last_scan_cycle_usage_saves: AtomicU64::new(0),
             completed_scan_cycles: AtomicU64::new(0),
             failed_scan_cycles: AtomicU64::new(0),
             superseded_scan_cycles: AtomicU64::new(0),
@@ -2423,30 +2431,8 @@ impl Metrics {
             scanner_usage_deferred_total: AtomicU64::new(0),
             scanner_usage_last_deferred_unix_secs: AtomicU64::new(0),
             scanner_usage_last_deferred_reason: Mutex::new(String::new()),
-            scanner_source_work: ScannerWorkSource::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
-            current_scan_cycle_source_work_start: ScannerWorkSource::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
-            last_scan_cycle_source_work: ScannerWorkSource::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
-            scanner_replication_repair_work: ScannerReplicationRepairKind::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
-            current_scan_cycle_replication_repair_work_start: ScannerReplicationRepairKind::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
-            last_scan_cycle_replication_repair_work: ScannerReplicationRepairKind::all()
-                .iter()
-                .map(|_| ScannerSourceWorkCounters::default())
-                .collect(),
+            scanner_source_work: ScannerWorkSeries::new(ScannerWorkSource::all().len()),
+            scanner_replication_repair_work: ScannerWorkSeries::new(ScannerReplicationRepairKind::all().len()),
             partial_scan_cycles: AtomicU64::new(0),
         }
     }
@@ -2946,13 +2932,13 @@ impl Metrics {
     }
 
     pub fn record_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
-        if let Some(counters) = self.scanner_source_work.get(source.index()) {
+        if let Some(counters) = self.scanner_source_work.total.get(source.index()) {
             counters.add(work);
         }
     }
 
     pub fn record_scanner_replication_repair_work(&self, kind: ScannerReplicationRepairKind, work: ScannerSourceWorkUpdate) {
-        if let Some(counters) = self.scanner_replication_repair_work.get(kind.index()) {
+        if let Some(counters) = self.scanner_replication_repair_work.total.get(kind.index()) {
             counters.add(work);
         }
     }
@@ -2971,7 +2957,7 @@ impl Metrics {
     }
 
     fn record_last_cycle_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
-        if let Some(counters) = self.last_scan_cycle_source_work.get(source.index()) {
+        if let Some(counters) = self.scanner_source_work.last.get(source.index()) {
             counters.add(work);
         }
     }
@@ -3331,7 +3317,7 @@ impl Metrics {
             let last_attempt = *self.last_cluster_attempt.lock().unwrap_or_else(|err| err.into_inner());
             let started_at = cycle.as_ref().filter(|_| active).map(|c| c.started);
             let objects_scanned = if active {
-                self.scan_cycle_work_since(self.current_scan_cycle_work_start())
+                self.scan_cycle_work_since(self.current_scan_cycle_work_start.load())
                     .objects_scanned
             } else {
                 0
@@ -3542,45 +3528,11 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = remote_progress;
         let snapshot = self.scan_cycle_work_snapshot();
-        let source_snapshot = self.scanner_source_work_values();
-        let replication_repair_snapshot = self.scanner_replication_repair_work_values();
-        self.current_scan_cycle_objects_start
-            .store(snapshot.objects_scanned, Ordering::Relaxed);
-        self.current_scan_cycle_directories_start
-            .store(snapshot.directories_scanned, Ordering::Relaxed);
-        self.current_scan_cycle_bucket_drive_scans_start
-            .store(snapshot.bucket_drive_scans, Ordering::Relaxed);
-        self.current_scan_cycle_bucket_drive_failures_start
-            .store(snapshot.bucket_drive_failures, Ordering::Relaxed);
-        self.current_scan_cycle_yield_events_start
-            .store(snapshot.yield_events, Ordering::Relaxed);
-        self.current_scan_cycle_yield_duration_millis_start
-            .store(snapshot.yield_duration_millis, Ordering::Relaxed);
-        self.current_scan_cycle_throttle_sleep_events_start
-            .store(snapshot.throttle_sleep_events, Ordering::Relaxed);
-        self.current_scan_cycle_throttle_sleep_duration_millis_start
-            .store(snapshot.throttle_sleep_duration_millis, Ordering::Relaxed);
-        self.current_scan_cycle_disk_io_budget_wait_events_start
-            .store(snapshot.disk_io_budget_wait_events, Ordering::Relaxed);
-        self.current_scan_cycle_disk_io_budget_wait_duration_millis_start
-            .store(snapshot.disk_io_budget_wait_duration_millis, Ordering::Relaxed);
-        self.current_scan_cycle_ilm_actions_start
-            .store(snapshot.ilm_actions, Ordering::Relaxed);
-        self.current_scan_cycle_lifecycle_expiry_actions_start
-            .store(snapshot.lifecycle_expiry_actions, Ordering::Relaxed);
-        self.current_scan_cycle_lifecycle_transition_actions_start
-            .store(snapshot.lifecycle_transition_actions, Ordering::Relaxed);
-        self.current_scan_cycle_heal_objects_start
-            .store(snapshot.heal_objects, Ordering::Relaxed);
-        self.current_scan_cycle_replication_checks_start
-            .store(snapshot.replication_checks, Ordering::Relaxed);
-        self.current_scan_cycle_usage_saves_start
-            .store(snapshot.usage_saves, Ordering::Relaxed);
-        self.store_scanner_source_work_values(&self.current_scan_cycle_source_work_start, &source_snapshot);
-        self.store_scanner_replication_repair_work_values(
-            &self.current_scan_cycle_replication_repair_work_start,
-            &replication_repair_snapshot,
-        );
+        let source_snapshot = self.scanner_source_work.totals();
+        let replication_repair_snapshot = self.scanner_replication_repair_work.totals();
+        self.current_scan_cycle_work_start.store(snapshot);
+        store_work(&self.scanner_source_work.start, &source_snapshot);
+        store_work(&self.scanner_replication_repair_work.start, &replication_repair_snapshot);
         let bucket_drive_results = self.scanner_bucket_drive_result_counts();
         match self.current_scan_cycle_bucket_drive_results_start.lock() {
             Ok(mut start) => *start = bucket_drive_results,
@@ -3592,12 +3544,11 @@ impl Metrics {
 
     pub fn finish_scan_cycle_work(&self, start: ScanCycleWorkSnapshot) {
         let work = self.scan_cycle_work_since(start);
-        let source_work = self.scanner_source_work_since(&self.current_scan_cycle_source_work_start_values());
-        let replication_repair_work =
-            self.scanner_replication_repair_work_since(&self.current_scan_cycle_replication_repair_work_start_values());
+        let source_work = self.scanner_source_work.current();
+        let replication_repair_work = self.scanner_replication_repair_work.current();
         self.record_scan_cycle_work(work);
-        self.record_scan_cycle_source_work(&source_work);
-        self.record_scan_cycle_replication_repair_work(&replication_repair_work);
+        store_work(&self.scanner_source_work.last, &source_work);
+        store_work(&self.scanner_replication_repair_work.last, &replication_repair_work);
         let bucket_drive_results = self.current_cycle_bucket_drive_result_snapshots();
         match self.last_scan_cycle_bucket_drive_results.lock() {
             Ok(mut last) => *last = bucket_drive_results,
@@ -3611,7 +3562,7 @@ impl Metrics {
             return false;
         }
 
-        let source_work = self.scanner_source_work_since(&self.current_scan_cycle_source_work_start_values());
+        let source_work = self.scanner_source_work.current();
         [ScannerWorkSource::Heal, ScannerWorkSource::Bitrot]
             .into_iter()
             .filter_map(|source| source_work.get(source.index()))
@@ -3639,35 +3590,6 @@ impl Metrics {
         }
     }
 
-    fn current_scan_cycle_work_start(&self) -> ScanCycleWorkSnapshot {
-        ScanCycleWorkSnapshot {
-            objects_scanned: self.current_scan_cycle_objects_start.load(Ordering::Relaxed),
-            directories_scanned: self.current_scan_cycle_directories_start.load(Ordering::Relaxed),
-            bucket_drive_scans: self.current_scan_cycle_bucket_drive_scans_start.load(Ordering::Relaxed),
-            bucket_drive_failures: self.current_scan_cycle_bucket_drive_failures_start.load(Ordering::Relaxed),
-            yield_events: self.current_scan_cycle_yield_events_start.load(Ordering::Relaxed),
-            yield_duration_millis: self.current_scan_cycle_yield_duration_millis_start.load(Ordering::Relaxed),
-            throttle_sleep_events: self.current_scan_cycle_throttle_sleep_events_start.load(Ordering::Relaxed),
-            throttle_sleep_duration_millis: self
-                .current_scan_cycle_throttle_sleep_duration_millis_start
-                .load(Ordering::Relaxed),
-            disk_io_budget_wait_events: self
-                .current_scan_cycle_disk_io_budget_wait_events_start
-                .load(Ordering::Relaxed),
-            disk_io_budget_wait_duration_millis: self
-                .current_scan_cycle_disk_io_budget_wait_duration_millis_start
-                .load(Ordering::Relaxed),
-            ilm_actions: self.current_scan_cycle_ilm_actions_start.load(Ordering::Relaxed),
-            lifecycle_expiry_actions: self.current_scan_cycle_lifecycle_expiry_actions_start.load(Ordering::Relaxed),
-            lifecycle_transition_actions: self
-                .current_scan_cycle_lifecycle_transition_actions_start
-                .load(Ordering::Relaxed),
-            heal_objects: self.current_scan_cycle_heal_objects_start.load(Ordering::Relaxed),
-            replication_checks: self.current_scan_cycle_replication_checks_start.load(Ordering::Relaxed),
-            usage_saves: self.current_scan_cycle_usage_saves_start.load(Ordering::Relaxed),
-        }
-    }
-
     fn scan_cycle_work_since(&self, start: ScanCycleWorkSnapshot) -> ScanCycleWorkSnapshot {
         let current = self.scan_cycle_work_snapshot();
         let (remote_objects, remote_directories) = {
@@ -3677,40 +3599,10 @@ impl Metrics {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (remote.objects.load(Ordering::Relaxed), remote.directories.load(Ordering::Relaxed))
         };
-        ScanCycleWorkSnapshot {
-            objects_scanned: current
-                .objects_scanned
-                .saturating_sub(start.objects_scanned)
-                .saturating_add(remote_objects),
-            directories_scanned: current
-                .directories_scanned
-                .saturating_sub(start.directories_scanned)
-                .saturating_add(remote_directories),
-            bucket_drive_scans: current.bucket_drive_scans.saturating_sub(start.bucket_drive_scans),
-            bucket_drive_failures: current.bucket_drive_failures.saturating_sub(start.bucket_drive_failures),
-            yield_events: current.yield_events.saturating_sub(start.yield_events),
-            yield_duration_millis: current.yield_duration_millis.saturating_sub(start.yield_duration_millis),
-            throttle_sleep_events: current.throttle_sleep_events.saturating_sub(start.throttle_sleep_events),
-            throttle_sleep_duration_millis: current
-                .throttle_sleep_duration_millis
-                .saturating_sub(start.throttle_sleep_duration_millis),
-            disk_io_budget_wait_events: current
-                .disk_io_budget_wait_events
-                .saturating_sub(start.disk_io_budget_wait_events),
-            disk_io_budget_wait_duration_millis: current
-                .disk_io_budget_wait_duration_millis
-                .saturating_sub(start.disk_io_budget_wait_duration_millis),
-            ilm_actions: current.ilm_actions.saturating_sub(start.ilm_actions),
-            lifecycle_expiry_actions: current
-                .lifecycle_expiry_actions
-                .saturating_sub(start.lifecycle_expiry_actions),
-            lifecycle_transition_actions: current
-                .lifecycle_transition_actions
-                .saturating_sub(start.lifecycle_transition_actions),
-            heal_objects: current.heal_objects.saturating_sub(start.heal_objects),
-            replication_checks: current.replication_checks.saturating_sub(start.replication_checks),
-            usage_saves: current.usage_saves.saturating_sub(start.usage_saves),
-        }
+        let mut work = current.saturating_sub(start);
+        work.objects_scanned = work.objects_scanned.saturating_add(remote_objects);
+        work.directories_scanned = work.directories_scanned.saturating_add(remote_directories);
+        work
     }
 
     fn scanner_bucket_drive_result_counts(&self) -> HashMap<ScannerBucketDriveResultKey, u64> {
@@ -3833,36 +3725,6 @@ impl Metrics {
         disk_bucket_scan_states
     }
 
-    fn scanner_source_work_values(&self) -> Vec<ScannerSourceWorkValues> {
-        ScannerWorkSource::all()
-            .iter()
-            .filter_map(|source| {
-                self.scanner_source_work
-                    .get(source.index())
-                    .map(ScannerSourceWorkCounters::values)
-            })
-            .collect()
-    }
-
-    fn current_scan_cycle_source_work_start_values(&self) -> Vec<ScannerSourceWorkValues> {
-        ScannerWorkSource::all()
-            .iter()
-            .filter_map(|source| {
-                self.current_scan_cycle_source_work_start
-                    .get(source.index())
-                    .map(ScannerSourceWorkCounters::values)
-            })
-            .collect()
-    }
-
-    fn scanner_source_work_since(&self, start: &[ScannerSourceWorkValues]) -> Vec<ScannerSourceWorkValues> {
-        self.scanner_source_work_values()
-            .into_iter()
-            .enumerate()
-            .map(|(index, current)| current.saturating_sub(start.get(index).copied().unwrap_or_default()))
-            .collect()
-    }
-
     fn scanner_source_work_snapshots(&self, values: &[ScannerSourceWorkValues]) -> Vec<ScannerSourceWorkSnapshot> {
         ScannerWorkSource::all()
             .iter()
@@ -3874,36 +3736,6 @@ impl Metrics {
         ScannerWorkSource::all()
             .iter()
             .filter_map(|source| counters.get(source.index()).map(|counters| counters.snapshot(*source)))
-            .collect()
-    }
-
-    fn scanner_replication_repair_work_values(&self) -> Vec<ScannerSourceWorkValues> {
-        ScannerReplicationRepairKind::all()
-            .iter()
-            .filter_map(|kind| {
-                self.scanner_replication_repair_work
-                    .get(kind.index())
-                    .map(ScannerSourceWorkCounters::values)
-            })
-            .collect()
-    }
-
-    fn current_scan_cycle_replication_repair_work_start_values(&self) -> Vec<ScannerSourceWorkValues> {
-        ScannerReplicationRepairKind::all()
-            .iter()
-            .filter_map(|kind| {
-                self.current_scan_cycle_replication_repair_work_start
-                    .get(kind.index())
-                    .map(ScannerSourceWorkCounters::values)
-            })
-            .collect()
-    }
-
-    fn scanner_replication_repair_work_since(&self, start: &[ScannerSourceWorkValues]) -> Vec<ScannerSourceWorkValues> {
-        self.scanner_replication_repair_work_values()
-            .into_iter()
-            .enumerate()
-            .map(|(index, current)| current.saturating_sub(start.get(index).copied().unwrap_or_default()))
             .collect()
     }
 
@@ -3935,65 +3767,10 @@ impl Metrics {
             .collect()
     }
 
-    fn store_scanner_source_work_values(&self, counters: &[ScannerSourceWorkCounters], values: &[ScannerSourceWorkValues]) {
-        for source in ScannerWorkSource::all() {
-            if let (Some(counter), Some(values)) = (counters.get(source.index()), values.get(source.index())) {
-                counter.store(*values);
-            }
-        }
-    }
-
-    fn store_scanner_replication_repair_work_values(
-        &self,
-        counters: &[ScannerSourceWorkCounters],
-        values: &[ScannerSourceWorkValues],
-    ) {
-        for kind in ScannerReplicationRepairKind::all() {
-            if let (Some(counter), Some(values)) = (counters.get(kind.index()), values.get(kind.index())) {
-                counter.store(*values);
-            }
-        }
-    }
-
     pub fn record_scan_cycle_work(&self, work: ScanCycleWorkSnapshot) {
         // Telemetry-only gauges: readers may observe a transient mixed snapshot
         // while these independent atomic fields are updated.
-        self.last_scan_cycle_objects_scanned
-            .store(work.objects_scanned, Ordering::Relaxed);
-        self.last_scan_cycle_directories_scanned
-            .store(work.directories_scanned, Ordering::Relaxed);
-        self.last_scan_cycle_bucket_drive_scans
-            .store(work.bucket_drive_scans, Ordering::Relaxed);
-        self.last_scan_cycle_bucket_drive_failures
-            .store(work.bucket_drive_failures, Ordering::Relaxed);
-        self.last_scan_cycle_yield_events.store(work.yield_events, Ordering::Relaxed);
-        self.last_scan_cycle_yield_duration_millis
-            .store(work.yield_duration_millis, Ordering::Relaxed);
-        self.last_scan_cycle_throttle_sleep_events
-            .store(work.throttle_sleep_events, Ordering::Relaxed);
-        self.last_scan_cycle_throttle_sleep_duration_millis
-            .store(work.throttle_sleep_duration_millis, Ordering::Relaxed);
-        self.last_scan_cycle_disk_io_budget_wait_events
-            .store(work.disk_io_budget_wait_events, Ordering::Relaxed);
-        self.last_scan_cycle_disk_io_budget_wait_duration_millis
-            .store(work.disk_io_budget_wait_duration_millis, Ordering::Relaxed);
-        self.last_scan_cycle_ilm_actions.store(work.ilm_actions, Ordering::Relaxed);
-        self.last_scan_cycle_lifecycle_expiry_actions
-            .store(work.lifecycle_expiry_actions, Ordering::Relaxed);
-        self.last_scan_cycle_lifecycle_transition_actions
-            .store(work.lifecycle_transition_actions, Ordering::Relaxed);
-        self.last_scan_cycle_heal_objects.store(work.heal_objects, Ordering::Relaxed);
-        self.last_scan_cycle_replication_checks
-            .store(work.replication_checks, Ordering::Relaxed);
-        self.last_scan_cycle_usage_saves.store(work.usage_saves, Ordering::Relaxed);
-    }
-
-    fn record_scan_cycle_source_work(&self, work: &[ScannerSourceWorkValues]) {
-        self.store_scanner_source_work_values(&self.last_scan_cycle_source_work, work);
-    }
-
-    fn record_scan_cycle_replication_repair_work(&self, work: &[ScannerSourceWorkValues]) {
-        self.store_scanner_replication_repair_work_values(&self.last_scan_cycle_replication_repair_work, work);
+        self.last_scan_cycle_work.store(work);
     }
 
     /// Snapshot of every path currently being scanned.
@@ -4057,10 +3834,9 @@ impl Metrics {
             m.current_cycle_active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
             if m.current_cycle_active {
                 // Keep cycle_info before cycle-baseline locks so active scrapes cannot mix two cycle identities.
-                let current_work = self.scan_cycle_work_since(self.current_scan_cycle_work_start());
-                let current_source_work = self.scanner_source_work_since(&self.current_scan_cycle_source_work_start_values());
-                let current_replication_repair_work =
-                    self.scanner_replication_repair_work_since(&self.current_scan_cycle_replication_repair_work_start_values());
+                let current_work = self.scan_cycle_work_since(self.current_scan_cycle_work_start.load());
+                let current_source_work = self.scanner_source_work.current();
+                let current_replication_repair_work = self.scanner_replication_repair_work.current();
                 m.current_cycle_objects_scanned = current_work.objects_scanned;
                 m.current_cycle_directories_scanned = current_work.directories_scanned;
                 m.current_cycle_bucket_drive_scans = current_work.bucket_drive_scans;
@@ -4134,29 +3910,26 @@ impl Metrics {
         m.last_cycle_partial_source_code = last.partial_source.map(|source| source.code().into()).unwrap_or_default();
         m.last_cycle_partial_stage = last.partial_stage.map(str::to_owned);
         m.last_cycle_duration_seconds = last.duration_millis as f64 / 1000.0;
-        m.last_cycle_objects_scanned = self.last_scan_cycle_objects_scanned.load(Ordering::Relaxed);
-        m.last_cycle_directories_scanned = self.last_scan_cycle_directories_scanned.load(Ordering::Relaxed);
-        m.last_cycle_bucket_drive_scans = self.last_scan_cycle_bucket_drive_scans.load(Ordering::Relaxed);
-        m.last_cycle_bucket_drive_failures = self.last_scan_cycle_bucket_drive_failures.load(Ordering::Relaxed);
-        m.last_cycle_yield_events = self.last_scan_cycle_yield_events.load(Ordering::Relaxed);
-        m.last_cycle_yield_duration_seconds = self.last_scan_cycle_yield_duration_millis.load(Ordering::Relaxed) as f64 / 1000.0;
-        m.last_cycle_throttle_sleep_events = self.last_scan_cycle_throttle_sleep_events.load(Ordering::Relaxed);
-        m.last_cycle_throttle_sleep_duration_seconds =
-            self.last_scan_cycle_throttle_sleep_duration_millis.load(Ordering::Relaxed) as f64 / 1000.0;
-        m.last_cycle_disk_io_budget_wait_events = self.last_scan_cycle_disk_io_budget_wait_events.load(Ordering::Relaxed);
-        m.last_cycle_disk_io_budget_wait_duration_seconds = self
-            .last_scan_cycle_disk_io_budget_wait_duration_millis
-            .load(Ordering::Relaxed) as f64
-            / 1000.0;
-        m.last_cycle_ilm_actions = self.last_scan_cycle_ilm_actions.load(Ordering::Relaxed);
-        m.last_cycle_lifecycle_expiry_actions = self.last_scan_cycle_lifecycle_expiry_actions.load(Ordering::Relaxed);
-        m.last_cycle_lifecycle_transition_actions = self.last_scan_cycle_lifecycle_transition_actions.load(Ordering::Relaxed);
-        m.last_cycle_heal_objects = self.last_scan_cycle_heal_objects.load(Ordering::Relaxed);
-        m.last_cycle_replication_checks = self.last_scan_cycle_replication_checks.load(Ordering::Relaxed);
-        m.last_cycle_usage_saves = self.last_scan_cycle_usage_saves.load(Ordering::Relaxed);
-        m.last_cycle_source_work = self.scanner_source_work_counter_snapshots(&self.last_scan_cycle_source_work);
+        let last_work = self.last_scan_cycle_work.load();
+        m.last_cycle_objects_scanned = last_work.objects_scanned;
+        m.last_cycle_directories_scanned = last_work.directories_scanned;
+        m.last_cycle_bucket_drive_scans = last_work.bucket_drive_scans;
+        m.last_cycle_bucket_drive_failures = last_work.bucket_drive_failures;
+        m.last_cycle_yield_events = last_work.yield_events;
+        m.last_cycle_yield_duration_seconds = last_work.yield_duration_millis as f64 / 1000.0;
+        m.last_cycle_throttle_sleep_events = last_work.throttle_sleep_events;
+        m.last_cycle_throttle_sleep_duration_seconds = last_work.throttle_sleep_duration_millis as f64 / 1000.0;
+        m.last_cycle_disk_io_budget_wait_events = last_work.disk_io_budget_wait_events;
+        m.last_cycle_disk_io_budget_wait_duration_seconds = last_work.disk_io_budget_wait_duration_millis as f64 / 1000.0;
+        m.last_cycle_ilm_actions = last_work.ilm_actions;
+        m.last_cycle_lifecycle_expiry_actions = last_work.lifecycle_expiry_actions;
+        m.last_cycle_lifecycle_transition_actions = last_work.lifecycle_transition_actions;
+        m.last_cycle_heal_objects = last_work.heal_objects;
+        m.last_cycle_replication_checks = last_work.replication_checks;
+        m.last_cycle_usage_saves = last_work.usage_saves;
+        m.last_cycle_source_work = self.scanner_source_work_counter_snapshots(&self.scanner_source_work.last);
         m.last_cycle_replication_repair =
-            self.scanner_replication_repair_work_counter_snapshots(&self.last_scan_cycle_replication_repair_work);
+            self.scanner_replication_repair_work_counter_snapshots(&self.scanner_replication_repair_work.last);
         m.failed_cycles = self.failed_scan_cycles.load(Ordering::Relaxed);
         m.superseded_cycles = self.superseded_scan_cycles.load(Ordering::Relaxed);
         m.partial_cycles_unknown = self.partial_scan_cycles_unknown.load(Ordering::Relaxed);
@@ -4283,8 +4056,9 @@ impl Metrics {
         m.scan_checkpoint_cleared = self.scanner_checkpoint_cleared.load(Ordering::Relaxed);
         m.scan_checkpoint_ignored = self.scanner_checkpoint_ignored.load(Ordering::Relaxed);
         m.scan_checkpoint_stale = self.scanner_checkpoint_stale.load(Ordering::Relaxed);
-        m.source_work = self.scanner_source_work_counter_snapshots(&self.scanner_source_work);
-        m.replication_repair = self.scanner_replication_repair_work_counter_snapshots(&self.scanner_replication_repair_work);
+        m.source_work = self.scanner_source_work_counter_snapshots(&self.scanner_source_work.total);
+        m.replication_repair =
+            self.scanner_replication_repair_work_counter_snapshots(&self.scanner_replication_repair_work.total);
         m.partial_cycles = self.partial_scan_cycles.load(Ordering::Relaxed);
 
         // Lifetime operation counts

@@ -1530,7 +1530,7 @@ mod tests {
                     admin_request(
                         &node.admin_url(),
                         Method::GET,
-                        "/rustfs/admin/v3/scanner/status",
+                        "/rustfs/admin/v5/scanner?view=DETAIL",
                         None,
                         &cluster.access_key,
                         &cluster.secret_key,

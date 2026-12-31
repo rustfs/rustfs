@@ -56,6 +56,7 @@ Current guidance:
 
 - `RUSTFS_LICENSE` contains the signed license token.
 - `RUSTFS_LICENSE_PUBLIC_KEY` contains the RSA public key used to verify signed license tokens.
+- `RUSTFS_SERVER_LICENSE_PUBLIC_KEY` is the unpadded base64url Ed25519 public key for [purchased support credentials](../../docs/operations/server-license.md). Configure the same trusted key on every node before starting RustFS. A key pinned at build time takes precedence. Without either key, service imports are disabled. This key does not control S3 access, enterprise features or capacity.
 
 ## CORS environment variables
 

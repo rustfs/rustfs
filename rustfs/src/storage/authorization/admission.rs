@@ -385,7 +385,10 @@ mod access_phase_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn admission_rejects_unsigned_extension_headers_and_presigned_replication_headers() {
+        // Test the header rules behind the independent server license check.
+        let _license = cfg!(feature = "license").then(crate::license::appauth_for_test);
         let presigned_host_only = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260827T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Credential=test/20260827/us-east-1/s3/aws4_request&X-Amz-Signature=signature";
 
         for header in [

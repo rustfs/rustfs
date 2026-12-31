@@ -1601,6 +1601,11 @@ pub struct ClusterNode {
 }
 
 impl ClusterNode {
+    /// Only a node explicitly started from the previous binary uses the historical contract.
+    pub(crate) fn admin_path<'a>(&self, current: &'a str, previous: &'a str) -> &'a str {
+        if self.legacy_listener { previous } else { current }
+    }
+
     fn management_url(&self) -> Option<String> {
         let scheme = if self.url.starts_with("https://") { "https" } else { "http" };
         self.management_address
@@ -3442,11 +3447,15 @@ mod tests {
         let original = cluster.nodes.iter().map(ClusterNode::admin_url).collect::<Vec<_>>();
         let ports = cluster.allocated_ports()?;
         assert_eq!(ports.into_iter().collect::<std::collections::HashSet<_>>().len(), 8);
+        assert_eq!(cluster.nodes[1].admin_path("v5", "v3"), "v5");
         cluster.nodes[1].legacy_listener = true;
+        assert_eq!(cluster.nodes[1].admin_path("v5", "v3"), "v3");
+        assert_eq!(cluster.nodes[0].admin_path("v5", "v3"), "v5");
         assert_eq!(cluster.nodes[1].admin_url(), cluster.nodes[1].url);
         assert_eq!(cluster.nodes[0].admin_url(), original[0]);
         cluster.nodes[1].legacy_listener = false;
         cluster.nodes[2].management_address = None;
+        assert_eq!(cluster.nodes[2].admin_path("v5", "v3"), "v5");
         cluster.enable_management_listeners().await?;
         for i in [0, 1, 3] {
             assert_eq!(cluster.nodes[i].admin_url(), original[i]);

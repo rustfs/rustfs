@@ -689,52 +689,27 @@ const HELP_SUBSYSTEMS: &[HelpSubSystemMetadata] = &[
 ];
 
 pub fn register_config_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/get-config-kv").as_str(),
-        AdminOperation(&GetConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/set-config-kv").as_str(),
-        AdminOperation(&SetConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/del-config-kv").as_str(),
-        AdminOperation(&DelConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/help-config-kv").as_str(),
-        AdminOperation(&HelpConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/list-config-history-kv").as_str(),
-        AdminOperation(&ListConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/clear-config-history-kv").as_str(),
-        AdminOperation(&ClearConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/restore-config-history-kv").as_str(),
-        AdminOperation(&RestoreConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/config").as_str(),
-        AdminOperation(&GetConfigHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/config").as_str(),
-        AdminOperation(&SetConfigHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/get-config-kv", AdminOperation(&GetConfigKVHandler {})),
+        (Method::PUT, "/v3/set-config-kv", AdminOperation(&SetConfigKVHandler {})),
+        (Method::DELETE, "/v3/del-config-kv", AdminOperation(&DelConfigKVHandler {})),
+        (Method::GET, "/v3/help-config-kv", AdminOperation(&HelpConfigKVHandler {})),
+        (Method::GET, "/v3/list-config-history-kv", AdminOperation(&ListConfigHistoryKVHandler {})),
+        (
+            Method::DELETE,
+            "/v3/clear-config-history-kv",
+            AdminOperation(&ClearConfigHistoryKVHandler {}),
+        ),
+        (
+            Method::PUT,
+            "/v3/restore-config-history-kv",
+            AdminOperation(&RestoreConfigHistoryKVHandler {}),
+        ),
+        (Method::GET, "/v3/config", AdminOperation(&GetConfigHandler {})),
+        (Method::PUT, "/v3/config", AdminOperation(&SetConfigHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

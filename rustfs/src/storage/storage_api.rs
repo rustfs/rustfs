@@ -308,6 +308,10 @@ pub(crate) mod helper_consumer {
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
 }
 
+pub(crate) mod scanner_journal_consumer {
+    pub(crate) use super::super::scanner_dirty_journal::flush_durable_dirty_usage_journal_on_shutdown;
+}
+
 pub(crate) mod options_consumer {
     #[cfg(test)]
     pub(crate) use super::super::options::{VERSIONING_CONFIG_LOOKUPS, filter_object_metadata};
@@ -431,7 +435,7 @@ pub(crate) mod rpc_consumer {
             SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt, StoragePeerS3ClientExt, TierDailyStatsWire, UpdateMetadataOpts,
             all_local_disk_path, collect_local_metrics, find_local_disk_by_ref_for_rpc, get_global_transition_state,
             get_local_server_property, reload_bucket_metadata, reload_transition_tier_config, remove_bucket_metadata_if_absent,
-            validate_batch_read_version_item_count, with_remote_background_io,
+            supports_revisioned_writes, validate_batch_read_version_item_count, with_remote_background_io,
         };
         pub(crate) type StorageResult<T> = super::super::Result<T>;
 
@@ -528,6 +532,7 @@ pub(crate) mod timeout_wrapper_consumer {
 }
 
 pub(crate) mod tonic_service_consumer {
+    pub(crate) use super::super::rpc::node_service::RenameStreamPeer;
     #[cfg(test)]
     pub(crate) use super::super::tonic_service::make_scanner_control_server;
     #[cfg(test)]
@@ -772,6 +777,18 @@ pub(crate) mod ecstore_internode {
     pub type NsScannerCapabilityResponse = super::storage_contracts::NsScannerCapabilityResponse;
 }
 
+pub(crate) use rustfs_ecstore::api::rpc::{
+    KMS_SIGNAL_SUBSYSTEM, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, SERVICE_SIGNAL_REFRESH_CONFIG,
+    SERVICE_SIGNAL_RELOAD_DYNAMIC, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer, hash_canonical_body,
+    normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
+    sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
+    sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
+    tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
+    tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
+    verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+    verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+};
+
 pub(crate) mod ecstore_rpc {
     #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
     pub(crate) use rustfs_ecstore::api::rpc::check_and_record_signed_rpc_nonce;
@@ -786,21 +803,12 @@ pub(crate) mod ecstore_rpc {
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
-        CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
-        NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
-        PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
-        PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthVersion, StreamResponseAuthDomain,
-        StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
-        decode_heal_bucket_rpc_options, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
-        rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
-        sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
-        sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
-        tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
-        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
-        verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient, NetworkPeerProbeError,
+        PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP,
+        PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS,
+        POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client,
+        SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, StreamAuthVersion, StreamResponseAuthDomain, StreamResponseAuthSealer,
+        StreamResponseAuthVersion, decode_heal_bucket_rpc_options, verify_rename_stream_frame,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -889,19 +897,8 @@ pub(crate) const BUCKET_LOGGING_CONFIG: &str = ecstore_bucket::metadata::BUCKET_
 pub(crate) const BUCKET_REQUEST_PAYMENT_CONFIG: &str = ecstore_bucket::metadata::BUCKET_REQUEST_PAYMENT_CONFIG;
 pub(crate) const BUCKET_WEBSITE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_WEBSITE_CONFIG;
 pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = ecstore_set_disk::DEFAULT_READ_BUFFER_SIZE;
-pub(crate) const PEER_RESTDRY_RUN: &str = ecstore_rpc::PEER_RESTDRY_RUN;
-pub(crate) const PEER_RESTSIGNAL: &str = ecstore_rpc::PEER_RESTSIGNAL;
-pub(crate) const PEER_RESTSUB_SYS: &str = ecstore_rpc::PEER_RESTSUB_SYS;
-pub(crate) const KMS_SIGNAL_SUBSYSTEM: &str = ecstore_rpc::KMS_SIGNAL_SUBSYSTEM;
-pub(crate) const SERVICE_SIGNAL_REFRESH_CONFIG: u64 = ecstore_rpc::SERVICE_SIGNAL_REFRESH_CONFIG;
-pub(crate) const SERVICE_SIGNAL_RELOAD_DYNAMIC: u64 = ecstore_rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC;
 pub(crate) const RUSTFS_META_BUCKET: &str = ecstore_disk::RUSTFS_META_BUCKET;
 pub(crate) const SCANNER_PUBLICATION_LEASE_TTL_MS: u64 = ecstore_storage::SCANNER_PUBLICATION_LEASE_TTL_MS;
-pub(crate) const TONIC_RPC_PREFIX: &str = ecstore_rpc::TONIC_RPC_PREFIX;
-
-pub(crate) fn normalize_tonic_rpc_audience(value: &str) -> std::io::Result<String> {
-    ecstore_rpc::normalize_tonic_rpc_audience(value)
-}
 
 pub(crate) fn try_current_local_node_name() -> Option<String> {
     crate::storage::runtime_sources::try_current_local_node_name()
@@ -910,9 +907,6 @@ pub(crate) fn try_current_local_node_name() -> Option<String> {
 pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
 #[cfg(test)]
 pub(crate) use ecstore_rpc::gen_signature_headers;
-pub(crate) use ecstore_rpc::rpc_background_admission;
-pub(crate) use ecstore_rpc::sign_tonic_rpc_response_proof;
-pub(crate) use ecstore_rpc::verify_tonic_rpc_response_proof;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};
 
@@ -966,7 +960,6 @@ pub(crate) type ScannerScopedDirtyUsageAckEntry = ecstore_rpc::ScannerScopedDirt
 pub(crate) type MetricType = ecstore_metrics::MetricType;
 pub(crate) type ObjectPartInfo = rustfs_filemeta::ObjectPartInfo;
 pub(crate) type ObjectLockBlockReason = ecstore_bucket::object_lock::objectlock_sys::ObjectLockBlockReason;
-pub(crate) type ObjectStoreResolver = dyn Fn() -> Option<Arc<ECStore>> + Send + Sync + 'static;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
 pub(crate) type PolicySys = ecstore_bucket::policy_sys::PolicySys;
@@ -1517,24 +1510,22 @@ pub(crate) fn disk_endpoint(disk: &DiskStore) -> String {
     ecstore_disk::DiskAPI::endpoint(disk.as_ref()).to_string()
 }
 
+pub(crate) use ecstore_bucket::lifecycle::bucket_lifecycle_ops::{get_global_expiry_state, get_global_transition_state};
+pub(crate) use ecstore_global::set_object_store_resolver;
+pub(crate) use ecstore_notification::get_global_notification_sys;
+pub(crate) use ecstore_runtime::{
+    boot_time as get_global_boot_time, bucket_monitor as get_global_bucket_monitor, deployment_id as get_global_deployment_id,
+    endpoint_pools as get_global_endpoints_opt, global_lock_client as get_global_lock_client,
+    global_lock_clients as get_global_lock_clients, global_tier_config_mgr as get_global_tier_config_mgr,
+    region as get_global_region, rustfs_port as global_rustfs_port,
+};
+
 pub(crate) fn get_global_replication_pool() -> Option<Arc<DynReplicationPool>> {
     ecstore_bucket::replication::get_global_replication_pool().map(StorageReplicationPoolHandle::new)
 }
 
 pub(crate) fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
     ecstore_bucket::replication::get_global_replication_stats().map(StorageReplicationStatsHandle::from_ecstore)
-}
-
-pub(crate) fn get_global_boot_time() -> Option<std::time::SystemTime> {
-    ecstore_runtime::boot_time()
-}
-
-pub(crate) fn get_global_expiry_state() -> Arc<tokio::sync::RwLock<ExpiryState>> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_expiry_state()
-}
-
-pub(crate) fn get_global_transition_state() -> Arc<TransitionState> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_transition_state()
 }
 
 pub(crate) fn try_migrate_bucket_metadata<'a>(store: Arc<ECStore>, buckets: &'a [String]) -> BoxFuture<'a, std::io::Result<()>> {
@@ -1689,6 +1680,16 @@ pub(crate) fn save_config_no_lock<'a>(
 
 pub(crate) fn delete_config_no_lock<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move { ecstore_config::com::delete_config_no_lock(api, file).await })
+}
+
+/// A no-op namespace lock cannot serialize read-modify-write operations.
+pub(crate) fn supports_revisioned_writes(store: &ECStore) -> bool {
+    !store.id.is_nil()
+        && store.instance_endpoint_snapshot().is_some()
+        && store
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
 }
 
 pub(crate) fn with_config_object_write_lock<F, Fut, T>(
@@ -1888,6 +1889,13 @@ pub(crate) trait StorageDiskRpcExt {
         volume: &str,
         request: BoundedDeleteRecoverySettlement,
     ) -> DiskResult<BoundedDeleteRecoverySettlementReply>;
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> DiskResult<DeleteRecoveryPage>;
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -2149,6 +2157,15 @@ where
         request: BoundedDeleteRecoverySettlement,
     ) -> DiskResult<BoundedDeleteRecoverySettlementReply> {
         ecstore_disk::DiskAPI::settle_delete_transaction_bounded(self, volume, request, None).await
+    }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> DiskResult<DeleteRecoveryPage> {
+        ecstore_disk::DiskAPI::discover_delete_prefix_transactions(self, volume, prefix, cursor, limit).await
     }
     async fn discover_delete_transactions(
         &self,
@@ -2757,51 +2774,10 @@ pub(crate) fn is_err_version_not_found(err: &Error) -> bool {
     ecstore_error::is_err_version_not_found(err)
 }
 
-pub(crate) fn get_global_lock_client() -> Option<Arc<dyn rustfs_lock::client::LockClient>> {
-    ecstore_runtime::global_lock_client()
-}
-
-pub(crate) fn get_global_lock_clients() -> Option<Arc<std::collections::HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>>
-{
-    ecstore_runtime::global_lock_clients()
-}
-
-pub(crate) fn get_global_bucket_monitor() -> Option<Arc<BucketBandwidthMonitor>> {
-    ecstore_runtime::bucket_monitor()
-}
-
-pub(crate) fn get_global_endpoints_opt() -> Option<EndpointServerPools> {
-    ecstore_runtime::endpoint_pools()
-}
-
-pub(crate) fn get_global_deployment_id() -> Option<String> {
-    ecstore_runtime::deployment_id()
-}
-
-pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
-    ecstore_runtime::region()
-}
-
-pub(crate) fn global_rustfs_port() -> u16 {
-    ecstore_runtime::rustfs_port()
-}
-
-pub(crate) fn get_global_tier_config_mgr() -> Arc<tokio::sync::RwLock<TierConfigMgr>> {
-    ecstore_runtime::global_tier_config_mgr()
-}
-
-pub(crate) fn set_object_store_resolver(resolver: Arc<ObjectStoreResolver>) -> bool {
-    ecstore_global::set_object_store_resolver(resolver)
-}
-
 pub(crate) fn set_workload_admission_snapshot_provider(
     provider: WorkloadAdmissionSnapshotProviderRef,
 ) -> std::result::Result<(), WorkloadAdmissionSnapshotProviderRef> {
     rustfs_ecstore::set_workload_admission_snapshot_provider(provider)
-}
-
-pub(crate) fn get_global_notification_sys() -> Option<Arc<NotificationSys>> {
-    ecstore_notification::get_global_notification_sys()
 }
 
 pub(crate) fn is_dist_erasure() -> BoxFuture<'static, bool> {
@@ -2815,10 +2791,6 @@ pub(crate) fn collect_local_metrics<'a>(
     Box::pin(async move { ecstore_metrics::collect_local_metrics(types, opts).await })
 }
 
-pub(crate) fn verify_rpc_signature(url: &str, method: &http::Method, headers: &http::HeaderMap) -> std::io::Result<()> {
-    ecstore_rpc::verify_rpc_signature(url, method, headers)
-}
-
 #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
 pub(crate) fn check_and_record_signed_rpc_nonce(
     headers: &http::HeaderMap,
@@ -2830,99 +2802,9 @@ pub(crate) fn check_and_record_signed_rpc_nonce(
     ecstore_rpc::check_and_record_signed_rpc_nonce(headers, nonce, rpc_path, operation, backend)
 }
 
-pub(crate) fn check_and_record_signed_rpc_nonce_for_peer(
-    headers: &http::HeaderMap,
-    nonce: uuid::Uuid,
-    rpc_path: &str,
-    operation: &'static str,
-    backend: &'static str,
-    peer: Option<std::net::IpAddr>,
-) -> std::io::Result<()> {
-    ecstore_rpc::check_and_record_signed_rpc_nonce_for_peer(headers, nonce, rpc_path, operation, backend, peer)
-}
-
-pub(crate) fn verify_put_file_auth_trailer(
-    url: &str,
-    method: &http::Method,
-    nonce: uuid::Uuid,
-    trailer: &[u8],
-) -> std::io::Result<String> {
-    ecstore_rpc::verify_put_file_auth_trailer(url, method, nonce, trailer)
-}
-
-pub(crate) fn sign_ns_scanner_tier_registry_preflight_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_tier_registry_preflight_capability(challenge, server_epoch)
-}
-
-pub(crate) fn sign_ns_scanner_usage_watch_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_usage_watch_capability(challenge, server_epoch)
-}
-
-pub(crate) fn sign_ns_scanner_capability_with_usage_capabilities(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-    supports_tier_registry_generation: bool,
-    supports_checkpoint_coverage: bool,
-    supports_durable_progress: bool,
-    supports_complete_observation: bool,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_capability_with_usage_capabilities(
-        challenge,
-        server_epoch,
-        supports_tier_registry_generation,
-        supports_checkpoint_coverage,
-        supports_durable_progress,
-        supports_complete_observation,
-    )
-}
-
-pub(crate) fn sign_put_file_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-    version: u16,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_put_file_capability(challenge, server_epoch, version)
-}
-
-pub(crate) fn verify_tonic_rpc_signature_with_bootstrap_and_peer(
-    audience: &str,
-    path: &str,
-    headers: &http::HeaderMap,
-    allow_replay_scope_bootstrap: bool,
-    peer: Option<std::net::IpAddr>,
-) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_rpc_signature_with_bootstrap_and_peer(audience, path, headers, allow_replay_scope_bootstrap, peer)
-}
-
-pub(crate) fn rpc_auth_is_resource_exhausted(error: &std::io::Error) -> bool {
-    ecstore_rpc::rpc_auth_is_resource_exhausted(error)
-}
-
-pub(crate) fn tonic_rpc_auth_failure_reason(error: &std::io::Error) -> &'static str {
-    ecstore_rpc::tonic_rpc_auth_failure_reason(error)
-}
-
-pub(crate) fn tonic_boot_epoch_challenge(headers: &http::HeaderMap) -> std::io::Result<Option<uuid::Uuid>> {
-    ecstore_rpc::tonic_boot_epoch_challenge(headers)
-}
-
 #[cfg(test)]
 pub(crate) fn tonic_boot_epoch_response_headers(audience: &str, challenge: uuid::Uuid) -> std::io::Result<http::HeaderMap> {
     ecstore_rpc::tonic_boot_epoch_response_headers(audience, challenge)
-}
-
-pub(crate) fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
-    audience: &str,
-    challenge: uuid::Uuid,
-    include_msgpack_manifest: bool,
-) -> std::io::Result<http::HeaderMap> {
-    ecstore_rpc::tonic_boot_epoch_response_headers_with_local_fleet_capabilities(audience, challenge, include_msgpack_manifest)
 }
 
 #[cfg(test)]
@@ -2948,40 +2830,6 @@ pub(crate) fn verify_tonic_peer_capability_bitset_response(
     headers: &http::HeaderMap,
 ) -> std::io::Result<ecstore_rpc::PeerCapabilityBitsetObservation> {
     ecstore_rpc::verify_tonic_peer_capability_bitset_response(audience, challenge, expected_topology_fingerprint, headers)
-}
-
-pub(crate) fn tonic_msgpack_manifest_capability_requested(headers: &http::HeaderMap) -> bool {
-    ecstore_rpc::tonic_msgpack_manifest_capability_requested(headers)
-}
-
-pub(crate) fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_canonical_body_digest(request, canonical_body)
-}
-
-pub(crate) fn verify_tonic_canonical_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_canonical_body_sha256(request, sha256)
-}
-
-pub(crate) fn verify_tonic_mutation_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_digest(request, canonical_body)
-}
-
-pub(crate) fn verify_tonic_mutation_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_sha256(request, sha256)
-}
-
-pub(crate) fn hash_canonical_body<F>(write: F) -> std::result::Result<[u8; 32], std::num::TryFromIntError>
-where
-    F: FnOnce(&mut ecstore_rpc::CanonicalSha256Sink) -> std::result::Result<(), std::num::TryFromIntError>,
-{
-    ecstore_rpc::hash_canonical_body(write)
-}
-
-pub(crate) fn verify_tonic_mutation_body_digest_reject_unsigned<T>(
-    request: &tonic::Request<T>,
-    canonical_body: &[u8],
-) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_digest_reject_unsigned(request, canonical_body)
 }
 
 #[cfg(test)]

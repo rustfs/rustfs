@@ -1202,6 +1202,7 @@ pub(crate) mod rebalance {
 
 pub(crate) mod runtime {
     pub(crate) use super::{ECStore, EndpointServerPools, NotificationSys, PeerLiveEventsFilter, PeerRestClient};
+    pub(crate) use crate::storage::storage_api::supports_revisioned_writes;
 
     #[cfg(test)]
     pub(crate) use super::{Endpoint, Endpoints, PoolEndpoints};

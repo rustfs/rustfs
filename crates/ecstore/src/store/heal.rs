@@ -989,6 +989,7 @@ impl ECStore {
                 pending: summary.pending,
                 blocked: summary.blocked,
                 failed: summary.failed,
+                dry_run_discovered: opts.dry_run.then_some(summary.discovered),
             };
             if summary.discovered == 0 && !delete_recovery.has_unresolved() {
                 return Ok(None);
@@ -2315,8 +2316,15 @@ impl ECStore {
         version_id: &str,
         opts: &HealOpts,
     ) -> Result<HealObjectStorageResult> {
-        self.heal_object_with_absence_proof(bucket, object, version_id, opts, true)
-            .await
+        let mut result = self
+            .heal_object_with_absence_proof(bucket, object, version_id, opts, true)
+            .await?;
+        // The report carries the caller's ID. The selected storage version is
+        // recorded independently in resolved_version_id.
+        if version_id.is_empty() && result.item.version_id == crate::set_disk::SetDisks::MRF_NULL_VERSION {
+            result.item.version_id.clear();
+        }
+        Ok(result)
     }
 
     async fn heal_object_with_absence_proof(
@@ -2325,13 +2333,20 @@ impl ECStore {
         object: &str,
         version_id: &str,
         opts: &HealOpts,
-        allow_unversioned_absence: bool,
+        durable_mrf: bool,
     ) -> Result<HealObjectStorageResult> {
+        // A durable unversioned write targets the null slot even in diagnostic
+        // modes. Keep the original ID for the receipt that matches the intent.
+        let selector = if durable_mrf && version_id.is_empty() {
+            crate::set_disk::SetDisks::MRF_NULL_VERSION
+        } else {
+            version_id
+        };
         // Object heal may recreate a missing bucket volume before committing a
         // shard. Keep the current bucket generation fenced for the whole
         // operation, including the ordinary unversioned path.
         if opts.dry_run || opts.no_lock || super::utils::is_reserved_or_invalid_bucket(bucket, false) {
-            let (item, error) = self.handle_heal_object(bucket, object, version_id, opts).await?;
+            let (item, error) = self.handle_heal_object(bucket, object, selector, opts).await?;
             return Ok(HealObjectStorageResult {
                 item,
                 error,
@@ -2377,12 +2392,12 @@ impl ECStore {
             .handle_heal_object_with_absence(
                 bucket,
                 object,
-                version_id,
+                selector,
                 opts,
                 &mut proofs,
                 crate::set_disk::AbsenceProofRequest {
                     retirement: Some(&retirement),
-                    allow_unversioned: allow_unversioned_absence,
+                    allow_unversioned: durable_mrf,
                 },
             )
             .await?;
@@ -5347,6 +5362,25 @@ mod tests {
                 .probe_mrf_unversioned_absence(&bucket, object, Some(&store))
                 .await
                 .expect("probe the live target")
+        );
+        let versioned_only = "versioned-only.bin";
+        target
+            .put_object(
+                &bucket,
+                versioned_only,
+                &mut PutObjReader::from_vec(b"newer version".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write only a UUID version");
+        assert!(
+            target
+                .probe_mrf_unversioned_absence(&bucket, versioned_only, Some(&store))
+                .await
+                .expect("a UUID version does not occupy the null slot")
         );
         shutdown.cancel();
     }

@@ -311,16 +311,7 @@ fn read_envelope(bytes: &[u8], bucket: &str) -> StorageResult<PageEnvelope> {
 async fn read_block<S: ScannerObjectIO>(store: Arc<S>, name: &str, bundle: uuid::Uuid, key: Digest) -> StorageResult<Bytes> {
     let path = block_path(name, bundle, &key);
     let mut reader = store
-        .get_object_reader(
-            RUSTFS_META_BUCKET,
-            &path,
-            None,
-            HeaderMap::new(),
-            &ObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
-        )
+        .get_object_reader(RUSTFS_META_BUCKET, &path, None, HeaderMap::new(), &crate::scanner_internal_read_options())
         .await?;
     if reader.object_info.size < 1 || usize::try_from(reader.object_info.size).map_or(true, |size| size > PAGE_MAX) {
         return Err(invalid("invalid scanner checkpoint page length"));
@@ -443,16 +434,7 @@ async fn previous_header<S: ScannerObjectIO>(
     }
     let path = path_join_buf(&[BUCKET_META_PREFIX, name]);
     let mut reader = store
-        .get_object_reader(
-            RUSTFS_META_BUCKET,
-            &path,
-            None,
-            HeaderMap::new(),
-            &ObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
-        )
+        .get_object_reader(RUSTFS_META_BUCKET, &path, None, HeaderMap::new(), &crate::scanner_internal_read_options())
         .await?;
     if reader
         .object_info

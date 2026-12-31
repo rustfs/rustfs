@@ -26,10 +26,20 @@ struct Query {
     #[serde(default)]
     prefix: String,
     max_entries: Option<String>,
+    view: Option<String>,
 }
 
-fn selection(query: Option<&str>) -> S3Result<(String, usize)> {
-    let Query { prefix, max_entries } = parse_query(query)?;
+fn selection(query: Option<&str>) -> S3Result<(String, usize, bool)> {
+    let Query {
+        prefix,
+        max_entries,
+        view,
+    } = parse_query(query)?;
+    let detail = match view.as_deref() {
+        None | Some("BASIC") => false,
+        Some("DETAIL") => true,
+        _ => return Err(s3_error!(InvalidArgument)),
+    };
     if prefix.len() > 1024 {
         return Err(s3_error!(InvalidArgument));
     }
@@ -39,7 +49,7 @@ fn selection(query: Option<&str>) -> S3Result<(String, usize)> {
         .ok()
         .filter(|limit| (1..=10_000).contains(limit) && raw.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| s3_error!(InvalidArgument))?;
-    Ok((prefix, limit))
+    Ok((prefix, limit, detail))
 }
 
 #[derive(Serialize)]
@@ -60,9 +70,22 @@ struct BucketUsage {
     sample_time: Option<String>,
     entries: Vec<Entry>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<PrefixDetail>,
 }
 
-fn project(snapshot: BucketPrefixUsageResponse, limit: usize) -> BucketUsage {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefixDetail {
+    bucket: String,
+    prefix: String,
+    sets_reporting: usize,
+    sets_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<PrefixUsageSummary>,
+}
+
+fn project(snapshot: BucketPrefixUsageResponse, limit: usize, detail: bool) -> BucketUsage {
     let measured = snapshot.sets_reporting > 0;
     let complete = measured && snapshot.sets_reporting == snapshot.sets_total;
     let entry = |prefix, usage: PrefixUsageSummary, known: bool| Entry {
@@ -95,6 +118,13 @@ fn project(snapshot: BucketPrefixUsageResponse, limit: usize) -> BucketUsage {
             .map(|time| time.to_string()),
         entries,
         truncated,
+        detail: detail.then(|| PrefixDetail {
+            bucket: snapshot.bucket,
+            prefix: snapshot.prefix,
+            sets_reporting: snapshot.sets_reporting,
+            sets_total: snapshot.sets_total,
+            usage: complete.then_some(snapshot.usage),
+        }),
     }
 }
 
@@ -112,7 +142,7 @@ impl Operation for GetBucketUsageV5Handler {
         if !req.body_is_known_empty() {
             return Err(s3_error!(InvalidRequest));
         }
-        let (prefix, limit) = selection(req.uri().query())?;
+        let (prefix, limit, detail) = selection(req.uri().query())?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let snapshot = bucket_prefix_usage_for_store(store, bucket, &prefix, limit)
             .await
@@ -121,7 +151,7 @@ impl Operation for GetBucketUsageV5Handler {
                 ScannerError::Other(_) => s3_error!(InvalidBucketName),
                 _ => s3_error!(ServiceUnavailable),
             })?;
-        owned_json_response(StatusCode::OK, &project(snapshot, limit))
+        owned_json_response(StatusCode::OK, &project(snapshot, limit, detail))
     }
 }
 
@@ -156,29 +186,49 @@ mod tests {
     #[test]
     fn limit_includes_the_selected_prefix_and_counts_are_lossless() {
         assert_eq!(
-            json!(project(sample(), 2)),
+            json!(project(sample(), 2, false)),
             json!({
                 "name":"buckets/images/usage","sampleTime":"1970-01-01T00:00:05Z","truncated":false,
                 "entries":[{"prefix":"raw","sizeBytes":u64::MAX.to_string(),"objects":u64::MAX.to_string()},
                            {"prefix":"raw/a+b","sizeBytes":"0","objects":"0"}]
             })
         );
-        let limited = project(sample(), 1);
+        let limited = project(sample(), 1, false);
         assert_eq!(limited.entries.len(), 1);
         assert!(limited.truncated);
         let mut compact = sample();
         compact.compacted = true;
         compact.sub_prefixes.clear();
-        let limited = project(compact, 2);
+        let limited = project(compact, 2, false);
         assert!(limited.truncated);
         assert_eq!(limited.entries[0].size_bytes, Some(u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn prefix_detail_reports_coverage_without_promoting_partial_counters() {
+        let mut snapshot = sample();
+        snapshot.usage.versions = 7;
+        snapshot.usage.delete_markers = 2;
+        let result = json!(project(snapshot.clone(), 1, true));
+        assert_eq!(
+            result["detail"],
+            json!({
+                "bucket":"images","prefix":"raw","setsReporting":1,"setsTotal":1,
+                "usage":{"size":u64::MAX,"objects":u64::MAX,"versions":7,"deleteMarkers":2}
+            })
+        );
+        snapshot.sets_total = 2;
+        let result = json!(project(snapshot, 1, true));
+        assert_eq!(result["detail"]["setsReporting"], 1);
+        assert_eq!(result["detail"]["setsTotal"], 2);
+        assert!(result["detail"].get("usage").is_none());
     }
 
     #[test]
     fn missing_sets_do_not_report_a_complete_zero() {
         let mut snapshot = sample();
         snapshot.sets_total = 2;
-        let partial = project(snapshot.clone(), 5);
+        let partial = project(snapshot.clone(), 5, false);
         assert!(partial.truncated);
         assert!(
             partial
@@ -189,7 +239,7 @@ mod tests {
         snapshot.sets_reporting = 0;
         snapshot.last_update_unix_secs = None;
         assert_eq!(
-            json!(project(snapshot, 1)),
+            json!(project(snapshot, 1, false)),
             json!({"name":"buckets/images/usage","entries":[],"truncated":true})
         );
     }
@@ -210,12 +260,15 @@ mod tests {
 
     #[test]
     fn usage_query_is_bounded_and_unambiguous() {
-        assert_eq!(selection(None).expect("defaults"), (String::new(), 1000));
+        assert_eq!(selection(None).expect("defaults"), (String::new(), 1000, false));
+        assert_eq!(selection(Some("view=DETAIL")).expect("detail"), (String::new(), 1000, true));
         assert_eq!(
             selection(Some("prefix=%2B%25%2F&maxEntries=10000")).expect("prefix"),
-            ("+%/".to_owned(), 10_000)
+            ("+%/".to_owned(), 10_000, false)
         );
         for query in [
+            "view=DETAIL&view=DETAIL",
+            "view=UNKNOWN",
             "prefix=a&prefix=b",
             "prefix=%ff",
             "prefix=%2",
@@ -234,7 +287,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn arbitrary_usage_selectors_stay_bounded(query in ".{0,120}") {
-            if let Ok((prefix, limit)) = selection(Some(&query)) {
+            if let Ok((prefix, limit, _)) = selection(Some(&query)) {
                 proptest::prop_assert!(prefix.len() <= 1024);
                 proptest::prop_assert!((1..=10_000).contains(&limit));
             }

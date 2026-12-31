@@ -24,8 +24,10 @@ use super::super::{
 };
 use crate::bucket::retirement::MarkerRetirementContext;
 use crate::diagnostics::object_lock::ObjectLockAttempt;
+use crate::disk::{CHECK_PART_DISK_NOT_FOUND, CHECK_PART_FILE_NOT_FOUND};
 use crate::set_disk::{ObjectLockDiagGuard, is_object_lock_diag_enabled};
 use futures::FutureExt as _;
+use rustfs_madmin::heal_commands::ReadQuorumFailureScope;
 use std::sync::Arc;
 
 fn metadata_less_reclaimable_part_entry(entry_name: &str) -> bool {
@@ -100,6 +102,13 @@ struct ExplicitVersionHeal<'a> {
     retirement: Option<&'a MarkerRetirementContext<'a>>,
     use_shared_read_lock: bool,
     allow_unversioned_absence: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionRegeneration {
+    Unchanged,
+    Regenerated,
+    Inconclusive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +253,43 @@ fn is_unavailable_heal_rpc(error: &DiskError) -> bool {
     status.code() == tonic::Code::Unavailable
         || (matches!(status.code(), tonic::Code::Internal | tonic::Code::Unknown)
             && std::error::Error::source(status).is_some_and(|source| source.is::<tonic::transport::Error>()))
+}
+
+// Classify the observations from this attempt before drive reports collapse
+// transport errors into "corrupt". Only a complete response can exempt a set.
+fn read_quorum_failure_scope<'a>(
+    width: usize,
+    errs: &[Option<DiskError>],
+    parts: impl Iterator<Item = &'a [usize]>,
+) -> ReadQuorumFailureScope {
+    if width == 0 || errs.len() != width {
+        return ReadQuorumFailureScope::Unknown;
+    }
+    for error in errs.iter().flatten() {
+        match error {
+            DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::FileCorrupt => {}
+            DiskError::DiskNotFound
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::RemoteClientUnavailable(_)
+            | DiskError::Timeout => return ReadQuorumFailureScope::ErasureSet,
+            _ if is_unavailable_heal_rpc(error) => return ReadQuorumFailureScope::ErasureSet,
+            _ => return ReadQuorumFailureScope::Unknown,
+        }
+    }
+    for shard_states in parts {
+        if shard_states.len() != width {
+            return ReadQuorumFailureScope::Unknown;
+        }
+        for &state in shard_states {
+            match state {
+                CHECK_PART_SUCCESS | CHECK_PART_FILE_NOT_FOUND | CHECK_PART_FILE_CORRUPT => {}
+                CHECK_PART_DISK_NOT_FOUND => return ReadQuorumFailureScope::ErasureSet,
+                _ => return ReadQuorumFailureScope::Unknown,
+            }
+        }
+    }
+    ReadQuorumFailureScope::Object
 }
 
 fn heal_drive_state_for_error(error: &DiskError) -> DriveState {
@@ -553,6 +599,7 @@ impl HealObjectLockKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DanglingDeleteSafety {
     UnsafeToDelete,
+    Inconclusive,
     NoRecoverableCandidate,
 }
 
@@ -883,6 +930,9 @@ impl HealWriterFailures {
 }
 
 impl SetDisks {
+    /// Explicit selector for the unversioned write recorded by a durable MRF intent.
+    pub(crate) const MRF_NULL_VERSION: &str = "00000000-0000-0000-0000-000000000000";
+
     pub(crate) async fn purge_delete_marker_exact(
         &self,
         bucket: &str,
@@ -1896,7 +1946,7 @@ impl SetDisks {
                 let filter_by_etag = quorum_etag.is_some();
                 match Self::pick_valid_fileinfo(&parts_metadata, quorum_mod_time, quorum_etag, read_quorum as usize) {
                     Ok(mut latest_meta) => {
-                        match self
+                        let (evidence, complete) = self
                             .inspect_sub_write_quorum_overwrite_evidence(
                                 &disks,
                                 bucket,
@@ -1906,44 +1956,39 @@ impl SetDisks {
                                 &errs,
                                 &latest_meta,
                             )
-                            .await
-                        {
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
-                                if !opts.dry_run
-                                    && allow_incomplete_overwrite_rollback
-                                    && let Some(healed) = pin_object_heal_future(|| {
-                                        self.heal_incomplete_overwrite(
-                                            bucket,
-                                            object,
-                                            version_id,
-                                            run,
-                                            absence,
-                                            &disks,
-                                            &parts_metadata,
-                                            &errs,
-                                            _read_repair_read_lock_guard.take(),
-                                            _write_lock_guard.as_ref(),
-                                            None,
-                                        )
-                                    })
-                                    .await?
-                                {
-                                    return Ok(healed);
-                                }
-                                return Ok((
-                                    self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                                        .await,
-                                    Some(DiskError::ErasureReadQuorum),
-                                ));
+                            .await;
+                        use super::super::metadata::SubWriteQuorumOverwriteEvidence;
+                        if evidence != SubWriteQuorumOverwriteEvidence::None {
+                            if evidence == SubWriteQuorumOverwriteEvidence::Witnessed
+                                && !opts.dry_run
+                                && allow_incomplete_overwrite_rollback
+                                && let Some(healed) = pin_object_heal_future(|| {
+                                    self.heal_incomplete_overwrite(
+                                        bucket,
+                                        object,
+                                        version_id,
+                                        run,
+                                        absence,
+                                        &disks,
+                                        &parts_metadata,
+                                        &errs,
+                                        _read_repair_read_lock_guard.take(),
+                                        _write_lock_guard.as_ref(),
+                                        None,
+                                    )
+                                })
+                                .await?
+                            {
+                                return Ok(healed);
                             }
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::UnwitnessedBackup => {
-                                return Ok((
-                                    self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                                        .await,
-                                    Some(DiskError::ErasureReadQuorum),
-                                ));
+                            let mut item = self
+                                .default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
+                                .await;
+                            if complete {
+                                item.read_quorum_failure_scope =
+                                    read_quorum_failure_scope(self.set_drive_count, &errs, std::iter::empty());
                             }
+                            return Ok((item, Some(DiskError::ErasureReadQuorum)));
                         }
                         Self::hydrate_selected_fileinfo_part_checksums(&mut latest_meta)?;
                         let protected =
@@ -2012,14 +2057,26 @@ impl SetDisks {
                         let mut out_dated_disks = vec![None; disk_len];
                         let mut disks_to_heal_count = 0;
                         let mut meta_to_heal_count = 0;
+                        let mut unavailable = false;
 
                         for index in 0..online_disks.len() {
-                            let (yes, is_meta, reason) = should_heal_object_on_disk(
-                                &errs[index],
-                                &data_errs_by_disk[&index],
-                                &parts_metadata[index],
-                                &latest_meta,
-                            );
+                            let (yes, is_meta, reason) = if opts.scan_mode == HealScanMode::Deep
+                                && !latest_meta.deleted
+                                && !latest_meta.is_remote()
+                                && errs[index].is_none()
+                                && data_errs_by_disk[&index].contains(&crate::disk::CHECK_PART_UNKNOWN)
+                            {
+                                unavailable = true;
+                                result.integrity_verified = false;
+                                (false, false, Some(DiskError::Timeout))
+                            } else {
+                                should_heal_object_on_disk(
+                                    &errs[index],
+                                    &data_errs_by_disk[&index],
+                                    &parts_metadata[index],
+                                    &latest_meta,
+                                )
+                            };
 
                             if yes {
                                 out_dated_disks[index] = disks[index].clone();
@@ -2086,6 +2143,17 @@ impl SetDisks {
                                 rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_owned();
                         }
 
+                        if unavailable {
+                            if data_errs_by_part
+                                .values()
+                                .any(|states| count_part_not_success(states) > latest_meta.erasure.parity_blocks)
+                            {
+                                return Ok((result, Some(DiskError::ErasureReadQuorum)));
+                            }
+                            if disks_to_heal_count == 0 {
+                                return Ok((result, Some(DiskError::Timeout)));
+                            }
+                        }
                         if disks_to_heal_count == 0 {
                             if _read_repair_read_lock_guard
                                 .as_ref()
@@ -2291,7 +2359,14 @@ impl SetDisks {
                             let has_corrupt_shard = data_errs_by_part
                                 .values()
                                 .any(|part_errs| part_errs.contains(&CHECK_PART_FILE_CORRUPT));
-                            if uses_shared_lock || preserve_unrepairable || !opts.remove || has_corrupt_shard {
+                            if uses_shared_lock || preserve_unrepairable || !opts.remove || has_corrupt_shard || unavailable {
+                                if cannot_heal_err == DiskError::ErasureReadQuorum {
+                                    result.read_quorum_failure_scope = read_quorum_failure_scope(
+                                        self.set_drive_count,
+                                        &errs,
+                                        data_errs_by_part.values().map(Vec::as_slice),
+                                    );
+                                }
                                 return Ok((result, Some(cannot_heal_err)));
                             }
 
@@ -2303,11 +2378,19 @@ impl SetDisks {
                                 Self::read_metadata(&disks, "", bucket, object, version_id, true, true, false)
                                     .await?
                                     .into_legacy();
-                            if self
+                            let safety = self
                                 .dangling_delete_safety(bucket, object, &delete_guard_metadata, &delete_guard_errs, &disks)
-                                .await?
-                                == DanglingDeleteSafety::UnsafeToDelete
-                            {
+                                .await?;
+                            if safety != DanglingDeleteSafety::NoRecoverableCandidate {
+                                if safety == DanglingDeleteSafety::UnsafeToDelete
+                                    && cannot_heal_err == DiskError::ErasureReadQuorum
+                                {
+                                    result.read_quorum_failure_scope = read_quorum_failure_scope(
+                                        self.set_drive_count,
+                                        &errs,
+                                        data_errs_by_part.values().map(Vec::as_slice),
+                                    );
+                                }
                                 return Ok((result, Some(cannot_heal_err)));
                             }
 
@@ -3129,6 +3212,10 @@ impl SetDisks {
                         {
                             return Ok(result);
                         }
+                        if err == DiskError::ErasureReadQuorum {
+                            result.read_quorum_failure_scope =
+                                read_quorum_failure_scope(self.set_drive_count, &errs, std::iter::empty());
+                        }
                         Ok((result, Some(err)))
                     }
                 }
@@ -3214,7 +3301,8 @@ impl SetDisks {
                     }
                     return Ok((item, cleanup.err()));
                 }
-                if !opts.dry_run && allow_explicit_version_regen && !version_id.is_empty() {
+                let mut regeneration = VersionRegeneration::Unchanged;
+                if !opts.dry_run && allow_explicit_version_regen && !Self::is_null_version_request(version_id) {
                     if uses_shared_lock && upgraded_write_guard.is_none() {
                         drop(_read_repair_read_lock_guard.take());
                         let (guard, fresh_meta, fresh_errs) = self
@@ -3231,10 +3319,10 @@ impl SetDisks {
                         parts_metadata = fresh_meta;
                         active_errs = fresh_errs;
                     }
-                    if self
+                    regeneration = self
                         .try_regenerate_explicit_version_meta(bucket, object, version_id, &parts_metadata, &active_errs, &disks)
-                        .await?
-                    {
+                        .await?;
+                    if regeneration == VersionRegeneration::Regenerated {
                         let active_lock_lost = || {
                             upgraded_write_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                                 || _write_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
@@ -3301,11 +3389,14 @@ impl SetDisks {
                     return Ok(result);
                 }
                 if opts.dry_run || uses_shared_lock || preserve_unrepairable || !opts.remove {
-                    return Ok((
-                        self.default_heal_result(FileInfo::default(), &active_errs, bucket, object, version_id)
-                            .await,
-                        Some(err),
-                    ));
+                    let mut result = self
+                        .default_heal_result(FileInfo::default(), &active_errs, bucket, object, version_id)
+                        .await;
+                    if err == DiskError::ErasureReadQuorum && regeneration != VersionRegeneration::Inconclusive {
+                        result.read_quorum_failure_scope =
+                            read_quorum_failure_scope(self.set_drive_count, &active_errs, std::iter::empty());
+                    }
+                    return Ok((result, Some(err)));
                 }
 
                 let lock_owned = _write_lock_guard.is_some() || namespace_owner.is_some();
@@ -3345,16 +3436,21 @@ impl SetDisks {
                     }
                 }
 
-                if self
+                let safety = self
                     .dangling_delete_safety(bucket, object, &parts_metadata, &errs, &disks)
-                    .await?
-                    == DanglingDeleteSafety::UnsafeToDelete
-                {
-                    return Ok((
-                        self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                            .await,
-                        Some(err),
-                    ));
+                    .await?;
+                if safety != DanglingDeleteSafety::NoRecoverableCandidate {
+                    let mut item = self
+                        .default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
+                        .await;
+                    if safety == DanglingDeleteSafety::UnsafeToDelete
+                        && regeneration != VersionRegeneration::Inconclusive
+                        && err == DiskError::ErasureReadQuorum
+                    {
+                        item.read_quorum_failure_scope =
+                            read_quorum_failure_scope(self.set_drive_count, &errs, std::iter::empty());
+                    }
+                    return Ok((item, Some(err)));
                 }
 
                 let data_errs_by_part = HashMap::new();
@@ -3681,6 +3777,11 @@ impl SetDisks {
             )
             .await?
         {
+            if upgrade
+                && read_quorum_failure_scope(self.set_drive_count, errs, std::iter::empty()) != ReadQuorumFailureScope::Object
+            {
+                return Err(DiskError::ErasureReadQuorum);
+            }
             return Ok(None);
         }
         if !can_commit() {
@@ -3730,7 +3831,7 @@ impl SetDisks {
         }
         let Some(resolution) = self
             .discover_incomplete_overwrite_rollbacks(disks, bucket, object, version_id, parts_metadata, errs, false, false)
-            .await
+            .await?
         else {
             return Ok(false);
         };
@@ -3781,9 +3882,9 @@ impl SetDisks {
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
         disks: &[Option<DiskStore>],
-    ) -> disk::error::Result<bool> {
+    ) -> disk::error::Result<VersionRegeneration> {
         let Ok(version_id) = Uuid::parse_str(version_id) else {
-            return Ok(false);
+            return Ok(VersionRegeneration::Unchanged);
         };
         let candidates = parts_metadata
             .iter()
@@ -3807,7 +3908,7 @@ impl SetDisks {
             })
             .collect::<Vec<_>>();
         let Some(candidate) = candidates.first().copied() else {
-            return Ok(false);
+            return Ok(VersionRegeneration::Unchanged);
         };
         let protected = rustfs_filemeta::shard_integrity::descriptor_from_metadata(&candidate.metadata)
             .map_err(DiskError::from)?
@@ -3818,39 +3919,52 @@ impl SetDisks {
         if protected
             && (candidates.len() < candidate.erasure.data_blocks || candidate.parts.iter().any(|part| part.integrity.is_none()))
         {
-            return Ok(false);
+            return Ok(VersionRegeneration::Unchanged);
         }
         let identity = Self::file_info_quorum_hash(candidate);
         if candidates
             .iter()
             .any(|file_info| Self::file_info_quorum_hash(file_info) != identity)
         {
-            return Ok(false);
+            return Ok(VersionRegeneration::Unchanged);
         }
 
         let mut available = 0usize;
-        for disk in disks {
+        let mut observation = VersionRegeneration::Unchanged;
+        for (index, disk) in disks.iter().enumerate() {
             let Some(disk) = disk else {
-                return Ok(false);
+                return Ok(VersionRegeneration::Inconclusive);
             };
-            match disk.check_parts(bucket, object, candidate).await {
-                Ok(response)
-                    if !response.results.is_empty() && response.results.iter().all(|result| *result == CHECK_PART_SUCCESS) =>
-                {
-                    available += 1;
+            #[cfg(test)]
+            let probe = match injected_dangling_check_parts_error(bucket, object, index) {
+                Some(error) => Err(error),
+                None => disk.check_parts(bucket, object, candidate).await,
+            };
+            #[cfg(not(test))]
+            let probe = {
+                let _ = index;
+                disk.check_parts(bucket, object, candidate).await
+            };
+            match probe {
+                Ok(response) => {
+                    if response.results.len() != candidate.parts.len()
+                        || response.results.iter().any(|state| {
+                            !matches!(*state, CHECK_PART_SUCCESS | CHECK_PART_FILE_NOT_FOUND | CHECK_PART_FILE_CORRUPT)
+                        })
+                    {
+                        observation = VersionRegeneration::Inconclusive;
+                    }
+                    if !response.results.is_empty() && response.results.iter().all(|result| *result == CHECK_PART_SUCCESS) {
+                        available += 1;
+                    }
                 }
-                Ok(_)
-                | Err(
-                    DiskError::FileNotFound
-                    | DiskError::FileVersionNotFound
-                    | DiskError::PathNotFound
-                    | DiskError::VolumeNotFound,
-                ) => {}
-                Err(_) => return Ok(false),
+                Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => {}
+                Err(DiskError::VolumeNotFound) => observation = VersionRegeneration::Inconclusive,
+                Err(_) => return Ok(VersionRegeneration::Inconclusive),
             }
         }
         if available < candidate.erasure.data_blocks {
-            return Ok(false);
+            return Ok(observation);
         }
 
         let mut verified_disks = vec![true; disks.len()];
@@ -3874,14 +3988,14 @@ impl SetDisks {
                 *valid = verified.values().all(|parts| parts.get(index) == Some(&CHECK_PART_SUCCESS));
             }
             if verified_disks.iter().filter(|valid| **valid).count() < candidate.erasure.data_blocks {
-                return Ok(false);
+                return Ok(VersionRegeneration::Inconclusive);
             }
         }
 
         let mut wrote = 0usize;
         for (index, disk) in disks.iter().enumerate() {
             let Some(disk) = disk else {
-                return Ok(false);
+                return Ok(VersionRegeneration::Inconclusive);
             };
             let metadata_absent = matches!(
                 errs.get(index).and_then(Option::as_ref),
@@ -3891,7 +4005,7 @@ impl SetDisks {
                 continue;
             }
             let Some(&shard_index) = candidate.erasure.distribution.get(index) else {
-                return Ok(false);
+                return Ok(VersionRegeneration::Inconclusive);
             };
             let mut regenerated = candidate.clone();
             regenerated.fresh = false;
@@ -3911,7 +4025,11 @@ impl SetDisks {
                 }
             }
         }
-        Ok(wrote > 0)
+        Ok(if wrote > 0 {
+            VersionRegeneration::Regenerated
+        } else {
+            VersionRegeneration::Inconclusive
+        })
     }
 
     /// Best-effort orphan-data-dir reclaim for an object that is healthy on this
@@ -4402,7 +4520,7 @@ impl SetDisks {
                 )
             })
         {
-            return Ok(DanglingDeleteSafety::UnsafeToDelete);
+            return Ok(DanglingDeleteSafety::Inconclusive);
         }
 
         let mut candidates = Vec::<RecoverableMetaCandidate>::with_capacity(parts_metadata.len());
@@ -4447,7 +4565,7 @@ impl SetDisks {
                 #[cfg(not(test))]
                 let _ = disk_index;
                 let Some(disk) = disk else {
-                    return Ok(DanglingDeleteSafety::UnsafeToDelete);
+                    return Ok(DanglingDeleteSafety::Inconclusive);
                 };
                 #[cfg(test)]
                 let check_result = match injected_dangling_check_parts_error(bucket, object, disk_index) {
@@ -4458,17 +4576,20 @@ impl SetDisks {
                 let check_result = disk.check_parts(bucket, object, &candidate.file_info).await;
 
                 match check_result {
+                    Ok(resp)
+                        if resp.results.len() != candidate.file_info.parts.len()
+                            || resp.results.iter().any(|code| {
+                                !matches!(*code, CHECK_PART_SUCCESS | CHECK_PART_FILE_NOT_FOUND | CHECK_PART_FILE_CORRUPT)
+                            }) =>
+                    {
+                        return Ok(DanglingDeleteSafety::Inconclusive);
+                    }
                     Ok(resp) if !resp.results.is_empty() && resp.results.iter().all(|result| *result == CHECK_PART_SUCCESS) => {
                         candidate.data_count += 1;
                     }
                     Ok(_) => {}
-                    Err(
-                        DiskError::FileNotFound
-                        | DiskError::FileVersionNotFound
-                        | DiskError::PathNotFound
-                        | DiskError::VolumeNotFound,
-                    ) => {}
-                    Err(_) => return Ok(DanglingDeleteSafety::UnsafeToDelete),
+                    Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => {}
+                    Err(_) => return Ok(DanglingDeleteSafety::Inconclusive),
                 }
             }
         }
@@ -4706,7 +4827,7 @@ impl SetDisks {
 
             let mut drive_state = DriveState::Corrupt;
             if let Some(err) = &errs[index] {
-                if err == &DiskError::FileNotFound || err == &DiskError::VolumeNotFound {
+                if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
                     drive_state = DriveState::Missing;
                 }
             } else {
@@ -5898,6 +6019,7 @@ mod heal_result_report_tests {
         is_retryable_heal_writer_error,
     };
     use super::{HEAL_RENAME_INCOMPLETE, HealRenameFailureScope, HealWriterFailureScope, heal_rollback_backup_dir};
+    use super::{ReadQuorumFailureScope, read_quorum_failure_scope};
     use crate::disk::endpoint::Endpoint;
     use crate::disk::error::DiskError;
     use crate::disk::format::FormatV3;
@@ -6396,6 +6518,60 @@ mod heal_result_report_tests {
         }
     }
 
+    #[test]
+    fn read_quorum_failure_scope_requires_complete_object_evidence() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset, ErrorKind::Other] {
+            let status = crate::io_support::shard_integrity::deep_read_status(&kind.into());
+            assert_eq!(status, crate::disk::CHECK_PART_UNKNOWN);
+            let mut part = [crate::disk::CHECK_PART_SUCCESS; 16];
+            part[0] = status;
+            assert_eq!(super::count_part_not_success(&part), 1);
+            assert_eq!(
+                read_quorum_failure_scope(16, &vec![None; 16], std::iter::once(&part[..])),
+                ReadQuorumFailureScope::Unknown
+            );
+        }
+        for kind in [ErrorKind::InvalidData, ErrorKind::UnexpectedEof] {
+            assert_eq!(
+                crate::io_support::shard_integrity::deep_read_status(&kind.into()),
+                crate::disk::CHECK_PART_FILE_CORRUPT
+            );
+        }
+        use crate::disk::{CHECK_PART_DISK_NOT_FOUND, CHECK_PART_UNKNOWN};
+        let mut errors = vec![None; 16];
+        for error in &mut errors[4..] {
+            *error = Some(DiskError::FileNotFound);
+        }
+        assert_eq!(read_quorum_failure_scope(16, &errors, std::iter::empty()), ReadQuorumFailureScope::Object);
+        assert_eq!(
+            read_quorum_failure_scope(16, &errors[..15], std::iter::empty()),
+            ReadQuorumFailureScope::Unknown
+        );
+        let mut part = [CHECK_PART_SUCCESS; 16];
+        part[0] = CHECK_PART_UNKNOWN;
+        assert_eq!(
+            read_quorum_failure_scope(16, &errors, std::iter::once(&part[..])),
+            ReadQuorumFailureScope::Unknown
+        );
+        part[0] = CHECK_PART_DISK_NOT_FOUND;
+        assert_eq!(
+            read_quorum_failure_scope(16, &errors, std::iter::once(&part[..])),
+            ReadQuorumFailureScope::ErasureSet
+        );
+        for err in [
+            DiskError::Timeout,
+            DiskError::RemoteClientUnavailable("offline".into()),
+            DiskError::DiskNotFound,
+        ] {
+            errors[0] = Some(err);
+            assert_eq!(
+                read_quorum_failure_scope(16, &errors, std::iter::empty()),
+                ReadQuorumFailureScope::ErasureSet
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn deep_heal_preserves_below_quorum_external_parts_without_remove() {
@@ -6473,6 +6649,7 @@ mod heal_result_report_tests {
                         matches!(error, Some(DiskError::ErasureReadQuorum)),
                         "a no-remove heal with surviving same-version data must retain the quorum failure, not classify cleanup grace: {error:?}"
                     );
+                    assert_eq!(result.read_quorum_failure_scope, ReadQuorumFailureScope::Object);
                     assert!(!result.integrity_verified, "below-R data cannot carry a positive integrity proof");
                     for (index, disk) in disks.iter().enumerate() {
                         assert_eq!(
@@ -9925,6 +10102,14 @@ mod heal_result_report_tests {
             );
         }
 
+        let mut version_errs = errs;
+        version_errs[2] = Some(DiskError::FileVersionNotFound);
+        let missing = set
+            .default_heal_result(FileInfo::default(), &version_errs, "bucket", "object", SetDisks::MRF_NULL_VERSION)
+            .await;
+        assert_eq!(missing.before.drives[2].state, DriveState::Missing.to_string());
+        assert_eq!(missing.after.drives[2].state, DriveState::Missing.to_string());
+
         // The offline endpoint appears exactly once, never as a second Corrupt row.
         let offline_ep = set.set_endpoints[1].to_string();
         assert_eq!(
@@ -10165,6 +10350,43 @@ mod heal_result_report_tests {
     }
 
     #[tokio::test]
+    async fn read_quorum_failure_scope_keeps_version_probe_timeouts_unknown() {
+        let bucket = "heal-regeneration-probe-timeout";
+        let object = "external.bin";
+        let data_dir = Uuid::new_v4();
+        let version = Uuid::new_v4();
+        let (_dirs, set, disks) = meta_regen_test_set(bucket, object, &[(data_dir, 1)]).await;
+        let mut metadata = meta_regen_test_fileinfo(object, data_dir, 5, 0);
+        metadata.version_id = Some(version);
+        seed_meta_regen_test_metadata(&disks, 0, bucket, object, &metadata).await;
+        for timeout in [false, true] {
+            let _fault = timeout.then(|| DanglingCheckPartsFailure::install(bucket, object, 1, DiskError::Timeout));
+            let (item, error) = set
+                .heal_object(
+                    bucket,
+                    object,
+                    &version.to_string(),
+                    &HealOpts {
+                        no_lock: true,
+                        remove: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("report explicit version failure");
+            assert_eq!(error, Some(DiskError::ErasureReadQuorum));
+            assert_eq!(
+                item.read_quorum_failure_scope,
+                if timeout {
+                    ReadQuorumFailureScope::Unknown
+                } else {
+                    ReadQuorumFailureScope::Object
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dangling_delete_guard_preserves_conflicting_identities_without_writing_metadata() {
         let bucket = "bucket-delete-guard-conflict";
         let object = "object.bin";
@@ -10208,9 +10430,10 @@ mod heal_result_report_tests {
         );
         let version_id = version_id.to_string();
         assert!(
-            !set.try_regenerate_explicit_version_meta(bucket, object, &version_id, &metadata, &errs, &disks)
+            set.try_regenerate_explicit_version_meta(bucket, object, &version_id, &metadata, &errs, &disks)
                 .await
-                .expect("conflicting explicit-version candidates should be rejected"),
+                .expect("conflicting explicit-version candidates should be rejected")
+                == super::VersionRegeneration::Unchanged,
             "an explicit version must not select between conflicting metadata identities"
         );
         for disk_index in [2, 3] {
@@ -10265,7 +10488,7 @@ mod heal_result_report_tests {
             DanglingDeleteSafety::UnsafeToDelete
         );
 
-        let (_, err) = set
+        let (item, err) = set
             .heal_object(
                 bucket,
                 object,
@@ -10278,6 +10501,7 @@ mod heal_result_report_tests {
             )
             .await
             .expect("unsafe dangling state should be reported without deletion");
+        assert_eq!(item.read_quorum_failure_scope, ReadQuorumFailureScope::Object);
         assert_eq!(err, Some(DiskError::ErasureReadQuorum));
         let surviving = disks[0]
             .as_ref()
@@ -10962,7 +11186,7 @@ mod heal_result_report_tests {
         set.disks.write().await[1] = None;
 
         let mut absence = None;
-        let (_, error) = set
+        let (result, error) = set
             .heal_object_with_absence(
                 bucket,
                 object,
@@ -10979,6 +11203,7 @@ mod heal_result_report_tests {
             )
             .await
             .expect("offline shard state should be reported without removal");
+        assert_eq!(result.read_quorum_failure_scope, ReadQuorumFailureScope::ErasureSet);
         assert!(matches!(error, Some(Error::ErasureReadQuorum)));
         assert!(absence.is_none(), "offline members cannot prove absence");
 
@@ -11141,7 +11366,7 @@ mod heal_result_report_tests {
                 set.dangling_delete_safety(bucket, object, &metadata, &errs, &disks)
                     .await
                     .expect("metadata read uncertainty should be classified"),
-                DanglingDeleteSafety::UnsafeToDelete
+                DanglingDeleteSafety::Inconclusive
             );
         }
     }
@@ -15707,7 +15932,7 @@ mod shard_identity_tests {
                 matches!(get_p1b, Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))),
                 "{label} P1b: GET must fail closed"
             );
-            let (_, heal_p1b_err) = set
+            let (item, heal_p1b_err) = set
                 .heal_object(
                     &bucket,
                     object,
@@ -15720,6 +15945,10 @@ mod shard_identity_tests {
                 )
                 .await
                 .expect("P1b heal result");
+            assert_eq!(
+                item.read_quorum_failure_scope,
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            );
             assert_eq!(heal_p1b_err, Some(DiskError::ErasureReadQuorum), "{label} P1b: heal must fail closed");
             let (_, rr_p1b_err) = set
                 .heal_object_with_retirement(
@@ -15829,7 +16058,7 @@ mod shard_identity_tests {
             assert_eq!(got_p1a, v2, "{label} P1a: GET before heal must serve V2, not uncommitted V3");
 
             // Dry-run heal must fail closed without healing V3 forward or touching disk.
-            let (_, dry_err) = set
+            let (dry_item, dry_err) = set
                 .heal_object(
                     &bucket,
                     object,
@@ -15842,6 +16071,10 @@ mod shard_identity_tests {
                 )
                 .await
                 .expect("P1a dry-run heal result");
+            assert_eq!(
+                dry_item.read_quorum_failure_scope,
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            );
             assert_eq!(dry_err, Some(DiskError::ErasureReadQuorum), "{label} P1a: dry-run must fail closed");
             for bkp in &p1a_bkps {
                 assert!(bkp.exists(), "{label} P1a: dry-run must keep backup");

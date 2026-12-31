@@ -20,7 +20,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,18 +29,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
+use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
 pub const OBJECT_SCHEMA_VERSION: u16 = 1;
@@ -58,14 +56,9 @@ const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const MAX_OBJECT_RESPONSE_BYTES: usize = 16_384;
 const CLEANUP_RESERVE_MAX: Duration = Duration::from_millis(250);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-const OUTPUT_MODE: u32 = 0o600;
 const LOG_COMPONENT_CONNECT: &str = "connect";
 const LOG_SUBSYSTEM_PERFORMANCE_OBJECT: &str = "performance_object";
 const EVENT_OBJECT_CLEANUP_FAILED: &str = "connect_object_cleanup_failed";
@@ -160,77 +153,7 @@ pub struct ObjectTargetUnits {
     pub operation_count: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ObjectOsFamily,
-    architecture: ObjectArchitecture,
-    build_features: Vec<String>,
-}
-
-impl ObjectProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ObjectOsFamily::current(),
-            architecture: ObjectArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum ObjectOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ObjectOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ObjectArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ObjectArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(ObjectProvenance, ObjectOsFamily, ObjectArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalObjectConsent {
@@ -741,6 +664,16 @@ pub enum ObjectPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+impl From<ArtifactError> for ObjectPerformanceError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 pub fn measure_object<'a>(
     request: &'a ObjectPerformanceRequest,
     probe: &'a impl ObjectProbe,
@@ -807,7 +740,7 @@ pub fn sign_object_export(
     }
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
     let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = ObjectEnvelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -824,8 +757,8 @@ pub fn sign_object_export(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: ObjectPayload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: u64::try_from(result_json.len()).map_err(|_| ObjectPerformanceError::LimitExceeded)?,
             sha256: &result_sha256,
@@ -835,7 +768,7 @@ pub fn sign_object_export(
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(ObjectPerformanceError::LimitExceeded);
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
     let decompressed = result_json
         .len()
         .checked_add(envelope_json.len())
@@ -848,7 +781,7 @@ pub fn sign_object_export(
     if unix_now()? >= request.expires_at_unix {
         return Err(ObjectPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ObjectPerformanceError::LimitExceeded);
     }
@@ -894,7 +827,7 @@ pub fn save_signed_object_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
     let mut file = options.open(&temporary).map_err(map_create_error)?;
     let saved = (|| {
@@ -1028,15 +961,15 @@ impl ObjectPerformanceRequest {
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
-            || !resource_names_match(self)
+            || !resource_names_match(&self.organization_name, &self.cluster_name, &self.device_name)
             || self.target_alias.is_empty()
             || self.target_alias.len() > 128
             || !self
                 .target_alias
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-            || !lower_hex_string(&self.provenance.source_commit, 40)
-            || !lower_hex_string(&self.provenance.executable_sha256, 64)
+            || !lower_hex(&self.provenance.source_commit, 40)
+            || !lower_hex(&self.provenance.executable_sha256, 64)
             || !version(&self.provenance.rustfs_version)
             || self.provenance.build_features.len() > MAX_BUILD_FEATURES
             || !self.provenance.build_features.iter().all(|value| build_feature(value))
@@ -1181,78 +1114,6 @@ fn result(
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: ObjectPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectPayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, ObjectPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| ObjectPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| ObjectPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&ObjectSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| ObjectPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, ObjectPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| ObjectPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(ObjectPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| ObjectPerformanceError::Encoding)
-}
-
 fn deployment_endpoint(value: &str) -> Result<Url, ObjectPerformanceError> {
     let mut url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidEndpoint)?;
     let local_http = url.scheme() == "http"
@@ -1289,69 +1150,6 @@ fn proxy_url(value: &str) -> Result<Url, ObjectPerformanceError> {
         return Err(ObjectPerformanceError::InvalidProxy);
     }
     Ok(url)
-}
-
-fn resource_names_match(request: &ObjectPerformanceRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex_string(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn version(value: &str) -> bool {
-    if value.is_empty() || value.len() > 64 {
-        return false;
-    }
-    let (core, prerelease) = value
-        .split_once('-')
-        .map_or((value, None), |(core, prerelease)| (core, Some(prerelease)));
-    let mut parts = core.split('.');
-    let valid_core = (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    }) && parts.next().is_none();
-    valid_core
-        && prerelease.is_none_or(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        })
-}
-
-fn build_feature(value: &str) -> bool {
-    value.len() <= 64
-        && value.as_bytes().split_first().is_some_and(|(first, rest)| {
-            first.is_ascii_lowercase()
-                && rest
-                    .iter()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
-        })
 }
 
 fn elapsed_millis(duration: Duration) -> u64 {

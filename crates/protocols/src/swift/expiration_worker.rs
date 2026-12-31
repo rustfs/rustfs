@@ -55,9 +55,9 @@ use super::storage_api::error::{SwiftStorageError, is_swift_object_not_found, is
 use super::storage_api::object::{
     BucketOperations as _, BucketOptions, HTTPPreconditions, ObjectOperations as _, SwiftExpirationTarget,
 };
+use super::storage_api::require_object_store;
 use super::{
-    SwiftError, SwiftObjectOptions, SwiftResult, get_authoritative_swift_bucket_tagging,
-    record_swift_bucket_object_delete_memory, resolve_swift_object_store_handle,
+    SwiftError, SwiftObjectOptions, SwiftResult, get_authoritative_swift_bucket_tagging, record_swift_bucket_object_delete_memory,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -562,9 +562,7 @@ impl SwiftStorageExpirationBackend {
         if cancel.is_cancelled() {
             return Err(discovery_cancelled_error());
         }
-        let Some(store) = resolve_swift_object_store_handle() else {
-            return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-        };
+        let store = require_object_store()?;
 
         let bucket_opts = BucketOptions::default();
         let listed_buckets = tokio::select! {
@@ -827,9 +825,7 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
     }
 
     async fn object_metadata(&self, bucket: &str, object_key: &str) -> SwiftResult<Option<ExpiringObjectSnapshot>> {
-        let Some(store) = resolve_swift_object_store_handle() else {
-            return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-        };
+        let store = require_object_store()?;
 
         let opts = SwiftObjectOptions::default();
         match store.get_object_info(bucket, object_key, &opts).await {
@@ -847,9 +843,7 @@ impl ExpirationObjectBackend for SwiftStorageExpirationBackend {
     }
 
     async fn delete_object(&self, bucket: &str, object_key: &str, target: &SwiftExpirationTarget) -> SwiftResult<bool> {
-        let Some(store) = resolve_swift_object_store_handle() else {
-            return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-        };
+        let store = require_object_store()?;
 
         // Compare-and-delete under the storage write lock: the observed
         // generation and current x-delete-at are rechecked after the write lock

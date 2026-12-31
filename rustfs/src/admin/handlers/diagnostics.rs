@@ -446,6 +446,53 @@ fn parse_top_locks_limit(uri: &Uri) -> usize {
         .min(TOP_LOCKS_MAX_LIMIT)
 }
 
+pub(super) struct GetTopLocksV5Handler;
+
+fn top_locks_v5_limit(req: &AdminRequest) -> S3Result<usize> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        count: Option<String>,
+    }
+
+    if req.method() != Method::GET || !req.body_is_known_empty() {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let Query { count } = super::pagination_v5::parse_query(req.uri().query())?;
+    let Some(raw) = count else {
+        return Ok(TOP_LOCKS_DEFAULT_LIMIT);
+    };
+    raw.parse::<usize>()
+        .ok()
+        .filter(|count| (1..=TOP_LOCKS_MAX_LIMIT).contains(count) && count.to_string() == raw)
+        .ok_or_else(|| s3_error!(InvalidArgument))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetTopLocksV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let limit = top_locks_v5_limit(&req)?;
+        let app = super::cluster_v5::authorize(&req, AdminAction::TopLocksAdminAction).await?;
+        // A node's physical holders and leases are diagnostic evidence only.
+        // Their identities cannot authorize a V5 force-unlock.
+        let snapshot = super::cluster_v5::detail::running(&req, &app, async {
+            let store = app.object_store();
+            let instance = store
+                .weak_instance_ctx()
+                .upgrade()
+                .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let clients = app.lock_clients().snapshot();
+            if store.setup_is_dist_erasure().await && clients.as_ref().is_none_or(|clients| clients.is_empty()) {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            let clients = clients.map(|clients| clients.values().cloned().collect()).unwrap_or_default();
+            Ok(collect_top_locks_with_clients(limit, instance.lock_manager(), clients).await)
+        })
+        .await?;
+        owned_json_response(StatusCode::OK, &snapshot)
+    }
+}
+
 pub struct TopLocksHandler {}
 
 #[async_trait::async_trait]
@@ -1491,6 +1538,46 @@ mod tests {
 
         assert!(parse_resource("   ").is_none());
         assert!(parse_resource("/").is_none());
+    }
+
+    #[test]
+    fn top_locks_v5_accepts_only_a_bounded_count_and_empty_get() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let path = "/rustfs/admin/v5/topLocks";
+        for (query, expected) in [("", 1000), ("?count=1", 1), ("?count=1000", 1000), ("?count=10000", 10000)] {
+            let req = TestRequest::new(Method::GET, format!("{path}{query}").parse::<Uri>().unwrap()).build();
+            assert_eq!(top_locks_v5_limit(&req).unwrap(), expected);
+        }
+        for query in [
+            "count=0",
+            "count=10001",
+            "count=01",
+            "count=-1",
+            "count=",
+            "count=%2B1",
+            "count=18446744073709551616",
+            "count=1&count=2",
+            "count=1&pageSize=1",
+            "limit=1",
+            "count",
+            "count=%ZZ",
+        ] {
+            let req = TestRequest::new(Method::GET, format!("{path}?{query}").parse::<Uri>().unwrap()).build();
+            assert_eq!(top_locks_v5_limit(&req).unwrap_err().code(), &S3ErrorCode::InvalidArgument, "{query}");
+        }
+        for req in [
+            TestRequest::new(Method::POST, path).build(),
+            TestRequest::new(Method::GET, path).body("{}".to_owned()).build(),
+        ] {
+            assert_eq!(top_locks_v5_limit(&req).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn top_locks_v5_never_collects_for_an_anonymous_request() {
+        let req = build_request(Method::GET, "/rustfs/admin/v5/topLocks?count=1000");
+        assert!(GetTopLocksV5Handler.call(req, Params::new()).await.is_err());
     }
 
     #[test]

@@ -22,7 +22,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,18 +31,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
+use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
 
 pub const SITE_REPLICATION_SCHEMA_VERSION: u16 = 1;
@@ -60,11 +58,6 @@ const MAX_RESULT_BYTES: usize = 262_144;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const OUTPUT_MODE: u32 = 0o600;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 
 static SITE_REPLICATION_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -125,77 +118,7 @@ pub enum SiteReplicationTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiteReplicationProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: OsFamily,
-    architecture: Architecture,
-    build_features: Vec<String>,
-}
-
-impl SiteReplicationProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: OsFamily::current(),
-            architecture: Architecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum OsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl OsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Architecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl Architecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(SiteReplicationProvenance, OsFamily, Architecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSiteReplicationConsent {
@@ -744,6 +667,16 @@ pub enum SiteReplicationPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+impl From<ArtifactError> for SiteReplicationPerformanceError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 pub fn measure_site_replication<'a>(
     request: &'a SiteReplicationPerformanceRequest,
     probe: &'a impl SiteReplicationProbe,
@@ -861,8 +794,8 @@ pub fn sign_site_replication_export(
             source_deployment: &request.cluster_name,
             destination_deployment: &request.destination_cluster_name,
         },
-        payload: Payload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: u64::try_from(result_json.len()).map_err(|_| SiteReplicationPerformanceError::LimitExceeded)?,
             sha256: &result_sha256,
@@ -872,7 +805,7 @@ pub fn sign_site_replication_export(
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(SiteReplicationPerformanceError::LimitExceeded);
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
     let decompressed = result_json
         .len()
         .checked_add(envelope_json.len())
@@ -885,7 +818,7 @@ pub fn sign_site_replication_export(
     if unix_now()? >= request.expires_at_unix {
         return Err(SiteReplicationPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(SiteReplicationPerformanceError::LimitExceeded);
     }
@@ -929,7 +862,7 @@ pub fn save_signed_site_replication_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
     let mut file = options.open(&temporary).map_err(map_create_error)?;
     let saved = (|| {
@@ -1221,7 +1154,7 @@ struct Envelope<'a> {
     nonce: String,
     device_key_id: &'a str,
     targets: Targets<'a>,
-    payload: Payload<'a>,
+    payload: artifact::Payload<'a>,
 }
 
 #[derive(Serialize)]
@@ -1229,56 +1162,6 @@ struct Envelope<'a> {
 struct Targets<'a> {
     source_deployment: &'a str,
     destination_deployment: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Payload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvelopeSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, SiteReplicationPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| SiteReplicationPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| SiteReplicationPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&EnvelopeSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| SiteReplicationPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, SiteReplicationPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| SiteReplicationPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(SiteReplicationPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| SiteReplicationPerformanceError::Encoding)
 }
 
 fn timestamp(value: i64) -> Result<String, SiteReplicationPerformanceError> {
@@ -1442,12 +1325,6 @@ fn resource_names_match(request: &SiteReplicationPerformanceRequest) -> bool {
         && request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
 }
 
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
 fn opaque_alias(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1472,13 +1349,6 @@ fn scratch_bucket(value: &str) -> bool {
         && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && !value.contains("..")
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn build_feature(value: &str) -> bool {

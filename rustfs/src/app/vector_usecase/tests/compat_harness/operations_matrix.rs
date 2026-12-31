@@ -972,8 +972,33 @@ async fn run_operations(target: &CompatTarget, run_prefix: &str, owned: &mut Cre
         404,
         "NotFoundException"
     );
-    target.cleanup_retired_index_bucket(&bucket_main).await;
+    target.delete_empty_bucket(&bucket_main).await;
     owned.bucket_deleted(&bucket_main);
+    assert_sdk_err!(
+        target.sdk.get_vector_bucket().vector_bucket_name(&bucket_main).send().await,
+        404,
+        "NotFoundException"
+    );
+
+    if target.kind.is_rustfs() {
+        let replacement = target
+            .sdk
+            .create_vector_bucket()
+            .vector_bucket_name(&bucket_main)
+            .send()
+            .await
+            .expect("reuse the name immediately after deleting the last index and bucket");
+        owned.bucket_created(&bucket_main);
+        assert_eq!(replacement.vector_bucket_arn(), Some(bucket_main_arn.as_str()));
+        let tags = target
+            .sdk
+            .list_tags_for_resource()
+            .resource_arn(&bucket_main_arn)
+            .send()
+            .await
+            .expect("list tags on the replacement bucket");
+        assert!(tags.tags().is_empty(), "the replacement inherited the original bucket's tags");
+    }
     executed.insert("DeleteVectorBucket".to_owned());
 
     assert_eq!(

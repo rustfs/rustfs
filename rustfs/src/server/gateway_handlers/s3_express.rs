@@ -22,7 +22,7 @@
 //! - Directory-bucket execution helpers invoked by the 27 shared gateway handlers without altering
 //!   general-purpose bucket semantics.
 
-use super::{OpRow, Served, row};
+use super::{OpRow, Served, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
 use crate::app::express_usecase::{
@@ -778,7 +778,7 @@ fn extract_directory_bucket_policy(
 ) -> S3Result<Option<(String, BucketPolicy)>> {
     match res {
         Ok((arn, Some(policy_json))) => {
-            let policy = serde_json::from_str::<BucketPolicy>(&policy_json).map_err(|err| {
+            let policy = BucketPolicy::from_stored_json(policy_json.as_bytes()).map_err(|err| {
                 s3_error!(AccessDenied, "Stored directory bucket policy could not be parsed (failing closed): {err}")
             })?;
             Ok(Some((arn, policy)))
@@ -858,7 +858,7 @@ pub(super) async fn authorize_express_iam(
     let ap_policy_doc = if let Some(ap) = ap_record
         && let Some(ref ap_policy_json) = ap.policy_json
     {
-        let ap_policy = serde_json::from_str::<BucketPolicy>(ap_policy_json)
+        let ap_policy = BucketPolicy::from_stored_json(ap_policy_json.as_bytes())
             .map_err(|err| s3_error!(AccessDenied, "Stored access point policy could not be parsed (failing closed): {err}"))?;
         Some((ap.arn.as_str(), ap_policy))
     } else {
@@ -2655,12 +2655,8 @@ pub(super) async fn execute_get_object(
         extra.insert(http::header::ETAG, hv);
     }
     populate_object_checksum_headers(&mut extra, entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let status = if selection.range.is_some() { 206 } else { 200 };
@@ -2673,6 +2669,7 @@ pub(super) async fn execute_get_object(
         selection.content_length.unsigned_abs(),
         started.elapsed().as_micros() as u64,
     );
+    let entry = snapshot.entry;
     let output = dto::GetObjectOutput {
         body: Some(body),
         accept_ranges: Some("bytes".to_owned()),
@@ -2680,10 +2677,11 @@ pub(super) async fn execute_get_object(
         content_length: Some(selection.content_length),
         content_range: selection.content_range,
         parts_count: selection.parts_count,
-        content_type: Some(entry.content_type.clone()),
+        content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
-        ssekms_key_id: entry.kms_key_id.clone(),
+        ssekms_key_id: entry.kms_key_id,
         bucket_key_enabled: (entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms).then_some(entry.bucket_key_enabled),
         ..Default::default()
     };
@@ -2722,12 +2720,8 @@ pub(super) async fn execute_head_object(
     }
     let selection = select_read(&entry, input.range.as_ref().map(|r| r.as_str()), input.part_number)?;
     populate_object_checksum_headers(&mut extra, &entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let output = dto::HeadObjectOutput {
@@ -2737,6 +2731,7 @@ pub(super) async fn execute_head_object(
         content_range: selection.content_range,
         parts_count: selection.parts_count,
         content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
         ssekms_key_id: entry.kms_key_id,
@@ -4473,6 +4468,27 @@ mod projected_read_tests {
         entry.logical_size = 384;
         let empty = select_read_window(&entry, None, Some(65), 64).expect("empty part");
         assert_eq!((empty.content_length, empty.range, empty.parts_count), (0, None, Some(65)));
+    }
+
+    #[test]
+    fn legacy_null_if_exists_is_readable_only_for_stored_directory_policies() {
+        let arn = "arn:aws:s3express:us-east-1:123456789012:bucket/demo--use1-az1--x-s3";
+        let raw = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": {"AWS": ["alice"]},
+                "Action": ["s3express:CreateSession"],
+                "Resource": [arn],
+                "Condition": {"NullIfExists": {"s3express:SessionMode": "false"}}
+            }]
+        })
+        .to_string();
+        let (_, policy) = extract_directory_bucket_policy(Ok((arn.to_owned(), Some(raw.clone()))))
+            .unwrap()
+            .unwrap();
+        policy.is_valid().expect("previously accepted policy");
+        assert!(validate_directory_policy_document(&raw).is_err());
     }
 
     #[tokio::test]

@@ -19,23 +19,21 @@
 //! raw admin responses and object data never enter the result.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use base64_simd::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::ProfileProvenance;
+use super::artifact::{self, ArtifactError};
+use super::validation::{resource_names_match, uuid7};
 use crate::DeviceIdentity;
 
 pub const HEALTH_SCHEMA_VERSION: u16 = 1;
@@ -50,10 +48,6 @@ pub const HEALTH_CATALOG_CHECKS: usize = 13;
 
 pub const MAX_HEALTH_DRIVES: usize = 1_024;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const RESOURCE_ALIAS: &str = "cluster-1";
 
 const ALLOWED_FLAGS: [&str; 8] = [
@@ -300,6 +294,15 @@ pub enum HealthError {
     Encoding,
 }
 
+impl From<ArtifactError> for HealthError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding | ArtifactError::Io(_) => Self::Encoding,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HealthSaveError {
     #[error("health_export_invalid_request")]
@@ -437,7 +440,7 @@ pub fn sign_health_export(
     }
     let device_key_id = hex_lower(&Sha256::digest(identity.public_key_der()));
     let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = HealthEnvelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -454,8 +457,8 @@ pub fn sign_health_export(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: HealthPayload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: u64::try_from(result_json.len()).unwrap_or(u64::MAX),
             sha256: &result_sha256,
@@ -465,9 +468,9 @@ pub fn sign_health_export(
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(HealthError::LimitExceeded);
     }
-    let envelope_signature = signature_document(identity, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(identity, &device_key_id, &envelope_json)?;
     check_cancel(cancel)?;
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_HEALTH_OUTPUT_BYTES {
         return Err(HealthError::LimitExceeded);
     }
@@ -623,7 +626,7 @@ fn validate_request(request: &HealthServiceRequest, now: i64) -> Result<(), Heal
         || !uuid7(&request.run_uid)
         || !uuid7(&request.artifact_uid)
         || !uuid7(&request.consent.consent_uid)
-        || !resource_names_match(request)
+        || !resource_names_match(&request.organization_name, &request.cluster_name, &request.device_name)
         || !request.provenance.is_valid()
     {
         return Err(HealthError::InvalidRequest);
@@ -639,104 +642,10 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), HealthError> {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HealthEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: HealthPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HealthPayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HealthSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(identity: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, HealthError> {
-    let pkcs8 = identity.to_pkcs8_der().map_err(|_| HealthError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| HealthError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&HealthSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| HealthError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, HealthError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(0o600);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| HealthError::Encoding)?;
-        writer.write_all(bytes).map_err(|_| HealthError::Encoding)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| HealthError::Encoding)
-}
-
 fn timestamp(value: i64) -> Result<String, HealthError> {
     DateTime::<Utc>::from_timestamp(value, 0)
         .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
         .ok_or(HealthError::InvalidRequest)
-}
-
-fn resource_names_match(request: &HealthServiceRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

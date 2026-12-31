@@ -640,6 +640,8 @@ mod health;
 mod lock;
 mod metrics;
 mod read_version_stream;
+mod rename_stream;
+pub(crate) use rename_stream::RenameStreamPeer;
 
 pub struct NodeService {
     local_peer: LocalPeerS3Client,
@@ -9000,7 +9002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_recovery_exists_rpc_reports_exact_key_evidence_without_mutation() {
+    async fn delete_recovery_rpc_reports_scoped_evidence_without_mutation() {
         use crate::storage::storage_api::{DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
         let fixture = target_rpc_fixture().await;
         let set = fixture
@@ -9091,6 +9093,52 @@ mod tests {
                 rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcReply>(&response.result).expect("decode evidence reply"),
                 DeleteRecoveryRpcReply::Evidence { present } if present == expected
             ));
+        }
+        for (prefix, expected) in [("obj", true), ("object/", false), ("other", false), ("", true)] {
+            let mut cursor = None;
+            let mut keys = std::collections::BTreeSet::new();
+            loop {
+                let mut request = Request::new(RecoverDeleteTransactionRequest {
+                    disk: configured.endpoint().to_string(),
+                    volume: volume.to_owned(),
+                    protocol_version: 1,
+                    operation: rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::DiscoverPrefix {
+                        prefix: prefix.to_owned(),
+                        cursor,
+                        limit: 1,
+                    })
+                    .expect("encode prefix request")
+                    .into(),
+                });
+                let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
+                    .expect("canonical prefix request");
+                set_tonic_canonical_body_digest(&mut request, &body).expect("prefix digest");
+                mark_v2_authenticated(&mut request);
+                let response = service
+                    .recover_delete_transaction(request)
+                    .await
+                    .expect("prefix RPC response")
+                    .into_inner();
+                assert!(response.success, "prefix RPC failed: {:?}", response.error);
+                let DeleteRecoveryRpcReply::Discovered(page) =
+                    rustfs_protos::decode_delete_recovery_payload(&response.result).expect("decode discovery reply")
+                else {
+                    panic!("unexpected prefix reply")
+                };
+                keys.extend(page.transactions.into_iter().map(|id| id.object));
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                keys,
+                if expected {
+                    std::collections::BTreeSet::from(["object".to_owned()])
+                } else {
+                    Default::default()
+                }
+            );
         }
         assert_eq!(
             disk.read_all(volume, &record).await.expect("read retained evidence"),

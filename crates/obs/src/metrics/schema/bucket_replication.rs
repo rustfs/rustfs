@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{MetricDescriptor, MetricName, new_counter_md, new_gauge_md, subsystems};
-use std::sync::LazyLock;
+use crate::{MetricName, subsystems};
 
 /// Bucket level replication metric descriptor
 pub const BUCKET_L: &str = "bucket";
@@ -59,470 +58,318 @@ const TARGET_LAST_HOUR_FAILED_COUNT: &str = "target_last_hour_failed_count";
 
 const BUCKET_TARGET_LABELS: [&str; 2] = [BUCKET_L, TARGET_ARN_L];
 
-pub static BUCKET_REPL_LAST_HR_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+metric_descriptors! {
+    subsystems::BUCKET_REPLICATION;
+
+    BUCKET_REPL_LAST_HR_FAILED_BYTES_MD = new_gauge_md(
         MetricName::LastHourFailedBytes,
         "Total number of bytes failed at least once to replicate in the last hour on a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_LAST_HOUR_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(TARGET_LAST_HOUR_FAILED_BYTES),
+    BUCKET_REPL_TARGET_LAST_HOUR_FAILED_BYTES_MD = new_gauge_md(
+        TARGET_LAST_HOUR_FAILED_BYTES,
         "Total number of bytes failed at least once to replicate in the last hour on a bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_LAST_HR_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_LAST_HR_FAILED_COUNT_MD = new_gauge_md(
         MetricName::LastHourFailedCount,
         "Total number of objects which failed replication in the last hour on a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_LAST_HOUR_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(TARGET_LAST_HOUR_FAILED_COUNT),
+    BUCKET_REPL_TARGET_LAST_HOUR_FAILED_COUNT_MD = new_gauge_md(
+        TARGET_LAST_HOUR_FAILED_COUNT,
         "Total number of objects which failed replication in the last hour on a bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_LAST_MIN_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_LAST_MIN_FAILED_BYTES_MD = new_gauge_md(
         MetricName::LastMinFailedBytes,
         "Total number of bytes failed at least once to replicate in the last full minute on a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_LAST_MIN_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(TARGET_LAST_MIN_FAILED_BYTES),
+    BUCKET_REPL_TARGET_LAST_MIN_FAILED_BYTES_MD = new_gauge_md(
+        TARGET_LAST_MIN_FAILED_BYTES,
         "Total number of bytes failed at least once to replicate in the last full minute on a bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_LAST_MIN_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_LAST_MIN_FAILED_COUNT_MD = new_gauge_md(
         MetricName::LastMinFailedCount,
         "Total number of objects which failed replication in the last full minute on a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_LAST_MIN_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(TARGET_LAST_MIN_FAILED_COUNT),
+    BUCKET_REPL_TARGET_LAST_MIN_FAILED_COUNT_MD = new_gauge_md(
+        TARGET_LAST_MIN_FAILED_COUNT,
         "Total number of objects which failed replication in the last full minute on a bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_LATENCY_MS_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_LATENCY_MS_MD = new_gauge_md(
         MetricName::LatencyMilliSec,
         "Replication latency on a bucket in milliseconds",
         &[BUCKET_L, OPERATION_L, RANGE_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_CURRENT_BACKLOG_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(CURRENT_BACKLOG_BYTES),
+    BUCKET_REPL_CURRENT_BACKLOG_BYTES_MD = new_gauge_md(
+        CURRENT_BACKLOG_BYTES,
         "Current number of bytes admitted to the in-memory replication worker queues for a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_CURRENT_BACKLOG_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(CURRENT_BACKLOG_COUNT),
+    BUCKET_REPL_CURRENT_BACKLOG_COUNT_MD = new_gauge_md(
+        CURRENT_BACKLOG_COUNT,
         "Current number of objects admitted to the in-memory replication worker queues for a bucket",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(CURRENT_TARGET_BACKLOG_COUNT),
+    BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD = new_gauge_md(
+        CURRENT_TARGET_BACKLOG_COUNT,
         "Current number of target-scoped operations admitted to in-memory replication worker queues for a bucket and target ARN",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(CURRENT_TARGET_BACKLOG_BYTES),
+    BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD = new_gauge_md(
+        CURRENT_TARGET_BACKLOG_BYTES,
         "Current bytes in target-scoped operations admitted to in-memory replication worker queues for a bucket and target ARN",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_DURABLE_MRF_AVAILABLE_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(DURABLE_MRF_AVAILABLE),
+    BUCKET_REPL_DURABLE_MRF_AVAILABLE_MD = new_gauge_md(
+        DURABLE_MRF_AVAILABLE,
         "Whether the durable MRF backlog snapshot is available for this bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_DURABLE_MRF_BACKLOG_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(DURABLE_MRF_BACKLOG_COUNT),
+    BUCKET_REPL_DURABLE_MRF_BACKLOG_COUNT_MD = new_gauge_md(
+        DURABLE_MRF_BACKLOG_COUNT,
         "Current number of objects in the durable MRF backlog file for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_DURABLE_MRF_BACKLOG_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(DURABLE_MRF_BACKLOG_BYTES),
+    BUCKET_REPL_DURABLE_MRF_BACKLOG_BYTES_MD = new_gauge_md(
+        DURABLE_MRF_BACKLOG_BYTES,
         "Current bytes in the durable MRF backlog file for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(DURABLE_MRF_TARGET_BACKLOG_COUNT),
+    BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD = new_gauge_md(
+        DURABLE_MRF_TARGET_BACKLOG_COUNT,
         "Current number of target-scoped operations in the durable MRF backlog file for a bucket and target ARN on this node",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(DURABLE_MRF_TARGET_BACKLOG_BYTES),
+    BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD = new_gauge_md(
+        DURABLE_MRF_TARGET_BACKLOG_BYTES,
         "Current bytes in target-scoped operations in the durable MRF backlog file for a bucket and target ARN on this node",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_PENDING_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(MRF_PENDING_COUNT),
+    BUCKET_REPL_MRF_PENDING_COUNT_MD = new_gauge_md(
+        MRF_PENDING_COUNT,
         "Current number of MRF entries waiting to be flushed to the durable recovery file for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_PENDING_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(MRF_PENDING_BYTES),
+    BUCKET_REPL_MRF_PENDING_BYTES_MD = new_gauge_md(
+        MRF_PENDING_BYTES,
         "Current bytes represented by MRF entries waiting to be flushed to the durable recovery file for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_DROPPED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(MRF_DROPPED_COUNT),
+    BUCKET_REPL_MRF_DROPPED_COUNT_MD = new_counter_md(
+        MRF_DROPPED_COUNT,
         "Total number of MRF entries dropped after the bounded pending backlog cap was reached for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_MISSED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(MRF_MISSED_COUNT),
+    BUCKET_REPL_MRF_MISSED_COUNT_MD = new_counter_md(
+        MRF_MISSED_COUNT,
         "Total number of MRF entries that could not be admitted to the save channel for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_FLUSH_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(MRF_FLUSH_FAILURES),
+    BUCKET_REPL_MRF_FLUSH_FAILURES_MD = new_counter_md(
+        MRF_FLUSH_FAILURES,
         "Total number of durable MRF flush failures observed while a bucket had pending MRF entries on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_MRF_LAST_FLUSH_DURATION_MILLIS_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::from(MRF_LAST_FLUSH_DURATION_MILLIS),
+    BUCKET_REPL_MRF_LAST_FLUSH_DURATION_MILLIS_MD = new_gauge_md(
+        MRF_LAST_FLUSH_DURATION_MILLIS,
         "Duration in milliseconds of the last durable MRF flush that touched pending entries for a bucket on this node",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_TOTAL_MD = new_counter_md(
         MetricName::ProxiedDeleteTaggingRequestsTotal,
         "Number of DELETE tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_GET_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_GET_REQUESTS_FAILURES_MD = new_counter_md(
         MetricName::ProxiedGetRequestsFailures,
         "Number of failures in GET requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_GET_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_GET_REQUESTS_TOTAL_MD = new_counter_md(
         MetricName::ProxiedGetRequestsTotal,
         "Number of GET requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_FAILURES_MD = new_counter_md(
         MetricName::ProxiedGetTaggingRequestFailures,
         "Number of failures in GET tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_TOTAL_MD = new_counter_md(
         MetricName::ProxiedGetTaggingRequestsTotal,
         "Number of GET tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_HEAD_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_HEAD_REQUESTS_FAILURES_MD = new_counter_md(
         MetricName::ProxiedHeadRequestsFailures,
         "Number of failures in HEAD requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_HEAD_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_HEAD_REQUESTS_TOTAL_MD = new_counter_md(
         MetricName::ProxiedHeadRequestsTotal,
         "Number of HEAD requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_FAILURES_MD = new_counter_md(
         MetricName::ProxiedPutTaggingRequestFailures,
         "Number of failures in PUT tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_PUT_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(PROXIED_PUT_REQUESTS_FAILURES),
+    BUCKET_REPL_PROXIED_PUT_REQUESTS_FAILURES_MD = new_counter_md(
+        PROXIED_PUT_REQUESTS_FAILURES,
         "Number of failures in PUT requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_PUT_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(PROXIED_PUT_REQUESTS_TOTAL),
+    BUCKET_REPL_PROXIED_PUT_REQUESTS_TOTAL_MD = new_counter_md(
+        PROXIED_PUT_REQUESTS_TOTAL,
         "Number of PUT requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_TOTAL_MD = new_counter_md(
         MetricName::ProxiedPutTaggingRequestsTotal,
         "Number of PUT tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_SENT_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_SENT_BYTES_MD = new_counter_md(
         MetricName::SentBytes,
         "Total number of bytes replicated to the target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_SENT_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(TARGET_SENT_BYTES),
+    BUCKET_REPL_TARGET_SENT_BYTES_MD = new_counter_md(
+        TARGET_SENT_BYTES,
         "Total number of bytes replicated to a bucket replication target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_SENT_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_SENT_COUNT_MD = new_counter_md(
         MetricName::SentCount,
         "Total number of objects replicated to the target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_SENT_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(TARGET_SENT_COUNT),
+    BUCKET_REPL_TARGET_SENT_COUNT_MD = new_counter_md(
+        TARGET_SENT_COUNT,
         "Total number of objects replicated to a bucket replication target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_RESYNC_STARTED_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(RESYNC_STARTED_TOTAL),
+    BUCKET_REPL_RESYNC_STARTED_TOTAL_MD = new_counter_md(
+        RESYNC_STARTED_TOTAL,
         "Total number of bucket replication resync runs started",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_RESYNC_COMPLETED_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(RESYNC_COMPLETED_TOTAL),
+    BUCKET_REPL_RESYNC_COMPLETED_TOTAL_MD = new_counter_md(
+        RESYNC_COMPLETED_TOTAL,
         "Total number of bucket replication resync runs completed",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_RESYNC_FAILED_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(RESYNC_FAILED_TOTAL),
+    BUCKET_REPL_RESYNC_FAILED_TOTAL_MD = new_counter_md(
+        RESYNC_FAILED_TOTAL,
         "Total number of bucket replication resync runs failed",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_RESYNC_CANCELED_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(RESYNC_CANCELED_TOTAL),
+    BUCKET_REPL_RESYNC_CANCELED_TOTAL_MD = new_counter_md(
+        RESYNC_CANCELED_TOTAL,
         "Total number of bucket replication resync runs canceled",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_RESYNC_DURATION_MS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(RESYNC_DURATION_MS_TOTAL),
+    BUCKET_REPL_RESYNC_DURATION_MS_TOTAL_MD = new_counter_md(
+        RESYNC_DURATION_MS_TOTAL,
         "Total elapsed time of finished bucket replication resync runs in milliseconds",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TOTAL_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_TOTAL_FAILED_BYTES_MD = new_counter_md(
         MetricName::TotalFailedBytes,
         "Total number of bytes failed at least once to replicate since server start",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_TOTAL_FAILED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(TARGET_TOTAL_FAILED_BYTES),
+    BUCKET_REPL_TARGET_TOTAL_FAILED_BYTES_MD = new_counter_md(
+        TARGET_TOTAL_FAILED_BYTES,
         "Total number of bytes failed at least once to replicate since server start by bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TOTAL_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_TOTAL_FAILED_COUNT_MD = new_counter_md(
         MetricName::TotalFailedCount,
         "Total number of objects which failed replication since server start",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_TARGET_TOTAL_FAILED_COUNT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::from(TARGET_TOTAL_FAILED_COUNT),
+    BUCKET_REPL_TARGET_TOTAL_FAILED_COUNT_MD = new_counter_md(
+        TARGET_TOTAL_FAILED_COUNT,
         "Total number of objects which failed replication since server start by bucket and target ARN",
         &BUCKET_TARGET_LABELS,
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_BANDWIDTH_LIMIT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_BANDWIDTH_LIMIT_MD = new_gauge_md(
         MetricName::BandwidthLimitBytesPerSecond,
         "Configured bandwidth limit for replication in bytes per second",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_BANDWIDTH_CURRENT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    BUCKET_REPL_BANDWIDTH_CURRENT_MD = new_gauge_md(
         MetricName::BandwidthCurrentBytesPerSecond,
         "Current replication bandwidth in bytes per second (EWMA)",
         &[BUCKET_L, TARGET_ARN_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_FAILURES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_FAILURES_MD = new_counter_md(
         MetricName::ProxiedDeleteTaggingRequestFailures,
         "Number of failures in DELETE tagging requests proxied to replication target",
         &[BUCKET_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
 
-pub static BUCKET_REPL_PROXY_REQUESTS_TOTAL_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
-        MetricName::Custom("proxy_requests_total".to_string()),
+    BUCKET_REPL_PROXY_REQUESTS_TOTAL_MD = new_counter_md(
+        "proxy_requests_total",
         "Total number of bucket replication proxy requests by operation and result",
         &[BUCKET_L, OPERATION_L, RESULT_L],
-        subsystems::BUCKET_REPLICATION,
-    )
-});
+    );
+}

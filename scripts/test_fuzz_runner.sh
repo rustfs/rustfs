@@ -7,6 +7,29 @@ REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 TMP_ROOT=$(mktemp -d)
 trap 'rm -rf "$TMP_ROOT"' EXIT HUP INT TERM
 
+# The job matrix must compile each profile once, with exactly one artifact per
+# target lookup. A ninth core target must reuse an existing upload slot.
+plan="$REPO_ROOT/scripts/fuzz/group_builds.jq"
+printf '%s\n' '[]' | jq -r -f "$plan" > "$TMP_ROOT/empty"
+grep -Fx 'matrix={"include":[]}' "$TMP_ROOT/empty"
+grep -Fx 'artifacts={}' "$TMP_ROOT/empty"
+printf '%s\n' '["a","b","c","d","fuzz_s3_select_sql","e","f","g","h","i"]' |
+    jq -r -f "$plan" > "$TMP_ROOT/groups"
+sed -n 's/^matrix=//p' "$TMP_ROOT/groups" | jq -e '.include == [
+    {profile:"core", parts:8, targets_csv:"a,b,c,d,e,f,g,h,i"},
+    {profile:"s3-select", parts:1, targets_csv:"fuzz_s3_select_sql"}
+]'
+sed -n 's/^artifacts=//p' "$TMP_ROOT/groups" | jq -e '. == {
+    a:"core-0", b:"core-1", c:"core-2", d:"core-3", e:"core-4", f:"core-5",
+    g:"core-6", h:"core-7", i:"core-0", fuzz_s3_select_sql:"s3-select-0"
+}'
+for invalid in '["a","a"]' '["../a"]'; do
+    if printf '%s\n' "$invalid" | jq -r -f "$plan" >/dev/null 2>&1; then
+        echo "Invalid fuzz selection accepted: $invalid" >&2
+        exit 1
+    fi
+done
+
 mkdir -p "$TMP_ROOT/bin"
 for target in path_containment sigv4_request notify_xml; do
     cat > "$TMP_ROOT/bin/$target" <<'EOF'

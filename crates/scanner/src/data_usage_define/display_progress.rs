@@ -76,10 +76,7 @@ async fn read_display_progress<S: ScannerObjectIO>(
     store: Arc<S>,
     path: &str,
 ) -> StorageResult<(Option<BucketScanProgressSource>, DataUsageCacheRevision)> {
-    let opts = ObjectOptions {
-        no_lock: true,
-        ..Default::default()
-    };
+    let opts = crate::scanner_internal_read_options();
     let mut reader = match store
         .get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &opts)
         .await

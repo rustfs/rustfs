@@ -108,6 +108,26 @@ impl TelemetryTransport {
         value: &'a T,
         expected_status: StatusCode,
     ) -> futures::future::BoxFuture<'a, Result<TelemetryDelivery, TelemetryError>> {
+        self.post_inner(collection, value, expected_status, true)
+    }
+
+    /// A challenge and its measurement are bound to a single credential. A rejection
+    /// is terminal even if the credential store changes while the request is in flight.
+    pub(crate) fn post_once<'a, T: Serialize + Sync>(
+        &'a self,
+        collection: &'a str,
+        value: &'a T,
+    ) -> futures::future::BoxFuture<'a, Result<TelemetryDelivery, TelemetryError>> {
+        self.post_inner(collection, value, StatusCode::OK, false)
+    }
+
+    fn post_inner<'a, T: Serialize + Sync>(
+        &'a self,
+        collection: &'a str,
+        value: &'a T,
+        expected_status: StatusCode,
+        allow_credential_refresh: bool,
+    ) -> futures::future::BoxFuture<'a, Result<TelemetryDelivery, TelemetryError>> {
         Box::pin(async move {
             let mut authenticated = self.authenticated_client().await?;
             let mut refreshed = false;
@@ -131,6 +151,12 @@ impl TelemetryTransport {
                 };
                 let status = response.status();
                 if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && !refreshed {
+                    if !allow_credential_refresh {
+                        return Ok(TelemetryDelivery::AuthenticationStopped {
+                            status: status.as_u16(),
+                            reason: None,
+                        });
+                    }
                     let current = self.authenticated_client().await?;
                     if current.credential_fingerprint != authenticated.credential_fingerprint {
                         authenticated = current;

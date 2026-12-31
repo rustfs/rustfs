@@ -105,7 +105,7 @@ A warning with `event=delete_recovery_status` and `state=hint_recovery_corrupt` 
 
 When the retired shard directory also contains `xl.meta.bkp`, preserve the entire directory. For a committed single null-version deletion to absence, recovery can retire its own marker while leaving the shards and backup together for set-wide verification. A matching directory name alone cannot prove that a backup is obsolete. Do not move the backup or retry DELETE as a cleanup procedure.
 
-Query `GET /rustfs/admin/v3/scanner/status` on each node for `delete_recovery_status`. The field is absent on older versions and until the local store registers its recovery worker. `pending_keys` counts distinct keys queued or in progress, including the `in_flight` subset. A new hint for an active key counts once. The `missing_quorum_waiters`, `blocked`, `corrupt`, and `failed` counts describe queued retries by reason. `rescan_pending` indicates an outstanding discovery request. An empty queue alone cannot establish that all on-disk records have been discovered or settled.
+Query `GET /rustfs/admin/v5/scanner?view=DETAIL` on each node’s admin listener for `delete_recovery_status`. The field is absent on older versions and until the local store registers its recovery worker. `pending_keys` counts distinct keys queued or in progress, including the `in_flight` subset. A new hint for an active key counts once. The `missing_quorum_waiters`, `blocked`, `corrupt`, and `failed` counts describe queued retries by reason. `rescan_pending` indicates an outstanding discovery request. An empty queue alone cannot establish that all on-disk records have been discovered or settled.
 
 When diagnosing high disk reads after a restart, separate raw discovery from settlement of already discovered keys. Sample the `delete_recovery` subsystem's discovery and settlement retry events alongside per-drive operations and foreground latency over the same time interval. These events report changes in retry state; their count is not a count of disk reads. A full sweep that completes without deferred sources and with at least one completed scan unit emits an info-level `delete_recovery_status` event with `state=discovery_complete`, `deferred_sources=0`, `pending_keys`, and `completed_scans` at startup and at the hourly anti-entropy sweep. A sweep with deferred sources or no completed scan emits no completion event, so a clean completion is distinguishable from a scheduler that never ran, stalled, or had no sources. The ECStore recovery worker runs independently of the scanner and HealManager switches. Stopping an admin heal or accepting a legacy MRF responsibility does not settle a delete transaction. Leave the on-disk records in place: they are the evidence recovery needs to finish or roll back that deletion.
 
@@ -158,7 +158,7 @@ version as an idempotent no-op.
 
 ## Inspecting blocked deletes
 
-Use an account with the Heal admin permission. With a CLI that provides `rc admin heal delete-residue`, list the bucket, inspect a candidate by its exact key and reported pool/set, and save the inspection before considering an action. These operations are also available through the signed Admin API under `/rustfs/admin/v4/heal/delete-residue`.
+Use an account with the Heal admin permission. With a CLI that provides `rc admin heal delete-residue`, list the bucket, inspect a candidate by its exact key and reported pool/set, and save the inspection before considering an action. Send signed Admin API requests to the dedicated admin listener under `/rustfs/admin/v5/`.
 
 For example, list the first page on a node-specific alias, resume with its cursor, and inspect the exact key on the pool and set returned in the page.
 
@@ -170,10 +170,10 @@ rc admin heal delete-residue inspect NODE --bucket BUCKET --object 'prefix/key' 
 
 | Operation | Request | Result |
 | --- | --- | --- |
-| List physical candidates | `GET ?bucket=BUCKET&limit=32` | One page from a configured drive. The default limit is 32, with a range of 1 to 64. Read `source`, `sourceStatus`, `candidates`, and `nextCursor`. |
-| Continue listing | `GET ?bucket=BUCKET&limit=32&cursor=TOKEN` | Send the single-use token back to the same node. Continue even after an empty page if it carries a token. Tokens expire after five minutes of inactivity. Restart the listing after expiry, a bucket recreation, or a drive identity change. |
-| Inspect one key | `GET /inspect?bucket=BUCKET&object=KEY&pool=0&set=0` | The bucket incarnation, configured participants, per-transaction evidence, reason, and a fingerprint only when a fresh discard is eligible. URL-encode query values. |
-| Discard eligible legacy evidence | `POST /discard` with JSON `{"bucket":"BUCKET","object":"KEY","pool":0,"set":0,"expectedFingerprint":"<inspection fingerprint>"}` | Rechecks and conditionally discards eligible evidence in the selected set. The evidence describes the pre-discard inspection. Check the returned number of reclaimed transaction groups. |
+| List physical candidates | `GET deleteResidues?view=DETAIL&bucket=BUCKET&limit=32` | One page from a configured drive. The default limit is 32, with a range of 1 to 64. Read `source`, `sourceStatus`, `candidates`, and `nextCursor`. |
+| Continue listing | `GET deleteResidues?view=DETAIL&bucket=BUCKET&limit=32&cursor=TOKEN` | Send the single-use token back to the same node. Continue even after an empty page if it carries a token. Tokens expire after five minutes of inactivity. Restart the listing after expiry, a bucket recreation, or a drive identity change. |
+| Inspect one key | `GET deleteResidueInspection?bucket=BUCKET&object=KEY&pool=0&set=0` | The bucket incarnation, configured participants, per-transaction evidence and reason. Use the returned resource `name` and the fingerprint only when a fresh discard is eligible. URL-encode query values. |
+| Discard eligible legacy evidence | `POST {name}:discard?view=DETAIL` with JSON `{"requestId":"<UUID v4>","expectedFingerprint":"<inspection fingerprint>"}` | Rechecks and conditionally discards eligible evidence in the selected set. The evidence describes the pre-discard inspection. Check the returned number of reclaimed transaction groups. |
 
 On a legacy bucket without a persisted incarnation, either the first list or a direct inspection can initialize that identity under the bucket lifecycle lock. Neither operation changes object data or delete evidence. You can inspect a key without listing first, including during decommissioning or rebalancing. Discard requires a previously persisted identity and defers while the pool is moving or suspended.
 
@@ -183,7 +183,7 @@ Preserve the original volumes or a snapshot first. Discard is suitable only when
 
 When one drive holds multiple legacy backups for a key, the drive must validate all of them together before inspection can issue a fingerprint. Overlapping data directories or a peer that cannot perform that check prevent cleanup. The reported `reclaimed` count refers to transaction groups across the selected set, regardless of the number of physical copies.
 
-A PUT, bucket recreation, drive replacement or recovery attempt can invalidate an inspection. Discard rechecks the evidence under lock and rejects a stale fingerprint with HTTP 412. Discard is not atomic across drives. After a lost response or drive failure, inspect again and review the remaining evidence before issuing another action. Discard does not acknowledge a historical commit or remove an application object through S3.
+A PUT, bucket recreation, drive replacement or recovery attempt can invalidate an inspection. Discard rechecks the evidence under lock. A stale fingerprint on an existing resource returns HTTP 412. A named transaction that has disappeared returns HTTP 404. An identical retry with the same request ID can replay the original receipt. Discard is not atomic across drives. After a lost response or drive failure, inspect again and review the remaining evidence before issuing another action. Discard does not acknowledge a historical commit or remove an application object through S3.
 
 ## Historical heal backups
 
@@ -313,6 +313,7 @@ Pass a native Linux binary with `--binary`, a Linux image containing Python and
 curl with `--image`, and a unique Docker namespace. The optional
 `--baseline-binary` enables the mixed-version case. The harness uses synthetic
 S3 objects, localhost ports, labeled isolated volumes, and a non-root server.
+The admin cases create V5 `healJobs` and read the returned job name with `pageSize` on the admin listener. A detailed recursive dry run can include `deleteRecoveryDryRunDiscovered`, the decimal count for the requested bucket or prefix. Missing or truncated evidence cannot establish a zero count.
 It stops only its own containers and keeps JSON results and logs in the chosen
 artifact directory. Production builds must not enable `e2e-test-hooks`. The `release-batch-crash`
 case accepts a normal release binary: it observes persisted preparation before
@@ -362,6 +363,8 @@ python3 scripts/test/delete_recovery_perf.py \
   --image rust:1.100.1-trixie --artifact-dir ./delete-performance-results \
   --cpuset-cpus 2-5 --memory 4g
 ```
+
+Both binaries use `GET /rustfs/admin/v5/storage?view=DETAIL` on their dedicated admin listeners by default. Use `--baseline-legacy-admin` only for a historical baseline requiring V3 storage info on its S3 listener. The candidate always uses V5. Failed requests never trigger a protocol change.
 
 The runner uses an A1/B1/B2/A2 sequence with at least three repetitions per
 cohort. It checks original bytes and ETags, physical inline/external layouts,

@@ -425,6 +425,10 @@ fn completed_data_usage_info_binds_all_results_to_requested_identity() {
         completed_data_usage_info(&results, &scope, &[], true, false).expect("the requested complete scope remains publishable");
     assert_eq!(usage.objects_total_count, 2);
     assert!(usage.is_complete_bucket_usage_snapshot());
+    let coverage = usage.usage_snapshot_scan_coverage.expect("complete namespace coverage");
+    assert_eq!(coverage.bucket_count, usage.buckets_count);
+    assert_eq!(coverage.set_count, u64::try_from(sources.len()).expect("test source count"));
+    assert_eq!(Some(coverage.measured_at), usage.last_update);
 }
 
 fn lkg_root_cache(bucket: &str, objects: usize, source: DataUsageCacheSource) -> DataUsageCache {

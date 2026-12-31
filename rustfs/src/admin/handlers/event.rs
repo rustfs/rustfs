@@ -217,43 +217,33 @@ macro_rules! log_notification_target_request_failed {
 }
 
 pub fn register_notification_target_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/list").as_str(),
-        AdminOperation(&ListNotificationTargets {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/{target_type}/{target_name}").as_str(),
-        AdminOperation(&NotificationTarget {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/{target_type}/{target_name}").as_str(),
-        AdminOperation(&RemoveNotificationTarget {}),
-    )?;
-
-    // Legacy spelling kept for consoles that still call the reset suffix.
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/{target_type}/{target_name}/reset").as_str(),
-        AdminOperation(&RemoveNotificationTarget {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/arns").as_str(),
-        AdminOperation(&ListTargetsArns {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/target/{target_type}/{target_name}/subscriptions").as_str(),
-        AdminOperation(&ListTargetSubscriptions {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/target/list", AdminOperation(&ListNotificationTargets {})),
+        (
+            Method::PUT,
+            "/v3/target/{target_type}/{target_name}",
+            AdminOperation(&NotificationTarget {}),
+        ),
+        (
+            Method::DELETE,
+            "/v3/target/{target_type}/{target_name}",
+            AdminOperation(&RemoveNotificationTarget {}),
+        ),
+        // Legacy spelling kept for consoles that still call the reset suffix.
+        (
+            Method::DELETE,
+            "/v3/target/{target_type}/{target_name}/reset",
+            AdminOperation(&RemoveNotificationTarget {}),
+        ),
+        (Method::GET, "/v3/target/arns", AdminOperation(&ListTargetsArns {})),
+        (
+            Method::GET,
+            "/v3/target/{target_type}/{target_name}/subscriptions",
+            AdminOperation(&ListTargetSubscriptions {}),
+        ),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

@@ -4251,7 +4251,10 @@ pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     #[cfg(not(windows))]
     let file = std::fs::File::open(path)?;
-    file.sync_data()
+    file.sync_data()?;
+    #[cfg(target_os = "linux")]
+    super::local::reclaim_synced_file(&file);
+    Ok(())
 }
 
 fn sync_file_with_put_stage_metric(path: &Path) -> io::Result<()> {
@@ -5516,6 +5519,8 @@ impl PreparedRenameSource {
         self.source.as_file().sync_data()?;
         #[cfg(not(windows))]
         self.source.sync_data()?;
+        #[cfg(target_os = "linux")]
+        super::local::reclaim_synced_file(&self.source);
         Ok(())
     }
 }

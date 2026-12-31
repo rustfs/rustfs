@@ -11,7 +11,8 @@ use crate::admin::auth::{
     authorize_authenticated_admin_envelope_with_context_and_scope,
 };
 use crate::admin::handlers::admin_v5::{
-    deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag,
+    etag_mismatch, local_methods, read_json_body_with_validated_query, read_limited_json_body, supports_revisioned_writes,
+    valid_etag,
 };
 use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
@@ -384,9 +385,10 @@ impl Mutation {
     }
 }
 
-async fn store_for(req: &AdminRequest, method: &str) -> S3Result<Arc<ECStore>> {
+fn store_for(req: &AdminRequest, method: &str) -> S3Result<Arc<ECStore>> {
     let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
-    if store.id.is_nil() || !deployment_methods(req, &store).await.contains(&method) {
+    let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
+    if !supports_revisioned_writes(&store) || !local_methods(disabled).contains(&method) {
         return Err(unavailable());
     }
     Ok(store)
@@ -415,7 +417,7 @@ impl Operation for CreateTransitionJobV5Handler {
         };
         access.authorize(&req, AdminAction::SetTierAction, scope).await?;
         let (input, id) = parsed?;
-        let store = store_for(&req, "CreateTransitionJob").await?;
+        let store = store_for(&req, "CreateTransitionJob")?;
         let incarnation = input.scope(&req, &store).await?;
         let record = Mutation::Create(input, incarnation).run(&store, &access.digest(), id).await?;
         response(&store, record, true)
@@ -439,7 +441,7 @@ impl Operation for CancelTransitionJobV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let id = request_id(input.request_id.as_deref())?;
-        let store = store_for(&req, "CancelTransitionJob").await?;
+        let store = store_for(&req, "CancelTransitionJob")?;
         // Check the durable scope before claiming an ID, including on replay.
         let current = access.job(&req, &store, job).await?;
         let record = Mutation::Cancel(Box::new(current), input.etag)
@@ -648,6 +650,95 @@ mod tests {
             .unwrap_err();
         assert_eq!(create.code(), cancel.code());
         assert!(matches!(create.code(), S3ErrorCode::AccessDenied | S3ErrorCode::InvalidRequest));
+    }
+
+    #[test]
+    fn store_for_allows_multinode_and_mixed_version_while_enforcing_local_guards() {
+        crate::app::gating_test_env::run_large_stack_test("transition-v5-store-for", || async {
+            use crate::admin::handlers::admin_v5::{deployment_methods, single_node_deployment};
+            use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+
+            let (_dir, _paths, store, instance_ctx) =
+                crate::app::gating_test_env::isolated_multi_pool_ecstore_with_context().await;
+            let mut pools = (*store.instance_endpoint_snapshot().expect("endpoint snapshot")).clone();
+            pools.0[1].endpoints.as_mut()[0].is_local = false;
+            instance_ctx.replace_endpoints(pools);
+            assert!(!single_node_deployment(&store));
+            assert!(supports_revisioned_writes(&store));
+
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+            let app = Arc::new(AppContext::with_default_interfaces(
+                store.clone(),
+                iam,
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(app));
+
+            let make_req = |disabled: &[&str]| {
+                let mut req = TestRequest::new(Method::POST, "/rustfs/admin/v5/transitionJobs")
+                    .extension(slot.clone())
+                    .build();
+                if !disabled.is_empty() {
+                    req.disabled_v5_methods = Some(disabled.iter().map(|m| (*m).to_owned()).collect());
+                }
+                req
+            };
+
+            let req = make_req(&[]);
+            assert!(
+                deployment_methods(&req, &store).await.is_empty(),
+                "multi-node without peer capability convergence simulates a mixed-version cluster"
+            );
+            assert!(store_for(&req, "CreateTransitionJob").is_ok());
+            assert!(store_for(&req, "CancelTransitionJob").is_ok());
+
+            let no_read = make_req(&["GetTransitionJob"]);
+            assert_eq!(
+                store_for(&no_read, "CreateTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            assert_eq!(
+                store_for(&no_read, "CancelTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+
+            let no_create = make_req(&["CreateTransitionJob"]);
+            assert_eq!(
+                store_for(&no_create, "CreateTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            assert!(store_for(&no_create, "CancelTransitionJob").is_ok());
+
+            let no_cancel = make_req(&["CancelTransitionJob"]);
+            assert!(store_for(&no_cancel, "CreateTransitionJob").is_ok());
+            assert_eq!(
+                store_for(&no_cancel, "CancelTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+
+            let (_unready_dirs, unready_store) = isolated_store_over_temp_disks().await;
+            assert!(!supports_revisioned_writes(&unready_store));
+            let unready_iam = rustfs_iam::build_iam_sys(unready_store.clone()).await.unwrap();
+            let unready_app = Arc::new(AppContext::with_default_interfaces(
+                unready_store,
+                unready_iam,
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            let unready_slot = ServerContextSlot::new();
+            assert!(unready_slot.install(unready_app));
+            let unready_req = TestRequest::new(Method::POST, "/rustfs/admin/v5/transitionJobs")
+                .extension(unready_slot)
+                .build();
+            assert_eq!(
+                store_for(&unready_req, "CreateTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            assert_eq!(
+                store_for(&unready_req, "CancelTransitionJob").unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+        });
     }
 
     proptest! {

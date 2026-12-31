@@ -749,34 +749,43 @@ pub trait ChecksumHasher: Write + Send + Sync {
     fn reset(&mut self);
 }
 
-/// CRC32 IEEE hasher
-pub struct Crc32IeeeHasher {
-    hasher: crc_fast::Digest,
-}
-
-impl Default for Crc32IeeeHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Crc32IeeeHasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc),
+// The writers accept the entire buffer and never buffer output. Each
+// algorithm keeps its own finalization and reset semantics below.
+macro_rules! checksum_writer {
+    ($(#[$attr:meta])* $name:ident, $state:ty, $init:expr) => {
+        $(#[$attr])*
+        pub struct $name {
+            hasher: $state,
         }
-    }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            pub fn new() -> Self {
+                Self { hasher: $init }
+            }
+        }
+
+        impl Write for $name {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.hasher.update(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+    };
 }
 
-impl Write for Crc32IeeeHasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// CRC32 IEEE hasher
+    Crc32IeeeHasher, crc_fast::Digest, crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc)
 }
 
 impl ChecksumHasher for Crc32IeeeHasher {
@@ -785,38 +794,13 @@ impl ChecksumHasher for Crc32IeeeHasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
+        *self = Self::new();
     }
 }
 
-/// CRC32 Castagnoli hasher
-pub struct Crc32CastagnoliHasher {
-    hasher: crc_fast::Digest,
-}
-
-impl Default for Crc32CastagnoliHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Crc32CastagnoliHasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi),
-        }
-    }
-}
-
-impl Write for Crc32CastagnoliHasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// CRC32 Castagnoli hasher
+    Crc32CastagnoliHasher, crc_fast::Digest, crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi)
 }
 
 impl ChecksumHasher for Crc32CastagnoliHasher {
@@ -825,36 +809,13 @@ impl ChecksumHasher for Crc32CastagnoliHasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        *self = Self::new();
     }
 }
 
-/// SHA1 hasher
-pub struct Sha1Hasher {
-    hasher: Sha1,
-}
-
-impl Default for Sha1Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha1Hasher {
-    pub fn new() -> Self {
-        Self { hasher: Sha1::new() }
-    }
-}
-
-impl Write for Sha1Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// SHA1 hasher
+    Sha1Hasher, Sha1, Sha1::new()
 }
 
 impl ChecksumHasher for Sha1Hasher {
@@ -863,36 +824,13 @@ impl ChecksumHasher for Sha1Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = Sha1::new();
+        *self = Self::new();
     }
 }
 
-/// SHA256 hasher
-pub struct Sha256Hasher {
-    hasher: Sha256,
-}
-
-impl Default for Sha256Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha256Hasher {
-    pub fn new() -> Self {
-        Self { hasher: Sha256::new() }
-    }
-}
-
-impl Write for Sha256Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// SHA256 hasher
+    Sha256Hasher, Sha256, Sha256::new()
 }
 
 impl ChecksumHasher for Sha256Hasher {
@@ -901,38 +839,13 @@ impl ChecksumHasher for Sha256Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = Sha256::new();
+        *self = Self::new();
     }
 }
 
-/// CRC64 NVME hasher
-pub struct Crc64NvmeHasher {
-    hasher: crc_fast::Digest,
-}
-
-impl Default for Crc64NvmeHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Crc64NvmeHasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme),
-        }
-    }
-}
-
-impl Write for Crc64NvmeHasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// CRC64 NVME hasher
+    Crc64NvmeHasher, crc_fast::Digest, crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme)
 }
 
 impl ChecksumHasher for Crc64NvmeHasher {
@@ -941,39 +854,14 @@ impl ChecksumHasher for Crc64NvmeHasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
+        *self = Self::new();
     }
 }
 
-/// XXHash3 (64-bit) hasher, seed 0. Digest encoded big-endian (S3 canonical form,
-/// matching the AWS CRT wire representation).
-pub struct Xxh3Hasher {
-    hasher: xxhash_rust::xxh3::Xxh3,
-}
-
-impl Default for Xxh3Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Xxh3Hasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: xxhash_rust::xxh3::Xxh3::new(),
-        }
-    }
-}
-
-impl Write for Xxh3Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// XXHash3 (64-bit) hasher, seed 0. Digest encoded big-endian (S3 canonical form,
+    /// matching the AWS CRT wire representation).
+    Xxh3Hasher, xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3::new()
 }
 
 impl ChecksumHasher for Xxh3Hasher {
@@ -982,38 +870,13 @@ impl ChecksumHasher for Xxh3Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = xxhash_rust::xxh3::Xxh3::new();
+        *self = Self::new();
     }
 }
 
-/// XXHash128 hasher, seed 0. Digest encoded big-endian over the full 128 bits.
-pub struct Xxh128Hasher {
-    hasher: xxhash_rust::xxh3::Xxh3,
-}
-
-impl Default for Xxh128Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Xxh128Hasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: xxhash_rust::xxh3::Xxh3::new(),
-        }
-    }
-}
-
-impl Write for Xxh128Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// XXHash128 hasher, seed 0. Digest encoded big-endian over the full 128 bits.
+    Xxh128Hasher, xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3::new()
 }
 
 impl ChecksumHasher for Xxh128Hasher {
@@ -1022,38 +885,13 @@ impl ChecksumHasher for Xxh128Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = xxhash_rust::xxh3::Xxh3::new();
+        *self = Self::new();
     }
 }
 
-/// XXHash64 hasher, seed 0. Digest encoded big-endian.
-pub struct Xxh64Hasher {
-    hasher: xxhash_rust::xxh64::Xxh64,
-}
-
-impl Default for Xxh64Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Xxh64Hasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: xxhash_rust::xxh64::Xxh64::new(0),
-        }
-    }
-}
-
-impl Write for Xxh64Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// XXHash64 hasher, seed 0. Digest encoded big-endian.
+    Xxh64Hasher, xxhash_rust::xxh64::Xxh64, xxhash_rust::xxh64::Xxh64::new(0)
 }
 
 impl ChecksumHasher for Xxh64Hasher {
@@ -1062,36 +900,13 @@ impl ChecksumHasher for Xxh64Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = xxhash_rust::xxh64::Xxh64::new(0);
+        *self = Self::new();
     }
 }
 
-/// SHA-512 hasher.
-pub struct Sha512Hasher {
-    hasher: Sha512,
-}
-
-impl Default for Sha512Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512Hasher {
-    pub fn new() -> Self {
-        Self { hasher: Sha512::new() }
-    }
-}
-
-impl Write for Sha512Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// SHA-512 hasher.
+    Sha512Hasher, Sha512, Sha512::new()
 }
 
 impl ChecksumHasher for Sha512Hasher {
@@ -1100,39 +915,14 @@ impl ChecksumHasher for Sha512Hasher {
     }
 
     fn reset(&mut self) {
-        self.hasher = Sha512::new();
+        *self = Self::new();
     }
 }
 
-/// MD5 hasher for the ADDITIONAL checksum (x-amz-checksum-md5). Separate from the
-/// legacy Content-MD5 / ETag machinery — this only serves the flexible-checksum path.
-pub struct Md5Hasher {
-    hasher: rustfs_utils::FastMd5,
-}
-
-impl Default for Md5Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Md5Hasher {
-    pub fn new() -> Self {
-        Self {
-            hasher: rustfs_utils::FastMd5::new(),
-        }
-    }
-}
-
-impl Write for Md5Hasher {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+checksum_writer! {
+    /// MD5 hasher for the ADDITIONAL checksum (x-amz-checksum-md5). Separate from the
+    /// legacy Content-MD5 / ETag machinery — this only serves the flexible-checksum path.
+    Md5Hasher, rustfs_utils::FastMd5, rustfs_utils::FastMd5::new()
 }
 
 impl ChecksumHasher for Md5Hasher {

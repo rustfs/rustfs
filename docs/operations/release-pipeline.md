@@ -12,6 +12,24 @@ RustFS builds the final product version before publication. A candidate is ident
 
 The builder workflows (`build.yml`, `package.yml`, `docker.yml`, `helm-package.yml`) are reusable stages. Only `release-publish.yml` writes public release destinations; `release-complete.yml` uses GitHub OIDC only to sign the sealed asset bundles. Development builds retain their artifact names and download channel. The daily schedule selects Linux only. The Sunday 16:17 UTC schedule selects macOS and Windows. Manual dispatch can still select any platform list, and both desktop targets remain mandatory for a stable release. Tag pushes no longer start a second compilation.
 
+## Pin the bundled Console
+
+The RustFS source commit selects the embedded Console through `.config/console.lock.json`. Each branch can retain its own compatible release. The file contains `schema` (integer `1`), `tag` (including `v`), `asset` (`rustfs-console-<tag>.zip`) and `sha256` (64 lowercase hexadecimal characters without a prefix). The download URL is derived from the tag and filename in `rustfs/console`.
+
+To update a branch, review the Console changes and their server API requirements. From the RustFS repository root with authenticated `gh`, select the explicit published tag.
+
+```bash
+python3 scripts/release/candidate.py pin-console --tag '<console-tag>'
+cat .config/console.lock.json
+git diff -- .config/console.lock.json
+```
+
+The command verifies the downloaded ZIP against the release digest before writing the pin. Review the tag, asset name and digest in the RustFS PR. Include the change in the version preparation PR when preparing a release. A replacement ZIP for the same tag requires investigation. Never update a digest just to make a build pass.
+
+New candidates read the pin from `source_sha`. Ordinary `build.yml` runs and manual Linux packaging use the commit being built, even if the packaging tools come from main. Each build verifies the downloaded ZIP against the committed digest. A missing or invalid pin, unavailable asset or digest mismatch stops the build without falling back to `latest`. To build a historical revision without a pin, prepare a reviewed commit on its maintenance branch. Keep existing tags intact.
+
+Infrastructure retries reuse the frozen Console identity. A pin change requires a new candidate. The separate GNU and RDMA nightly integration workflows track `latest` independently.
+
 ## Freeze and build
 
 Select a reviewed source commit whose Cargo version equals the intended final version. Finish exact-source CI before dispatching the candidate: a successful `push` or `workflow_dispatch` run of `ci.yml` for that commit on `main` or the release branch whose `Quick Checks`, `Test and Lint` and `End-to-End Tests (full merge gate)` all succeeded. A commit that landed through the merge queue has a push run whose validation jobs were skipped as proven; `Quick Checks` and `Test and Lint` must still succeed there, and the evidence recorded is the successful `merge_group` run of that branch's queue whose head commit has the same tree, which must itself have passed all three jobs. `scripts/ci_merge_group_proof.py` defines that match for both the push plan and the candidate. The candidate workflow itself must run from upstream main. Unrelated main commits do not require rebuilding an accepted source.

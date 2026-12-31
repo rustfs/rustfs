@@ -25,10 +25,6 @@ if [ ! -f ./rustfs/static/index.html ]; then
     curl -s -L "https://dl.rustfs.com/artifacts/console/rustfs-console-latest.zip" -o tempfile.zip && unzip -q -o tempfile.zip -d ./rustfs/static && rm tempfile.zip
 fi
 
-if [ -z "$SKIP_BUILD" ]; then
-    cargo build -p rustfs --bins
-fi
-
 current_dir=$(pwd)
 echo "Current directory: $current_dir"
 

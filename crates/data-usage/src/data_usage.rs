@@ -677,6 +677,17 @@ pub struct DataUsageInfo {
     /// Per-disk snapshot information when available
     #[serde(default)]
     pub disk_usage_status: Vec<DiskUsageStatus>,
+    /// Original scanner coverage. Namespace cleanup rewrites the root counters and revision
+    /// independently. Older snapshots carry no proof of the pre-cleanup scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_snapshot_scan_coverage: Option<DataUsageScanCoverage>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataUsageScanCoverage {
+    pub measured_at: SystemTime,
+    pub bucket_count: u64,
+    pub set_count: u64,
 }
 
 fn u64_is_zero(value: &u64) -> bool {
@@ -3644,6 +3655,34 @@ mod tests {
         assert_eq!(decoded.usage_snapshot_pending_bucket_count, 0);
         assert!(!decoded.usage_snapshot_observational);
         assert!(decoded.is_complete_bucket_usage_snapshot());
+    }
+
+    #[test]
+    fn scanner_coverage_is_optional_and_survives_namespace_revision_changes() {
+        let mut root = DataUsageInfo::default();
+        let legacy = serde_json::to_value(&root).expect("legacy root");
+        assert!(legacy.get("usage_snapshot_scan_coverage").is_none());
+        assert_eq!(
+            serde_json::from_value::<DataUsageInfo>(legacy)
+                .expect("legacy decode")
+                .usage_snapshot_scan_coverage,
+            None
+        );
+        let original = DataUsageScanCoverage {
+            measured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+            bucket_count: 2,
+            set_count: 3,
+        };
+        root.usage_snapshot_scan_coverage = Some(original);
+        root.last_update = Some(original.measured_at + Duration::from_nanos(1));
+        root.buckets_count = 1;
+        let json = serde_json::to_vec(&root).expect("encode scanner root");
+        let decoded: DataUsageInfo = serde_json::from_slice(&json).expect("decode scanner root");
+        assert_eq!(decoded.usage_snapshot_scan_coverage, Some(original));
+        assert_ne!(decoded.last_update, Some(original.measured_at));
+        assert_ne!(decoded.buckets_count, original.bucket_count);
+        let fields = rmp_serde::to_vec_named(&root).expect("encode named usage map");
+        assert_eq!(rmp_serde::from_slice::<DataUsageInfo>(&fields).expect("decode named usage map"), root);
     }
 
     #[test]

@@ -12,50 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{MetricDescriptor, MetricName, new_counter_md, new_gauge_md, subsystems};
-use std::sync::LazyLock;
+use crate::{MetricName, subsystems};
 
-pub static COMPRESSION_BYTES_ORIGINAL_TOTAL: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+metric_descriptors! {
+    subsystems::COMPRESSION;
+
+    COMPRESSION_BYTES_ORIGINAL_TOTAL = new_counter_md(
         MetricName::OriginedBytesTotal,
         "Total bytes before compression (original)",
         &[],
-        subsystems::COMPRESSION,
-    )
-});
+    );
 
-pub static COMPRESSION_BYTES_COMPRESSED_TOTAL: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    COMPRESSION_BYTES_COMPRESSED_TOTAL = new_counter_md(
         MetricName::CompressedBytesTotal,
         "Total bytes after compression",
         &[],
-        subsystems::COMPRESSION,
-    )
-});
+    );
 
-pub static COMPRESSION_BYTES_SAVED_TOTAL: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    COMPRESSION_BYTES_SAVED_TOTAL = new_counter_md(
         MetricName::SavedBytesTotal,
         "Total bytes saved by compression",
         &[],
-        subsystems::COMPRESSION,
-    )
-});
+    );
 
-pub static COMPRESSION_RATIO: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+    COMPRESSION_RATIO = new_gauge_md(
         MetricName::CompressionRatio,
         "Compression ratio (0.0 - 1.0)",
         &[],
-        subsystems::COMPRESSION,
-    )
-});
+    );
 
-pub static COMPRESSION_OPERATIONS_TOTAL: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    COMPRESSION_OPERATIONS_TOTAL = new_counter_md(
         MetricName::CompressionOperationsTotal,
         "Total number of compression operations performed",
         &[],
-        subsystems::COMPRESSION,
-    )
-});
+    );
+}

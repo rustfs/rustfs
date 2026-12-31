@@ -295,78 +295,30 @@ fn resolve_tier_name(uri: &Uri, params: &Params<'_, '_>) -> S3Result<String> {
 }
 
 pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier").as_str(),
-        AdminOperation(&ListTiers {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier-stats").as_str(),
-        AdminOperation(&GetTierInfo {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}").as_str(),
-        AdminOperation(&VerifyTier {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}/deletion-check").as_str(),
-        AdminOperation(&CheckTierDeletion {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tier}/cleanup-retry").as_str(),
-        AdminOperation(&RetryTierCleanup {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutation").as_str(),
-        AdminOperation(&GetTierMutation {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
-        AdminOperation(&GetTierMutation {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/tier/{{tier}}/mutations/{{mutation_id}}").as_str(),
-        AdminOperation(&CancelTierMutation {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tiername}").as_str(),
-        AdminOperation(&RemoveTier {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier").as_str(),
-        AdminOperation(&AddTier {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/{tiername}").as_str(),
-        AdminOperation(&EditTier {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/tier/clear").as_str(),
-        AdminOperation(&ClearTier {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/tier", AdminOperation(&ListTiers {})),
+        (Method::GET, "/v3/tier-stats", AdminOperation(&GetTierInfo {})),
+        (Method::GET, "/v3/tier/{tier}", AdminOperation(&VerifyTier {})),
+        (Method::GET, "/v3/tier/{tier}/deletion-check", AdminOperation(&CheckTierDeletion {})),
+        (Method::POST, "/v3/tier/{tier}/cleanup-retry", AdminOperation(&RetryTierCleanup {})),
+        (Method::GET, "/v3/tier/{tier}/mutation", AdminOperation(&GetTierMutation {})),
+        (
+            Method::GET,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            AdminOperation(&GetTierMutation {}),
+        ),
+        (
+            Method::DELETE,
+            "/v3/tier/{tier}/mutations/{mutation_id}",
+            AdminOperation(&CancelTierMutation {}),
+        ),
+        (Method::DELETE, "/v3/tier/{tiername}", AdminOperation(&RemoveTier {})),
+        (Method::PUT, "/v3/tier", AdminOperation(&AddTier {})),
+        (Method::POST, "/v3/tier/{tiername}", AdminOperation(&EditTier {})),
+        (Method::POST, "/v3/tier/clear", AdminOperation(&ClearTier {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

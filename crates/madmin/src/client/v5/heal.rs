@@ -17,6 +17,9 @@ pub struct HealJob {
     pub etag: String,
     /// Absent on a progress-only query. An empty page is an observed result.
     pub items: Option<Vec<Finding>>,
+    /// Scoped delete transactions observed in a complete, recursive dry-run window.
+    #[serde(default, deserialize_with = "super::optional_count")]
+    pub delete_recovery_dry_run_discovered: Option<u64>,
     pub next_page_token: Option<String>,
 }
 

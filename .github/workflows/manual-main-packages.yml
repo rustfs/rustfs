@@ -59,7 +59,6 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       packaging: ${{ steps.source.outputs.packaging }}
       tool_sha: ${{ steps.source.outputs.tool_sha }}
-      confirm_from: ${{ steps.source.outputs.confirm_from }}
       toolchain: ${{ steps.inputs.outputs.toolchain }}
       console: ${{ steps.inputs.outputs.console }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -68,7 +67,7 @@ jobs:
       # origin/main. A tag or other ref is fetched and pinned without
       # replacing this tree, because console resolution needs candidate.py.
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -87,7 +86,7 @@ jobs:
             --version "$PACKAGE_VERSION" | tee -a "$GITHUB_OUTPUT"
 
       - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
 
@@ -95,17 +94,16 @@ jobs:
         id: inputs
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
           toolchain=$(rustc --version | awk '{print $2}')
           [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api repos/rustfs/console/releases/latest > console-release.json
           TOOLCHAIN="$toolchain" python3 - <<'PY'
           import json, os, sys
           sys.path.insert(0, "scripts/release")
           import candidate
-          console = candidate.console_asset(candidate.read_json("console-release.json"))
+          console = candidate.pinned_console(os.environ["SOURCE_SHA"])
           candidate.emit_output("console", json.dumps(console, separators=(",", ":")))
           candidate.emit_output("toolchain", os.environ["TOOLCHAIN"])
           print(f"toolchain={os.environ['TOOLCHAIN']}")
@@ -144,18 +142,16 @@ jobs:
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout the pinned source commit
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      # Tags cut before the manual packaging script still compile from their
-      # own tree. The official zip/deb/rpm recipe, and confirm-source when the
-      # tagged script does not implement it, come from the prepare checkout.
+      # Always use the pinned tooling to verify Console releases. Older source
+      # trees may also need its packaging recipe or confirm-source helper.
       - name: Checkout packaging recipe
-        if: ${{ needs.prepare.outputs.packaging == 'tool' || needs.prepare.outputs.confirm_from == 'tool' }}
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tool_sha }}
           path: packaging-tools
@@ -205,7 +201,7 @@ jobs:
           python3 - <<'PYCONSOLE'
           import json, os, pathlib, subprocess, zipfile
           value = json.loads(os.environ["CONSOLE_IDENTITY"])
-          subprocess.run(["python3", ".github/actions/setup/download_release_asset.py",
+          subprocess.run(["python3", "packaging-tools/.github/actions/setup/download_release_asset.py",
               "--repository", "rustfs/console", "--tag", value["tag"], "--asset", value["name"],
               "--sha256", value["sha256"], "--output", "console.zip"], check=True)
           destination = pathlib.Path("rustfs/static")
@@ -315,7 +311,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ruby ruby-dev build-essential rpm fakeroot cpio
-          sudo gem install fpm --version 1.17.0 --no-document
+          sudo gem install fpm --version 1.18.0 --no-document
 
       - name: Package zip, deb, and rpm
         shell: bash
@@ -460,7 +456,7 @@ jobs:
           exit 1
 
       - name: Upload packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.target_id }}-v${{ needs.prepare.outputs.version }}
           path: dist/*

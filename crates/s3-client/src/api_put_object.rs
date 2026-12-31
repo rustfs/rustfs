@@ -37,7 +37,7 @@ use crate::{
     api_error_response::{err_entity_too_large, err_invalid_argument},
     api_put_object_common::optimal_part_info,
     api_put_object_multipart::UploadPartParams,
-    api_s3_datatypes::{CompleteMultipartUpload, CompletePart, ObjectPart},
+    api_s3_datatypes::CompleteMultipartUpload,
     constants::{ISO8601_DATEFORMAT, MAX_MULTIPART_PUT_OBJECT_SIZE, MIN_PART_SIZE},
     credentials::SignatureType,
     transition_api::{ReaderImpl, TransitionClient, UploadInfo},
@@ -138,28 +138,6 @@ impl Default for PutObjectOptions {
 }
 
 impl PutObjectOptions {
-    #[allow(dead_code, reason = "optional If-Match condition for uploads (backlog#1823)")]
-    fn set_match_etag(&mut self, etag: &str) {
-        if etag == "*" {
-            self.custom_header.insert("If-Match", HeaderValue::from_static("*"));
-        } else {
-            if let Ok(etag_value) = HeaderValue::from_str(&format!("\"{}\"", etag)) {
-                self.custom_header.insert("If-Match", etag_value);
-            }
-        }
-    }
-
-    #[allow(dead_code, reason = "optional If-None-Match condition for uploads (backlog#1823)")]
-    fn set_match_etag_except(&mut self, etag: &str) {
-        if etag == "*" {
-            self.custom_header.insert("If-None-Match", HeaderValue::from_static("*"));
-        } else {
-            if let Ok(etag_value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
-                self.custom_header.insert("If-None-Match", etag_value);
-            }
-        }
-    }
-
     pub fn header(&self) -> HeaderMap {
         let mut header = HeaderMap::new();
 
@@ -259,20 +237,6 @@ impl PutObjectOptions {
 
         header
     }
-
-    #[allow(dead_code, reason = "reserved upload validation hook (backlog#1823)")]
-    fn validate(&self, c: TransitionClient) -> Result<(), std::io::Error> {
-        //if self.checksum.is_set() {
-        /*if !self.trailing_header_support {
-            return Err(Error::from(err_invalid_argument("Checksum requires Client with TrailingHeaders enabled")));
-        }*/
-        /*else if self.override_signer_type == SignatureType::SignatureV2 {
-            return Err(Error::from(err_invalid_argument("Checksum cannot be used with v2 signatures")));
-        }*/
-        //}
-
-        Ok(())
-    }
 }
 
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
@@ -354,8 +318,6 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     ) -> Result<UploadInfo, std::io::Error> {
         let mut total_uploaded_size: i64 = 0;
 
-        let mut compl_multipart_upload = CompleteMultipartUpload::default();
-
         let (total_parts_count, part_size, _) = optimal_part_info(-1, opts.part_size)?;
 
         let mut opts = opts.clone();
@@ -371,13 +333,12 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let upload_id = self.new_upload_id(bucket_name, object_name, &opts).await?;
         opts.user_metadata.remove("X-Amz-Checksum-Algorithm");
 
-        let mut part_number = 1;
-        let mut parts_info = HashMap::<i64, ObjectPart>::new();
+        let mut uploaded = Vec::new();
         let mut buf = Vec::<u8>::with_capacity(part_size as usize);
 
         let mut custom_header = HeaderMap::new();
 
-        while part_number <= total_parts_count {
+        for part_number in 1..=total_parts_count {
             buf = match &mut reader {
                 ReaderImpl::Body(content_body) => content_body.to_vec(),
                 ReaderImpl::ObjectBody(content_body) => content_body.read_all().await?,
@@ -425,38 +386,20 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
             };
             let obj_part = self.upload_part(&mut p).await?;
 
-            parts_info.entry(part_number).or_insert(obj_part);
+            uploaded.push(obj_part);
             total_uploaded_size += length as i64;
-            part_number += 1;
         }
 
-        let mut all_parts = Vec::<ObjectPart>::with_capacity(parts_info.len());
-        for i in 1..part_number {
-            let part = parts_info[&i].clone();
-            all_parts.push(part.clone());
-            compl_multipart_upload.parts.push(CompletePart {
-                etag: part.etag,
-                part_num: part.part_num,
-                checksum_crc32: part.checksum_crc32,
-                checksum_crc32c: part.checksum_crc32c,
-                checksum_sha1: part.checksum_sha1,
-                checksum_sha256: part.checksum_sha256,
-                checksum_crc64nvme: part.checksum_crc64nvme,
-                ..Default::default()
-            });
-        }
-
-        compl_multipart_upload.parts.sort();
+        let completion = CompleteMultipartUpload::from_parts(&uploaded);
 
         let opts = PutObjectOptions {
             //server_side_encryption: opts.server_side_encryption,
             auto_checksum: opts.auto_checksum,
             ..Default::default()
         };
-        //apply_auto_checksum(&mut opts, all_parts);
 
         let mut upload_info = self
-            .complete_multipart_upload(bucket_name, object_name, &upload_id, compl_multipart_upload, &opts)
+            .complete_multipart_upload(bucket_name, object_name, &upload_id, completion, &opts)
             .await?;
 
         upload_info.size = total_uploaded_size;

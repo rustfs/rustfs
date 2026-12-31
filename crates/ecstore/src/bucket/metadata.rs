@@ -601,6 +601,19 @@ pub(crate) fn identity_config_error(message: &'static str) -> Error {
     Error::other(BucketIdentityConfigError(message))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("bucket incarnation sidecar is missing for new-format metadata: {0}")]
+struct MissingIncarnationSidecar(String);
+
+impl Error {
+    /// Identifies the strict metadata read that found no sidecar for this bucket.
+    pub fn is_missing_incarnation_sidecar(&self, bucket: &str) -> bool {
+        matches!(self, Self::Io(error) if error.get_ref()
+            .and_then(|source| source.downcast_ref::<MissingIncarnationSidecar>())
+            .is_some_and(|missing| missing.0 == bucket))
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BucketIdentityRecordV1 {
@@ -1918,7 +1931,7 @@ impl BucketMetadata {
 
     fn parse_policy_config(&mut self) -> Result<()> {
         if !self.policy_config_json.is_empty() {
-            self.policy_config = Some(serde_json::from_slice(&self.policy_config_json)?);
+            self.policy_config = Some(BucketPolicy::from_stored_json(&self.policy_config_json)?);
         } else {
             self.policy_config = None;
         }
@@ -2331,9 +2344,7 @@ async fn load_bucket_metadata_inner(
                 && (bm.is_uncommitted_creation_intent()
                     || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
             if !allow_missing_sidecar {
-                return Err(Error::other(format!(
-                    "bucket incarnation sidecar is missing for new-format metadata: {bucket}"
-                )));
+                return Err(Error::other(MissingIncarnationSidecar(bucket.to_owned())));
             }
             bm.bucket_incarnation_sidecar = false;
         }
@@ -3526,6 +3537,22 @@ mod test {
         // Corrupted payloads must degrade to "no override", never to a tier.
         bm.durability_config_json = b"not-json".to_vec();
         assert!(bm.durability_config().is_none());
+    }
+
+    #[test]
+    fn legacy_null_if_exists_loads_only_from_stored_bucket_metadata() {
+        use crate::storage_api_contracts::bucket::ManagedBucketConfigMutation;
+
+        let policy_json = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::example-bucket/*","Condition":{"NullIfExists":{"aws:UserAgent":"false"}}}]}"#.to_vec();
+        let mut bm = BucketMetadata::new("example-bucket");
+        bm.policy_config_json = policy_json.clone();
+        bm.parse_policy_config().expect("reload persisted bucket policy");
+        let policy = bm.policy_config.as_ref().unwrap();
+        assert!(serde_json::to_string(policy).unwrap().contains("NullIfExists"));
+        assert!(
+            bm.managed_config_mutation_data(ManagedBucketConfigMutation::PutPolicy { policy_json })
+                .is_err()
+        );
     }
 
     /// After policy deletion (policy_config_json cleared), parse_policy_config sets policy_config to None.

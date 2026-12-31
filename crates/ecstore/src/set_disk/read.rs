@@ -1829,6 +1829,7 @@ impl SetDisks {
             match self
                 .inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, vid, &parts_metadata, &errs, &fi)
                 .await
+                .0
             {
                 super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
                 super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
@@ -2357,7 +2358,8 @@ impl SetDisks {
                 read_data,
                 include_part_checksums,
             )
-            .await?;
+            .await
+            .ok()??;
         if include_part_checksums {
             Self::hydrate_selected_fileinfo_part_checksums(&mut resolution.fi).ok()?;
         } else {

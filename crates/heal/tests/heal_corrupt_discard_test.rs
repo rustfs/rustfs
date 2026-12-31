@@ -31,6 +31,8 @@ use uuid::Uuid;
 mod storage_api;
 use storage_api::integration::{EcstoreStorageError, NamespaceLocking as _, ObjectIO as _};
 
+const EXTERNAL_OBJECT_SIZE: usize = 128 * 1024 + 1;
+
 fn discard_opts() -> HealOpts {
     HealOpts {
         scan_mode: HealScanMode::Deep,
@@ -170,7 +172,7 @@ async fn assert_admin_object_remove_discards_corrupt_index() {
     let bucket = "admin-discard-object";
     let key = "target/object.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b'a'; 50_000]).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'a'; EXTERNAL_OBJECT_SIZE]).await;
     let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
 
     let without_remove = admin_task(
@@ -226,7 +228,7 @@ async fn assert_admin_prefix_remove_discards_corrupt_index() {
     let bucket = "admin-discard-prefix";
     let key = "target/object.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b'c'; 50_000]).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'c'; EXTERNAL_OBJECT_SIZE]).await;
     let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
 
     let task = admin_task(
@@ -255,7 +257,7 @@ async fn assert_corrupt_trailing_inline_preserves_healthy_index() {
     let bucket = "admin-discard-inline";
     let key = "target/object.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b'e'; 50_000]).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'e'; EXTERNAL_OBJECT_SIZE]).await;
     let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
     let meta_path = object_dir.join("xl.meta");
     let mut damaged = tokio::fs::read(&meta_path).await.expect("read external xl.meta");
@@ -403,8 +405,8 @@ async fn assert_older_version_bitrot_is_not_swallowed() {
     let bucket = "admin-bitrot-older-version";
     let key = "target/multiversion.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b'1'; 50_000]).await;
-    let latest = vec![b'2'; 50_000];
+    put_versioned(&fixture.env, bucket, key, &vec![b'1'; EXTERNAL_OBJECT_SIZE]).await;
+    let latest = vec![b'2'; EXTERNAL_OBJECT_SIZE];
     put_versioned(&fixture.env, bucket, key, &latest).await;
 
     let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
@@ -516,7 +518,7 @@ async fn assert_admin_remove_discards_corrupt_index_with_integrity_sidecar() {
     let bucket = "admin-discard-integrity-sidecar";
     let key = "target/object.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b's'; 50_000]).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b's'; EXTERNAL_OBJECT_SIZE]).await;
     let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
     let meta_path = object_dir.join("xl.meta");
     let raw = tokio::fs::read(&meta_path).await.expect("read object xl.meta");
@@ -594,7 +596,7 @@ async fn assert_volume_not_found_is_not_authoritative_absence() {
     let bucket = "discard-volume-not-found";
     let key = "target/object.bin";
     let fixture = single_disk_fixture(bucket).await;
-    put_versioned(&fixture.env, bucket, key, &vec![b'v'; 50_000]).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'v'; EXTERNAL_OBJECT_SIZE]).await;
     let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
     let incarnation = fixture
         .env

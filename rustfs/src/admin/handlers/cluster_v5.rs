@@ -66,7 +66,7 @@ impl Sections {
     }
 }
 
-fn no_query(req: &AdminRequest) -> S3Result<()> {
+pub(super) fn no_query(req: &AdminRequest) -> S3Result<()> {
     if req.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(s3_error!(InvalidArgument, "unexpected query parameters"));
     }

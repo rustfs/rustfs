@@ -175,36 +175,15 @@ struct ListBatchJobsResult {
 }
 
 pub fn register_batch_job_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/start-job").as_str(),
-        AdminOperation(&StartBatchJobHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/list-jobs").as_str(),
-        AdminOperation(&ListBatchJobsHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/status-job").as_str(),
-        AdminOperation(&StatusBatchJobHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/describe-job").as_str(),
-        AdminOperation(&DescribeBatchJobHandler {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/cancel-job").as_str(),
-        AdminOperation(&CancelBatchJobHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/start-job", AdminOperation(&StartBatchJobHandler {})),
+        (Method::GET, "/v3/list-jobs", AdminOperation(&ListBatchJobsHandler {})),
+        (Method::GET, "/v3/status-job", AdminOperation(&StatusBatchJobHandler {})),
+        (Method::GET, "/v3/describe-job", AdminOperation(&DescribeBatchJobHandler {})),
+        (Method::DELETE, "/v3/cancel-job", AdminOperation(&CancelBatchJobHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

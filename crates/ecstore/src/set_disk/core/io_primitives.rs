@@ -73,7 +73,7 @@ pub(in crate::set_disk) use super::metadata_read::{
 };
 #[cfg(test)]
 use crate::bucket::lifecycle::lifecycle::TRANSITION_COMPLETE;
-use crate::cluster::rpc::remote_disk::{RenameBatchClientItem, RenameBatchStartError};
+use crate::cluster::rpc::remote_disk::{RenameBatchClientItem, RenameBatchFailure, RenameBatchStartError};
 #[cfg(test)]
 use crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_PAYLOAD;
 #[cfg(test)]
@@ -5723,36 +5723,53 @@ impl SetDisks {
                 match start {
                     Ok(mut stream) => {
                         rustfs_io_metrics::record_ecstore_rename_batch_stream_started(entries.len());
-                        let mut remaining = entries.into_iter().map(Some).collect::<Vec<_>>();
-                        loop {
-                            match stream.next_outcome().await {
-                                Ok(Some(batch_outcome)) => {
-                                    if let Some(entry) = remaining.iter_mut().find(|entry| {
-                                        entry
-                                            .as_ref()
-                                            .is_some_and(|(slot, _)| slot.prepared.context.slot == batch_outcome.slot)
-                                    }) && let Some((slot, observation)) = entry.take()
-                                    {
-                                        let outcome = Self::finish_batch_slot(slot, observation, batch_outcome.result);
-                                        let _ = outcome_tx.send(outcome).await;
+                        let first = stream.first_reply();
+                        let consume = async move {
+                            let mut remaining = entries.into_iter().map(Some).collect::<Vec<_>>();
+                            let (dispatch_state, error) = loop {
+                                match stream.next_outcome().await {
+                                    Ok(Some(batch_outcome)) => {
+                                        if let Some(entry) = remaining.iter_mut().find(|entry| {
+                                            entry
+                                                .as_ref()
+                                                .is_some_and(|(slot, _)| slot.prepared.context.slot == batch_outcome.slot)
+                                        }) && let Some((slot, observation)) = entry.take()
+                                        {
+                                            let outcome = Self::finish_batch_slot(slot, observation, batch_outcome.result);
+                                            let _ = outcome_tx.send(outcome).await;
+                                        }
+                                    }
+                                    Ok(None) => break (RenameDispatchState::MayHavePublished, DiskError::Unexpected),
+                                    Err(RenameBatchFailure::Ambiguous(error)) => {
+                                        break (RenameDispatchState::MayHavePublished, error);
+                                    }
+                                    Err(RenameBatchFailure::Rejected(error)) => {
+                                        break (RenameDispatchState::RejectedBeforePublication, error);
                                     }
                                 }
-                                Ok(None) => break,
-                                Err(_) => break,
+                            };
+                            if matches!(dispatch_state, RenameDispatchState::MayHavePublished) {
+                                rustfs_io_metrics::record_ecstore_rename_batch_may_have_published(
+                                    remaining.iter().flatten().count(),
+                                );
                             }
-                        }
-                        let remaining_items = remaining.iter().flatten().count();
-                        rustfs_io_metrics::record_ecstore_rename_batch_may_have_published(remaining_items);
-                        for (slot, observation) in remaining.into_iter().flatten() {
-                            let result = Err(DiskError::Unexpected);
-                            observation.finish(&result);
-                            let _ = outcome_tx
-                                .send(SlotRenameOutcome {
-                                    slot: slot.prepared.context.slot,
-                                    dispatch_state: RenameDispatchState::MayHavePublished,
-                                    completion: Ok(result),
-                                })
-                                .await;
+                            for (slot, observation) in remaining.into_iter().flatten() {
+                                let result = Err(error.clone());
+                                observation.finish(&result);
+                                let _ = outcome_tx
+                                    .send(SlotRenameOutcome {
+                                        slot: slot.prepared.context.slot,
+                                        dispatch_state,
+                                        completion: Ok(result),
+                                    })
+                                    .await;
+                            }
+                        };
+                        if let Some(first) = first {
+                            let scoped = crate::disk::with_optional_resource_unit(crate::disk::current_resource_unit(), consume);
+                            first.drive(crate::disk::with_detached_disk_io_context(scoped)).await;
+                        } else {
+                            consume.await;
                         }
                     }
                     Err(RenameBatchStartError::UnsupportedBeforeStream) => {
@@ -7170,7 +7187,7 @@ impl SetDisks {
         old_dir: &str,
         c: &OldDataDirCleanup,
     ) {
-        let actions = old_data_dir_cleanup_actions(c);
+        let actions = old_data_dir_cleanup_actions(bucket, object, c);
 
         rustfs_io_metrics::record_old_data_dir_cleanup(c.attempted, c.reclaimed, c.unreclaimed_disks.len(), c.below_quorum);
 
@@ -9027,8 +9044,8 @@ fn classify_old_data_dir_cleanup(
     }
 }
 
-/// Decision derived purely from a cleanup receipt, kept separate from `&self`
-/// so the policy is unit-testable (backlog#898 §6).
+/// Decision derived from a cleanup receipt and bucket context, kept separate
+/// from `&self` so the policy is unit-testable (backlog#898 §6).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::set_disk) struct CleanupActions {
     pub warn: bool,
@@ -9037,12 +9054,19 @@ pub(in crate::set_disk) struct CleanupActions {
 }
 
 /// Decide what to do about a cleanup receipt. Residue is the only trigger for
-/// the leak metric and the heal enqueue; `below_quorum` only widens the warn.
-fn old_data_dir_cleanup_actions(c: &OldDataDirCleanup) -> CleanupActions {
+/// the leak metric and the heal enqueue, except that ephemeral non-authority
+/// system metadata does not enqueue object-MRF heals; `below_quorum` only
+/// widens the warn.
+fn old_data_dir_cleanup_actions(bucket: &str, object: &str, c: &OldDataDirCleanup) -> CleanupActions {
+    let skip_meta_heal = crate::bucket::utils::is_meta_bucketname(bucket)
+        && crate::bucket::metadata_sys::is_non_authority_meta_bucket_path(object);
     CleanupActions {
         warn: c.has_residue() || c.below_quorum,
         emit_leak_metric: c.has_residue(),
-        enqueue_heal: c.has_residue(),
+        // Ephemeral scanner metadata is overwritten on its next cycle and an
+        // internal object heal cannot authorize it; quiescent authority metadata
+        // still needs its old data directory reclaimed.
+        enqueue_heal: c.has_residue() && !skip_meta_heal,
     }
 }
 
@@ -18823,7 +18847,7 @@ mod tests {
         let attempted = [true, true, true];
         let receipt = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert!(receipt.has_residue());
-        let actions = old_data_dir_cleanup_actions(&receipt);
+        let actions = old_data_dir_cleanup_actions("user-bucket", "object.bin", &receipt);
         assert!(actions.emit_leak_metric, "persistent residue must be recorded by an observable metric");
         assert!(actions.enqueue_heal, "persistent residue must enqueue a heal (disk-health signal)");
         assert!(actions.warn);
@@ -18833,7 +18857,26 @@ mod tests {
     #[test]
     fn clean_cleanup_receipt_triggers_no_actions() {
         let receipt = classify_old_data_dir_cleanup(&[None, None], [true, true].into_iter(), 1);
-        assert_eq!(old_data_dir_cleanup_actions(&receipt), CleanupActions::default());
+        assert_eq!(
+            old_data_dir_cleanup_actions("user-bucket", "object.bin", &receipt),
+            CleanupActions::default()
+        );
+    }
+
+    #[test]
+    fn system_metadata_old_data_cleanup_residue_does_not_enqueue_heal() {
+        let receipt = classify_old_data_dir_cleanup(&[Some(DiskError::other("disk down")), None], [true, true].into_iter(), 1);
+        assert!(receipt.has_residue());
+        let ephemeral = format!("buckets/hot/.usage-cache.bin.pages/{}/{}", uuid::Uuid::new_v4(), "a".repeat(64));
+        let system_actions = old_data_dir_cleanup_actions(crate::disk::RUSTFS_META_BUCKET, &ephemeral, &receipt);
+        assert!(system_actions.emit_leak_metric);
+        assert!(!system_actions.enqueue_heal);
+        assert!(system_actions.warn);
+        assert!(old_data_dir_cleanup_actions("user-bucket", "buckets/hot/.usage-cache.bin.pages/x", &receipt).enqueue_heal);
+        assert!(
+            old_data_dir_cleanup_actions(crate::disk::RUSTFS_META_BUCKET, "buckets/hot/.metadata.bin", &receipt).enqueue_heal,
+            "quiescent authority metadata must still enqueue orphan cleanup"
+        );
     }
 
     // ------------------------------------------------------------------

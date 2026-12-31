@@ -50,16 +50,7 @@ async fn backup_revision<S: ScannerObjectIO>(
     expected: &Bytes,
 ) -> StorageResult<Option<DataUsageCacheRevision>> {
     let mut reader = match store
-        .get_object_reader(
-            RUSTFS_META_BUCKET,
-            path,
-            None,
-            HeaderMap::new(),
-            &ObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
-        )
+        .get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &crate::scanner_internal_read_options())
         .await
     {
         Ok(reader) => reader,

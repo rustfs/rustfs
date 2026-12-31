@@ -4124,6 +4124,7 @@ where
     let mut clean_idle_backoff = ScannerCleanIdleBackoff::default();
     let mut superseded_backoff = ScannerRetryBackoff::default();
     let mut deferred_backoff = ScannerRetryBackoff::default();
+    let mut failed_backoff = ScannerRetryBackoff::default();
     let mut scope_fallback_backoff = ScannerRetryBackoff::default();
     let mut pending_maintenance_backoff = ScannerRetryBackoff::default();
     let scope_retry_slot = Arc::new(ScannerScopeRetrySlot::default());
@@ -4512,10 +4513,8 @@ where
             clean_idle_backoff.reset();
         }
         superseded_backoff.record_retryable_cycle(initial_outcome == ScannerCycleOutcome::Superseded);
-        deferred_backoff.record_retryable_cycle(matches!(
-            initial_outcome,
-            ScannerCycleOutcome::Deferred(_) | ScannerCycleOutcome::StatePersistenceFailed
-        ));
+        deferred_backoff.record_retryable_cycle(scanner_cycle_outcome_retries_with_deferred_backoff(initial_outcome));
+        failed_backoff.record_retryable_cycle(scanner_cycle_outcome_retries_with_failed_backoff(initial_outcome));
         dirty_usage_generation_seen = dirty_generation_before_cycle;
         if guard.is_lock_lost() {
             record_scanner_leader_lock_lost("Scanner leader lock lost during the initial cycle").await;
@@ -4606,12 +4605,14 @@ where
             scanner_cycle_wait_plan(&runtime_config, clean_idle_backoff, backoff_enabled, randomized_cycle_delay_for);
         let superseded_retry_interval = scanner_superseded_retry_interval(superseded_backoff, &runtime_config);
         let deferred_retry_interval = scanner_deferred_retry_interval(deferred_backoff, &runtime_config);
+        let failed_retry_interval = scanner_failed_cycle_retry_interval(failed_backoff, &runtime_config);
         let scope_fallback_retry_interval = scanner_scope_fallback_retry_interval(scope_fallback_backoff, &runtime_config);
         let pending_maintenance_retry_interval =
             scanner_pending_maintenance_retry_interval(pending_maintenance_backoff, &runtime_config);
         let mut convergence_retry_interval = superseded_retry_interval
             .or(scope_fallback_retry_interval)
             .or(pending_maintenance_retry_interval)
+            .or(failed_retry_interval)
             .or(deferred_retry_interval);
         if let Some(retry_interval) = convergence_retry_interval {
             wait_plan.effective_interval = retry_interval;
@@ -4941,10 +4942,8 @@ where
             clean_idle_backoff.reset();
         }
         superseded_backoff.record_retryable_cycle(outcome == ScannerCycleOutcome::Superseded);
-        deferred_backoff.record_retryable_cycle(matches!(
-            outcome,
-            ScannerCycleOutcome::Deferred(_) | ScannerCycleOutcome::StatePersistenceFailed
-        ));
+        deferred_backoff.record_retryable_cycle(scanner_cycle_outcome_retries_with_deferred_backoff(outcome));
+        failed_backoff.record_retryable_cycle(scanner_cycle_outcome_retries_with_failed_backoff(outcome));
         // Writes that land after the walk would otherwise wake the next full
         // walk immediately; with no dirty bucket left there is nothing to pace.
         let scope_retry = scope_retry_slot.take();
