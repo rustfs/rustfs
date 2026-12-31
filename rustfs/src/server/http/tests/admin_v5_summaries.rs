@@ -193,10 +193,36 @@ fn admin_v5_bucket_summary_fields_filter_denied_stale_and_unmeasured_data() {
             let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
             answer(edge.clone(), signed(PATH, query, "localhost:9001", key, secret, Signed::Header))
         };
+        let vector_query = "kind=VECTOR&view=BASIC";
+        let vectors = v5_json(get(ROOT, vector_query).await, StatusCode::OK);
+        assert_eq!(vectors["bucketSummaries"], json!([]));
+        v5_json(get(READER, vector_query).await, StatusCode::FORBIDDEN);
+        let table = v5_json(get(ROOT, "kind=TABLE&view=CATALOG&pageSize=1").await, StatusCode::OK);
+        assert_eq!(table["bucketSummaries"].as_array().unwrap().len(), 1);
+        assert_eq!(table["bucketSummaries"][0]["kind"], "TABLE");
+        assert_eq!(table["bucketSummaries"][0]["bucket"], "summary-beta");
+        assert_eq!(table["bucketSummaries"][0]["catalog"]["enabled"], true);
+        assert!(table.get("nextPageToken").is_none());
+        let query = "kind=GENERAL&view=BASIC&pageSize=1";
+        let first = v5_json(get(ROOT, query).await, StatusCode::OK);
+        assert_eq!(first["bucketSummaries"][0]["bucket"], "summary-alpha");
+        assert_eq!(first["bucketSummaries"][0]["kind"], "GENERAL");
+        let token = first["nextPageToken"].as_str().unwrap();
+        let last = v5_json(get(ROOT, &format!("{query}&pageToken={token}")).await, StatusCode::OK);
+        assert_eq!(last["bucketSummaries"][0]["bucket"], "summary-charlie");
+        assert!(last.get("nextPageToken").is_none());
+        for other in ["kind=TABLE&view=BASIC", "view=BASIC", "kind=GENERAL&view=CATALOG"] {
+            v5_json(get(ROOT, &format!("{other}&pageToken={token}")).await, StatusCode::BAD_REQUEST);
+        }
+        let allowed = v5_json(get(READER, "kind=GENERAL&orderBy=createTime").await, StatusCode::OK);
+        assert_eq!(allowed["bucketSummaries"].as_array().unwrap().len(), 1);
+        assert_eq!(allowed["bucketSummaries"][0]["bucket"], "summary-alpha");
+        v5_json(get(READER, "kind=TABLE").await, StatusCode::FORBIDDEN);
         let scans = live_bucket_usage_computations();
         let response = v5_json(get(READER, "").await, StatusCode::OK);
         let rows = response["bucketSummaries"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.get("kind").is_none()));
         assert_eq!(rows[0]["policyStatus"]["state"], "AVAILABLE");
         assert_eq!(rows[0]["isPublic"], true);
         assert_eq!(rows[0]["usage"]["state"], "AVAILABLE");

@@ -1621,6 +1621,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         })));
         let mut features = vec![
             "CLUSTER_SECTIONS",
+            "BUCKET_KIND_FILTER",
             "BUCKET_QUOTA_REQUEST_ID",
             "BUCKET_SETTINGS_NAVIGATION",
             "BUCKET_SETTINGS_CORS_WRITE",

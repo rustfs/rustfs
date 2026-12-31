@@ -62,6 +62,7 @@ use rustfs_gateway_core::registry::{HandlerDeadlineClass, OperationSpec};
 use rustfs_gateway_core::route::{FormClaim, ShadowingDecl};
 use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::get_v5_bucket_summaries as bucket_summaries;
 use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys;
 use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query;
 use rustfs_gateway_dialect_rustfs_admin::native::ops::put_media_v5_uploads_by_upload as write_upload;
@@ -763,9 +764,9 @@ where
 {
     async fn call(&self, request: Req<O>) -> HandlerResult<O> {
         let router = &self.router;
-        // Preserve legacy custom-route semantics. Only the signed vector reads
-        // carry Gateway's verification evidence into native vector admission.
-        let signature = if matches!(O::NAME, vector_keys::NAME | vector_query::NAME) {
+        // Native vector admission needs the gateway's signature evidence for
+        // both index reads and the vector view of bucket discovery.
+        let signature = if matches!(O::NAME, vector_keys::NAME | vector_query::NAME | bucket_summaries::NAME) {
             super::super::gateway_handlers::verified_signature(request.context())
         } else {
             VerifiedSignature::default()

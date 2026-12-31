@@ -348,8 +348,8 @@ pub(crate) mod metadata_sys {
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
     pub(crate) use super::ecstore_bucket::metadata_sys::{
-        BucketEngineSnapshot, BucketSettingsSnapshot, HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule,
-        HourlyLifecycleStatus, HourlyLifecycleTag, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES,
+        BucketEngineSnapshot, BucketSettingsSnapshot, CachedBucketSummary, HourlyLifecycleConfiguration, HourlyLifecycleFilter,
+        HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES,
         acquire_bucket_metadata_transaction_lock_for_incarnation, capture_bucket_metadata_incarnation, delete_if_incarnation,
         delete_under_transaction_lock, get_config_from_disk, read_scoped_engine_snapshot, read_scoped_listing_snapshot,
         replace_hourly_lifecycle_config, update_config_with, update_if_incarnation, update_quota_if_incarnation,
@@ -941,6 +941,7 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod bucket {
+        pub(crate) use super::super::storage_contracts::bucket::BucketKind;
         pub(crate) use super::super::storage_contracts::{
             BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions, SRBucketDeleteOp,
         };

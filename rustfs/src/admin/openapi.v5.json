@@ -8026,8 +8026,10 @@
     "/bucketSummaries": {
       "get": {
         "operationId": "ListBucketSummaries",
-        "description": "Requires s3:ListAllMyBuckets. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
+        "description": "Unfiltered and GENERAL requests require s3:ListAllMyBuckets. TABLE requires admin:GetTableBucket at account scope. GENERAL and TABLE return only buckets authorized for admin:GetTableBucket. VECTOR uses s3vectors:ListVectorBuckets and returns public identities in native order, with optional prefix, BASIC or FULL. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
         "parameters": [
+          { "name": "kind", "in": "query", "description": "Select one bucket family before pagination. Omit to list the existing S3 namespace.", "schema": { "type": "string", "enum": ["GENERAL", "TABLE", "VECTOR"] } },
+          { "name": "prefix", "in": "query", "description": "Literal public name prefix for VECTOR only. VECTOR supports ascending name order and no filter expression.", "schema": { "type": "string" } },
           { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC", "FULL", "CATALOG"], "default": "FULL" } },
           { "name": "filter", "in": "query", "description": "A single bucket : \"substring\" (case insensitive), bucket = \"exact-name\" or name = \"buckets/exact-name\" comparison.", "schema": { "type": "string" } },
           { "name": "orderBy", "in": "query", "description": "Sort by name, bucket, or createTime, optionally followed by asc or desc. Creation time ties are ordered by name ascending.", "schema": { "type": "string", "pattern": "^(name|bucket|createTime)( (asc|desc))?$", "default": "name" } },
@@ -12535,7 +12537,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_KIND_FILTER enables kind on ListBucketSummaries and the account-level GetTableBucket permission check. STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -19995,7 +19997,7 @@
         "properties": {
           "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Unique within this request, at most 128 UTF-8 bytes."},
           "action": {"type": "string", "minLength": 1, "pattern": "^(s3|admin|kms):[^*?]+$", "description": "A concrete, recognized S3, Admin or KMS action."},
-          "bucket": {"type": "string", "maxLength": 255, "description": "Bucket name, at most 255 UTF-8 bytes."},
+          "bucket": {"type": "string", "maxLength": 255, "description": "Bucket name, at most 255 UTF-8 bytes. For admin:GetTableBucket an explicit empty string checks the account-level listing grant. Omission probes potential grants."},
           "object": {"type": "string", "maxLength": 1024, "description": "Literal object key or catalog scope, at most 1024 UTF-8 bytes."},
           "versionId": {
             "type": "string",
@@ -20742,8 +20744,10 @@
         "type": "object",
         "required": ["name", "bucket"],
         "properties": {
-          "name": { "type": "string", "pattern": "^buckets/[^/]+$" },
+          "name": { "type": "string", "pattern": "^(buckets|vectorBuckets)/[^/]+$" },
           "bucket": { "type": "string" },
+          "kind": { "type": "string", "enum": ["GENERAL", "TABLE", "VECTOR"], "description": "Present for requests selecting a kind." },
+          "arn": { "type": "string", "description": "Public ARN for a vector bucket." },
           "createTime": { "type": "string", "format": "date-time" },
           "etag": { "type": "string", "description": "Quoted token bound to the bucket generation. Omitted when the published identity is unavailable." },
           "policyStatus": { "$ref": "#/components/schemas/SectionStatus" },

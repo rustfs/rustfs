@@ -2245,6 +2245,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "UpdateScannerConfig"
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
+                    | "ListBucketSummaries"
                     | "GetBucketReplication"
                     | "GetOperation"
                     | "GetSiteReplication"
@@ -2523,6 +2524,9 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
     }
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
+    }
+    if enabled.contains(&"ListBucketSummaries") {
+        features.push("BUCKET_KIND_FILTER");
     }
     if ["GetBucketQuota", "UpdateBucketQuota", "ClearBucketQuota"]
         .iter()
@@ -3471,6 +3475,7 @@ mod tests {
     fn optional_features_follow_the_final_method_intersection() {
         for (method, feature) in [
             ("CreateUser", "CREATE_USER_INITIAL_ACCESS"),
+            ("ListBucketSummaries", "BUCKET_KIND_FILTER"),
             ("ListObjectEntries", "OBJECT_DELETED_VIEW"),
             ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
             ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
@@ -3524,6 +3529,7 @@ mod tests {
             assert_eq!(
                 advertised["features"],
                 json!([
+                    "BUCKET_KIND_FILTER",
                     "BUCKET_QUOTA_REQUEST_ID",
                     "BUCKET_SETTINGS_NAVIGATION",
                     "BUCKET_SETTINGS_CORS_WRITE",
@@ -3545,6 +3551,7 @@ mod tests {
             capabilities(true, &["GetCluster".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "BUCKET_SETTINGS_CORS_WRITE",
@@ -3569,6 +3576,7 @@ mod tests {
             capabilities(true, &["GetBucketSettings".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "CANDIDATE_PAGING",
                 "OBJECT_DELETED_VIEW",
@@ -3583,6 +3591,7 @@ mod tests {
             capabilities(true, &["UpdateBucketSettings".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "CANDIDATE_PAGING",
@@ -3598,6 +3607,7 @@ mod tests {
             capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
