@@ -48,7 +48,6 @@ pub const MAX_OBJECT_TRAFFIC_BYTES: u64 = 1_048_576;
 pub const MAX_OBJECT_BANDWIDTH_BYTES_PER_SECOND: u64 = 1_048_576;
 pub const MAX_OBJECT_RESULT_BYTES: usize = 262_144;
 
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
@@ -101,24 +100,6 @@ pub enum ObjectTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetParameters {
-    pub operation: ObjectOperation,
-    pub requested_bytes: u64,
-    pub duration_millis: u64,
-    pub concurrency: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetUnits {
-    pub bytes: &'static str,
-    pub duration: &'static str,
-    pub latency: &'static str,
-    pub operation_count: &'static str,
-}
-
 super::provenance::define_provenance!(ObjectProvenance, ObjectOsFamily, ObjectArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,16 +130,6 @@ pub struct ObjectPerformanceRequest {
     pub provenance: ObjectProvenance,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectPerformanceData {
-    pub operation: ObjectOperation,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub duration_millis: u64,
-    pub error_count: u64,
-}
-
 super::performance::define_result! {
     ObjectDiagnosticResult(request: &ObjectPerformanceRequest) {
         schema_version: OBJECT_SCHEMA_VERSION,
@@ -172,31 +143,19 @@ super::performance::define_result! {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetResult {
-    pub target_alias: String,
-    pub outcome: ObjectOutcome,
-    pub reason_code: ObjectTargetReasonCode,
-    pub parameters: ObjectTargetParameters,
-    pub units: ObjectTargetUnits,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub latency_micros: Option<u64>,
-    pub duration_millis: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObjectMeasurement {
-    pub result: ObjectDiagnosticResult,
-    pub target: ObjectTargetResult,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObjectProbeMeasurement {
-    pub transferred_bytes: u64,
-    pub duration: Duration,
-    pub latency: Duration,
+super::performance::define_transfer_measurement! {
+    ObjectMeasurement(ObjectPerformanceRequest, ObjectProbeMeasurement) {
+        result: ObjectDiagnosticResult,
+        data: ObjectPerformanceData,
+        operation: ObjectOperation,
+        outcome: ObjectOutcome,
+        reason_code: ObjectReasonCode,
+        target: ObjectTargetResult {
+            reason_code: ObjectTargetReasonCode,
+            parameters: ObjectTargetParameters,
+            units: ObjectTargetUnits,
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -823,75 +782,6 @@ impl ObjectPerformanceRequest {
     }
 }
 
-fn success_measurement(request: &ObjectPerformanceRequest, sample: ObjectProbeMeasurement) -> ObjectMeasurement {
-    let duration_millis = elapsed_millis(sample.duration);
-    let data = ObjectPerformanceData {
-        operation: request.operation,
-        transferred_bytes: sample.transferred_bytes,
-        completed_operations: 1,
-        duration_millis,
-        error_count: 0,
-    };
-    ObjectMeasurement {
-        result: result(
-            request,
-            ObjectOutcome::Succeeded,
-            ObjectReasonCode::Complete,
-            duration_millis,
-            1,
-            Some(data),
-        ),
-        target: ObjectTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome: ObjectOutcome::Succeeded,
-            reason_code: ObjectTargetReasonCode::Complete,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: sample.transferred_bytes,
-            completed_operations: 1,
-            latency_micros: Some(elapsed_micros(sample.latency)),
-            duration_millis,
-        },
-    }
-}
-
-fn failed_measurement(
-    request: &ObjectPerformanceRequest,
-    elapsed: Duration,
-    target_reason: ObjectTargetReasonCode,
-) -> ObjectMeasurement {
-    let reason = match target_reason {
-        ObjectTargetReasonCode::EndpointUnavailable => ObjectReasonCode::SourceUnavailable,
-        ObjectTargetReasonCode::PermissionDenied => ObjectReasonCode::PermissionDenied,
-        _ => ObjectReasonCode::CollectionFailed,
-    };
-    terminal_measurement(request, ObjectOutcome::Failed, reason, target_reason, elapsed)
-}
-
-fn terminal_measurement(
-    request: &ObjectPerformanceRequest,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    target_reason: ObjectTargetReasonCode,
-    elapsed: Duration,
-) -> ObjectMeasurement {
-    let duration_millis = elapsed_millis_allow_zero(elapsed);
-    ObjectMeasurement {
-        result: result(request, outcome, reason_code, duration_millis, 0, None),
-        target: ObjectTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome,
-            reason_code: target_reason,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: 0,
-            completed_operations: 0,
-            latency_micros: None,
-            duration_millis,
-        },
-    }
-}
-
 fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
     match error {
         ObjectProbeError::EndpointUnavailable => ObjectTargetReasonCode::EndpointUnavailable,
@@ -902,24 +792,6 @@ fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
         ObjectProbeError::NamespaceConflict => ObjectTargetReasonCode::NamespaceConflict,
         ObjectProbeError::CleanupFailed => ObjectTargetReasonCode::CleanupFailed,
         ObjectProbeError::ProtocolFailure => ObjectTargetReasonCode::ProtocolFailure,
-    }
-}
-
-fn target_parameters(request: &ObjectPerformanceRequest) -> ObjectTargetParameters {
-    ObjectTargetParameters {
-        operation: request.operation,
-        requested_bytes: request.traffic_bytes,
-        duration_millis: elapsed_millis_allow_zero(request.duration),
-        concurrency: 1,
-    }
-}
-
-fn target_units() -> ObjectTargetUnits {
-    ObjectTargetUnits {
-        bytes: "BYTE",
-        duration: "MILLISECOND",
-        latency: "MICROSECOND",
-        operation_count: "OPERATION",
     }
 }
 
@@ -959,18 +831,6 @@ fn proxy_url(value: &str) -> Result<Url, ObjectPerformanceError> {
         return Err(ObjectPerformanceError::InvalidProxy);
     }
     Ok(url)
-}
-
-fn elapsed_millis(duration: Duration) -> u64 {
-    elapsed_millis_allow_zero(duration).max(1)
-}
-
-fn elapsed_millis_allow_zero(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
-}
-
-fn elapsed_micros(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
 }
 
 fn unix_now() -> Result<i64, ObjectPerformanceError> {
