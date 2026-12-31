@@ -244,6 +244,7 @@ impl TopologyRun {
         env.push((MOVEMENT_BARRIER_DIR_ENV, movement_dir_value.as_str()));
         env.extend_from_slice(extra_env);
         let mut dist = DistCluster::new_stopped_with_env(DistLayout::SingleNodeFourDrive, &env).await?;
+        dist.cluster.enable_management_listeners().await?;
         dist.capture_logs_under(&log_dir)?;
         dist.cluster.start().await?;
         Ok(Self {
@@ -1142,8 +1143,7 @@ pub(crate) fn assert_process_durability_strict(log_paths: &[PathBuf]) -> TestRes
 
 /// Start a (possibly queued) decommission and fail closed unless acknowledged.
 pub(crate) async fn start_decommission_targets(cluster: &RustFSTestClusterEnvironment, targets: &str) -> TestResult<String> {
-    let path = format!("/rustfs/admin/v3/pools/decommission?pool={}&by-id=true", urlencoding::encode(targets));
-    super::harness::post_decommission_start(cluster, &path, MOVEMENT_COMPLETE_TIMEOUT).await
+    super::harness::post_decommission_start(cluster, targets, MOVEMENT_COMPLETE_TIMEOUT).await
 }
 
 /// Decommission start that must be rejected deterministically (4xx).
@@ -1151,8 +1151,8 @@ pub(crate) async fn expect_decommission_rejected(
     cluster: &RustFSTestClusterEnvironment,
     targets: &str,
 ) -> TestResult<(StatusCode, String)> {
-    let path = format!("/rustfs/admin/v3/pools/decommission?pool={}&by-id=true", urlencoding::encode(targets));
-    let (status, response) = cluster_admin(cluster, Method::POST, &path, None).await?;
+    let (path, body) = super::harness::decommission_request(cluster, targets).await?;
+    let (status, response) = cluster_admin(cluster, Method::POST, &path, Some(body)).await?;
     if !status.is_client_error() {
         return Err(format!("POST {path} was not rejected: {status} {response}").into());
     }
@@ -1160,35 +1160,25 @@ pub(crate) async fn expect_decommission_rejected(
 }
 
 pub(crate) async fn cancel_decommission(cluster: &RustFSTestClusterEnvironment, pool_id: usize) -> TestResult<String> {
-    cluster_admin_ok(
-        cluster,
-        Method::POST,
-        &format!("/rustfs/admin/v3/pools/cancel?pool={pool_id}&by-id=true"),
-        None,
-    )
-    .await
+    super::harness::control_decommission(cluster, pool_id, "cancel").await
 }
 
 pub(crate) async fn clear_decommission(cluster: &RustFSTestClusterEnvironment, pool_id: usize) -> TestResult<String> {
-    cluster_admin_ok(
-        cluster,
-        Method::POST,
-        &format!("/rustfs/admin/v3/pools/clear?pool={pool_id}&by-id=true"),
-        None,
-    )
-    .await
+    super::harness::control_decommission(cluster, pool_id, "clear").await
 }
 
 pub(crate) async fn stop_rebalance(cluster: &RustFSTestClusterEnvironment, expected_id: &str) -> TestResult<String> {
-    let path = "/rustfs/admin/v3/rebalance/stop";
-    let (status, response) = cluster_admin(cluster, Method::POST, path, None).await?;
+    let id = uuid::Uuid::parse_str(expected_id)?;
+    let path = format!("/rustfs/admin/v5/operations/rebalance-{id}:cancel");
+    let (status, response) = cluster_admin(cluster, Method::POST, &path, Some("{}".into())).await?;
     if status.is_success() {
         return Ok(response);
     }
     // The run can finish between the active observation and the stop request.
     // Only completion of that same run makes a not-started response acceptable.
     if status == StatusCode::NOT_FOUND
-        && response.contains("<Code>NoSuchResource</Code>")
+        && serde_json::from_str::<Value>(&response)
+            .is_ok_and(|body| body["error"]["status"] == "NOT_FOUND" && body["error"]["code"] == 404)
         && rebalance_complete(&rebalance_status_json(cluster).await?, expected_id)?
     {
         return Ok(response);
@@ -1276,6 +1266,9 @@ pub(crate) fn rebalance_stopped(status: &Value, expected_id: &str) -> TestResult
     }
     let propagation_pending = status.get("stopPropagation").is_some_and(|propagation| {
         propagation.get("pendingTerminalReload").and_then(Value::as_bool) == Some(true)
+            || ["stopFailureCount", "terminalReloadFailureCount"]
+                .iter()
+                .any(|key| propagation[*key].as_u64().is_some_and(|n| n > 0))
             || propagation
                 .get("failedPeers")
                 .and_then(Value::as_array)
@@ -1611,8 +1604,7 @@ pub(crate) async fn assert_every_node_serves(dist: &DistCluster, bucket: &str, l
 mod tests {
     use super::*;
 
-    const REBALANCE_NOT_STARTED: &str =
-        "<Error><Code>NoSuchResource</Code><Message>pool rebalance is not started</Message></Error>";
+    const REBALANCE_NOT_STARTED: &str = r#"{"error":{"code":404,"status":"NOT_FOUND"}}"#;
 
     async fn mock_rebalance_stop(
         stop_status: StatusCode,
@@ -1646,8 +1638,10 @@ mod tests {
                     let route = format!("{} {}", request.method(), request.uri().path());
                     requests_tx.send(route.clone()).expect("record mock admin request");
                     let (status, body) = match route.as_str() {
-                        "POST /rustfs/admin/v3/rebalance/stop" => (stop_status, stop_body.clone()),
-                        "GET /rustfs/admin/v3/rebalance/status" => (StatusCode::OK, run_status.to_string()),
+                        "POST /rustfs/admin/v5/operations/rebalance-ac0d68e6-c64d-41ea-870c-795b30ccf660:cancel" => {
+                            (stop_status, stop_body.clone())
+                        }
+                        "GET /rustfs/admin/v5/rebalance" => (StatusCode::OK, run_status.to_string()),
                         _ => (StatusCode::BAD_REQUEST, "unexpected admin request".to_string()),
                     };
                     async move { http::Response::builder().status(status).body(Full::new(Bytes::from(body))) }
@@ -1658,7 +1652,9 @@ mod tests {
                     .await?;
             }
         });
-        let outcome = tokio::time::timeout(Duration::from_secs(5), stop_rebalance(&cluster, "run-1")).await?;
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), stop_rebalance(&cluster, "ac0d68e6-c64d-41ea-870c-795b30ccf660"))
+                .await?;
         server.abort_all();
         let requests = std::iter::from_fn(|| requests_rx.try_recv().ok()).collect();
         Ok((outcome, requests))
@@ -1666,10 +1662,10 @@ mod tests {
 
     fn completed_rebalance() -> Value {
         serde_json::json!({
-            "id": "run-1",
+            "operation": "operations/rebalance-ac0d68e6-c64d-41ea-870c-795b30ccf660", "poolBinding":"HISTORICAL", "state":"COMPLETED", "pendingTerminalReload":false,
             "pools": [
-                { "id": 0, "status": "Completed", "progress": { "versions": 113 } },
-                { "id": 1, "status": "None" }
+                { "pool":"pools/a", "state": "COMPLETED", "movedVersions":"113","movedBytes":"0","movedObjects":"0" },
+                { "pool":"pools/b", "state": "NOT_PARTICIPATING" }
             ]
         })
     }
@@ -1678,7 +1674,10 @@ mod tests {
     async fn rebalance_stop_success_does_not_query_completion() -> TestResult {
         let (outcome, requests) = mock_rebalance_stop(StatusCode::OK, "", Value::Null).await?;
         assert_eq!(outcome?, "");
-        assert_eq!(requests, ["POST /rustfs/admin/v3/rebalance/stop"]);
+        assert_eq!(
+            requests,
+            ["POST /rustfs/admin/v5/operations/rebalance-ac0d68e6-c64d-41ea-870c-795b30ccf660:cancel"]
+        );
         Ok(())
     }
 
@@ -1690,8 +1689,8 @@ mod tests {
         assert_eq!(
             requests,
             [
-                "POST /rustfs/admin/v3/rebalance/stop",
-                "GET /rustfs/admin/v3/rebalance/status"
+                "POST /rustfs/admin/v5/operations/rebalance-ac0d68e6-c64d-41ea-870c-795b30ccf660:cancel",
+                "GET /rustfs/admin/v5/rebalance"
             ]
         );
         Ok(())
@@ -1702,21 +1701,26 @@ mod tests {
         let complete = completed_rebalance();
         let mut invalid = vec![Value::Null];
         for (pointer, value) in [
-            ("/id", serde_json::json!("run-2")),
-            ("/pools/0/status", serde_json::json!("Started")),
-            ("/pools/0/status", serde_json::json!("Failed")),
-            ("/pools/0/status", serde_json::json!("Stopped")),
-            ("/pools/0/progress/versions", serde_json::json!(0)),
+            (
+                "/operation",
+                serde_json::json!("operations/rebalance-416df398-22aa-49f8-b20e-b50a3d0537a8"),
+            ),
+            ("/state", serde_json::json!("RUNNING")),
+            ("/poolBinding", serde_json::json!("CURRENT")),
+            ("/pools/0/state", serde_json::json!("RUNNING")),
+            ("/pools/0/state", serde_json::json!("FAILED")),
+            ("/pools/0/state", serde_json::json!("STOPPED")),
+            ("/pools/0/movedVersions", serde_json::json!("0")),
         ] {
             let mut status = complete.clone();
             *status.pointer_mut(pointer).expect("completion fixture field") = value;
             invalid.push(status);
         }
         let mut pending = complete.clone();
-        pending["stopPropagation"] = serde_json::json!({ "pendingTerminalReload": true });
+        pending["pendingTerminalReload"] = serde_json::json!(true);
         invalid.push(pending);
         let mut failed = complete.clone();
-        failed["pools"][0]["lastError"] = serde_json::json!("migration failed");
+        failed["pools"][0]["lastError"] = serde_json::json!({"reason":"REBALANCE_ERROR"});
         invalid.push(failed);
         for status in invalid {
             let (outcome, _) = mock_rebalance_stop(StatusCode::NOT_FOUND, REBALANCE_NOT_STARTED, status.clone()).await?;
@@ -1729,7 +1733,10 @@ mod tests {
         ] {
             let (outcome, requests) = mock_rebalance_stop(code, body, complete.clone()).await?;
             assert!(outcome.is_err(), "unrelated error accepted: {code} {body}");
-            assert_eq!(requests, ["POST /rustfs/admin/v3/rebalance/stop"]);
+            assert_eq!(
+                requests,
+                ["POST /rustfs/admin/v5/operations/rebalance-ac0d68e6-c64d-41ea-870c-795b30ccf660:cancel"]
+            );
         }
         Ok(())
     }

@@ -292,6 +292,8 @@ fn pool_progress(pool: String, stat: &RebalanceStats, stopping: bool) -> Value {
     };
     let mut row = json!({"pool":pool, "state":state});
     if stat.participating && stat.info.start_time.is_some() {
+        row["movedObjects"] = json!(stat.num_objects.to_string());
+        row["movedVersions"] = json!(stat.num_versions.to_string());
         row["movedBytes"] = json!(stat.bytes.to_string());
     }
     let reason = if let Some(record) = stat
@@ -307,10 +309,17 @@ fn pool_progress(pool: String, stat: &RebalanceStats, stopping: bool) -> Value {
         } else {
             None
         }
-    } else if stat.info.last_error.is_some() {
-        Some("REBALANCE_ERROR")
     } else if stat.cleanup_warnings.count > 0 {
         Some("REBALANCE_CLEANUP_WARNING")
+    } else if stat
+        .info
+        .last_error
+        .as_deref()
+        .is_some_and(|message| message.starts_with("deferred transient rebalance entry failure:"))
+    {
+        Some("REBALANCE_ENTRY_DEFERRED")
+    } else if stat.info.last_error.is_some() {
+        Some("REBALANCE_ERROR")
     } else {
         None
     };
@@ -438,7 +447,10 @@ mod tests {
         let running = rebalance_view(deployment, &names(), &meta, true).expect("current run");
         assert_eq!(running["state"], "RUNNING");
         assert_eq!(running["poolBinding"], "CURRENT");
-        assert_eq!(running["pools"][0], json!({"pool":"pools/first","state":"RUNNING","movedBytes":"0"}));
+        assert_eq!(
+            running["pools"][0],
+            json!({"pool":"pools/first","state":"RUNNING","movedBytes":"0","movedObjects":"0","movedVersions":"0"})
+        );
         assert_eq!(running["pools"][1], json!({"pool":"pools/second","state":"NOT_PARTICIPATING"}));
         assert!(running.get("operation").is_none());
         meta.pool_stats[0].info.start_time = None;

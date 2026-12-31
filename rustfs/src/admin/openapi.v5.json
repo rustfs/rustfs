@@ -18012,6 +18012,7 @@
           "properties": {
             "startTime": {"type":"string","format":"date-time"},
             "objectsDecommissioned": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "unresolvedEntryCount": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "objectsDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "bytesDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "state": {
@@ -18084,6 +18085,8 @@
                 "UNKNOWN"
               ]
             },
+            "movedObjects": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "movedVersions": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "movedBytes": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]{0,19})$"
@@ -18545,6 +18548,26 @@
             },
             "identityStatus": {
               "$ref": "#/components/schemas/SectionStatus"
+            },
+            "consistency": {
+              "description": "HEALTH only, with both identity and queue access. Compare the opaque account revision across sites. A missing revision means the current IAM credential could not be confirmed. Require a revision on both sites before comparing them.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operationPending",
+                "retryQueueEmpty"
+              ],
+              "properties": {
+                "accountRevision": {
+                  "$ref": "#/components/schemas/Etag"
+                },
+                "operationPending": {
+                  "type": "boolean"
+                },
+                "retryQueueEmpty": {
+                  "type": "boolean"
+                }
+              }
             },
             "localSite": {
               "type": "string"

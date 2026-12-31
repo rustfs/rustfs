@@ -14,7 +14,10 @@
 
 //! Regression coverage for the MinIO-compatible filtered ListBuckets fallback.
 
-use crate::common::{RustFSTestEnvironment, admin_ok, init_logging};
+use crate::common::{
+    AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user,
+    init_logging,
+};
 use std::error::Error;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -36,40 +39,22 @@ async fn bucket_scoped_policy_returns_only_authorized_bucket() -> TestResult {
     root_client.create_bucket().bucket(allowed_bucket).send().await?;
     root_client.create_bucket().bucket(hidden_bucket).send().await?;
 
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={policy}"),
-        Some(
-            serde_json::json!({
-                "Version": "2012-10-17",
-                "Statement": [{
-                    "Effect": "Allow",
-                    "Action": ["s3:*"],
-                    "Resource": [
-                        format!("arn:aws:s3:::{allowed_bucket}"),
-                        format!("arn:aws:s3:::{allowed_bucket}/*")
-                    ]
-                }]
-            })
-            .to_string(),
-        ),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
-        Some(serde_json::json!({ "secretKey": secret, "status": "enabled" }).to_string()),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::POST,
-        "/rustfs/admin/v3/idp/builtin/policy/attach",
-        Some(serde_json::json!({ "policies": [policy], "user": user }).to_string()),
-    )
-    .await?;
+    let admin = env.management_url()?;
+    let document = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:*"],
+            "Resource": [
+                format!("arn:aws:s3:::{allowed_bucket}"),
+                format!("arn:aws:s3:::{allowed_bucket}/*")
+            ]
+        }]
+    })
+    .to_string();
+    admin_add_canned_policy_via(AdminTransport::Signed, &admin, &env.access_key, &env.secret_key, policy, &document).await?;
+    admin_create_user(&env, user, secret).await?;
+    admin_attach_user_policy_via(AdminTransport::Signed, &admin, &env.access_key, &env.secret_key, policy, user).await?;
 
     let client = env.create_s3_client_with_credentials(user, secret);
     // Capture ListBuckets first so the direct-access control cannot warm bucket metadata and mask the regression.

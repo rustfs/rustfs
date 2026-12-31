@@ -247,6 +247,13 @@ impl Admission {
     }
 }
 
+pub(super) fn has_running_addition(state: &SiteReplicationState) -> bool {
+    state
+        .additions
+        .values()
+        .any(|receipt| receipt.completed_at.is_none() && receipt.process == *PROCESS)
+}
+
 fn render(receipt: &SiteAdditionReceipt, read: bool) -> S3Result<Value> {
     let done = receipt.completed_at.is_some();
     let phase = if receipt.succeeded {
