@@ -1217,117 +1217,74 @@ impl ScannerDataUsagePublicationAdmission {
     }
 }
 
-#[async_trait::async_trait]
-impl ScannerConfigObjectDelete for ECStore {
-    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
-        ECStore::scanner_durable_data_movement_generation(self).await
-    }
-    async fn delete_config_object(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: ScannerObjectOptions,
-    ) -> EcstoreResult<ScannerObjectInfo> {
-        ObjectOperations::delete_object(self, bucket, object, opts).await
-    }
+macro_rules! impl_scanner_config_object_delete {
+    ($store:ident) => {
+        #[async_trait::async_trait]
+        impl ScannerConfigObjectDelete for $store {
+            async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
+                $store::scanner_durable_data_movement_generation(self).await
+            }
 
-    async fn scanner_data_usage_publication_admission(&self) -> Option<ScannerDataUsagePublicationAdmission> {
-        let (read_guard, epoch) = ECStore::scanner_data_usage_publication_admission_guard(self).await?;
-        Some(ScannerDataUsagePublicationAdmission::fenced(read_guard, epoch))
-    }
+            async fn delete_config_object(
+                &self,
+                bucket: &str,
+                object: &str,
+                opts: ScannerObjectOptions,
+            ) -> EcstoreResult<ScannerObjectInfo> {
+                ObjectOperations::delete_object(self, bucket, object, opts).await
+            }
 
-    async fn bucket_metadata_write_fence(
-        &self,
-        bucket: &str,
-        incarnation: Option<Uuid>,
-    ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
-        let fence = ECStore::acquire_bucket_metadata_write_fence(self, bucket, incarnation).await?;
-        Ok(Some(Arc::new(fence)))
-    }
+            async fn scanner_data_usage_publication_admission(&self) -> Option<ScannerDataUsagePublicationAdmission> {
+                let (read_guard, epoch) = $store::scanner_data_usage_publication_admission_guard(self).await?;
+                Some(ScannerDataUsagePublicationAdmission::fenced(read_guard, epoch))
+            }
 
-    async fn scanner_data_usage_publication_commit_scope(
-        &self,
-        expected_movement_epoch: u64,
-        safe_deadline: tokio::time::Instant,
-        remote_lease_tokens: Vec<Uuid>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        ECStore::scanner_data_usage_publication_commit_scope(self, expected_movement_epoch, safe_deadline, remote_lease_tokens)
-            .await
-    }
+            async fn bucket_metadata_write_fence(
+                &self,
+                bucket: &str,
+                incarnation: Option<Uuid>,
+            ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
+                let fence = $store::acquire_bucket_metadata_write_fence(self, bucket, incarnation).await?;
+                Ok(Some(Arc::new(fence)))
+            }
 
-    async fn scanner_data_usage_publication_commit_scope_with_release_flag(
-        &self,
-        expected_movement_epoch: u64,
-        safe_deadline: tokio::time::Instant,
-        remote_lease_tokens: Vec<Uuid>,
-        lease_release_safe: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        ECStore::scanner_data_usage_publication_commit_scope_with_release_flag(
-            self,
-            expected_movement_epoch,
-            safe_deadline,
-            remote_lease_tokens,
-            lease_release_safe,
-        )
-        .await
-    }
+            async fn scanner_data_usage_publication_commit_scope(
+                &self,
+                expected_movement_epoch: u64,
+                safe_deadline: tokio::time::Instant,
+                remote_lease_tokens: Vec<Uuid>,
+            ) -> Option<ScannerPublicationCommitScope> {
+                $store::scanner_data_usage_publication_commit_scope(
+                    self,
+                    expected_movement_epoch,
+                    safe_deadline,
+                    remote_lease_tokens,
+                )
+                .await
+            }
+
+            async fn scanner_data_usage_publication_commit_scope_with_release_flag(
+                &self,
+                expected_movement_epoch: u64,
+                safe_deadline: tokio::time::Instant,
+                remote_lease_tokens: Vec<Uuid>,
+                lease_release_safe: Arc<std::sync::atomic::AtomicBool>,
+            ) -> Option<ScannerPublicationCommitScope> {
+                $store::scanner_data_usage_publication_commit_scope_with_release_flag(
+                    self,
+                    expected_movement_epoch,
+                    safe_deadline,
+                    remote_lease_tokens,
+                    lease_release_safe,
+                )
+                .await
+            }
+        }
+    };
 }
 
-#[async_trait::async_trait]
-impl ScannerConfigObjectDelete for SetDisks {
-    async fn scanner_data_usage_movement_generation(&self) -> Option<u64> {
-        SetDisks::scanner_durable_data_movement_generation(self).await
-    }
-    async fn delete_config_object(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: ScannerObjectOptions,
-    ) -> EcstoreResult<ScannerObjectInfo> {
-        ObjectOperations::delete_object(self, bucket, object, opts).await
-    }
-
-    async fn scanner_data_usage_publication_admission(&self) -> Option<ScannerDataUsagePublicationAdmission> {
-        let (read_guard, epoch) = SetDisks::scanner_data_usage_publication_admission_guard(self).await?;
-        Some(ScannerDataUsagePublicationAdmission::fenced(read_guard, epoch))
-    }
-
-    async fn bucket_metadata_write_fence(
-        &self,
-        bucket: &str,
-        incarnation: Option<Uuid>,
-    ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
-        let fence = SetDisks::acquire_bucket_metadata_write_fence(self, bucket, incarnation).await?;
-        Ok(Some(Arc::new(fence)))
-    }
-
-    async fn scanner_data_usage_publication_commit_scope(
-        &self,
-        expected_movement_epoch: u64,
-        safe_deadline: tokio::time::Instant,
-        remote_lease_tokens: Vec<Uuid>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        SetDisks::scanner_data_usage_publication_commit_scope(self, expected_movement_epoch, safe_deadline, remote_lease_tokens)
-            .await
-    }
-
-    async fn scanner_data_usage_publication_commit_scope_with_release_flag(
-        &self,
-        expected_movement_epoch: u64,
-        safe_deadline: tokio::time::Instant,
-        remote_lease_tokens: Vec<Uuid>,
-        lease_release_safe: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Option<ScannerPublicationCommitScope> {
-        SetDisks::scanner_data_usage_publication_commit_scope_with_release_flag(
-            self,
-            expected_movement_epoch,
-            safe_deadline,
-            remote_lease_tokens,
-            lease_release_safe,
-        )
-        .await
-    }
-}
+impl_scanner_config_object_delete!(ECStore);
+impl_scanner_config_object_delete!(SetDisks);
 
 #[cfg(test)]
 mod tests {
