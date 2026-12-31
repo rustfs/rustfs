@@ -25,15 +25,11 @@ impl HealTask {
         self.check_control_flags().await?;
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
             remove: true,
             recreate: false,
             scan_mode: HealScanMode::Deep,
             update_parity: false,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
         let mut expected =
             self.outcome_identity(bucket, object, Some(version_id), self.options.pool_index, self.options.set_index);
@@ -100,16 +96,8 @@ impl HealTask {
             return self.heal_mrf_partial_write_object(bucket, object, version_id).await;
         }
         let heal_opts = HealOpts {
-            recursive: self.options.recursive,
-            dry_run: self.options.dry_run,
-            remove: self.options.remove_corrupted,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
             read_repair: self.source == HealRequestSource::ReadRepair,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
         let repair_incarnation = if self.source == HealRequestSource::Admin && !heal_opts.dry_run {
             if let Some(incarnation) = self.single_object_incarnation.get() {
@@ -487,15 +475,11 @@ impl HealTask {
     async fn heal_mrf_partial_write_object(&self, bucket: &str, object: &str, version_id: Option<&str>) -> Result<()> {
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
             remove: false,
             recreate: true,
             scan_mode: HealScanMode::Deep,
             update_parity: true,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
         let mut expected = self.outcome_identity(bucket, object, version_id, self.options.pool_index, self.options.set_index);
         let current_bucket_incarnation_id = self

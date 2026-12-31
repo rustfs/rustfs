@@ -310,6 +310,21 @@ impl Default for HealOptions {
 }
 
 impl HealOptions {
+    pub(super) fn to_storage_opts(&self) -> HealOpts {
+        HealOpts {
+            recursive: self.recursive,
+            dry_run: self.dry_run,
+            remove: self.remove_corrupted,
+            recreate: self.recreate_missing,
+            scan_mode: self.scan_mode,
+            update_parity: self.update_parity,
+            no_lock: self.no_lock,
+            read_repair: false,
+            pool: self.pool_index,
+            set: self.set_index,
+        }
+    }
+
     pub(crate) fn set_key(&self) -> Option<String> {
         match (self.pool_index, self.set_index) {
             (Some(pool), Some(set)) => Some(format!("pool_{pool}_set_{set}")),
