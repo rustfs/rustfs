@@ -190,6 +190,16 @@ impl Metric {
     }
 }
 
+// The sampled history intentionally collapses all HTTP series. A live read
+// preserves the bounded method/operation/outcome labels without retaining
+// another history or collecting peer addresses.
+fn http_detail(metrics: RealtimeMetrics) -> S3Result<rustfs_madmin::metrics::HttpMetrics> {
+    if !metrics.errors.is_empty() {
+        return Err(unavailable());
+    }
+    metrics.aggregated.http.ok_or_else(unavailable)
+}
+
 async fn sample_metrics() -> S3Result<()> {
     // No background polling, disk walks, queued samplers or cross-node requests.
     let _permit = SAMPLER.try_acquire().map_err(|_| unavailable())?;
@@ -380,6 +390,15 @@ impl Operation for ListObservationsV5Handler {
             return Err(invalid());
         }
         let (method, collection, action) = self.contract();
+        if matches!(self, Self::MetricSamples) && cluster_v5::detail::requested(&req)? {
+            let app = cluster_v5::authorize(&req, action).await?;
+            let http = cluster_v5::detail::running(&req, &app, async {
+                let _permit = SAMPLER.try_acquire().map_err(|_| unavailable())?;
+                http_detail(collect_local_metrics(MetricType::HTTP, &CollectMetricsOpts::default()).await)
+            })
+            .await?;
+            return owned_json_response(StatusCode::OK, &json!({"http": http}));
+        }
         let query: Query = pagination_v5::parse_query(req.uri().query())?;
         let selection = query.selection(*self)?;
         let size = pagination_v5::page_size(query.page_size.as_deref())?;
@@ -567,6 +586,30 @@ mod tests {
     }
 
     #[test]
+    fn live_http_detail_preserves_distinct_series_and_rejects_partial_reads() {
+        assert!(http_detail(RealtimeMetrics::default()).is_err());
+        let mut metrics = RealtimeMetrics::default();
+        let requests: Vec<_> = ["s3:CompleteMultipartUpload", "unknown"]
+            .into_iter()
+            .map(|operation| HttpRequestMetric {
+                method: "POST".into(),
+                operation: operation.into(),
+                outcome: "2xx".into(),
+                total: 1,
+            })
+            .collect();
+        metrics.aggregated.http = Some(HttpMetrics {
+            requests: requests.clone(),
+            ..Default::default()
+        });
+        let mut partial = RealtimeMetrics::default();
+        partial.aggregated.http = metrics.aggregated.http.clone();
+        partial.errors.push("partial sample".into());
+        assert!(http_detail(partial).is_err());
+        assert_eq!(http_detail(metrics).unwrap().requests, requests);
+    }
+
+    #[test]
     fn observation_windows_and_filters_are_strict_and_method_specific() {
         use ListObservationsV5Handler::*;
         let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
@@ -617,6 +660,14 @@ mod tests {
             for (request, expected) in [
                 (TestRequest::new(Method::POST, path.clone()), S3ErrorCode::MethodNotAllowed),
                 (TestRequest::new(Method::GET, format!("{path}?execute=1")), S3ErrorCode::InvalidArgument),
+                (
+                    TestRequest::new(Method::GET, format!("{path}?view=DETAIL&pageSize=1")),
+                    S3ErrorCode::InvalidArgument,
+                ),
+                (
+                    TestRequest::new(Method::GET, format!("{path}?view=DETAIL")).body(b"{}".to_vec()),
+                    S3ErrorCode::InvalidArgument,
+                ),
                 (
                     TestRequest::new(Method::GET, path.clone()).body(b"{}".to_vec()),
                     S3ErrorCode::InvalidArgument,

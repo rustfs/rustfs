@@ -462,6 +462,11 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
         config.console_enable = false;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        const METRICS: &str = "/rustfs/admin/v5/metricSamples";
+        v5_json(get(READER, METRICS, "view=DETAIL").await, StatusCode::FORBIDDEN);
+        let live = v5_json(get(ROOT, METRICS, "view=DETAIL").await, StatusCode::OK);
+        assert!(live["http"]["requests"].is_array());
+        assert!(live.get("hosts").is_none());
         let background = v5_json(get(READER, BACKGROUND, "").await, StatusCode::OK);
         assert_eq!(background["name"], "backgroundHeal");
         assert!(background["coverage"]["expected"].is_string());
