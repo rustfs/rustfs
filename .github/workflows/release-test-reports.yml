@@ -25,6 +25,7 @@
 #   client_payload.source_sha: 40-character commit of that tag
 #   client_payload.package_url: release download URL of the GNU amd64 deb
 #   client_payload.package_sha256: digest recorded in release-manifest.json
+# The merged rustfs/auto-testing receiver rejects any other client_payload field set.
 # HTTP 204 means the dispatch was accepted. It does not mean a suite ran.
 name: Release Test Reports
 
@@ -202,8 +203,8 @@ jobs:
           SUITE: production-ecstore
           SUITE_OUTCOME: ${{ needs.production-dst.result }}
           REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
-          REPORT_RELEASE_TAG: ${{ needs.classify-release.outputs.tag }}
           REPORT_SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
+          REPORT_PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
           REPORT_PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
           GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
         run: |
@@ -214,8 +215,8 @@ jobs:
             echo "## Release identity"
             echo
             echo "- **Version**: ${REPORT_RELEASE_VERSION}"
-            echo "- **Tag**: ${REPORT_RELEASE_TAG}"
             echo "- **Source**: ${REPORT_SOURCE_SHA}"
+            echo "- **Package URL**: ${REPORT_PACKAGE_URL}"
             echo "- **Package SHA-256**: ${REPORT_PACKAGE_SHA256}"
           } >> "$REPORT_FILE"
           if [ -z "${GH_TOKEN:-}" ]; then
@@ -278,8 +279,8 @@ jobs:
           SUITE: expansion-gate
           SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
           REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
-          REPORT_RELEASE_TAG: ${{ needs.classify-release.outputs.tag }}
           REPORT_SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
+          REPORT_PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
           REPORT_PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
           GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
         run: |
@@ -290,8 +291,8 @@ jobs:
             echo "## Release identity"
             echo
             echo "- **Version**: ${REPORT_RELEASE_VERSION}"
-            echo "- **Tag**: ${REPORT_RELEASE_TAG}"
             echo "- **Source**: ${REPORT_SOURCE_SHA}"
+            echo "- **Package URL**: ${REPORT_PACKAGE_URL}"
             echo "- **Package SHA-256**: ${REPORT_PACKAGE_SHA256}"
           } >> "$REPORT_FILE"
           if [ -z "${GH_TOKEN:-}" ]; then
@@ -314,7 +315,6 @@ jobs:
         env:
           DISPATCH_TOKEN: ${{ secrets.AUTO_TESTING_DISPATCH_TOKEN }}
           VERSION: ${{ needs.classify-release.outputs.version }}
-          TAG: ${{ needs.classify-release.outputs.tag }}
           SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
           PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
           PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
@@ -324,7 +324,6 @@ jobs:
           body="${RUNNER_TEMP}/formal-release-dispatch.json"
           jq -n \
             --arg version "${VERSION}" \
-            --arg tag "${TAG}" \
             --arg source_sha "${SOURCE_SHA}" \
             --arg package_url "${PACKAGE_URL}" \
             --arg package_sha256 "${PACKAGE_SHA256}" \
@@ -334,20 +333,19 @@ jobs:
                 event_type: "formal-release-ready",
                 source_repo: "rustfs/rustfs",
                 version: $version,
-                tag: $tag,
                 source_sha: $source_sha,
                 package_url: $package_url,
                 package_sha256: $package_sha256
               }
             }' > "${body}"
           jq -e '
-            .event_type == "formal-release-ready"
+            (.client_payload | keys | sort) == ["event_type","package_sha256","package_url","source_repo","source_sha","version"]
+            and .event_type == "formal-release-ready"
             and .client_payload.event_type == "formal-release-ready"
             and .client_payload.source_repo == "rustfs/rustfs"
             and (.client_payload.version | test("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))
-            and .client_payload.tag == .client_payload.version
             and (.client_payload.source_sha | test("^[0-9a-f]{40}$"))
-            and (.client_payload.package_url | startswith("https://github.com/rustfs/rustfs/releases/download/"))
+            and .client_payload.package_url == ("https://github.com/rustfs/rustfs/releases/download/" + .client_payload.version + "/rustfs-linux-x86_64-gnu-v" + .client_payload.version + ".deb")
             and (.client_payload.package_sha256 | test("^[0-9a-f]{64}$"))
           ' "${body}" >/dev/null
           status="$(curl -sS --retry 3 --connect-timeout 15 --max-time 60 \

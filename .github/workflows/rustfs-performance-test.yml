@@ -97,8 +97,8 @@ env:
   # Package used by the nightly run (workflow_dispatch inputs are empty for
   # workflow_run events), i.e. the latest nightly deb published by nightly-gnu.yml.
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
-  # Cross-repo token for uploading reports to rustfs/performance.
-  # The token needs Contents read/write on that repository.
+  # Cross-repo token retained for backlog issue management. Nightly
+  # performance reports are emailed and are not uploaded to rustfs/performance.
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
   # Azure VMSS RustFS-PF. Names match the jumpbox ip_list.sh (the resource
   # group comparison is case-insensitive). Capacity stays 4 because the
@@ -274,11 +274,10 @@ jobs:
           done
           printf '%s\n' "${version_text}" > "${VERSION_FILE}"
 
-      - name: Upload report to performance (reports/YYYY-MM-DD.md)
+      - name: Render performance report
         id: chain_report
         if: ${{ steps.benchmark.conclusion == 'success' }}
         env:
-          GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
           RESULT_DIR: ${{ env.RUSTFS_RESULT_DIR }}
           PACKAGE_LABEL: ${{ inputs.package_url || 'nightly (R2 latest)' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -288,10 +287,6 @@ jobs:
           if [ ! -s "${VERSION_FILE}" ] || [ -z "$(tr -d '[:space:]' < "${VERSION_FILE}")" ]; then
             echo "version info is missing or empty"
             exit 1
-          fi
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "PF_TESTING_GH_TOKEN is not configured; skipping report upload"
-            exit 0
           fi
           SUMMARY="${RESULT_DIR}/summary.md"
           [ -s "${SUMMARY}" ] || { echo "summary.md not found"; exit 1; }
@@ -363,20 +358,6 @@ jobs:
               raise SystemExit(1)
           Path(os.environ["REPORT_FILE"]).write_text(report, encoding="utf-8")
           PY
-          REPORT_PATH="reports/${DATE}.md"
-          CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
-          if [ -n "${SHA}" ]; then
-            jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
-              '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "updated ${REPORT_PATH} in rustfs/performance"
-          else
-            jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" \
-              '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "created ${REPORT_PATH} in rustfs/performance"
-          fi
 
       - name: Email performance report
         if: ${{ steps.benchmark.conclusion == 'success' && steps.chain_report.outcome == 'success' }}
