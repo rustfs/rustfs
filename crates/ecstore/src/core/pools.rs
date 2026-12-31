@@ -23433,15 +23433,7 @@ impl ECStore {
                 self.pools[source_pool_idx].clone(),
                 &manifest_path,
                 encoded.clone(),
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_none_match: Some("*".to_string()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
+                &ObjectOptions::record_write_if_absent(),
             )
             .await
             {
@@ -23588,12 +23580,7 @@ impl ECStore {
                 self.pools[target_pool_idx].clone(),
                 &receipt_path,
                 encoded,
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(http_preconditions),
-                    ..Default::default()
-                },
+                &ObjectOptions::conditional_record_write(http_preconditions),
             )
             .await
             {
@@ -23980,15 +23967,7 @@ impl ECStore {
                 self.pools[pool_idx].clone(),
                 receipt_path,
                 encoded,
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_match: Some(etag),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
+                &ObjectOptions::record_write_if_match(etag),
             )
             .await
             {

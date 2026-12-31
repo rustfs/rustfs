@@ -34,7 +34,6 @@ use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::{Error, Result as EcstoreResult};
 use crate::object_api::ObjectOptions;
 use crate::storage_api_contracts::list::ListOperations as _;
-use crate::storage_api_contracts::object::HTTPPreconditions;
 use crate::store::ECStore;
 
 pub const MANUAL_TRANSITION_JOB_SCHEMA: &str = "rustfs-manual-transition-job-v1";
@@ -1165,15 +1164,7 @@ pub async fn save_manual_transition_job_record_if_current(
         api.clone(),
         &object,
         data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(current_etag.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        &ObjectOptions::record_write_if_match(current_etag.to_string()),
     )
     .await?;
     api.record_durable_ilm_decommission_progress(&object, &data).await
@@ -1234,22 +1225,7 @@ pub(crate) async fn save_manual_transition_worker_result_if_absent(
     let object = manual_transition_worker_result_object_name(record.job_id, &record.task_key)
         .map_err(manual_transition_job_store_error)?;
     let data = record.encode().map_err(manual_transition_job_store_error)?;
-    match config_boundary::save_config_with_opts(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    {
+    match config_boundary::save_config_with_opts(api, &object, data, &ObjectOptions::record_write_if_absent()).await {
         Ok(()) => Ok(true),
         Err(Error::PreconditionFailed) => Ok(false),
         Err(err) => Err(err),
@@ -1263,22 +1239,7 @@ pub(crate) async fn save_manual_transition_task_if_absent(
     let object =
         manual_transition_task_object_name(record.job_id, &record.task_key).map_err(manual_transition_job_store_error)?;
     let data = record.encode().map_err(manual_transition_job_store_error)?;
-    match config_boundary::save_config_with_opts(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    {
+    match config_boundary::save_config_with_opts(api, &object, data, &ObjectOptions::record_write_if_absent()).await {
         Ok(()) => Ok(true),
         Err(Error::PreconditionFailed) => Ok(false),
         Err(err) => Err(err),
@@ -1606,21 +1567,7 @@ pub async fn save_manual_transition_scope_admission_if_absent(
     admission.validate().map_err(manual_transition_job_store_error)?;
     let object = manual_transition_scope_record_object_name(&admission.scope_key).map_err(manual_transition_job_store_error)?;
     let data = serde_json::to_vec(admission).map_err(Error::other)?;
-    config_boundary::save_config_with_opts(
-        api.clone(),
-        &object,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await?;
+    config_boundary::save_config_with_opts(api.clone(), &object, data.clone(), &ObjectOptions::record_write_if_absent()).await?;
     api.record_durable_ilm_decommission_progress(&object, &data).await
 }
 
@@ -1662,15 +1609,7 @@ pub async fn save_manual_transition_scope_admission_if_current(
         api.clone(),
         &object,
         data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(current_etag.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        &ObjectOptions::record_write_if_match(current_etag.to_string()),
     )
     .await
     {
