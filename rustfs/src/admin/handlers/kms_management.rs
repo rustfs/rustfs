@@ -22,14 +22,14 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
     current_kms_runtime_service_manager, current_notification_system, current_or_init_kms_runtime_service_manager,
 };
+use crate::admin::utils::owned_json_response;
 use crate::server::ADMIN_PREFIX;
 use futures::future::BoxFuture;
-use http::header::CONTENT_TYPE;
-use hyper::{HeaderMap, Method, StatusCode};
+use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_kms::KmsBackend;
 use rustfs_policy::policy::action::{Action, KmsAction};
-use rustfs_s3_types::{Body, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
@@ -269,12 +269,7 @@ impl Operation for KmsStatusHandler {
             cluster_config: Some(collect_cluster_config_status().await),
         };
 
-        let data = serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -303,12 +298,7 @@ impl Operation for KmsConfigHandler {
             default_key_id: service.get_default_key_id().cloned(),
         };
 
-        let data = serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -332,13 +322,7 @@ impl Operation for KmsClearCacheHandler {
                     message: "cache cleared successfully".to_string(),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!("Failed to clear KMS cache: {}", e);
