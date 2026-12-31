@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import smtplib
 import tempfile
 import unittest
+from unittest.mock import MagicMock
 
 from test_report_delivery import (
     deliver_email,
@@ -13,6 +15,7 @@ from test_report_delivery import (
     package_identity,
     parse_recipients,
     published_seal_identity,
+    receiver_artifact,
     receiver_retry_action,
 )
 
@@ -107,6 +110,30 @@ class ReceiverRetryTests(unittest.TestCase):
         "package_sha256": "a8a36ec76297b852d129b32558c61209c8beec77ec23e64d59c331b876471e02",
     }
 
+    def test_rerun_uses_latest_candidate_produced_by_the_same_run(self):
+        run = {"id": 42, "run_attempt": 2}
+        first = {"name": "functional-candidate-42-1"}
+        second = {"name": "functional-candidate-42-2"}
+        other = {"name": "functional-candidate-43-2"}
+        self.assertEqual(receiver_artifact(run, [second, other, first]), second)
+        self.assertEqual(receiver_artifact(run, [first, other]), first)
+        self.assertIsNone(receiver_artifact(run, [dict(first, expired=True), other]))
+
+    def test_after_dispatch_keep_waiting_for_a_new_run_but_record_its_failure(self):
+        failed = {"status": "completed", "conclusion": "failure", "html_url": "old", "candidate": self.identity}
+        self.assertEqual(receiver_retry_action([failed], self.identity, "old")["outcome"], "pending")
+        self.assertEqual(receiver_retry_action([], self.identity, "")["action"], "wait")
+        result = receiver_retry_action([dict(failed, html_url="new"), failed], self.identity, "old")
+        self.assertEqual(result, {"action": "failed", "run_url": "new", "outcome": "failure"})
+
+    def test_queued_receiver_without_identity_blocks_redispatch(self):
+        queued = {"status": "queued", "html_url": "https://github.com/rustfs/auto-testing/actions/runs/1"}
+        self.assertEqual(receiver_retry_action([queued], self.identity)["action"], "wait")
+        running = dict(queued, status="in_progress", candidate={"manifest": self.identity})
+        self.assertEqual(receiver_retry_action([queued, running], self.identity)["action"], "reuse")
+        other = dict(running, candidate=dict(self.identity, version="1.1.1"))
+        self.assertEqual(receiver_retry_action([other], self.identity)["action"], "dispatch")
+
     def test_reuses_a_successful_matching_receiver_run(self):
         decision = receiver_retry_action(
             [{
@@ -198,6 +225,31 @@ class EmailDeliveryTests(unittest.TestCase):
         self.assertTrue(sent["starttls"])
         self.assertEqual(sent["to"], "ops@example.com, qa@example.com")
         self.assertIn("# nightly report", sent["body"])
+
+    def test_partial_recipient_rejection_fails_delivery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.md"
+            report.write_text("nightly report", encoding="utf-8")
+            for port in ("465", "587"):
+                with self.subTest(port=port):
+                    smtp = MagicMock()
+                    client = smtp.return_value.__enter__.return_value
+                    client.send_message.return_value = {"qa@example.com": (550, b"recipient refused")}
+                    with self.assertRaises(smtplib.SMTPException) as exc:
+                        deliver_email(
+                            report, "RustFS DST report",
+                            env={
+                                "TEST_REPORT_EMAIL_RECIPIENTS": "ops@example.com,qa@example.com",
+                                "TEST_REPORT_SMTP_HOST": "smtp.example.com",
+                                "TEST_REPORT_SMTP_PORT": port,
+                                "TEST_REPORT_SMTP_USERNAME": "mailer",
+                                "TEST_REPORT_SMTP_PASSWORD": "secret",
+                                "TEST_REPORT_EMAIL_FROM": "reports@example.com",
+                            },
+                            smtp_factory=smtp, smtp_ssl_factory=smtp,
+                        )
+                    client.send_message.assert_called_once()
+                    self.assertNotIn("qa@example.com", str(exc.exception))
 
     def test_send_failure_is_reported(self):
         class FailingSMTP:

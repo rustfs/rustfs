@@ -537,6 +537,9 @@ jobs:
     needs: [ quick-checks, classify-changes ]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      # A publisher-only rerun reuses the previous producer's evidence.
+      evidence_attempt: ${{ github.run_attempt }}
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -614,7 +617,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: production-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          name: production-dst-evidence-${{ github.run_number }}-${{ needs.production-dst.outputs.evidence_attempt }}
           path: dst-evidence
 
       - name: Render production DST report
@@ -638,17 +641,14 @@ jobs:
           fi
           DATE="$(date -u +%Y-%m-%d)"
           REPORT_PATH="reports/dst/${DATE}.md"
-          CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
-          if [ -n "${SHA}" ]; then
-            jq -n --arg msg "report: dst ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
-              '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
-          else
-            jq -n --arg msg "report: dst ${DATE}" --arg content "${CONTENT}" \
-              '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+          endpoint="repos/rustfs/performance/contents/${REPORT_PATH}"
+          if ! gh api "${endpoint}" > previous.json; then
+            jq -e '.status == "404"' previous.json >/dev/null
+            echo null > previous.json
           fi
+          python3 scripts/test_report_delivery.py daily-payload --report-file "${REPORT_FILE}" \
+            --message "report: dst ${DATE}" < previous.json \
+            | gh api --method PUT "${endpoint}" --input - >/dev/null
 
       - name: Email daily DST report
         if: always()

@@ -15,6 +15,7 @@ TEST_REPORT_SMTP_PASSWORD, and TEST_REPORT_EMAIL_FROM.
 from __future__ import annotations
 
 import argparse
+import base64
 from email.message import EmailMessage
 import hashlib
 import json
@@ -101,14 +102,27 @@ def published_seal_identity(
     return package_identity(manifest, version)
 
 
-def receiver_retry_action(runs: list[dict], identity: dict[str, str]) -> dict[str, str]:
+def receiver_artifact(run: dict, artifacts: list[dict]) -> dict | None:
+    """A downstream-only rerun retains the most recent prepare artifact for that run."""
+    names = {item["name"]: item for item in artifacts if not item.get("expired")}
+    for attempt in range(run["run_attempt"], 0, -1):
+        name = f"functional-candidate-{run['id']}-{attempt}"
+        if name in names:
+            return names[name]
+    return None
+
+
+def receiver_retry_action(runs: list[dict], identity: dict[str, str], prior_failure: str | None = None) -> dict[str, str]:
     """Choose whether a formal-release dispatch should reuse an existing receiver run."""
     matches = []
+    pending = None
     for run in runs:
         candidate = run.get("candidate") if isinstance(run, dict) else None
         if isinstance(candidate, dict) and isinstance(candidate.get("manifest"), dict):
             candidate = candidate["manifest"]
         if not isinstance(candidate, dict):
+            if isinstance(run, dict) and run.get("status") != "completed":
+                pending = run
             continue
         if (
             candidate.get("version") == identity["version"]
@@ -131,7 +145,17 @@ def receiver_retry_action(runs: list[dict], identity: dict[str, str]) -> dict[st
                 "run_url": str(run.get("html_url") or ""),
                 "outcome": "success",
             }
-    return {"action": "dispatch", "run_url": "", "outcome": ""}
+    if pending is not None:
+        return {"action": "wait", "run_url": pending["html_url"], "outcome": "identity_pending"}
+    failed = matches[0] if matches else {}
+    url = failed.get("html_url", "")
+    if prior_failure is not None and (not url or url == prior_failure):
+        return {"action": "wait", "run_url": "", "outcome": "pending"}
+    return {
+        "action": "dispatch" if prior_failure is None else "failed",
+        "run_url": url,
+        "outcome": failed.get("conclusion", ""),
+    }
 
 
 def parse_recipients(value: str | None) -> list[str]:
@@ -157,6 +181,21 @@ def missing_email_settings(env: dict[str, str] | None = None) -> list[str]:
     return missing
 
 
+def daily_payload(report: bytes, message: str, previous: dict | None) -> dict[str, str]:
+    """Replace the nightly prefix, retaining the release publisher's sections."""
+    payload = {"message": message}
+    if previous is not None:
+        if not previous.get("sha") or previous.get("encoding") != "base64":
+            raise ValueError("existing daily report content unavailable")
+        old = base64.b64decode("".join(previous["content"].split()), validate=True)
+        section = re.search(rb"(?m)^<!-- daily-report-section ", old)
+        if section:
+            report = report.rstrip(b"\n") + b"\n\n" + old[section.start():]
+        payload["sha"] = previous["sha"]
+    payload["content"] = base64.b64encode(report).decode("ascii")
+    return payload
+
+
 def send_report_email(
     *,
     subject: str,
@@ -180,15 +219,14 @@ def send_report_email(
     message["To"] = ", ".join(recipients)
     message.set_content(body)
     context = ssl.create_default_context()
-    if port == 465:
-        with smtp_ssl_factory(host, port, context=context, timeout=30) as smtp:
-            smtp.login(username, password)
-            smtp.send_message(message)
-        return
-    with smtp_factory(host, port, timeout=30) as smtp:
-        smtp.starttls(context=context)
+    connection = smtp_ssl_factory(host, port, context=context, timeout=30) if port == 465 else smtp_factory(host, port, timeout=30)
+    with connection as smtp:
+        if port != 465:
+            smtp.starttls(context=context)
         smtp.login(username, password)
-        smtp.send_message(message)
+        refused = smtp.send_message(message)
+        if refused:
+            raise smtplib.SMTPException(f"SMTP refused {len(refused)} of {len(recipients)} recipients")
 
 
 def deliver_email(
@@ -236,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     email = sub.add_parser("email", help="Email one rendered report")
     email.add_argument("--report-file", required=True)
     email.add_argument("--subject", required=True)
+    daily = sub.add_parser("daily-payload", help="Merge a nightly report with the current GitHub Contents response on stdin")
+    daily.add_argument("--report-file", required=True)
+    daily.add_argument("--message", required=True)
     package = sub.add_parser("package", help="Print the manifest-bound package URL and SHA-256")
     package.add_argument("--manifest", required=True)
     package.add_argument("--version", required=True)
@@ -272,6 +313,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(url)
             print(digest)
+            return 0
+        if args.command == "daily-payload":
+            print(json.dumps(daily_payload(Path(args.report_file).read_bytes(), args.message, json.load(sys.stdin))))
             return 0
         print(deliver_email(Path(args.report_file), args.subject))
         return 0

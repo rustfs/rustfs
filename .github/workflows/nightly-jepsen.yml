@@ -150,17 +150,14 @@ jobs:
           fi
           DATE="$(date -u +%Y-%m-%d)"
           REPORT_PATH="reports/jespen/${DATE}.md"
-          CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
-          if [ -n "${SHA}" ]; then
-            jq -n --arg msg "report: jespen ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
-              '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
-          else
-            jq -n --arg msg "report: jespen ${DATE}" --arg content "${CONTENT}" \
-              '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+          endpoint="repos/rustfs/performance/contents/${REPORT_PATH}"
+          if ! gh api "${endpoint}" > previous.json; then
+            jq -e '.status == "404"' previous.json >/dev/null
+            echo null > previous.json
           fi
+          python3 scripts/test_report_delivery.py daily-payload --report-file "${REPORT_FILE}" \
+            --message "report: jespen ${DATE}" < previous.json \
+            | gh api --method PUT "${endpoint}" --input - >/dev/null
 
       - name: Email daily Jepsen report
         if: always()

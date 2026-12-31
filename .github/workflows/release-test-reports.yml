@@ -157,6 +157,9 @@ jobs:
     if: needs.classify-release.outputs.version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      # A publisher-only rerun reuses the previous producer's evidence.
+      evidence_attempt: ${{ github.run_attempt }}
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -228,7 +231,7 @@ jobs:
       - name: Download production DST evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          name: release-dst-evidence-${{ github.run_number }}-${{ needs.production-dst.outputs.evidence_attempt }}
           path: dst-evidence
 
       - name: Render and publish DST report
@@ -386,36 +389,39 @@ jobs:
             and (.client_payload.package_sha256 | test("^[0-9a-f]{64}$"))
           ' "${body}" >/dev/null
           collect_runs() {
-            GH_TOKEN="${DISPATCH_TOKEN}" python3 - "$VERSION" "$SOURCE_SHA" "$PACKAGE_URL" "$PACKAGE_SHA256" <<'PY'
-          import json, os, subprocess, sys, zipfile, io
-          version, source_sha, package_url, package_sha256 = sys.argv[1:]
+            GH_TOKEN="${DISPATCH_TOKEN}" python3 - "$VERSION" "$SOURCE_SHA" "$PACKAGE_URL" "$PACKAGE_SHA256" "$delivery" "$previous" <<'PY'
+          import json, subprocess, sys, zipfile, io
+          sys.path.insert(0, "scripts")
+          from test_report_delivery import receiver_artifact, receiver_retry_action
+          version, source_sha, package_url, package_sha256, delivery, previous = sys.argv[1:]
           identity = {
               "version": version,
               "source_sha": source_sha,
               "package_url": package_url,
               "package_sha256": package_sha256,
           }
-          runs = json.loads(subprocess.check_output([
-              "gh", "api",
-              "repos/rustfs/auto-testing/actions/workflows/rustfs-functional-chain.yml/runs?event=repository_dispatch&per_page=30",
-          ], text=True))["workflow_runs"]
+          pages = json.loads(subprocess.check_output([
+              "gh", "api", "--paginate", "--slurp",
+              "repos/rustfs/auto-testing/actions/workflows/rustfs-functional-chain.yml/runs?event=repository_dispatch&per_page=100",
+          ], text=True))
           observed = []
-          for run in runs:
+          for run in (item for page in pages for item in page["workflow_runs"]):
               if run.get("display_title") != "formal-release-ready":
                   continue
-              artifacts = json.loads(subprocess.check_output([
-                  "gh", "api", f"repos/rustfs/auto-testing/actions/runs/{run['id']}/artifacts?per_page=100",
-              ], text=True))["artifacts"]
-              match = [item for item in artifacts if item.get("name", "").startswith("functional-candidate-") and not item.get("expired")]
-              if len(match) != 1:
+              artifact_pages = json.loads(subprocess.check_output([
+                  "gh", "api", "--paginate", "--slurp", f"repos/rustfs/auto-testing/actions/runs/{run['id']}/artifacts?per_page=100",
+              ], text=True))
+              match = receiver_artifact(run, [item for page in artifact_pages for item in page["artifacts"]])
+              if match is None:
+                  observed.append(run)
                   continue
               archive = subprocess.check_output([
-                  "gh", "api", f"repos/rustfs/auto-testing/actions/artifacts/{match[0]['id']}/zip",
+                  "gh", "api", f"repos/rustfs/auto-testing/actions/artifacts/{match['id']}/zip",
               ])
               with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
                   names = [name for name in bundle.namelist() if name.endswith(".json")]
                   if len(names) != 1:
-                      continue
+                      raise ValueError("ambiguous receiver candidate artifact")
                   candidate = json.loads(bundle.read(names[0]))
               observed.append({
                   "status": run.get("status"),
@@ -423,37 +429,56 @@ jobs:
                   "html_url": run.get("html_url"),
                   "candidate": candidate.get("candidate", candidate),
               })
-          sys.path.insert(0, "scripts")
-          from test_report_delivery import receiver_retry_action
-          print(json.dumps(receiver_retry_action(observed, identity)))
+          print(json.dumps(receiver_retry_action(observed, identity, None if delivery == "not_sent" else previous)))
           PY
           }
-          decision="$(collect_runs)"
-          if [ "$(printf '%s' "${decision}" | jq -r '.action')" = "reuse" ]; then
-            echo "reusing receiver run $(printf '%s' "${decision}" | jq -r '.run_url') outcome $(printf '%s' "${decision}" | jq -r '.outcome')"
-            exit 0
-          fi
-          status="$(curl -sS --retry 3 --connect-timeout 15 --max-time 60 \
-            -o "${RUNNER_TEMP}/formal-release-dispatch-response.txt" -w '%{http_code}' \
-            -X POST \
-            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            -H "Content-Type: application/json" \
-            --data-binary @"${body}" \
-            https://api.github.com/repos/rustfs/auto-testing/dispatches)"
-          if [ "${status}" != "204" ]; then
-            echo "repository_dispatch to rustfs/auto-testing failed: HTTP ${status}" >&2
-            exit 1
-          fi
-          echo "dispatch accepted for ${VERSION}; HTTP 204 is not proof that a suite ran"
+          receipt="${RUNNER_TEMP}/formal-release-receiver.json"
+          delivery=not_sent
+          previous=""
           for _ in $(seq 1 30); do
             decision="$(collect_runs)"
-            if [ "$(printf '%s' "${decision}" | jq -r '.action')" = "reuse" ]; then
-              echo "receiver run $(printf '%s' "${decision}" | jq -r '.run_url') outcome $(printf '%s' "${decision}" | jq -r '.outcome')"
+            action="$(jq -r .action <<<"${decision}")"
+            jq --argjson receiver "${decision}" --arg delivery "${delivery}" \
+              '{candidate: .client_payload, delivery: $delivery, receiver: $receiver}' "${body}" > "${receipt}"
+            if [ "${action}" = reuse ] || [ "${action}" = failed ]; then
+              jq -r '"receiver run \(.receiver.run_url) outcome \(.receiver.outcome)"' "${receipt}"
+              [ "${action}" = reuse ] || exit 1
               exit 0
+            fi
+            if [ "${action}" = dispatch ] && [ "${delivery}" = not_sent ]; then
+              # A lost response can follow an accepted POST. Reconcile before any retry.
+              previous="$(jq -r .run_url <<<"${decision}")"
+              delivery=unconfirmed
+              if status="$(curl -sS --connect-timeout 15 --max-time 60 \
+                -o "${RUNNER_TEMP}/formal-release-dispatch-response.txt" -w '%{http_code}' \
+                -X POST \
+                -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                --data-binary @"${body}" \
+                https://api.github.com/repos/rustfs/auto-testing/dispatches)"; then
+                if [ "${status}" = 204 ]; then
+                  delivery=accepted
+                  echo "dispatch accepted for ${VERSION}; HTTP 204 is not proof that a suite ran"
+                elif [[ "${status}" == 4* ]]; then
+                  echo "repository_dispatch rejected: HTTP ${status}" >&2
+                  exit 1
+                fi
+              fi
+              jq --arg delivery "${delivery}" \
+                '{candidate: .client_payload, delivery: $delivery, receiver: {outcome: "pending"}}' "${body}" > "${receipt}"
             fi
             sleep 20
           done
-          echo "formal-release dispatch was accepted but no matching receiver run appeared" >&2
+          echo "no matching receiver run confirmed for ${VERSION}; check the receiver receipt" >&2
           exit 1
+
+      - name: Retain formal release receiver receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-release-receiver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/formal-release-receiver.json
+          if-no-files-found: error
+          retention-days: 90
