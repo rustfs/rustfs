@@ -372,17 +372,16 @@ lazy_static! {
         message: "Specified remote backend is not empty".to_string(),
         status_code: StatusCode::BAD_REQUEST,
     };
-    pub static ref ERR_TIER_INVALID_CONFIG: AdminError = AdminError {
-        code: "XRustFSAdminTierInvalidConfig".to_string(),
-        message: "Unable to setup remote tier, check tier configuration".to_string(),
-        status_code: StatusCode::BAD_REQUEST,
-    };
+    pub static ref ERR_TIER_INVALID_CONFIG: AdminError =
+        tier_invalid_config("Unable to setup remote tier, check tier configuration");
 }
 
-fn tier_invalid_config(message: impl Into<String>) -> AdminError {
-    let mut err = ERR_TIER_INVALID_CONFIG.clone();
-    err.message = message.into();
-    err
+pub(super) fn tier_invalid_config(message: impl Into<String>) -> AdminError {
+    AdminError {
+        code: "XRustFSAdminTierInvalidConfig".to_string(),
+        message: message.into(),
+        status_code: StatusCode::BAD_REQUEST,
+    }
 }
 
 fn normalize_add_tier_name_fields(
