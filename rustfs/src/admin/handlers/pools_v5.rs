@@ -276,23 +276,28 @@ impl Operation for PoolRead {
             ])
             .await?;
         }
-        if matches!(self, Self::GetPoolMaintenance) && super::cluster_v5::detail::requested(&req)? {
-            return super::cluster_v5::detail::running(&req, &app, async {
-                let names = inventory(&app, false).await?.names;
-                let value = super::pool_operations_v5::maintenance_detail(&req, &app, &names).await?;
-                owned_json_response(StatusCode::OK, &value)
-            })
-            .await;
-        }
-        if matches!(self, Self::ListPools | Self::ListDecommissions | Self::GetRebalance)
-            && super::cluster_v5::detail::requested(&req)?
-        {
-            if !matches!(self, Self::GetRebalance) {
-                super::cluster_v5::detail::require_enabled(&req, &["ListDecommissions", "GetRebalance"])?;
-                authorize(vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
-                allow_rebalance().await?;
+        match self {
+            Self::GetPoolMaintenance => {
+                if super::cluster_v5::detail::requested(&req)? {
+                    return super::cluster_v5::detail::running(&req, &app, async {
+                        let names = inventory(&app, false).await?.names;
+                        let value = super::pool_operations_v5::maintenance_detail(&req, &app, &names).await?;
+                        owned_json_response(StatusCode::OK, &value)
+                    })
+                    .await;
+                }
             }
-            return super::cluster_v5::detail::running(&req, &app, self.detail(&app)).await;
+            Self::ListPools | Self::ListDecommissions | Self::GetRebalance => {
+                if super::cluster_v5::detail::requested(&req)? {
+                    if matches!(self, Self::ListPools | Self::ListDecommissions) {
+                        super::cluster_v5::detail::require_enabled(&req, &["ListDecommissions", "GetRebalance"])?;
+                        authorize(vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
+                        allow_rebalance().await?;
+                    }
+                    return super::cluster_v5::detail::running(&req, &app, self.detail(&app)).await;
+                }
+            }
+            Self::GetPool => {}
         }
         let raw = req.uri().query();
         let accepts_query = matches!(self, Self::ListPools | Self::ListDecommissions)
