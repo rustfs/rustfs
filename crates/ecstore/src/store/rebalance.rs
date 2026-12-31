@@ -318,6 +318,7 @@ fn build_backend_info(
 enum ExistingPoolLookup {
     Placement,
     DeleteMarker,
+    ConditionalSystemDelete,
     CheckpointMatch,
 }
 
@@ -1090,8 +1091,70 @@ impl ECStore {
     ) -> Result<(PoolObjInfo, Vec<PoolErr>)> {
         // Source admission performs its own strict absence read under the same
         // write lock. Do not repeat it as a weaker foreground metadata lookup.
-        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, ExistingPoolLookup::Placement, sources)
+        let policy = if !self.single_pool()
+            && !opts.versioned
+            && !opts.version_suspended
+            && opts.version_id.is_none()
+            && opts
+                .http_preconditions
+                .as_ref()
+                .is_some_and(|pre| pre.if_match_value().is_some())
+            && crate::core::pools::decommission_meta_record_prefix(bucket, object).is_some()
+        {
+            ExistingPoolLookup::ConditionalSystemDelete
+        } else {
+            ExistingPoolLookup::Placement
+        };
+        self.internal_get_pool_info_existing_with_opts(bucket, object, opts, policy, sources)
             .await
+    }
+
+    /// Match the caller's condition against the logical record under the fixed
+    /// namespace writer. Bind each other pool to its own observed revision and
+    /// remove the winner last so a failed cleanup cannot expose an older copy.
+    async fn conditional_system_delete_targets(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        winner: &PoolObjInfo,
+        pools: Vec<PoolObjInfo>,
+    ) -> Result<Vec<PoolErr>> {
+        use crate::storage_api_contracts::object::DeleteObjectCondition;
+
+        opts.precondition_check(&winner.object_info)?;
+        let fixed = self.handle_new_ns_lock(bucket, object).await?;
+        if self.ctx.lock_manager().is_disabled() || !opts.borrows_target_write_lock(bucket, object, &fixed)? {
+            return Err(Error::PreconditionFailed);
+        }
+
+        let mut targets = Vec::with_capacity(pools.len());
+        let incarnation = crate::core::pools::decommission_bucket_metadata_path(bucket, object)
+            .is_some_and(|(_, file)| file == crate::bucket::metadata::BUCKET_INCARNATION_FILE);
+        for pool in pools.into_iter().filter(|pool| pool.err.is_none()) {
+            let info = pool.object_info;
+            let tag = info.etag.ok_or(Error::PreconditionFailed)?;
+            if info.delete_marker
+                || info.version_id.is_some_and(|id| !id.is_nil())
+                || info.mod_time.is_none()
+                || !matches!(DeleteObjectCondition::parse(&tag), Ok(DeleteObjectCondition::MatchEtag(_)))
+                || (incarnation && winner.object_info.etag.as_ref() != Some(&tag))
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            if pool.index != winner.index {
+                targets.push(PoolErr {
+                    index: Some(pool.index),
+                    err: None,
+                    secondary_delete_etag: Some(tag),
+                });
+            }
+        }
+        targets.push(PoolErr {
+            index: Some(winner.index),
+            ..Default::default()
+        });
+        Ok(targets)
     }
 
     async fn internal_get_pool_info_existing_with_opts(
@@ -1151,7 +1214,13 @@ impl ECStore {
             }
         }
 
-        if require_all_pool_reads {
+        // A missing key or a single copy keeps the normal exact-delete
+        // preconditions, including If-Match on a missing system record.
+        let resolve_latest = match policy {
+            ExistingPoolLookup::ConditionalSystemDelete => ress.iter().filter(|pool| pool.err.is_none()).nth(1).is_some(),
+            _ => require_all_pool_reads,
+        };
+        if resolve_latest {
             let suspended_pools = {
                 let pool_meta = self.pool_meta.read().await;
                 (0..self.pools.len())
@@ -1168,15 +1237,18 @@ impl ECStore {
                 .collect();
             let (object_info, index) =
                 resolve_latest_object_info_candidates_with_pool_state(candidates, &suspended_pools, bucket, object, opts)?;
-            let pools_with_object = self.pools_with_object(&ress, opts).await;
-            return Ok((
-                PoolObjInfo {
-                    index,
-                    object_info,
-                    err: None,
-                },
-                pools_with_object,
-            ));
+            let winner = PoolObjInfo {
+                index,
+                object_info,
+                err: None,
+            };
+            let pools_with_object = if policy == ExistingPoolLookup::ConditionalSystemDelete {
+                self.conditional_system_delete_targets(bucket, object, opts, &winner, ress)
+                    .await?
+            } else {
+                self.pools_with_object(&ress, opts).await
+            };
+            return Ok((winner, pools_with_object));
         }
 
         ress.sort_by(|a, b| {
@@ -1259,12 +1331,13 @@ impl ECStore {
                     errs.push(PoolErr {
                         index: Some(pool.index),
                         err: Some(Error::ErasureReadQuorum),
+                        ..Default::default()
                     });
                 }
             } else {
                 errs.push(PoolErr {
                     index: Some(pool.index),
-                    err: None,
+                    ..Default::default()
                 });
             }
         }
@@ -1562,7 +1635,7 @@ impl ECStore {
 
         let mut results = Vec::with_capacity(errs.len());
 
-        for pe in &errs {
+        for pe in errs {
             let Some(idx) = pe.index else { continue };
             if pe.err.as_ref() == Some(&StorageError::ErasureWriteQuorum) {
                 results.push(Err(StorageError::ErasureWriteQuorum));
@@ -1575,17 +1648,29 @@ impl ECStore {
                 shared_release_fence = None;
             }
             let pool = self.pools[idx].clone();
-            results.push(
-                self.run_external_decommission_capacity_object_delete_with_release_fence(
+            let mut pool_opts = opts.clone();
+            let secondary = pe.secondary_delete_etag.is_some();
+            if let Some(tag) = pe.secondary_delete_etag {
+                pool_opts.http_preconditions = Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                    if_match: Some(tag),
+                    ..Default::default()
+                });
+            }
+            let result = self
+                .run_external_decommission_capacity_object_delete_with_release_fence(
                     idx,
                     bucket,
                     (object, object),
-                    opts.clone(),
+                    pool_opts,
                     shared_release_fence.as_ref(),
                     |opts| async move { pool.delete_object(bucket, object, opts).await },
                 )
-                .await,
-            );
+                .await;
+            if secondary {
+                result?;
+            } else {
+                results.push(result);
+            }
         }
         drop(shared_release_fence);
 
@@ -2295,6 +2380,151 @@ mod tests {
         exclusive.release();
         assert!(store.delete_directory_segment(1, &key, &operation, &exclusive).await.is_err());
         assert!((0..4).all(|i| exists(1, i)));
+        shutdown.cancel();
+    }
+
+    async fn seed_system_delete_pair(store: &ECStore, key: &str, tied: bool) -> [String; 2] {
+        use crate::config::com::save_config_with_opts_and_metadata;
+
+        let mut meta = PoolMeta::new(&store.pools, &PoolMeta::default()).expect("initial multi-pool metadata");
+        meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        });
+        persist_reload_snapshot(store, &meta).await;
+        *store.pool_meta.write().await = meta;
+        assert!(store.is_suspended(0).await);
+        let mut tags = [String::new(), String::new()];
+        for (index, tag) in tags.iter_mut().enumerate() {
+            let seconds = if index == 0 || tied { 1 } else { 2 };
+            let info = save_config_with_opts_and_metadata(
+                store.pools[index].clone(),
+                key,
+                format!("revision-{index}").into_bytes(),
+                &ObjectOptions {
+                    mod_time: Some(OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(seconds)),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed a system record on each physical pool");
+            *tag = info.etag.expect("system record has an ETag");
+        }
+        assert_ne!(tags[0], tags[1]);
+        tags
+    }
+
+    fn system_delete_if_match(tag: &str) -> ObjectOptions {
+        ObjectOptions {
+            http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                if_match: Some(tag.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_11024_system_delete_if_match_removes_superseded_copy_on_suspended_pool() {
+        let (_dir, store, shutdown) = setup_multi_pool_test_store("catalog-delete", &[4, 4]).await;
+        let key = "s3tables/catalog/object";
+        let [_, current] = seed_system_delete_pair(&store, key, false).await;
+        store
+            .delete_object(RUSTFS_META_BUCKET, key, system_delete_if_match(&current))
+            .await
+            .expect("the current tag authorizes deletion of the logical record");
+        for pool in &store.pools {
+            let error = pool
+                .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect_err("neither pool can retain a readable record");
+            assert!(is_err_object_not_found(&error), "{error:?}");
+        }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn issue_11024_system_delete_if_match_rejects_stale_or_ambiguous_authority_before_mutation() {
+        for (key, tied, requested) in [
+            ("s3vectors/catalog/object", false, 0),
+            ("s3tables/catalog/object", true, 1),
+            ("buckets/catalog-test/.bucket-incarnation", false, 1),
+        ] {
+            let (_dir, store, shutdown) = setup_multi_pool_test_store("catalog-conflict", &[4, 4]).await;
+            let tags = seed_system_delete_pair(&store, key, tied).await;
+            let err = store
+                .delete_object(RUSTFS_META_BUCKET, key, system_delete_if_match(&tags[requested]))
+                .await
+                .expect_err("an invalid condition must fail");
+            assert_eq!(
+                err,
+                if tied {
+                    Error::ErasureWriteQuorum
+                } else {
+                    Error::PreconditionFailed
+                }
+            );
+            for (pool, expected) in store.pools.iter().zip(tags) {
+                let saved = pool
+                    .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                    .await
+                    .expect("both copies must survive a failed preflight");
+                assert_eq!(saved.etag, Some(expected));
+            }
+            shutdown.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_11024_system_delete_if_match_stops_before_winner_on_changed_secondary() {
+        let (_dir, store, shutdown) = setup_multi_pool_test_store("catalog-dispatch", &[4, 4]).await;
+        let key = "buckets/catalog-test/record";
+        let bucket = RUSTFS_META_BUCKET;
+        let [_, current] = seed_system_delete_pair(&store, key, false).await;
+        let (winner, targets) = {
+            let guard = store
+                .acquire_object_write_lock("delete_object", bucket, key)
+                .await
+                .expect("lock preflight");
+            let mut opts = system_delete_if_match(&current);
+            opts.no_lock = true;
+            guard.add_namespace_lock_fence(&mut opts);
+            store
+                .get_pool_info_for_exact_delete(bucket, key, &opts, &[])
+                .await
+                .expect("plan delete")
+        };
+        // Force a new generation into the gap between discovery and dispatch.
+        let changed = crate::config::com::save_config_with_opts_and_metadata(
+            store.pools[0].clone(),
+            key,
+            b"replacement".to_vec(),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("replace the observed secondary copy");
+        let guard = store
+            .acquire_object_write_lock("delete_object", bucket, key)
+            .await
+            .expect("lock dispatch");
+        let mut opts = system_delete_if_match(&current);
+        opts.no_lock = true;
+        guard.add_namespace_lock_fence(&mut opts);
+        let err = store
+            .delete_object_from_all_pools(bucket, key, &opts, &winner.object_info, targets)
+            .await
+            .expect_err("the secondary condition must fail");
+        assert_eq!(err, Error::PreconditionFailed);
+        drop(opts);
+        drop(guard);
+        for (pool, expected) in store.pools.iter().zip([changed.etag, Some(current)]) {
+            let saved = pool
+                .get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("the changed secondary and original winner must both survive");
+            assert_eq!(saved.etag, expected);
+        }
         shutdown.cancel();
     }
 

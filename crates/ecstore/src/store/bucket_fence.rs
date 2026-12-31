@@ -175,6 +175,13 @@ pub struct BucketIncarnationFenceGuard {
 }
 
 impl BucketIncarnationFenceGuard {
+    /// A metadata move borrows the lifecycle or catalog-prefix lock, but
+    /// does not prove any live bucket identity. Leave it unregistered and
+    /// unbound to a user bucket so it cannot authorize incarnation reuse.
+    pub(crate) fn for_metadata_movement(store: &super::ECStore, guard: NamespaceLockGuard) -> Self {
+        Self::new(Arc::clone(&store.bucket_fence_registry), "", guard, false)
+    }
+
     pub(super) fn new(registry: Arc<BucketFenceRegistry>, bucket: &str, inner: NamespaceLockGuard, cacheable: bool) -> Self {
         let registration = cacheable.then(|| registry.enter(bucket, LockLossProbe::from_guard(&inner)));
         let token = registration.as_ref().map(|registration| registration.token);
