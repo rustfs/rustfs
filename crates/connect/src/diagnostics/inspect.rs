@@ -25,7 +25,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use rustfs_filemeta::{FileInfo, FileMeta};
 use rustfs_utils::HashAlgorithm;
 use serde::Serialize;
@@ -35,7 +34,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
@@ -970,10 +969,7 @@ fn sign_result(
     if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
         return Err(InspectError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -986,20 +982,9 @@ fn sign_result(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).map_err(|_| InspectError::LimitExceeded)?,
-            sha256: &hex_lower(&Sha256::digest(&result_json)),
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| InspectError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(InspectError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, None)?;
     check_cancel(cancel)?;
     let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
@@ -1201,13 +1186,4 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), InspectError> {
 
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(30_000)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }
