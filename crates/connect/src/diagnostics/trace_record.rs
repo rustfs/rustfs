@@ -403,12 +403,7 @@ pub struct SignedTelemetryExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedTelemetryExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedTelemetryExport);
 
 #[derive(Clone, Copy, Debug)]
 pub struct TraceRecordLimits {

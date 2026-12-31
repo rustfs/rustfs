@@ -576,24 +576,9 @@ impl ObjectProbe for S3ObjectProbe {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedObjectExport {
-    pub artifact_uid: String,
-    pub outcome: ObjectOutcome,
-    pub reason_code: ObjectReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedObjectExport, ObjectOutcome, ObjectReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedObjectExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedObjectExport);
 
 #[derive(Debug, Error)]
 pub enum ObjectPerformanceError {

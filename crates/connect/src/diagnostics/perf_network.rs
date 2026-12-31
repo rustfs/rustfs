@@ -203,24 +203,9 @@ pub trait NetworkPeerHarness: Send + Sync {
     fn probe<'a>(&'a self, peer_alias: &'a str, traffic_bytes: u64, cancel: &'a CancellationToken) -> PeerProbeFuture<'a>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedNetworkExport {
-    pub artifact_uid: String,
-    pub outcome: NetworkOutcome,
-    pub reason_code: NetworkReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedNetworkExport, NetworkOutcome, NetworkReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedNetworkExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedNetworkExport);
 
 #[derive(Debug, Error)]
 pub enum NetworkPerformanceError {

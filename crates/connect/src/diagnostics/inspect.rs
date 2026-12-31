@@ -261,12 +261,7 @@ pub struct SignedInspectExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedInspectExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedInspectExport);
 
 #[derive(Debug, Error)]
 pub enum InspectError {

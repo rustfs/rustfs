@@ -424,24 +424,9 @@ struct ClientDevnullResponse {
     rx_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedClientExport {
-    pub artifact_uid: String,
-    pub outcome: ClientOutcome,
-    pub reason_code: ClientReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedClientExport, ClientOutcome, ClientReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedClientExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedClientExport);
 
 #[derive(Debug, Error)]
 pub enum ClientPerformanceError {

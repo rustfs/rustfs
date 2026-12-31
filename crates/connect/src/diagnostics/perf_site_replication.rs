@@ -688,24 +688,9 @@ pub fn measure_site_replication<'a>(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub outcome: SiteReplicationOutcome,
-    pub reason_code: SiteReplicationReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedSiteReplicationExport, SiteReplicationOutcome, SiteReplicationReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedSiteReplicationExport);
 
 pub fn sign_site_replication_export(
     request: &SiteReplicationPerformanceRequest,
