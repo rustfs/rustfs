@@ -41,7 +41,7 @@ The [Scanner/Heal topology protection gates](scanner-heal-topology-gates.md) map
 
 The [immutable validation candidate reference](validation-candidates.md) describes isolated package builds and exact candidate resolution for the current auto-testing fleet.
 
-The [test report delivery guide](test-report-delivery.md) defines formal `x.y.z` publication to `rustfs/performance`, the auto-testing dispatch contract, nightly email delivery, and the required mailbox variable and SMTP secrets.
+The [test report delivery guide](test-report-delivery.md) defines formal `x.y.z` publication to `rustfs/performance`, the auto-testing dispatch contract, nightly email delivery, and the required mailbox variable and SMTP secrets. Public nightly publication stays in place until a live mailbox send is proven.
 
 The [distributed multipart RPC delay gates](multipart-rpc-delay.md) define authenticated method-entry barriers, latency and peer-loss oracles, and the boundary between hook evidence and production incident attribution.
 

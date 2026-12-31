@@ -7,7 +7,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from test_report_delivery import deliver_email, formal_release_version, package_identity, parse_recipients
+from test_report_delivery import (
+    deliver_email,
+    formal_release_version,
+    package_identity,
+    parse_recipients,
+    published_seal_identity,
+    receiver_retry_action,
+)
 
 
 class FormalReleaseTests(unittest.TestCase):
@@ -65,6 +72,65 @@ class PackageIdentityTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "does not match"):
             package_identity(manifest, "1.1.0")
+
+    def test_binds_the_published_1_1_0_complete_seal(self):
+        manifest = Path(__file__).resolve().parent / "testdata" / "release-manifest-1.1.0.json"
+        url, digest = published_seal_identity(
+            manifest.read_bytes(),
+            expected_digest="2cd7b4fd9513ea42401bb0f4ec3ce2413c74bf0e755c104408feff64b02b4d75",
+            version="1.1.0",
+            source_sha="6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+            tag_commit="6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+            tag_message="RustFS 1.1.0\nRelease manifest SHA-256: 2cd7b4fd9513ea42401bb0f4ec3ce2413c74bf0e755c104408feff64b02b4d75\n",
+        )
+        self.assertEqual(digest, "a8a36ec76297b852d129b32558c61209c8beec77ec23e64d59c331b876471e02")
+        self.assertTrue(url.endswith("/rustfs-linux-x86_64-gnu-v1.1.0.deb"))
+
+    def test_rejects_a_manifest_that_does_not_match_the_approved_digest(self):
+        manifest = Path(__file__).resolve().parent / "testdata" / "release-manifest-1.1.0.json"
+        with self.assertRaisesRegex(ValueError, "approved seal"):
+            published_seal_identity(
+                manifest.read_bytes(),
+                expected_digest="0" * 64,
+                version="1.1.0",
+                source_sha="6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+                tag_commit="6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+                tag_message="RustFS 1.1.0\nRelease manifest SHA-256: " + ("0" * 64) + "\n",
+            )
+
+
+class ReceiverRetryTests(unittest.TestCase):
+    identity = {
+        "version": "1.1.0",
+        "source_sha": "6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+        "package_url": "https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linux-x86_64-gnu-v1.1.0.deb",
+        "package_sha256": "a8a36ec76297b852d129b32558c61209c8beec77ec23e64d59c331b876471e02",
+    }
+
+    def test_reuses_a_successful_matching_receiver_run(self):
+        decision = receiver_retry_action(
+            [{
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://github.com/rustfs/auto-testing/actions/runs/1",
+                "candidate": dict(self.identity),
+            }],
+            self.identity,
+        )
+        self.assertEqual(decision["action"], "reuse")
+        self.assertEqual(decision["outcome"], "success")
+
+    def test_redispatches_after_a_failed_matching_run(self):
+        decision = receiver_retry_action(
+            [{
+                "status": "completed",
+                "conclusion": "failure",
+                "html_url": "https://github.com/rustfs/auto-testing/actions/runs/2",
+                "candidate": dict(self.identity),
+            }],
+            self.identity,
+        )
+        self.assertEqual(decision["action"], "dispatch")
 
 
 class EmailDeliveryTests(unittest.TestCase):

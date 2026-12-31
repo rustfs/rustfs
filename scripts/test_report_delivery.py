@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from email.message import EmailMessage
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,71 @@ def package_identity(manifest: dict, version: str) -> tuple[str, str]:
         raise ValueError("release manifest package SHA-256 is invalid")
     url = f"https://github.com/rustfs/rustfs/releases/download/{version}/{name}"
     return url, digest
+
+
+def published_seal_identity(
+    manifest_bytes: bytes,
+    *,
+    expected_digest: str,
+    version: str,
+    source_sha: str,
+    tag_commit: str,
+    tag_message: str,
+) -> tuple[str, str]:
+    """Bind a downloaded release manifest to the approved publication seal."""
+    if formal_release_version(version) != version:
+        raise ValueError("published seal requires a bare x.y.z version")
+    if re.fullmatch(r"[0-9a-f]{64}", expected_digest or "") is None:
+        raise ValueError("approved manifest SHA-256 is invalid")
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+    if digest != expected_digest:
+        raise ValueError("downloaded release manifest does not match the approved seal")
+    if f"Release manifest SHA-256: {expected_digest}" not in tag_message:
+        raise ValueError("release tag does not record the approved manifest SHA-256")
+    if tag_commit != source_sha or re.fullmatch(r"[0-9a-f]{40}", source_sha or "") is None:
+        raise ValueError("release tag commit does not match the approved source")
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    summary = manifest.get("summary") if isinstance(manifest, dict) else None
+    candidate = manifest.get("candidate") if isinstance(manifest, dict) else None
+    product = None
+    if isinstance(summary, dict):
+        product = summary.get("product_commit")
+    if product != source_sha or not isinstance(candidate, dict) or candidate.get("product_commit") != source_sha:
+        raise ValueError("release manifest source does not match the approved source")
+    return package_identity(manifest, version)
+
+
+def receiver_retry_action(runs: list[dict], identity: dict[str, str]) -> dict[str, str]:
+    """Choose whether a formal-release dispatch should reuse an existing receiver run."""
+    matches = []
+    for run in runs:
+        candidate = run.get("candidate") if isinstance(run, dict) else None
+        if isinstance(candidate, dict) and isinstance(candidate.get("manifest"), dict):
+            candidate = candidate["manifest"]
+        if not isinstance(candidate, dict):
+            continue
+        if (
+            candidate.get("version") == identity["version"]
+            and candidate.get("source_sha") == identity["source_sha"]
+            and candidate.get("package_url") == identity["package_url"]
+            and candidate.get("package_sha256") == identity["package_sha256"]
+        ):
+            matches.append(run)
+    for run in matches:
+        if run.get("status") != "completed":
+            return {
+                "action": "reuse",
+                "run_url": str(run.get("html_url") or ""),
+                "outcome": str(run.get("status") or "in_progress"),
+            }
+    for run in matches:
+        if run.get("conclusion") == "success":
+            return {
+                "action": "reuse",
+                "run_url": str(run.get("html_url") or ""),
+                "outcome": "success",
+            }
+    return {"action": "dispatch", "run_url": "", "outcome": ""}
 
 
 def parse_recipients(value: str | None) -> list[str]:
@@ -173,6 +239,13 @@ def main(argv: list[str] | None = None) -> int:
     package = sub.add_parser("package", help="Print the manifest-bound package URL and SHA-256")
     package.add_argument("--manifest", required=True)
     package.add_argument("--version", required=True)
+    seal = sub.add_parser("seal", help="Bind a release manifest to the approved publication seal")
+    seal.add_argument("--manifest", required=True)
+    seal.add_argument("--digest", required=True)
+    seal.add_argument("--version", required=True)
+    seal.add_argument("--source-sha", required=True)
+    seal.add_argument("--tag-commit", required=True)
+    seal.add_argument("--tag-message", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "classify":
@@ -185,6 +258,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "package":
             manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
             url, digest = package_identity(manifest, args.version)
+            print(url)
+            print(digest)
+            return 0
+        if args.command == "seal":
+            url, digest = published_seal_identity(
+                Path(args.manifest).read_bytes(),
+                expected_digest=args.digest,
+                version=args.version,
+                source_sha=args.source_sha,
+                tag_commit=args.tag_commit,
+                tag_message=args.tag_message,
+            )
             print(url)
             print(digest)
             return 0

@@ -585,11 +585,11 @@ jobs:
 
   # DST runs on every full CI event. The daily report records mainline
   # results only: a push, schedule, or manual run on main. Pull requests
-  # and the merge queue stay CI gates. Non-release reports are emailed
-  # and are not published to rustfs/performance. A missing mailbox or
-  # email error does not change the production-dst verdict or the alert.
+  # and the merge queue stay CI gates. Public publication stays in place
+  # until a live mailbox send is proven. A missing token, publish error,
+  # or email error does not change the production-dst verdict or the alert.
   publish-production-dst-report:
-    name: Email production DST report
+    name: Publish production DST daily report
     needs: [production-dst]
     if: >-
       always() &&
@@ -623,6 +623,32 @@ jobs:
         env:
           REPORT_FILE: artifacts/production-dst-daily-report.md
         run: python3 scripts/render_daily_test_report.py dst --evidence dst-evidence --output "$REPORT_FILE"
+
+      - name: Publish daily DST report
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/production-dst-daily-report.md
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
+            exit 1
+          fi
+          DATE="$(date -u +%Y-%m-%d)"
+          REPORT_PATH="reports/dst/${DATE}.md"
+          CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
+          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
+          if [ -n "${SHA}" ]; then
+            jq -n --arg msg "report: dst ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
+              '{message:$msg, content:$content, sha:$sha}' \
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+          else
+            jq -n --arg msg "report: dst ${DATE}" --arg content "${CONTENT}" \
+              '{message:$msg, content:$content}' \
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+          fi
 
       - name: Email daily DST report
         if: always()

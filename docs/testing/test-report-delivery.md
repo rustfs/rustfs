@@ -4,35 +4,25 @@
 
 ## Publication rule
 
-A formal release is a published GitHub Release whose tag is exactly `x.y.z`, such as `1.0.7` or `1.1.0`. The tag must be bare. A leading `v`, a prerelease, a draft, or a suffix such as `alpha`, `beta`, `rc`, `preview`, or `nightly` is rejected. The same bare tag is used for the Git ref and the release download URL.
+A formal release is a published GitHub Release whose tag is exactly `x.y.z`, such as `1.0.7` or `1.1.0`. The tag must be bare. A leading `v`, a prerelease, a draft, or a suffix such as `alpha`, `beta`, `rc`, `preview`, or `nightly` is rejected.
 
-`scripts/test_report_delivery.py classify` is the detector. The package SHA-256 comes from the release `release-manifest.json`, and the downloaded Debian package must match that digest.
+`scripts/test_report_delivery.py classify` is the detector. The report workflow binds the downloaded `release-manifest.json` to the approved publication seal: the manifest SHA-256, the annotated tag message, the tag commit, and the manifest `product_commit` must agree. The Debian package SHA-256 comes from that manifest, and the downloaded package must match that digest.
 
-`.github/workflows/release-publish.yml` calls `.github/workflows/release-test-reports.yml` after the version job succeeds for a formal release. That call is required because `release-publish.yml` publishes with `GITHUB_TOKEN`, and GitHub does not start another workflow from a release event created by `GITHUB_TOKEN`. `workflow_dispatch` remains the manual recovery path.
+`.github/workflows/release-publish.yml` calls `.github/workflows/release-test-reports.yml` after the version job succeeds for a formal release, and passes the approved source commit and manifest SHA-256. Manual recovery reads those values from the annotated publication tag when they are omitted.
 
-The auto-testing dispatch payload must match the merged `rustfs/auto-testing` receiver. `client_payload` contains exactly these fields:
+The auto-testing dispatch `client_payload` contains exactly `event_type`, `source_repo`, `version`, `source_sha`, `package_url`, and `package_sha256`. A retry reuses an existing receiver run with the same identity when that run is still active or already succeeded. A failed matching run is dispatched again. HTTP 204 is not the receipt; the workflow records the receiver run URL and outcome.
 
-| Field | Value |
-| --- | --- |
-| `event_type` | `formal-release-ready` |
-| `source_repo` | `rustfs/rustfs` |
-| `version` | bare `x.y.z` |
-| `source_sha` | commit of that tag |
-| `package_url` | `https://github.com/rustfs/rustfs/releases/download/<version>/rustfs-linux-x86_64-gnu-v<version>.deb` |
-| `package_sha256` | digest from `release-manifest.json` |
-
-The receiver rejects any other field set, including an extra `tag`. HTTP 204 means the dispatch was accepted. It does not mean a suite ran. Formal DST and Jepsen publication sets `REPORT_RELEASE_VERSION`, `REPORT_SOURCE_SHA`, `REPORT_PACKAGE_URL`, and `REPORT_PACKAGE_SHA256` so the auto-testing publisher records the release identity.
+DST for a formal release checks out the tagged source. It does not install the Debian package. Jepsen consumes the verified Debian package.
 
 ## Nightly behavior
 
-Nightly and other non-release runs still execute the tests. They do not push those reports to `rustfs/performance`. The rendered English reports are emailed instead:
+Nightly and other non-release runs still execute the tests. Public publication to `rustfs/performance` stays in place until a live mailbox send and a test-only formal dispatch are proven. The same rendered English reports are also emailed:
 
 - production DST reports from `ci.yml` on `main`
 - nightly Jepsen reports from `nightly-jepsen.yml`
 - the `rustfs/rustfs` performance suite report
-- functional and performance reports published by `rustfs/auto-testing`
 
-This matches the original publication rule and the merged auto-testing receiver, which already emails nightly suite reports. The earlier hold on public nightly publication applied while that receiver was missing. Email delivery does not change the test verdict. A missing recipient list skips the send. A configured recipient list with missing SMTP settings, or a send failure, fails only the report-delivery step.
+The merged auto-testing publisher emails non-release reports, so nightly DST and Jepsen publication from this repository writes `rustfs/performance` directly. Email delivery does not change the test verdict.
 
 ## Configuration
 
@@ -48,8 +38,8 @@ Configure these repository secrets before expecting nightly email:
 | `TEST_REPORT_SMTP_PASSWORD` | SMTP password |
 | `TEST_REPORT_EMAIL_FROM` | Envelope sender address |
 
-Formal release publication still uses `PF_TESTING_GH_TOKEN` for `rustfs/performance` and `AUTO_TESTING_DISPATCH_TOKEN` for the auto-testing dispatch.
+Formal release publication still uses `PF_TESTING_GH_TOKEN` for `rustfs/performance` and `AUTO_TESTING_DISPATCH_TOKEN` for the auto-testing dispatch. The dispatch token must be able to read auto-testing Actions runs and artifacts so the receiver receipt can be recorded.
 
 ## Unchanged paths
 
-Fuzz does not publish a daily report. S3 Chaos has no workflow in this repository. Functional suite uploads from `rustfs/rustfs` to `rustfs/dashboard` are a separate dashboard path and are not the `rustfs/performance` publication covered here.
+Fuzz does not publish a daily report. S3 Chaos has no workflow in this repository. Functional suite uploads from `rustfs/rustfs` to `rustfs/dashboard` are a separate dashboard path.

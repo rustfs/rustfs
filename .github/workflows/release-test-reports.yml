@@ -36,6 +36,14 @@ on:
         description: Formal release tag, for example 1.1.0
         required: true
         type: string
+      source_sha:
+        description: Approved release source commit
+        required: true
+        type: string
+      manifest_sha256:
+        description: Approved release-manifest.json SHA-256
+        required: true
+        type: string
     secrets:
       PF_TESTING_GH_TOKEN:
         required: true
@@ -46,6 +54,14 @@ on:
       version:
         description: Formal release tag, for example 1.1.0
         required: true
+        type: string
+      source_sha:
+        description: Optional approved source commit. Manual recovery reads the annotated tag when this is empty.
+        required: false
+        type: string
+      manifest_sha256:
+        description: Optional approved manifest SHA-256. Manual recovery reads the annotated tag when this is empty.
+        required: false
         type: string
 
 permissions:
@@ -79,6 +95,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           tag="${INPUT_VERSION}"
@@ -98,16 +116,33 @@ jobs:
             classify_args+=(--draft)
           fi
           version="$(python3 scripts/test_report_delivery.py classify "${classify_args[@]}")"
+          tag_ref="$(gh api "repos/rustfs/rustfs/git/ref/tags/${tag}")"
+          if [ "$(printf '%s' "${tag_ref}" | jq -r '.object.type')" != "tag" ]; then
+            echo "formal release tag ${tag} is not an annotated publication tag" >&2
+            exit 1
+          fi
+          tag_object="$(gh api "repos/rustfs/rustfs/git/tags/$(printf '%s' "${tag_ref}" | jq -r '.object.sha')")"
+          tag_commit="$(printf '%s' "${tag_object}" | jq -r '.object.sha')"
+          tag_message="$(printf '%s' "${tag_object}" | jq -r '.message')"
+          source_sha="${INPUT_SOURCE_SHA:-$tag_commit}"
+          manifest_sha="${INPUT_MANIFEST_SHA}"
+          if [ -z "${manifest_sha}" ]; then
+            manifest_sha="$(printf '%s\n' "${tag_message}" | sed -n 's/^Release manifest SHA-256: //p')"
+          fi
           curl --fail --silent --show-error --location --max-time 180 \
             "https://github.com/rustfs/rustfs/releases/download/${tag}/release-manifest.json" \
             -o "${RUNNER_TEMP}/release-manifest.json"
-          mapfile -t package < <(python3 scripts/test_report_delivery.py package \
-            --manifest "${RUNNER_TEMP}/release-manifest.json" --version "${version}")
+          mapfile -t package < <(python3 scripts/test_report_delivery.py seal \
+            --manifest "${RUNNER_TEMP}/release-manifest.json" \
+            --digest "${manifest_sha}" \
+            --version "${version}" \
+            --source-sha "${source_sha}" \
+            --tag-commit "${tag_commit}" \
+            --tag-message "${tag_message}")
           package_url="${package[0]}"
           package_sha256="${package[1]}"
           curl --fail --silent --show-error --location --max-time 180 "${package_url}" -o "${RUNNER_TEMP}/rustfs.deb"
           printf '%s  %s\n' "${package_sha256}" "${RUNNER_TEMP}/rustfs.deb" | sha256sum --check -
-          source_sha="$(gh api "repos/rustfs/rustfs/commits/${tag}" -q '.sha')"
           {
             echo "version=${version}"
             echo "tag=${tag}"
@@ -204,8 +239,6 @@ jobs:
           SUITE_OUTCOME: ${{ needs.production-dst.result }}
           REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
           REPORT_SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
-          REPORT_PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
-          REPORT_PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
           GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
         run: |
           set -euo pipefail
@@ -216,8 +249,7 @@ jobs:
             echo
             echo "- **Version**: ${REPORT_RELEASE_VERSION}"
             echo "- **Source**: ${REPORT_SOURCE_SHA}"
-            echo "- **Package URL**: ${REPORT_PACKAGE_URL}"
-            echo "- **Package SHA-256**: ${REPORT_PACKAGE_SHA256}"
+            echo "- **DST subject**: tagged source checkout, not the installed Debian package"
           } >> "$REPORT_FILE"
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; release report was not published" >&2
@@ -309,8 +341,13 @@ jobs:
     needs: classify-release
     if: needs.classify-release.outputs.version != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Dispatch formal release candidate to auto-testing
         env:
           DISPATCH_TOKEN: ${{ secrets.AUTO_TESTING_DISPATCH_TOKEN }}
@@ -348,6 +385,54 @@ jobs:
             and .client_payload.package_url == ("https://github.com/rustfs/rustfs/releases/download/" + .client_payload.version + "/rustfs-linux-x86_64-gnu-v" + .client_payload.version + ".deb")
             and (.client_payload.package_sha256 | test("^[0-9a-f]{64}$"))
           ' "${body}" >/dev/null
+          collect_runs() {
+            GH_TOKEN="${DISPATCH_TOKEN}" python3 - "$VERSION" "$SOURCE_SHA" "$PACKAGE_URL" "$PACKAGE_SHA256" <<'PY'
+          import json, os, subprocess, sys, zipfile, io
+          version, source_sha, package_url, package_sha256 = sys.argv[1:]
+          identity = {
+              "version": version,
+              "source_sha": source_sha,
+              "package_url": package_url,
+              "package_sha256": package_sha256,
+          }
+          runs = json.loads(subprocess.check_output([
+              "gh", "api",
+              "repos/rustfs/auto-testing/actions/workflows/rustfs-functional-chain.yml/runs?event=repository_dispatch&per_page=30",
+          ], text=True))["workflow_runs"]
+          observed = []
+          for run in runs:
+              if run.get("display_title") != "formal-release-ready":
+                  continue
+              artifacts = json.loads(subprocess.check_output([
+                  "gh", "api", f"repos/rustfs/auto-testing/actions/runs/{run['id']}/artifacts?per_page=100",
+              ], text=True))["artifacts"]
+              match = [item for item in artifacts if item.get("name", "").startswith("functional-candidate-") and not item.get("expired")]
+              if len(match) != 1:
+                  continue
+              archive = subprocess.check_output([
+                  "gh", "api", f"repos/rustfs/auto-testing/actions/artifacts/{match[0]['id']}/zip",
+              ])
+              with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+                  names = [name for name in bundle.namelist() if name.endswith(".json")]
+                  if len(names) != 1:
+                      continue
+                  candidate = json.loads(bundle.read(names[0]))
+              observed.append({
+                  "status": run.get("status"),
+                  "conclusion": run.get("conclusion"),
+                  "html_url": run.get("html_url"),
+                  "candidate": candidate.get("candidate", candidate),
+              })
+          sys.path.insert(0, "scripts")
+          from test_report_delivery import receiver_retry_action
+          print(json.dumps(receiver_retry_action(observed, identity)))
+          PY
+          }
+          decision="$(collect_runs)"
+          if [ "$(printf '%s' "${decision}" | jq -r '.action')" = "reuse" ]; then
+            echo "reusing receiver run $(printf '%s' "${decision}" | jq -r '.run_url') outcome $(printf '%s' "${decision}" | jq -r '.outcome')"
+            exit 0
+          fi
           status="$(curl -sS --retry 3 --connect-timeout 15 --max-time 60 \
             -o "${RUNNER_TEMP}/formal-release-dispatch-response.txt" -w '%{http_code}' \
             -X POST \
@@ -362,3 +447,13 @@ jobs:
             exit 1
           fi
           echo "dispatch accepted for ${VERSION}; HTTP 204 is not proof that a suite ran"
+          for _ in $(seq 1 30); do
+            decision="$(collect_runs)"
+            if [ "$(printf '%s' "${decision}" | jq -r '.action')" = "reuse" ]; then
+              echo "receiver run $(printf '%s' "${decision}" | jq -r '.run_url') outcome $(printf '%s' "${decision}" | jq -r '.outcome')"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "formal-release dispatch was accepted but no matching receiver run appeared" >&2
+          exit 1
