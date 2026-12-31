@@ -4028,7 +4028,7 @@
                 "format": "uuid"
               }
             },
-            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC","REPAIR"]},"description":"Read a local automatic worker or the redacted drive observations for one version of an admitted job. Both views require bucket and object and disallow paging."},
+            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC","REPAIR","EXECUTION"]},"description":"Read a local automatic worker or the redacted drive observations for one version of an admitted job. AUTOMATIC and REPAIR require bucket and object. EXECUTION returns bounded typed evidence for the admitted scope and rejects selectors. All three views disallow paging."},
             {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC or REPAIR."},
             {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC or REPAIR. Maximum 1024 bytes."},
             {"name":"versionId","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Required only for REPAIR. Maximum 1024 bytes."},
@@ -16896,6 +16896,9 @@
                 }
               }
             },
+            "resultsTruncated": {"type":"boolean","readOnly":true},
+            "settings": {"type":"object","readOnly":true,"description":"Effective traversal options observed by the coordinator."},
+            "outcome": {"$ref":"#/components/schemas/HealExecutionOutcome"},
             "repairEvidence": {"$ref":"#/components/schemas/HealRepairEvidence"},
             "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted task UUID in its canonical UTF-8 representation. For correlation only."},
             "bucket": {
@@ -16964,6 +16967,100 @@
             "endpointDigest": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "HealExecutionOutcome": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Bounded execution evidence without storage diagnostics. Root jobs omit object identities. Filtered or evicted entries set objectsTruncated.",
+          "required": [
+            "execution",
+            "coverage",
+            "counters",
+            "objectsTruncated",
+            "objects"
+          ],
+          "properties": {
+            "execution": {
+              "type": "object",
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            },
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "unknown",
+                "partial",
+                "complete"
+              ]
+            },
+            "counters": {
+              "type": "object",
+              "properties": {
+                "processed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "healed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unchanged": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "skipped": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unknown": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "attemptFailures": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "overflowed": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "objectsTruncated": {
+              "type": "boolean"
+            },
+            "objects": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "identity",
+                  "disposition"
+                ],
+                "properties": {
+                  "identity": {
+                    "type": "object"
+                  },
+                  "disposition": {
+                    "type": "object"
+                  }
+                }
+              }
             }
           }
         },

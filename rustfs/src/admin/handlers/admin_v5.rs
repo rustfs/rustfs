@@ -2540,7 +2540,7 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]}));
     }
     if enabled.contains(&"GetHealJob") {
-        views.push(json!({"method": "GetHealJob", "views": ["AUTOMATIC", "REPAIR"]}));
+        views.push(json!({"method": "GetHealJob", "views": ["AUTOMATIC", "REPAIR", "EXECUTION"]}));
     }
     for method in ["GetReplacementRecovery", "GetObjectDataCache"] {
         if enabled.contains(&method) {

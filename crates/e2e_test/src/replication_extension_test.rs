@@ -2033,15 +2033,14 @@ async fn list_replication_targets_request(
 
 async fn wait_for_remote_target_arn(env: &RustFSTestEnvironment, bucket: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        if let Ok(targets) = replication_targets(env, bucket).await {
-            if let Some(arn) = targets
+        if let Ok(targets) = replication_targets(env, bucket).await
+            && let Some(arn) = targets
                 .first()
                 .and_then(|target| target.get("arn"))
                 .and_then(|arn| arn.as_str())
                 .filter(|arn| !arn.is_empty())
-            {
-                return Ok(arn.to_string());
-            }
+        {
+            return Ok(arn.to_string());
         }
         sleep(Duration::from_millis(250)).await;
     }
@@ -2055,13 +2054,13 @@ async fn wait_for_remote_target_health_check(
     arn: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        if let Ok(targets) = replication_targets(env, bucket).await {
-            if targets.iter().any(|target| {
+        if let Ok(targets) = replication_targets(env, bucket).await
+            && targets.iter().any(|target| {
                 target.get("arn").and_then(|value| value.as_str()) == Some(arn)
                     && target.get("lastOnline").is_some_and(|value| !value.is_null())
-            }) {
-                return Ok(());
-            }
+            })
+        {
+            return Ok(());
         }
         sleep(Duration::from_millis(250)).await;
     }

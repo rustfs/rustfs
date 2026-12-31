@@ -1643,7 +1643,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         }
         assert_eq!(capabilities["features"], json!(features));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
+            "method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListTiers", "views": ["BASIC", "WITH_STATS"]

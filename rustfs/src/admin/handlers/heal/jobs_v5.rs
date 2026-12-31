@@ -6,6 +6,7 @@
 
 mod automatic;
 mod claims;
+mod execution;
 mod repair;
 mod report;
 #[cfg(test)]
@@ -366,6 +367,11 @@ impl Operation for GetHealJobV5Handler {
         }
         let page: Page = parse_query(req.uri().query())?;
         let id = job_id(params)?;
+        if page.execution()? {
+            let job = access.read_job(&req, id).await?;
+            let payload = access.status(&job, true).await?;
+            return owned_json_response(StatusCode::OK, &execution::project(&access, &req, &job, &payload).await?);
+        }
         if let Some((bucket, object, version)) = page.repair_target()? {
             let job = access.read_job(&req, id).await?;
             access

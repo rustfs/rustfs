@@ -174,6 +174,21 @@ pub(super) struct Window {
 }
 
 impl Page {
+    pub(super) fn execution(&self) -> S3Result<bool> {
+        if self.view.as_deref() != Some("EXECUTION") {
+            return Ok(false);
+        }
+        if self.page_size.is_some()
+            || self.page_token.is_some()
+            || self.bucket.is_some()
+            || self.object.is_some()
+            || self.version_id.is_some()
+        {
+            return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+        }
+        Ok(true)
+    }
+
     pub(super) fn repair_target(&self) -> S3Result<Option<(&str, &str, &str)>> {
         if self.view.as_deref() != Some("REPAIR") {
             if self.version_id.is_some() {

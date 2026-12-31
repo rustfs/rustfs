@@ -337,6 +337,41 @@ mod tests {
         .unwrap();
         let job = access.read_job(&req, key.id).await.expect("allowed stored prefix");
         assert_eq!(job.path(), "photos/public/picture");
+        iam.set_policy(user, Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/*"},{"Effect":"Deny","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/picture/private"}]}"#,
+        ).unwrap()).await.unwrap();
+        let job = access.read_job(&req, key.id).await.expect("the job prefix is still allowed");
+        let mut outcome = rustfs_heal::heal::outcome::HealTaskOutcome::default();
+        outcome.objects.push_back(rustfs_heal::heal::outcome::HealObjectOutcome {
+            identity: rustfs_heal_contracts::outcome::HealObjectIdentity {
+                kind: rustfs_heal_contracts::outcome::HealObjectKind::Object,
+                bucket: "photos".into(),
+                object: "public/picture/private".into(),
+                version_id: None,
+                bucket_incarnation_id: None,
+                pool_index: Some(0),
+                set_index: Some(0),
+            },
+            disposition: rustfs_heal_contracts::outcome::HealObjectDisposition::VerifiedHealthy,
+            detail: Some("hidden".into()),
+            quorum_selected_data_dir: None,
+            deep_check_observed: false,
+        });
+        outcome.counters.processed = 1;
+        outcome.counters.unchanged = 1;
+        let payload = HealTaskStatusPayload {
+            summary: "running".into(),
+            outcome: Some(json!(outcome)),
+            ..Default::default()
+        };
+        let error = execution::project(&access, &req, &job, &payload).await.unwrap_err();
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+        let root = Job::new(key, &HealInitParams::default(), 1);
+        let aggregate = execution::project(&access, &req, &root, &payload).await.unwrap();
+        assert_eq!(aggregate["outcome"]["objects"], json!([]));
+        assert_eq!(aggregate["outcome"]["objectsTruncated"], true);
+        assert_eq!(aggregate["outcome"]["counters"]["processed"], 1);
+        assert!(!aggregate.to_string().contains("private"));
         for scope in [
             AdminResourceScope::bucket(""),
             AdminResourceScope::bucket("photos"),
