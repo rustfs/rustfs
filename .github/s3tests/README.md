@@ -60,7 +60,7 @@ lists when upstream changes.
 TEST_SCOPE=all MAXFAIL=0 XDIST=4 ./scripts/s3-tests/run.sh
 
 # A specific test against an already-running server
-DEPLOY_MODE=existing TESTEXPR="test_bucket_list_empty" ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing RUSTFS_ADMIN_ENDPOINT=http://127.0.0.1:9001 TESTEXPR="test_bucket_list_empty" ./scripts/s3-tests/run.sh
 ```
 
 Results land in `artifacts/s3tests-single/` (`junit.xml`, `pytest.log`,

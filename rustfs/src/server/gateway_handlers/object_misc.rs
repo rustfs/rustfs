@@ -55,26 +55,20 @@ impl Served for dto::DeleteObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_delete_object(context.as_deref(), &target, request.into_input()).await;
-            }
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::delete_object(&bound, request.into_input(), envelope.headers()).await;
-            }
-            let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
-            let output = DefaultObjectUsecase::with_context(context)
-                .execute_delete_object(envelope, request.into_input())
-                .await;
-            let result = output.map(Resp::new);
-            result.inspect_err(log_error)
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_delete_object(context.as_deref(), &target, request.into_input()).await;
+        }
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::delete_object(&bound, request.into_input(), envelope.headers()).await;
+        }
+        let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
+        let output = DefaultObjectUsecase::with_context(context)
+            .execute_delete_object(envelope, request.into_input())
+            .await;
+        let result = output.map(Resp::new);
+        result.inspect_err(log_error)
+    });
 }
 
 impl Served for dto::RestoreObject {
@@ -98,25 +92,19 @@ impl Served for dto::RestoreObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let (output, status) = DefaultObjectUsecase::with_context(context)
-                .execute_restore_object_owned(
-                    envelope,
-                    input.bucket.as_str().to_owned(),
-                    input.key.as_str().to_owned(),
-                    input.version_id,
-                    Some(restore_request(input.restore_request)),
-                )
-                .await?;
-            Ok(Resp::with_status(output, status.as_u16()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let (output, status) = DefaultObjectUsecase::with_context(context)
+            .execute_restore_object_owned(
+                envelope,
+                input.bucket.as_str().to_owned(),
+                input.key.as_str().to_owned(),
+                input.version_id,
+                Some(restore_request(input.restore_request)),
+            )
+            .await?;
+        Ok(Resp::with_status(output, status.as_u16()))
+    });
 }
 
 fn restore_request(request: dto::RestoreRequest) -> RestoreRequest {
@@ -161,19 +149,13 @@ impl Served for dto::SelectObjectContent {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = crate::app::select_request::select_input_from_gateway(request.into_input());
-            let answered = DefaultObjectUsecase::with_context(context)
-                .execute_select_object_content(envelope, input)
-                .await?;
-            Ok(resp::<Self>(answered))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = crate::app::select_request::select_input_from_gateway(request.into_input());
+        let answered = DefaultObjectUsecase::with_context(context)
+            .execute_select_object_content(envelope, input)
+            .await?;
+        Ok(resp::<Self>(answered))
+    });
 }
 
 impl Served for dto::DeleteObjects {
@@ -183,22 +165,16 @@ impl Served for dto::DeleteObjects {
         Box::pin(async move { authorize_delete_objects(envelope, request.input().bucket.as_str()) })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_delete_objects(context.as_deref(), &target, request).await;
-            }
-            let input = delete_batch_input(&request)?;
-            let output = DefaultObjectUsecase::with_context(context)
-                .execute_delete_objects(envelope, input)
-                .await?;
-            Ok(Resp::new(output.try_into()?))
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_delete_objects(context.as_deref(), &target, request).await;
+        }
+        let input = delete_batch_input(&request)?;
+        let output = DefaultObjectUsecase::with_context(context)
+            .execute_delete_objects(envelope, input)
+            .await?;
+        Ok(Resp::new(output.try_into()?))
+    });
 }
 
 fn delete_batch_input(request: &Req<dto::DeleteObjects>) -> S3Result<DeleteBatchInput> {

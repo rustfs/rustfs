@@ -60,6 +60,7 @@ SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
 LABEL_PREFIX = "io.rustfs.repro."
 OWNER = "rejoin-readiness-v1"
 PORT = 19000
+ADMIN_PORT = 19001
 ORIGINAL_PAYLOAD = b"same payload for reference and each degraded overwrite\n"
 GATE_PATHS = {
     "cluster": ("/minio/health/cluster",),
@@ -544,7 +545,8 @@ class Experiment:
         self.commands.docker("container", "rm", init_id)
         environment = {
             "RUSTFS_VOLUMES": " ".join(f"https://storage{n:02}:{PORT}/data" for n in range(1, 6)),
-            "RUSTFS_ADDRESS": f"0.0.0.0:{PORT}", "RUSTFS_CONSOLE_ADDRESS": "0.0.0.0:19001", "RUSTFS_CONSOLE_ENABLE": "true",
+            "RUSTFS_ADDRESS": f"0.0.0.0:{PORT}", "RUSTFS_CONSOLE_ADDRESS": f"0.0.0.0:{ADMIN_PORT}", "RUSTFS_CONSOLE_ENABLE": "true",
+            "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
             "RUSTFS_TLS_ENABLED": "true", "RUSTFS_TLS_PATH": "/config/tls", "RUSTFS_EXTRA_CA_CERT": "/config/tls/ca.crt",
             "RUSTFS_STORAGE_CLASS_STANDARD": "EC:2", "RUSTFS_STORAGE_CLASS_RRS": "EC:2", "RUSTFS_ERASURE_SET_DRIVE_COUNT": "5",
             "RUSTFS_ACCESS_KEY_FILE": "/config/secrets/access-key", "RUSTFS_SECRET_KEY_FILE": "/config/secrets/secret-key",
@@ -572,7 +574,8 @@ class Experiment:
                 "--read-only", "--cpus", "1", "--memory", "1g", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                 "--log-driver", "json-file", "--log-opt", "max-size=20m", "--log-opt", "max-file=5",
                 "--tmpfs", "/tmp:mode=1777,size=64m", "--tmpfs", "/logs:uid=10001,gid=10001,mode=0700,size=32m",
-                "--publish", f"127.0.0.1::{PORT}", "--mount", f"type=volume,src={self.project}-data{n:02},dst=/data,volume-nocopy",
+                "--publish", f"127.0.0.1::{PORT}", "--publish", f"127.0.0.1::{ADMIN_PORT}",
+                "--mount", f"type=volume,src={self.project}-data{n:02},dst=/data,volume-nocopy",
                 "--mount", f"type=volume,src={self.project}-config{n:02},dst=/config,readonly,volume-nocopy"]
             args += [item for key, value in environment.items() for item in ("--env", f"{key}={value}")]
             args += ["--entrypoint", "/bin/sh", self.identity["id"], "-c", NODE_ENTRYPOINT]
@@ -590,12 +593,13 @@ class Experiment:
             info = self.commands.inspect("container", node["id"])
             assert info is not None
             verify_ownership(info, "container", node["name"], "node", self.project, self.source)
-            bindings = (info.get("NetworkSettings", {}).get("Ports", {}).get(f"{PORT}/tcp") or [])
             node["running"] = info["State"]["Running"]
             if node["running"]:
-                if len(bindings) != 1 or bindings[0].get("HostIp") != "127.0.0.1":
-                    raise ReproError("S3 must be published on one loopback-only ephemeral port")
-                node["port"] = int(bindings[0]["HostPort"])
+                for field, port in (("port", PORT), ("admin_port", ADMIN_PORT)):
+                    bindings = info.get("NetworkSettings", {}).get("Ports", {}).get(f"{port}/tcp") or []
+                    if len(bindings) != 1 or bindings[0].get("HostIp") != "127.0.0.1":
+                        raise ReproError(f"{field} must be published on one loopback-only ephemeral port")
+                    node[field] = int(bindings[0]["HostPort"])
             node["generation"] = {"container_id": info["Id"], "started_at": info["State"]["StartedAt"],
                                   "restart_count": info.get("RestartCount")}
             limits = info["HostConfig"]
@@ -610,7 +614,7 @@ class Experiment:
             self.request_number += 1
             request_id = self.request_number
         prefix = f"request-{request_id:05}"
-        port = self.nodes[node]["port"]
+        port = self.nodes[node]["admin_port" if path.startswith("/rustfs/admin/") else "port"]
         url = f"https://storage{node:02}:{port}{path}"
         resolution = f"storage{node:02}:{port}:127.0.0.1"
         body_file, header_file = self.out / f"{prefix}.body", self.out / f"{prefix}.headers"
@@ -733,7 +737,7 @@ class Experiment:
                     "namespace_lock_timeout", "namespace_lock_unavailable"):
                 for sample in range(self.args.lock_samples):
                     with ThreadPoolExecutor(max_workers=5) as executor:
-                        futures = [executor.submit(self.request, node, "GET", "/rustfs/admin/v3/top/locks?count=1000",
+                        futures = [executor.submit(self.request, node, "GET", "/rustfs/admin/v5/topLocks?count=1000",
                             phase=f"pre-recovery-locks-{sample + 1}", timeout=10)
                             for node in self.nodes if self.nodes[node]["running"]]
                         for future in futures:

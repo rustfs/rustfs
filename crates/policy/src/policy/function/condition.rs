@@ -23,8 +23,81 @@ use super::key_name::KeyName;
 use super::{addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, date::DateFunc, number::NumberFunc, string::StringFunc};
 use crate::policy::function::Quantifier;
 
-#[derive(Clone, Deserialize, Debug)]
-pub enum Condition {
+// Each concrete operator has the same name on the wire and in the enum.
+// Keep the exact-name match ahead of suffix handling for NumericGreaterThanIfExists.
+// Evaluation stays explicit because the operators have different semantics.
+macro_rules! condition_operators {
+    ($($operator:ident($function:ty)),+ $(,)?) => {
+        #[derive(Clone, Deserialize, Debug, PartialEq)]
+        pub enum Condition {
+            $($operator($function),)+
+            /// Wraps any non-`Null` condition with per-key IfExists semantics: each key
+            /// absent from the request context evaluates to true, while every present key
+            /// is evaluated normally by the inner operator.
+            IfExists(Box<Condition>),
+        }
+
+        impl Condition {
+            pub fn from_deserializer<'a, D: MapAccess<'a>>(key: &str, d: &mut D) -> Result<Self, D::Error> {
+                // Two suffixes are retained for existing serialized policies. Bound the
+                // chain before parsing so Clone, evaluation and Drop stay bounded too.
+                if key.ends_with("IfExistsIfExistsIfExists") {
+                    return Err(Error::custom("condition operator has too many IfExists suffixes"));
+                }
+                Ok(match key {
+                    $(stringify!($operator) => Self::$operator(d.next_value()?),)+
+                    _ if key.ends_with("IfExists") => {
+                        let base = key.strip_suffix("IfExists").unwrap_or(key);
+                        // AWS IAM forbids appending `IfExists` to the `Null` condition operator.
+                        if base.trim_end_matches("IfExists") == "Null" && !crate::policy::doc::reading_stored_policy() {
+                            return Err(Error::custom(format!("unknown key: {key}")));
+                        }
+                        let inner = Self::from_deserializer(base, d)?;
+                        Self::IfExists(Box::new(inner))
+                    }
+                    _ => Err(Error::custom(format!("unknown key: {key}")))?,
+                })
+            }
+
+            pub fn to_key(&self) -> &'static str {
+                match self {
+                    $(Self::$operator(_) => stringify!($operator),)+
+                    Self::IfExists(_) => "IfExists",
+                }
+            }
+
+            pub fn serialize_map<T: SerializeMap>(&self, se: &mut T) -> Result<(), T::Error> {
+                match self {
+                    $(Self::$operator(function) => se.serialize_value(function),)+
+                    Self::IfExists(inner) => inner.serialize_map(se),
+                }
+            }
+
+            pub(crate) fn keys(&self) -> Vec<&super::key::Key> {
+                match self {
+                    $(Self::$operator(function) => function.keys().collect(),)+
+                    Self::IfExists(inner) => inner.keys(),
+                }
+            }
+
+            pub fn key_names(&self) -> Vec<String> {
+                match self {
+                    $(Self::$operator(function) => function.key_names().collect(),)+
+                    Self::IfExists(inner) => inner.key_names(),
+                }
+            }
+
+            pub fn references_key_name(&self, key_name: &KeyName) -> bool {
+                match self {
+                    $(Self::$operator(function) => function.contains_key_name(key_name),)+
+                    Self::IfExists(inner) => inner.references_key_name(key_name),
+                }
+            }
+        }
+    };
+}
+
+condition_operators! {
     StringEquals(StringFunc),
     StringNotEquals(StringFunc),
     StringEqualsIgnoreCase(StringFunc),
@@ -53,198 +126,13 @@ pub enum Condition {
     DateLessThanEquals(DateFunc),
     DateGreaterThan(DateFunc),
     DateGreaterThanEquals(DateFunc),
-    /// Wraps any non-`Null` condition with per-key IfExists semantics: each key
-    /// absent from the request context evaluates to true, while every present key
-    /// is evaluated normally by the inner operator.
-    IfExists(Box<Condition>),
 }
 
 impl Condition {
-    pub(crate) fn keys(&self) -> Vec<&super::key::Key> {
-        use Condition::*;
-        match self {
-            StringEquals(s)
-            | StringNotEquals(s)
-            | StringEqualsIgnoreCase(s)
-            | StringNotEqualsIgnoreCase(s)
-            | StringLike(s)
-            | StringNotLike(s)
-            | ArnLike(s)
-            | ArnNotLike(s)
-            | ArnEquals(s)
-            | ArnNotEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            BinaryEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            IpAddress(s) | NotIpAddress(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            Null(s) | Bool(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            NumericEquals(s)
-            | NumericNotEquals(s)
-            | NumericLessThan(s)
-            | NumericLessThanEquals(s)
-            | NumericGreaterThan(s)
-            | NumericGreaterThanIfExists(s)
-            | NumericGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            DateEquals(s)
-            | DateNotEquals(s)
-            | DateLessThan(s)
-            | DateLessThanEquals(s)
-            | DateGreaterThan(s)
-            | DateGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
-            IfExists(inner) => inner.keys(),
-        }
-    }
-
-    pub fn from_deserializer<'a, D: MapAccess<'a>>(key: &str, d: &mut D) -> Result<Self, D::Error> {
-        // Two suffixes are retained for existing serialized policies. Bound the
-        // chain before parsing so Clone, evaluation and Drop stay bounded too.
-        if key.ends_with("IfExistsIfExistsIfExists") {
-            return Err(Error::custom("condition operator has too many IfExists suffixes"));
-        }
-        Ok(match key {
-            "StringEquals" => Self::StringEquals(d.next_value()?),
-            "StringNotEquals" => Self::StringNotEquals(d.next_value()?),
-            "StringEqualsIgnoreCase" => Self::StringEqualsIgnoreCase(d.next_value()?),
-            "StringNotEqualsIgnoreCase" => Self::StringNotEqualsIgnoreCase(d.next_value()?),
-            "StringLike" => Self::StringLike(d.next_value()?),
-            "StringNotLike" => Self::StringNotLike(d.next_value()?),
-            "ArnLike" => Self::ArnLike(d.next_value()?),
-            "ArnNotLike" => Self::ArnNotLike(d.next_value()?),
-            "ArnEquals" => Self::ArnEquals(d.next_value()?),
-            "ArnNotEquals" => Self::ArnNotEquals(d.next_value()?),
-            "BinaryEquals" => Self::BinaryEquals(d.next_value()?),
-            "IpAddress" => Self::IpAddress(d.next_value()?),
-            "NotIpAddress" => Self::NotIpAddress(d.next_value()?),
-            "Null" => Self::Null(d.next_value()?),
-            "Bool" => Self::Bool(d.next_value()?),
-            "NumericEquals" => Self::NumericEquals(d.next_value()?),
-            "NumericNotEquals" => Self::NumericNotEquals(d.next_value()?),
-            "NumericLessThan" => Self::NumericLessThan(d.next_value()?),
-            "NumericLessThanEquals" => Self::NumericLessThanEquals(d.next_value()?),
-            "NumericGreaterThan" => Self::NumericGreaterThan(d.next_value()?),
-            "NumericGreaterThanIfExists" => Self::NumericGreaterThanIfExists(d.next_value()?),
-            "NumericGreaterThanEquals" => Self::NumericGreaterThanEquals(d.next_value()?),
-            "DateEquals" => Self::DateEquals(d.next_value()?),
-            "DateNotEquals" => Self::DateNotEquals(d.next_value()?),
-            "DateLessThan" => Self::DateLessThan(d.next_value()?),
-            "DateLessThanEquals" => Self::DateLessThanEquals(d.next_value()?),
-            "DateGreaterThan" => Self::DateGreaterThan(d.next_value()?),
-            "DateGreaterThanEquals" => Self::DateGreaterThanEquals(d.next_value()?),
-            _ if key.ends_with("IfExists") => {
-                let base = key.strip_suffix("IfExists").unwrap_or(key);
-                // AWS IAM forbids appending `IfExists` to the `Null` condition operator.
-                if base.trim_end_matches("IfExists") == "Null" {
-                    return Err(Error::custom(format!("unknown key: {key}")));
-                }
-                let inner = Self::from_deserializer(base, d)?;
-                Self::IfExists(Box::new(inner))
-            }
-            _ => Err(Error::custom(format!("unknown key: {key}")))?,
-        })
-    }
-
-    pub fn to_key(&self) -> &'static str {
-        match self {
-            Condition::StringEquals(_) => "StringEquals",
-            Condition::StringNotEquals(_) => "StringNotEquals",
-            Condition::StringEqualsIgnoreCase(_) => "StringEqualsIgnoreCase",
-            Condition::StringNotEqualsIgnoreCase(_) => "StringNotEqualsIgnoreCase",
-            Condition::StringLike(_) => "StringLike",
-            Condition::StringNotLike(_) => "StringNotLike",
-            Condition::ArnLike(_) => "ArnLike",
-            Condition::ArnNotLike(_) => "ArnNotLike",
-            Condition::ArnEquals(_) => "ArnEquals",
-            Condition::ArnNotEquals(_) => "ArnNotEquals",
-            Condition::BinaryEquals(_) => "BinaryEquals",
-            Condition::IpAddress(_) => "IpAddress",
-            Condition::NotIpAddress(_) => "NotIpAddress",
-            Condition::Null(_) => "Null",
-            Condition::Bool(_) => "Bool",
-            Condition::NumericEquals(_) => "NumericEquals",
-            Condition::NumericNotEquals(_) => "NumericNotEquals",
-            Condition::NumericLessThan(_) => "NumericLessThan",
-            Condition::NumericLessThanEquals(_) => "NumericLessThanEquals",
-            Condition::NumericGreaterThan(_) => "NumericGreaterThan",
-            Condition::NumericGreaterThanIfExists(_) => "NumericGreaterThanIfExists",
-            Condition::NumericGreaterThanEquals(_) => "NumericGreaterThanEquals",
-            Condition::DateEquals(_) => "DateEquals",
-            Condition::DateNotEquals(_) => "DateNotEquals",
-            Condition::DateLessThan(_) => "DateLessThan",
-            Condition::DateLessThanEquals(_) => "DateLessThanEquals",
-            Condition::DateGreaterThan(_) => "DateGreaterThan",
-            Condition::DateGreaterThanEquals(_) => "DateGreaterThanEquals",
-            Condition::IfExists(_) => "IfExists",
-        }
-    }
-
     pub fn to_key_with_suffix(&self) -> String {
         match self {
             Condition::IfExists(inner) => format!("{}IfExists", inner.to_key_with_suffix()),
             _ => self.to_key().to_owned(),
-        }
-    }
-
-    pub fn key_names(&self) -> Vec<String> {
-        use Condition::*;
-        match self {
-            StringEquals(s)
-            | StringNotEquals(s)
-            | StringEqualsIgnoreCase(s)
-            | StringNotEqualsIgnoreCase(s)
-            | StringLike(s)
-            | StringNotLike(s)
-            | ArnLike(s)
-            | ArnNotLike(s)
-            | ArnEquals(s)
-            | ArnNotEquals(s) => s.key_names().collect(),
-            BinaryEquals(s) => s.key_names().collect(),
-            IpAddress(s) | NotIpAddress(s) => s.key_names().collect(),
-            Null(s) | Bool(s) => s.key_names().collect(),
-            NumericEquals(s)
-            | NumericNotEquals(s)
-            | NumericLessThan(s)
-            | NumericLessThanEquals(s)
-            | NumericGreaterThan(s)
-            | NumericGreaterThanIfExists(s)
-            | NumericGreaterThanEquals(s) => s.key_names().collect(),
-            DateEquals(s)
-            | DateNotEquals(s)
-            | DateLessThan(s)
-            | DateLessThanEquals(s)
-            | DateGreaterThan(s)
-            | DateGreaterThanEquals(s) => s.key_names().collect(),
-            IfExists(inner) => inner.key_names(),
-        }
-    }
-
-    pub fn references_key_name(&self, key_name: &KeyName) -> bool {
-        use Condition::*;
-        match self {
-            StringEquals(s)
-            | StringNotEquals(s)
-            | StringEqualsIgnoreCase(s)
-            | StringNotEqualsIgnoreCase(s)
-            | StringLike(s)
-            | StringNotLike(s)
-            | ArnLike(s)
-            | ArnNotLike(s)
-            | ArnEquals(s)
-            | ArnNotEquals(s) => s.contains_key_name(key_name),
-            BinaryEquals(s) => s.contains_key_name(key_name),
-            IpAddress(s) | NotIpAddress(s) => s.contains_key_name(key_name),
-            Null(s) | Bool(s) => s.contains_key_name(key_name),
-            NumericEquals(s)
-            | NumericNotEquals(s)
-            | NumericLessThan(s)
-            | NumericLessThanEquals(s)
-            | NumericGreaterThan(s)
-            | NumericGreaterThanIfExists(s)
-            | NumericGreaterThanEquals(s) => s.contains_key_name(key_name),
-            DateEquals(s)
-            | DateNotEquals(s)
-            | DateLessThan(s)
-            | DateLessThanEquals(s)
-            | DateGreaterThan(s)
-            | DateGreaterThanEquals(s) => s.contains_key_name(key_name),
-            IfExists(inner) => inner.references_key_name(key_name),
         }
     }
 
@@ -300,6 +188,7 @@ impl Condition {
             BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, if_exists, values),
             IpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, false, deny, values),
             NotIpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, true, deny, values),
+            Null(s) if if_exists => s.evaluate_stored_null_if_exists(values),
             Null(s) => s.evaluate_null(values),
             Bool(s) => s.evaluate_bool_with_quantifier(quantifier, if_exists, values),
             NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, if_exists, false, values),
@@ -327,77 +216,6 @@ impl Condition {
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
         self.evaluate_for_effect(quantifier, values, resolver, false).await
-    }
-
-    pub fn serialize_map<T: SerializeMap>(&self, se: &mut T) -> Result<(), T::Error> {
-        match self {
-            Condition::StringEquals(s) => se.serialize_value(s),
-            Condition::StringNotEquals(s) => se.serialize_value(s),
-            Condition::StringEqualsIgnoreCase(s) => se.serialize_value(s),
-            Condition::StringNotEqualsIgnoreCase(s) => se.serialize_value(s),
-            Condition::StringLike(s) => se.serialize_value(s),
-            Condition::StringNotLike(s) => se.serialize_value(s),
-            Condition::ArnLike(s) => se.serialize_value(s),
-            Condition::ArnNotLike(s) => se.serialize_value(s),
-            Condition::ArnEquals(s) => se.serialize_value(s),
-            Condition::ArnNotEquals(s) => se.serialize_value(s),
-            Condition::BinaryEquals(s) => se.serialize_value(s),
-            Condition::IpAddress(s) => se.serialize_value(s),
-            Condition::NotIpAddress(s) => se.serialize_value(s),
-            Condition::Null(s) => se.serialize_value(s),
-            Condition::Bool(s) => se.serialize_value(s),
-            Condition::NumericEquals(s) => se.serialize_value(s),
-            Condition::NumericNotEquals(s) => se.serialize_value(s),
-            Condition::NumericLessThan(s) => se.serialize_value(s),
-            Condition::NumericLessThanEquals(s) => se.serialize_value(s),
-            Condition::NumericGreaterThan(s) => se.serialize_value(s),
-            Condition::NumericGreaterThanIfExists(s) => se.serialize_value(s),
-            Condition::NumericGreaterThanEquals(s) => se.serialize_value(s),
-            Condition::DateEquals(s) => se.serialize_value(s),
-            Condition::DateNotEquals(s) => se.serialize_value(s),
-            Condition::DateLessThan(s) => se.serialize_value(s),
-            Condition::DateLessThanEquals(s) => se.serialize_value(s),
-            Condition::DateGreaterThan(s) => se.serialize_value(s),
-            Condition::DateGreaterThanEquals(s) => se.serialize_value(s),
-            Condition::IfExists(inner) => inner.serialize_map(se),
-        }
-    }
-}
-
-impl PartialEq for Condition {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::StringEquals(l0), Self::StringEquals(r0)) => l0 == r0,
-            (Self::StringNotEquals(l0), Self::StringNotEquals(r0)) => l0 == r0,
-            (Self::StringEqualsIgnoreCase(l0), Self::StringEqualsIgnoreCase(r0)) => l0 == r0,
-            (Self::StringNotEqualsIgnoreCase(l0), Self::StringNotEqualsIgnoreCase(r0)) => l0 == r0,
-            (Self::StringLike(l0), Self::StringLike(r0)) => l0 == r0,
-            (Self::StringNotLike(l0), Self::StringNotLike(r0)) => l0 == r0,
-            (Self::BinaryEquals(l0), Self::BinaryEquals(r0)) => l0 == r0,
-            (Self::IpAddress(l0), Self::IpAddress(r0)) => l0 == r0,
-            (Self::NotIpAddress(l0), Self::NotIpAddress(r0)) => l0 == r0,
-            (Self::Null(l0), Self::Null(r0)) => l0 == r0,
-            (Self::Bool(l0), Self::Bool(r0)) => l0 == r0,
-            (Self::NumericEquals(l0), Self::NumericEquals(r0)) => l0 == r0,
-            (Self::NumericNotEquals(l0), Self::NumericNotEquals(r0)) => l0 == r0,
-            (Self::NumericLessThan(l0), Self::NumericLessThan(r0)) => l0 == r0,
-            (Self::NumericLessThanEquals(l0), Self::NumericLessThanEquals(r0)) => l0 == r0,
-            (Self::NumericGreaterThan(l0), Self::NumericGreaterThan(r0)) => l0 == r0,
-            (Self::NumericGreaterThanIfExists(l0), Self::NumericGreaterThanIfExists(r0)) => l0 == r0,
-            (Self::NumericGreaterThanEquals(l0), Self::NumericGreaterThanEquals(r0)) => l0 == r0,
-            (Self::DateEquals(l0), Self::DateEquals(r0)) => l0 == r0,
-            (Self::DateNotEquals(l0), Self::DateNotEquals(r0)) => l0 == r0,
-            (Self::DateLessThan(l0), Self::DateLessThan(r0)) => l0 == r0,
-            (Self::DateLessThanEquals(l0), Self::DateLessThanEquals(r0)) => l0 == r0,
-            (Self::DateGreaterThan(l0), Self::DateGreaterThan(r0)) => l0 == r0,
-            (Self::DateGreaterThanEquals(l0), Self::DateGreaterThanEquals(r0)) => l0 == r0,
-            (Self::ArnLike(l0), Self::ArnLike(r0)) => l0 == r0,
-            (Self::ArnNotLike(l0), Self::ArnNotLike(r0)) => l0 == r0,
-            (Self::ArnEquals(l0), Self::ArnEquals(r0)) => l0 == r0,
-            (Self::ArnNotEquals(l0), Self::ArnNotEquals(r0)) => l0 == r0,
-            (Self::IfExists(l0), Self::IfExists(r0)) => l0 == r0,
-            _ => false,
-        }
     }
 }
 

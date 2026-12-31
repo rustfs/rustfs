@@ -56,6 +56,13 @@ fn admission_response(request_id: String, admission: HealAdmissionResult) -> Hea
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Legacy,
+    Canonical,
+    Exclusive,
+}
+
 /// Heal channel processor
 pub struct HealChannelProcessor {
     /// Heal manager
@@ -76,6 +83,9 @@ struct HealTaskStatusPayload<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cancelled: bool,
     items: &'a [HealResultItem],
+    /// Index into this exact report and the typed count for its single dry-run traversal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_recovery_dry_run: Option<(usize, usize)>,
     truncated: bool,
     /// Cursor for incremental consumption (HS-06): sequence of the next item
     /// to be produced. Absent on responses without sequencing (0).
@@ -99,6 +109,15 @@ fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn dry_run_discovery(items: &[HealResultItem]) -> Option<(usize, usize)> {
+    let mut counts = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, item.delete_recovery?.dry_run_discovered?)));
+    let only = counts.next()?;
+    counts.next().is_none().then_some(only)
+}
+
 fn encode_heal_task_status_payload(
     summary: &str,
     mut items: Vec<HealResultItem>,
@@ -110,6 +129,11 @@ fn encode_heal_task_status_payload(
             summary,
             cancelled: context.cancelled,
             items: &items,
+            delete_recovery_dry_run: if !truncated && context.settings.is_some_and(|s| s.dry_run && s.recursive) {
+                dry_run_discovery(&items)
+            } else {
+                None
+            },
             truncated,
             next_seq: context.sequence.0,
             min_seq: context.sequence.1,
@@ -171,8 +195,21 @@ impl HealChannelProcessor {
     /// Execute a start directly against the manager without entering the
     /// process-global unbounded command queue.
     pub async fn execute_start_request(&self, request: HealChannelRequest) -> Result<HealAdmissionReceipt> {
+        self.execute_start_with_admission(request, false).await
+    }
+
+    pub async fn execute_start_with_admission(
+        &self,
+        request: HealChannelRequest,
+        require_new: bool,
+    ) -> Result<HealAdmissionReceipt> {
+        let mode = if require_new {
+            StartMode::Exclusive
+        } else {
+            StartMode::Canonical
+        };
         let (response_tx, response_rx) = oneshot::channel();
-        self.process_start_request(request, false, true, response_tx).await?;
+        self.process_start_request(request, mode, response_tx).await?;
         response_rx
             .await
             .map_err(|err| Error::other(format!("heal receipt channel closed: {err}")))?
@@ -209,6 +246,20 @@ impl HealChannelProcessor {
     ) -> Result<Option<HealChannelResponse>> {
         self.heal_manager
             .get_local_automatic_task_report(heal_path, client_token, since_seq)
+            .await?
+            .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
+            .transpose()
+    }
+
+    /// Observe the exact node-local automatic object task without routing or mutation.
+    pub async fn execute_local_automatic_object_query(
+        &self,
+        bucket: &str,
+        object: &str,
+        client_token: &str,
+    ) -> Result<Option<HealChannelResponse>> {
+        self.heal_manager
+            .local_automatic_object_report(client_token, bucket, object)
             .await?
             .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
             .transpose()
@@ -320,7 +371,7 @@ impl HealChannelProcessor {
                     }
                     #[cfg(test)]
                     self.pause_selected_command().await;
-                    if let Err(e) = self.process_start_request(request, false, true, response_tx).await {
+                    if let Err(e) = self.process_start_request(request, StartMode::Canonical, response_tx).await {
                         error!(
                             target: "rustfs::heal::channel",
                             event = EVENT_HEAL_CHANNEL_REQUEST,
@@ -430,7 +481,7 @@ impl HealChannelProcessor {
         response_tx: oneshot::Sender<std::result::Result<HealAdmissionResult, String>>,
     ) -> Result<()> {
         let (receipt_tx, receipt_rx) = oneshot::channel();
-        self.process_start_request(request, true, false, receipt_tx).await?;
+        self.process_start_request(request, StartMode::Legacy, receipt_tx).await?;
         let result = receipt_rx
             .await
             .map_err(|err| Error::other(format!("heal receipt channel closed: {err}")))?
@@ -443,8 +494,7 @@ impl HealChannelProcessor {
     async fn process_start_request(
         &self,
         mut request: HealChannelRequest,
-        preserve_alias: bool,
-        publish_canonical_id: bool,
+        mode: StartMode,
         response_tx: oneshot::Sender<std::result::Result<HealAdmissionReceipt, String>>,
     ) -> Result<()> {
         if request.id.is_empty() {
@@ -481,7 +531,7 @@ impl HealChannelProcessor {
         // Submit to heal manager
         match self
             .heal_manager
-            .submit_heal_request_with_receipt_and_alias(heal_request, preserve_alias)
+            .submit_heal_request_with_receipt_and_alias(heal_request, mode == StartMode::Legacy, mode == StartMode::Exclusive)
             .await
         {
             Ok(receipt) => {
@@ -497,7 +547,7 @@ impl HealChannelProcessor {
                     "Heal admission decided"
                 );
 
-                let response_id = if publish_canonical_id {
+                let response_id = if mode != StartMode::Legacy {
                     receipt.task_id.clone()
                 } else {
                     request.id.clone()
@@ -575,7 +625,7 @@ impl HealChannelProcessor {
         let settings = report
             .as_ref()
             .ok()
-            .and_then(|report| report.options.as_ref().map(heal_options_to_wire));
+            .and_then(|report| report.options.as_ref().map(HealOptions::to_storage_opts));
         let (summary, detail, items, truncated, progress, next_seq, min_seq) = match report {
             Ok(HealTaskReport {
                 status: HealTaskStatus::Pending | HealTaskStatus::Running,
@@ -905,21 +955,6 @@ impl HealChannelProcessor {
     }
 }
 
-fn heal_options_to_wire(options: &HealOptions) -> HealOpts {
-    HealOpts {
-        recursive: options.recursive,
-        dry_run: options.dry_run,
-        remove: options.remove_corrupted,
-        recreate: options.recreate_missing,
-        scan_mode: options.scan_mode,
-        update_parity: options.update_parity,
-        no_lock: options.no_lock,
-        read_repair: false,
-        pool: options.pool_index,
-        set: options.set_index,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::DiskStore;
@@ -931,6 +966,43 @@ mod tests {
     };
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn dry_run_discovery_preserves_the_legacy_item_and_omits_ambiguous_counts() {
+        let item = HealResultItem {
+            delete_recovery: Some(rustfs_madmin::heal_commands::DeleteRecoveryStatus {
+                dry_run_discovered: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let settings = HealOpts {
+            dry_run: true,
+            recursive: true,
+            ..Default::default()
+        };
+        let encode = |items, truncated| {
+            let context = HealStatusResponseContext {
+                settings: Some(&settings),
+                truncated,
+                ..Default::default()
+            };
+            let (bytes, _) = encode_heal_task_status_payload("finished", items, &context).expect("report");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("channel JSON")
+        };
+        let report = encode(vec![HealResultItem::default(), item.clone()], false);
+        assert_eq!(report["delete_recovery_dry_run"], serde_json::json!([1, 2]));
+        assert_eq!(
+            report["items"][1]["deleteRecovery"],
+            serde_json::json!({"pending":0,"blocked":0,"failed":0})
+        );
+        assert!(encode(vec![item.clone()], true).get("delete_recovery_dry_run").is_none());
+        assert!(
+            encode(vec![item.clone(), item], false)
+                .get("delete_recovery_dry_run")
+                .is_none()
+        );
+    }
 
     // Mock storage for testing
     struct MockStorage;
@@ -1776,7 +1848,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(request.clone(), false, true, tx)
+            .process_start_request(request.clone(), StartMode::Canonical, tx)
             .await
             .expect("first admission should succeed");
         let first = rx
@@ -1790,7 +1862,7 @@ mod tests {
         duplicate.id = "duplicate-id".to_string();
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(duplicate, false, true, tx)
+            .process_start_request(duplicate, StartMode::Canonical, tx)
             .await
             .expect("duplicate admission should succeed");
         let merged = rx
@@ -2195,7 +2267,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(request, false, true, tx)
+            .process_start_request(request, StartMode::Canonical, tx)
             .await
             .expect("processor should surface invalid request through response channel");
         assert!(rx.await.expect("oneshot should resolve").is_err());

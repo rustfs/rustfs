@@ -22,12 +22,14 @@ Those scenarios still need cluster-specific setup and should be verified manuall
 ## Prerequisites
 
 - `mc` installed and configured with an alias that points to the cluster's S3 endpoint
-- curl with `--aws-sigv4` support for RustFS management requests
+- curl with `--aws-sigv4` support, jq and Python 3 for RustFS management requests
 - A disposable cluster with at least two pools
 - A pool cmdline string that matches the admin API input, for example:
   `http://server{5...8}/disk{1...4}`
 
-Set `DECOM_ADMIN_ENDPOINT` to the RustFS management URL before running the admin commands. The S3 alias supplies credentials and remains the target for object operations. For a MinIO deployment with a shared listener, leave the variable unset or select `DECOM_ADMIN_API=mc`.
+Set `DECOM_ADMIN_ENDPOINT` to the RustFS management URL before running the admin commands. The S3 alias supplies credentials and remains the target for object operations. For a MinIO deployment, select `DECOM_ADMIN_API=mc` explicitly.
+
+The helper matches the exact pool command line against `endpointSetHash` across all pages of the V5 operations inventory. It uses the snapshot ETag for admission and the selected decommission ETag for cancellation. Supply a pool command line for both operations. Save the printed request ID. If a response is lost, inspect status before submitting another operation.
 
 ## Recommended Flow
 
@@ -56,5 +58,5 @@ If the cluster already has a configured remote tier and ILM transition rule:
 3. Run the decommission flow above.
 4. Confirm:
    - the object is still readable after decommission
-   - decommission completes without `failed=true`
+   - decommission completes without a `FAILED` or `CANCELLED` state
    - no residual object/version remains on the source pool

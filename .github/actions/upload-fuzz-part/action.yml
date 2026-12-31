@@ -1,0 +1,20 @@
+# Copyright 2026 RustFS Team
+# SPDX-License-Identifier: Apache-2.0
+
+name: Upload prebuilt fuzz binaries
+description: Upload one nonempty part of a compiled fuzz profile
+inputs:
+  group:
+    description: Profile and part number selected for this upload
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ inputs.group }}
+        path: fuzz/prebuilt/${{ inputs.group }}/
+        overwrite: true
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 1

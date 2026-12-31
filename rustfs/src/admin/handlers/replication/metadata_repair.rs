@@ -50,8 +50,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 const LEGACY_REPLICA_METADATA_PATH: &str = "/rustfs/admin/v3/replication/legacy-metadata";
+const REPLICA_REPAIR_MEDIA_PATH: &str = "/rustfs/admin/media/v5/replicaRepair";
 
 pub(super) fn register_routes(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
+    router.insert(Method::GET, REPLICA_REPAIR_MEDIA_PATH, AdminOperation(&PreviewLegacyReplicaMetadata))?;
+    router.insert(Method::POST, REPLICA_REPAIR_MEDIA_PATH, AdminOperation(&RepairLegacyReplicaMetadata))?;
     router.insert(Method::GET, LEGACY_REPLICA_METADATA_PATH, AdminOperation(&PreviewLegacyReplicaMetadata))?;
     router.insert(Method::POST, LEGACY_REPLICA_METADATA_PATH, AdminOperation(&RepairLegacyReplicaMetadata))?;
     router.insert(
@@ -74,6 +77,25 @@ pub(super) fn register_routes(router: &mut S3Router<AdminOperation>) -> std::io:
         "/rustfs/admin/v3/replication/replica-metadata/{bucket}",
         AdminOperation(&ApplyAuditedReplicaMetadata),
     )
+}
+
+// The evidence transport always binds a source deployment. Keep the unguarded
+// versionId form and the empty-body tag repair exclusive to the old endpoint.
+fn validate_media_query(uri: &Uri, verify_source: bool) -> S3Result<()> {
+    let fields: &[&str] = if verify_source {
+        &["bucket", "key", "sourceDeploymentId", "verifySource"]
+    } else {
+        &["bucket", "key", "sourceDeploymentId", "sourceVersionId", "arn"]
+    };
+    let pairs: Vec<(String, String)> = crate::admin::handlers::pagination_v5::parse_query(uri.query())?;
+    if pairs.len() != fields.len()
+        || !fields
+            .iter()
+            .all(|field| pairs.iter().any(|(key, value)| key == *field && !value.is_empty()))
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(())
 }
 
 fn required_query(uri: &Uri, name: &str) -> S3Result<String> {
@@ -215,7 +237,14 @@ struct PreviewLegacyReplicaMetadata;
 #[async_trait::async_trait]
 impl Operation for PreviewLegacyReplicaMetadata {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if query_value_exact(req.uri(), "verifySource").as_deref() == Some("true") {
+        let verify_source = query_value_exact(req.uri(), "verifySource").as_deref() == Some("true");
+        if req.uri().path() == REPLICA_REPAIR_MEDIA_PATH {
+            if !req.body_is_known_empty() {
+                return Err(s3_error!(InvalidArgument));
+            }
+            validate_media_query(req.uri(), verify_source)?;
+        }
+        if verify_source {
             let bucket = required_query(req.uri(), "bucket")?;
             let key = required_query(req.uri(), "key")?;
             let expected = expected_source_deployment(req.uri())?
@@ -234,11 +263,18 @@ struct RepairLegacyReplicaMetadata;
 #[async_trait::async_trait]
 impl Operation for RepairLegacyReplicaMetadata {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let media = req.uri().path() == REPLICA_REPAIR_MEDIA_PATH;
+        if media {
+            validate_media_query(req.uri(), false)?;
+        }
         let query = LegacyReplicaQuery::authorize(&req, AdminAction::RepairReplicationMetadata).await?;
         let body = read_repair_body(&mut req).await?;
-        let evidence = if body.is_empty() {
+        let evidence = if body.is_empty() && !media {
             None
         } else {
+            if media && !body.trim_ascii_start().starts_with(b"{") {
+                return Err(s3_error!(InvalidArgument));
+            }
             check_signed_evidence(req.headers(), &body)?;
             let evidence = decode_repair_evidence(&body)?;
             if evidence.key != query.key || evidence.source.bucket != query.bucket || evidence.source.version_id != query.version
@@ -555,6 +591,46 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn replica_repair_media_requires_an_exact_guarded_selection() {
+        let binding = format!("bucket=source&key=a%2B%20%25%2Fb&sourceDeploymentId={}", Uuid::from_u128(17));
+        let select = format!("{binding}&arn=target&sourceVersionId={}", Uuid::from_u128(21));
+        let verify = format!("{binding}&verifySource=true");
+        let uri = |raw: &str| format!("{REPLICA_REPAIR_MEDIA_PATH}?{raw}").parse::<Uri>().unwrap();
+        assert!(validate_media_query(&uri(&select), false).is_ok());
+        assert_eq!(required_query(&uri(&select), "key").unwrap(), "a+ %/b");
+        assert!(validate_media_query(&uri(&verify), true).is_ok());
+        assert!(validate_media_query(&uri(&verify), false).is_err());
+        assert!(validate_media_query(&uri(&select), true).is_err());
+        for query in [
+            select.replace("sourceVersionId", "versionId"),
+            select.replace("sourceDeploymentId", "deploymentId"),
+            select.replace("arn=target", "key=other"),
+            select.replace("arn=target", "arn="),
+            select.replace("%2B", "%FF"),
+            format!("{select}&%6Bey=other"),
+            format!("{select}&verifySource=true"),
+        ] {
+            assert!(validate_media_query(&uri(&query), false).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_repair_media_does_not_accept_unguarded_v3_requests() {
+        let uri = format!(
+            "{REPLICA_REPAIR_MEDIA_PATH}?bucket=source&key=object&arn=target&versionId={}",
+            Uuid::from_u128(21)
+        );
+        let get = TestRequest::new(Method::GET, uri.as_str()).build();
+        let post = TestRequest::new(Method::POST, uri.as_str()).build();
+        for result in [
+            PreviewLegacyReplicaMetadata.call(get, Params::new()).await,
+            RepairLegacyReplicaMetadata.call(post, Params::new()).await,
+        ] {
+            assert!(matches!(result, Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::InvalidArgument));
+        }
+    }
+
+    #[test]
     fn guarded_legacy_repairs_require_an_unambiguous_deployment_and_version() {
         let deployment = Uuid::from_u128(17);
         let version = Uuid::from_u128(21);
@@ -671,6 +747,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn replica_repair_media_binds_the_exact_key(key in ".{1,128}") {
+            let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("key", &key).finish();
+            let raw = format!("{REPLICA_REPAIR_MEDIA_PATH}?bucket=source&{query}&arn=target&sourceDeploymentId={}&sourceVersionId={}",
+                Uuid::from_u128(17), Uuid::from_u128(21));
+            let uri: Uri = raw.parse().unwrap();
+            prop_assert!(validate_media_query(&uri, false).is_ok());
+            prop_assert_eq!(required_query(&uri, "key").unwrap(), key);
+            let repeated: Uri = format!("{raw}&{query}").parse().unwrap();
+            prop_assert!(validate_media_query(&repeated, false).is_err());
+        }
+
         #[test]
         fn replica_tag_repair_decoder_checks_untrusted_fields(input in proptest::collection::vec(any::<u8>(), 0..4096)) {
             if let Ok(request) = decode_replica_tag_repair(&input) {

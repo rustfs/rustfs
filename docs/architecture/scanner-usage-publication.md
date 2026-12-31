@@ -345,10 +345,7 @@ bucket count multiplied by set or drive count cannot identify missing drives.
 See `Metrics::scan_cycle_work_since` in [scanner metrics](../../crates/scanner-metrics/src/metrics.rs)
 and `ScannerIODisk::nsscanner_disk` in [the disk scanner](../../crates/scanner/src/scanner_io/io_disk.rs).
 
-For a Partial cycle, compare the same leader process's `metrics.usage_candidates`
-in `/rustfs/admin/v3/scanner/status` before and after the cycle, when available.
-The corresponding `rustfs_scanner_usage_candidates_total` counters require an
-enabled exporter; other scanner metrics endpoints can expose a different schema.
+For a Partial cycle, check the leader and cycle with `rc admin scanner status NODE_ALIAS`. With an exporter enabled, compare `rustfs_scanner_usage_candidates_total` from the same leader process before and after the cycle. Do not assume the V5 status view includes these counters.
 For `kind=completed`, the `outcome` names the first candidate-construction check
 that returned no candidate, or `accepted`; acceptance does not prove durable
 publication. Counters are process-lifetime, not per-cycle or per-bucket, and

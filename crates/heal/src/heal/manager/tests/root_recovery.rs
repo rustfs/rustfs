@@ -3673,8 +3673,23 @@ async fn delayed_root_recovery_does_not_drop_bucket_heal_for_narrow_object_or_dr
         HealAdmissionResult::Accepted
     );
 
-    // Persist two pre-boot durable Bucket repairs (`bucket` and `dry-bucket`), plus two
-    // overlapping pre-boot Prefix repairs on `preboot-shared` (verifying zero self-suppression).
+    let shallow = admin_request(HealType::Bucket {
+        bucket: "recursive-bucket".into(),
+    });
+    let mut recursive = admin_request(shallow.heal_type.clone());
+    recursive.options.recursive = true;
+    let receipt = manager
+        .submit_heal_request_with_receipt(shallow.clone())
+        .await
+        .expect("admit shallow heal");
+    assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+    manager
+        .root_recovery
+        .persist(&recursive)
+        .await
+        .expect("persist recursive repair");
+
+    // Persist two more bucket repairs and two overlapping pre-boot requests.
     let pre_boot_bucket = admin_request(HealType::Bucket {
         bucket: "bucket".to_string(),
     });
@@ -3718,9 +3733,7 @@ async fn delayed_root_recovery_does_not_drop_bucket_heal_for_narrow_object_or_dr
     manager.root_recovery.persist(&pre_boot_p1).await.expect("persist p1");
     manager.root_recovery.persist(&pre_boot_p2).await.expect("persist p2");
 
-    // First delayed replay pass while `narrow_live` and `dry_run_live` are still queued:
-    // `pre_boot_p1` & `pre_boot_p2` are both restored (zero pre-boot self-suppression!),
-    // while `pre_boot_bucket` & `pre_boot_real` are DEFERRED (not dropped and not retired on disk!).
+    // Overlapping live work defers all three bucket repairs without retiring them.
     let first = replay_root_heals_with_handles(
         &manager.root_recovery,
         &manager.storage,
@@ -3733,7 +3746,7 @@ async fn delayed_root_recovery_does_not_drop_bucket_heal_for_narrow_object_or_dr
     .await
     .expect("first delayed replay");
     assert_eq!(first.restored, 2);
-    assert_eq!(first.deferred, 2);
+    assert_eq!(first.deferred, 3);
     let pending_ids: HashSet<String> = manager
         .root_recovery
         .pending()
@@ -3745,8 +3758,8 @@ async fn delayed_root_recovery_does_not_drop_bucket_heal_for_narrow_object_or_dr
     assert!(pending_ids.contains(&pre_boot_bucket.id));
     assert!(pending_ids.contains(&pre_boot_real.id));
 
-    // Once `narrow_live` and `dry_run_live` finish/clear from the queue, the next pass
-    // restores BOTH durable Bucket repairs!
+    assert!(pending_ids.contains(&recursive.id));
+    manager.cancel_task(&shallow.id).await.expect("retire shallow heal");
     manager
         .cancel_task(&narrow_live.id)
         .await
@@ -3766,6 +3779,6 @@ async fn delayed_root_recovery_does_not_drop_bucket_heal_for_narrow_object_or_dr
     )
     .await
     .expect("second delayed replay");
-    assert_eq!(second.restored, 2);
+    assert_eq!(second.restored, 3);
     assert_eq!(second.deferred, 0);
 }

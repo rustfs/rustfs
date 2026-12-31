@@ -160,14 +160,19 @@ def validate_manifest(manifest):
     require(type(manifest) is dict and set(manifest) == {"schema", "plan", "plan_sha256"}
             and manifest["schema"] == SCHEMA, "invalid manifest envelope")
     plan = manifest["plan"]
-    require(type(plan) is dict and set(plan) == {
+    required = {
         "run_id", "created_at", "endpoint", "source_sha", "binary_sha256", "layout", "objects",
         "object_bytes", "root_prefixes", "memory_bytes", "data_root", "data_volume", "bucket",
-    }, "invalid immutable plan fields")
+    }
+    # Keep the original ownership digest intact when resuming a pre-V5 run.
+    require(type(plan) is dict and set(plan) in (required, required | {"admin_endpoint"}),
+            "invalid immutable plan fields")
     require(digest(plan) == manifest["plan_sha256"], "manifest digest mismatch")
     require(str(uuid.UUID(plan["run_id"])) == plan["run_id"], "invalid run identity")
     require(plan["bucket"] == "scanner-memory-" + uuid.UUID(plan["run_id"]).hex, "bucket is not run-owned")
     local_url(plan["endpoint"])
+    if "admin_endpoint" in plan:
+        local_url(plan["admin_endpoint"])
     require(re.fullmatch(r"[0-9a-f]{40}", plan["source_sha"]) and re.fullmatch(r"[0-9a-f]{64}", plan["binary_sha256"]),
             "invalid source or binary identity")
     require(plan["layout"] in ("wide", "nested"), "invalid layout")
@@ -239,7 +244,7 @@ class S3:
     def admin(self, path):
         from botocore.auth import S3SigV4Auth
         from botocore.awsrequest import AWSRequest
-        request = AWSRequest(method="GET", url=self.plan["endpoint"] + path)
+        request = AWSRequest(method="GET", url=self.plan["admin_endpoint"] + path)
         S3SigV4Auth(self.session.get_credentials().get_frozen_credentials(), "s3", "us-east-1").add_auth(request)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(urllib.request.Request(request.url, headers=dict(request.headers)), timeout=15) as response:
@@ -250,7 +255,7 @@ class S3:
     def storage_paths(self):
         # Ask the serving process for its expanded, effective disk inventory;
         # Docker Config.Env and /proc/environ alone do not describe CLI overrides.
-        info = self.admin("/rustfs/admin/v3/storageinfo").get("info", {})
+        info = self.admin("/rustfs/admin/v5/storage?view=DETAIL").get("info", {})
         observations = info.get("observations", [])
         require(len(observations) == 1 and observations[0].get("status") == "succeeded"
                 and observations[0].get("cached") is False,
@@ -267,7 +272,7 @@ class S3:
         return [disk.get("path") for disk in disks]
 
     def status(self, enabled):
-        status = self.admin("/rustfs/admin/v3/scanner/status")
+        status = self.admin("/rustfs/admin/v5/scanner?view=DETAIL")
         require(status.get("enabled") is enabled, "scanner enabled state differs from required phase")
         metrics = status.get("metrics")
         require(type(metrics) is dict, "scanner metrics are unavailable")
@@ -344,14 +349,14 @@ class S3:
         return result
 
     def usage(self, expected):
-        account = self.admin("/rustfs/admin/v3/accountinfo")
-        matches = [bucket for bucket in account.get("buckets", []) if bucket.get("name") == self.plan["bucket"]]
-        require(len(matches) == 1, "bucket usage is unavailable")
-        bucket = matches[0]
-        return {"objects": bucket.get("objects"), "size": bucket.get("size"),
-                "converged": account.get("usage_snapshot_converged"),
-                "matches_inventory": bucket.get("objects") == expected["scanner_expected_objects"]
-                and bucket.get("size") == expected["scanner_expected_bytes"]}
+        # A single persisted snapshot binds the measured totals to convergence.
+        usage = self.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
+        bucket = usage.get("buckets_usage", {}).get(self.plan["bucket"])
+        require(type(bucket) is dict, "bucket usage is unavailable")
+        count, size = bucket.get("objects_count"), bucket.get("size")
+        return {"objects": count, "size": size, "converged": usage.get("usage_snapshot_converged"),
+                "matches_inventory": type(count) is int and count == expected["scanner_expected_objects"]
+                and type(size) is int and size == expected["scanner_expected_bytes"]}
 
 
 def command(argv, timeout=30):
@@ -491,6 +496,8 @@ class Runtime:
             bindings = item.get("NetworkSettings", {}).get("Ports", {})
             require(docker_endpoint_matches(bindings, self.plan["endpoint"]),
                     "S3 TCP endpoint address is not published by the observed container")
+            require(docker_endpoint_matches(bindings, self.plan["admin_endpoint"]),
+                    "admin TCP endpoint address is not published by the observed container")
             if self.plan["data_volume"]:
                 mounts = [mount for mount in item.get("Mounts", [])
                           if mount.get("Type") == "volume" and mount.get("Name") == self.plan["data_volume"]]
@@ -544,6 +551,8 @@ class Runtime:
                       if (root / "net" / protocol).exists()}
             require(native_endpoint_matches(tables, sockets, self.plan["endpoint"]),
                     "S3 TCP endpoint is not exclusively bound by the observed PID")
+            require(native_endpoint_matches(tables, sockets, self.plan["admin_endpoint"]),
+                    "admin TCP endpoint is not exclusively bound by the observed PID")
             files = {name: (root / name).read_bytes() for name in names}
             groups = files["cgroup"].decode().splitlines()
             require(len(groups) == 1 and groups[0].startswith("0::/") and groups[0] != "0::/", "dedicated cgroup v2 is required")
@@ -864,6 +873,7 @@ def prepare(args):
     require(not args.run_dir.exists(), "prepare requires a new run directory")
     identifier = str(uuid.uuid4())
     plan = {"run_id": identifier, "created_at": utc(), "endpoint": local_url(args.endpoint),
+            "admin_endpoint": local_url(args.admin_endpoint),
             "source_sha": args.source_sha, "binary_sha256": args.binary_sha256, "layout": args.layout,
             "objects": args.objects, "object_bytes": args.object_bytes, "root_prefixes": args.root_prefixes,
             "memory_bytes": args.memory_bytes, "data_root": str(args.data_root.resolve()) if args.data_root else None,
@@ -883,7 +893,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "load", "verify", "probe", "burst", "summary"))
     parser.add_argument("run_dir", type=Path)
-    parser.add_argument("--endpoint")
+    parser.add_argument("--endpoint", help="Loopback S3 URL for prepare")
+    parser.add_argument("--admin-endpoint", help="Loopback V5 URL for prepare or pre-V5 run resumption")
     parser.add_argument("--source-sha")
     parser.add_argument("--binary-sha256")
     parser.add_argument("--layout", choices=("wide", "nested"), default="wide")
@@ -917,8 +928,8 @@ def main(argv=None):
         require(args.min_completed_cycles >= 0 and (args.stop_after_progress is None or args.stop_after_progress > 0),
                 "invalid cycle/progress bounds")
         if args.action == "prepare":
-            require(args.endpoint and args.source_sha and args.binary_sha256 and (args.data_root or args.data_volume),
-                    "prepare requires endpoint, source, binary and storage identity")
+            require(args.endpoint and args.admin_endpoint and args.source_sha and args.binary_sha256 and (args.data_root or args.data_volume),
+                    "prepare requires S3 and admin endpoints, source, binary and storage identity")
             result = prepare(args)
         else:
             evidence = Evidence(args.run_dir)
@@ -926,6 +937,12 @@ def main(argv=None):
                 if args.action == "summary":
                     result = summarize(evidence)
                 else:
+                    if args.admin_endpoint:
+                        admin = local_url(args.admin_endpoint)
+                        require(evidence.plan.get("admin_endpoint", admin) == admin, "admin endpoint differs from manifest")
+                        evidence.plan = {**evidence.plan, "admin_endpoint": admin}
+                    require(args.action == "verify" or "admin_endpoint" in evidence.plan,
+                            "resuming a pre-V5 run requires --admin-endpoint")
                     api = S3(evidence, args.workers)
                     if args.action == "verify":
                         result = api.verify(deadline=time.monotonic() + args.seconds)

@@ -12,17 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) use crate::services::event_notification::EventArgs;
+use super::replication_storage_boundary::ObjectInfo;
+use super::runtime_boundary;
 #[cfg(test)]
 pub(crate) use crate::services::event_notification::test_recorder;
+pub(super) use crate::services::event_notification::{EventArgs, send_event};
+use rustfs_s3_types::EventName;
+use uuid::Uuid;
 
-use super::runtime_boundary;
-
-pub(crate) fn send_event(args: EventArgs) {
-    crate::services::event_notification::send_event(args);
-}
-
-pub(crate) fn send_local_event(mut args: EventArgs) {
+pub(super) fn send_local_event(event: EventName, bucket: &str, bucket_incarnation_id: Option<Uuid>, object: ObjectInfo) {
+    let mut args = EventArgs {
+        bucket_incarnation_id,
+        event_name: event.to_string(),
+        bucket_name: bucket.to_owned(),
+        object,
+        user_agent: "Internal: [Replication]".to_owned(),
+        ..Default::default()
+    };
     args.host = runtime_boundary::default_local_node_name();
     send_event(args);
 }

@@ -27,18 +27,15 @@ use std::task::{Context, Poll};
 use tokio_util::io::StreamReader;
 
 use crate::{
-    api_error_response::err_invalid_argument,
     api_get_options::GetObjectOptions,
     transition_api::{
-        ObjectInfo, ReadCloser, ReaderImpl, RequestMetadata, TransitionClient, collect_response_body, response_body_reader,
+        ObjectInfo, ReadCloser, RequestMetadata, TransitionClient, collect_response_body, response_body_reader,
         to_object_info_for_provider,
     },
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper::body::Body;
-use hyper::body::Bytes;
-use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use tokio_util::io::ReaderStream;
 
 fn response_limit_from_range(opts: &GetObjectOptions) -> Result<Option<usize>, std::io::Error> {
@@ -101,22 +98,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::GET,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    query_values: opts.to_query_values(),
-                    custom_header: opts.header(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, opts.to_query_values(), opts.header()),
             )
             .await?;
 
@@ -503,138 +485,5 @@ pub struct Object {
 impl Object {
     pub fn new() -> Object {
         Self { ..Default::default() }
-    }
-
-    #[allow(
-        dead_code,
-        reason = "seekable reader request hook currently returns Unsupported (backlog#1823)"
-    )]
-    fn do_get_request(&self, request: &GetRequest) -> Result<GetResponse, std::io::Error> {
-        let _ = request.did_offset_change;
-        let _ = request.offset;
-        let _ = request.is_first_req;
-        let _ = request.is_read_at;
-        let _ = request.setting_object_info;
-        let _ = request.is_read_op;
-        let _ = request.been_read;
-        let _ = request.buffer.len();
-        Err(std::io::Error::new(
-            IoErrorKind::Unsupported,
-            "read-path for Object in api_get_object is not implemented",
-        ))
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn set_offset(&mut self, bytes_read: i64) -> Result<(), std::io::Error> {
-        self.curr_offset += bytes_read;
-
-        Ok(())
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn read(&mut self, b: &[u8]) -> Result<i64, std::io::Error> {
-        let mut read_req = GetRequest {
-            is_read_op: true,
-            been_read: self.been_read,
-            buffer: b.to_vec(),
-            ..Default::default()
-        };
-
-        if !self.is_started {
-            read_req.is_first_req = true;
-        }
-
-        read_req.did_offset_change = self.seek_data;
-        read_req.offset = self.curr_offset;
-
-        let response = self.do_get_request(&read_req)?;
-
-        let bytes_read = response.size;
-
-        let oerr = self.set_offset(bytes_read);
-
-        Ok(response.size)
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn stat(&self) -> Result<ObjectInfo, std::io::Error> {
-        if !self.is_started || !self.object_info_set {
-            let _ = self.do_get_request(&GetRequest {
-                is_first_req: !self.is_started,
-                setting_object_info: !self.object_info_set,
-                ..Default::default()
-            })?;
-        }
-
-        Ok(self.object_info.clone())
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn read_at(&mut self, b: &[u8], offset: i64) -> Result<i64, std::io::Error> {
-        self.curr_offset = offset;
-
-        let mut read_at_req = GetRequest {
-            is_read_op: true,
-            is_read_at: true,
-            did_offset_change: true,
-            been_read: self.been_read,
-            offset,
-            buffer: b.to_vec(),
-            ..Default::default()
-        };
-
-        if !self.is_started {
-            read_at_req.is_first_req = true;
-        }
-
-        let response = self.do_get_request(&read_at_req)?;
-        let bytes_read = response.size;
-        if !self.object_info_set {
-            self.curr_offset += bytes_read;
-        } else {
-            let oerr = self.set_offset(bytes_read);
-        }
-        Ok(response.size)
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn seek(&mut self, offset: i64, whence: i64) -> Result<i64, std::io::Error> {
-        if !self.is_started || !self.object_info_set {
-            let seek_req = GetRequest {
-                is_read_op: false,
-                offset,
-                is_first_req: true,
-                ..Default::default()
-            };
-            let _ = self.do_get_request(&seek_req);
-        }
-
-        let mut new_offset = self.curr_offset;
-
-        match whence {
-            0 => {
-                new_offset = offset;
-            }
-            1 => {
-                new_offset += offset;
-            }
-            2 => {
-                new_offset = self.object_info.size as i64 + offset as i64;
-            }
-            _ => {
-                return Err(std::io::Error::other(err_invalid_argument(&format!("Invalid whence {}", whence))));
-            }
-        }
-
-        self.seek_data = (new_offset != self.curr_offset) || self.seek_data;
-        self.curr_offset = new_offset;
-
-        Ok(self.curr_offset)
-    }
-
-    #[allow(dead_code, reason = "retained with the unused seekable reader (backlog#1823)")]
-    fn close(&mut self) -> Result<(), std::io::Error> {
-        self.is_closed = true;
-        Ok(())
     }
 }

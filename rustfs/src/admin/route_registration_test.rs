@@ -118,6 +118,8 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
         admin_route(Method::GET, "/v5/apiCapabilities"),
+        admin_route(Method::GET, "/v5/serverLicense"),
+        admin_route(Method::POST, "/v5/serverLicense:import"),
         admin_route(Method::POST, "/v5/uploads"),
         admin_route_sample(Method::GET, "/v5/uploads/{upload}", "/v5/uploads/example"),
         admin_route_sample(Method::DELETE, "/v5/uploads/{upload}", "/v5/uploads/example"),
@@ -238,6 +240,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/accessKeys"),
         admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
         admin_route(Method::POST, "/v5/accessKeys:search"),
+        admin_route(Method::POST, "/v5/accessKeys:revokeSessions"),
         admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
         admin_route(Method::GET, "/peer/v5/siteReplication/removalCapabilities"),
         admin_route(Method::PUT, "/peer/v5/siteReplication/removeMember"),
@@ -255,6 +258,13 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/auth/v5/oidc/authorize/{provider_id}", "/auth/v5/oidc/authorize/default"),
         admin_route_sample(Method::GET, "/auth/v5/oidc/callback/{provider_id}", "/auth/v5/oidc/callback/default"),
         admin_route(Method::GET, "/auth/v5/oidc/logout"),
+        admin_route_sample(
+            Method::POST,
+            "/auth/v5/oidc/backchannel-logout/{provider_id}",
+            "/auth/v5/oidc/backchannel-logout/default",
+        ),
+        admin_route(Method::GET, "/media/v5/replicaRepair"),
+        admin_route(Method::POST, "/media/v5/replicaRepair"),
         admin_route_sample(
             Method::GET,
             "/media/v5/objectZipDownloads/{id}.zip",
@@ -502,6 +512,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
             "/v5/nodes/sample/healResponsibilities/sample:acceptUnverifiedRisk",
         ),
+        admin_route(Method::GET, "/v5/topLocks"),
         admin_route(Method::GET, "/v5/locks"),
         admin_route_sample(Method::POST, "/v5/locks/{lock}:forceUnlock", "/v5/locks/sample:forceUnlock"),
         admin_route(Method::GET, "/v5/deleteResidues"),
@@ -1712,6 +1723,9 @@ fn v5_openapi_and_transport_contracts_match_registered_methods_and_paths() {
         "GET|/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
         "GET|/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
         "GET|/rustfs/admin/auth/v5/oidc/logout",
+        "POST|/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        "GET|/rustfs/admin/media/v5/replicaRepair",
+        "POST|/rustfs/admin/media/v5/replicaRepair",
         "GET|/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
         "POST|/rustfs/admin/media/v5/speedTest",
         "GET|/rustfs/admin/media/v5/speedTest",

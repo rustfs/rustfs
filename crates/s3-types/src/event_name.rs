@@ -204,99 +204,119 @@ const _: () = assert!(
      (see the note on EventName::mask) instead of adding more variants."
 );
 
+// The first spelling is canonical. Aliases are accepted on input only.
+// Names in persisted_only must never become notification selectors.
+macro_rules! event_wire_names {
+    (
+        shared { $($event:ident => $name:literal $(| $alias:literal)*,)+ }
+        persisted_only { $($internal:ident => $internal_name:literal,)+ }
+    ) => {
+        /// Parses an event name from a notification or a shared audit namespace.
+        pub fn parse(s: &str) -> Result<Self, ParseEventNameError> {
+            match s {
+                $($name $(| $alias)* => Ok(Self::$event),)+
+                _ => Err(ParseEventNameError(s.to_string())),
+            }
+        }
+
+        /// The store targets also replay internal events through
+        /// [`deserialize_persisted_event_name`]. Keep them out of `parse` and
+        /// the default `Deserialize` used for bucket notification XML.
+        fn parse_internal(s: &str) -> Option<Self> {
+            match s {
+                $($internal_name => Some(Self::$internal),)+
+                _ => None,
+            }
+        }
+
+        /// Returns the canonical string representation of the event type.
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                $(Self::$event => $name,)+
+                $(Self::$internal => $internal_name,)+
+                Self::Everything => "", // No wire name. An empty input is invalid.
+            }
+        }
+    };
+}
+
 impl EventName {
-    /// The parsed string is EventName.
-    pub fn parse(s: &str) -> Result<Self, ParseEventNameError> {
-        match s {
-            "s3:BucketCreated:*" => Ok(EventName::BucketCreated),
-            "s3:BucketRemoved:*" => Ok(EventName::BucketRemoved),
-            "s3:ObjectAccessed:*" => Ok(EventName::ObjectAccessedAll),
-            "s3:ObjectAccessed:Get" => Ok(EventName::ObjectAccessedGet),
-            "s3:ObjectAccessed:GetRetention" => Ok(EventName::ObjectAccessedGetRetention),
-            "s3:ObjectAccessed:GetLegalHold" => Ok(EventName::ObjectAccessedGetLegalHold),
-            "s3:ObjectAccessed:Head" => Ok(EventName::ObjectAccessedHead),
-            "s3:ObjectAccessed:Attributes" => Ok(EventName::ObjectAccessedAttributes),
-            "s3:ObjectCreated:*" => Ok(EventName::ObjectCreatedAll),
-            "s3:ObjectCreated:CompleteMultipartUpload" => Ok(EventName::ObjectCreatedCompleteMultipartUpload),
-            "s3:ObjectCreated:Copy" => Ok(EventName::ObjectCreatedCopy),
-            "s3:ObjectCreated:Post" => Ok(EventName::ObjectCreatedPost),
-            "s3:ObjectCreated:Put" => Ok(EventName::ObjectCreatedPut),
-            "s3:ObjectCreated:PutRetention" => Ok(EventName::ObjectCreatedPutRetention),
-            "s3:ObjectCreated:PutLegalHold" => Ok(EventName::ObjectCreatedPutLegalHold),
-            "s3:ObjectCreated:PutTagging" => Ok(EventName::ObjectTaggingPut),
-            "s3:ObjectCreated:DeleteTagging" => Ok(EventName::ObjectTaggingDelete),
-            "s3:ObjectTagging:*" => Ok(EventName::ObjectTaggingAll),
-            "s3:ObjectTagging:Put" => Ok(EventName::ObjectTaggingPut),
-            "s3:ObjectTagging:Delete" => Ok(EventName::ObjectTaggingDelete),
-            "s3:ObjectAcl:Put" => Ok(EventName::ObjectAclPut),
-            "s3:ObjectRemoved:*" => Ok(EventName::ObjectRemovedAll),
-            "s3:ObjectRemoved:Delete" => Ok(EventName::ObjectRemovedDelete),
-            "s3:ObjectRemoved:DeleteMarkerCreated" => Ok(EventName::ObjectRemovedDeleteMarkerCreated),
-            "s3:ObjectRemoved:NoOP" => Ok(EventName::ObjectRemovedNoOP),
-            "s3:ObjectRemoved:DeleteAllVersions" => Ok(EventName::ObjectRemovedDeleteAllVersions),
-            "s3:LifecycleDelMarkerExpiration:Delete" => Ok(EventName::LifecycleDelMarkerExpirationDelete),
-            "s3:LifecycleExpiration:*" => Ok(EventName::LifecycleExpirationAll),
-            "s3:LifecycleExpiration:Delete" => Ok(EventName::LifecycleExpirationDelete),
-            "s3:LifecycleExpiration:DeleteMarkerCreated" => Ok(EventName::LifecycleExpirationDeleteMarkerCreated),
-            "s3:Replication:*" => Ok(EventName::ObjectReplicationAll),
-            "s3:Replication:OperationFailedReplication" => Ok(EventName::ObjectReplicationFailed),
-            "s3:Replication:OperationCompletedReplication" => Ok(EventName::ObjectReplicationComplete),
-            "s3:Replication:OperationMissedThreshold" => Ok(EventName::ObjectReplicationMissedThreshold),
-            "s3:Replication:OperationReplicatedAfterThreshold" => Ok(EventName::ObjectReplicationReplicatedAfterThreshold),
-            "s3:Replication:OperationNotTracked" => Ok(EventName::ObjectReplicationNotTracked),
-            "s3:ObjectRestore:*" => Ok(EventName::ObjectRestoreAll),
-            "s3:ObjectRestore:Post" => Ok(EventName::ObjectRestorePost),
-            "s3:ObjectRestore:Completed" => Ok(EventName::ObjectRestoreCompleted),
-            "s3:ObjectTransition:Failed" => Ok(EventName::ObjectTransitionFailed),
-            "s3:ObjectTransition:Complete" => Ok(EventName::ObjectTransitionComplete),
-            "s3:ObjectTransition:*" => Ok(EventName::ObjectTransitionAll),
-            "s3:LifecycleTransition" => Ok(EventName::LifecycleTransition),
-            "s3:IntelligentTiering" => Ok(EventName::IntelligentTiering),
-            "s3:Scanner:ManyVersions" => Ok(EventName::ScannerManyVersions),
-            "s3:Scanner:LargeVersions" => Ok(EventName::ScannerLargeVersions),
-            "s3:Scanner:BigPrefix" => Ok(EventName::ScannerBigPrefix),
-            "s3:Scanner:*" => Ok(EventName::ObjectScannerAll),
-            "s3:MultipartUpload:*" => Ok(EventName::MultipartUploadAll),
-            "s3:MultipartUpload:PartUploaded" => Ok(EventName::MultipartUploadPartUploaded),
-            "s3:MultipartUpload:PartCopied" => Ok(EventName::MultipartUploadPartCopied),
-            "s3:MultipartUpload:Aborted" => Ok(EventName::MultipartUploadAborted),
+    event_wire_names! {
+        shared {
+            BucketCreated => "s3:BucketCreated:*",
+            BucketRemoved => "s3:BucketRemoved:*",
+            ObjectAccessedAll => "s3:ObjectAccessed:*",
+            ObjectAccessedGet => "s3:ObjectAccessed:Get",
+            ObjectAccessedGetRetention => "s3:ObjectAccessed:GetRetention",
+            ObjectAccessedGetLegalHold => "s3:ObjectAccessed:GetLegalHold",
+            ObjectAccessedHead => "s3:ObjectAccessed:Head",
+            ObjectAccessedAttributes => "s3:ObjectAccessed:Attributes",
+            ObjectCreatedAll => "s3:ObjectCreated:*",
+            ObjectCreatedCompleteMultipartUpload => "s3:ObjectCreated:CompleteMultipartUpload",
+            ObjectCreatedCopy => "s3:ObjectCreated:Copy",
+            ObjectCreatedPost => "s3:ObjectCreated:Post",
+            ObjectCreatedPut => "s3:ObjectCreated:Put",
+            ObjectCreatedPutRetention => "s3:ObjectCreated:PutRetention",
+            ObjectCreatedPutLegalHold => "s3:ObjectCreated:PutLegalHold",
+            ObjectTaggingAll => "s3:ObjectTagging:*",
+            ObjectTaggingPut => "s3:ObjectTagging:Put" | "s3:ObjectCreated:PutTagging",
+            ObjectTaggingDelete => "s3:ObjectTagging:Delete" | "s3:ObjectCreated:DeleteTagging",
+            ObjectAclPut => "s3:ObjectAcl:Put",
+            ObjectRemovedAll => "s3:ObjectRemoved:*",
+            ObjectRemovedDelete => "s3:ObjectRemoved:Delete",
+            ObjectRemovedDeleteMarkerCreated => "s3:ObjectRemoved:DeleteMarkerCreated",
+            ObjectRemovedNoOP => "s3:ObjectRemoved:NoOP",
+            ObjectRemovedDeleteAllVersions => "s3:ObjectRemoved:DeleteAllVersions",
+            LifecycleDelMarkerExpirationDelete => "s3:LifecycleDelMarkerExpiration:Delete",
+            LifecycleExpirationAll => "s3:LifecycleExpiration:*",
+            LifecycleExpirationDelete => "s3:LifecycleExpiration:Delete",
+            LifecycleExpirationDeleteMarkerCreated => "s3:LifecycleExpiration:DeleteMarkerCreated",
+            ObjectReplicationAll => "s3:Replication:*",
+            ObjectReplicationFailed => "s3:Replication:OperationFailedReplication",
+            ObjectReplicationComplete => "s3:Replication:OperationCompletedReplication",
+            ObjectReplicationMissedThreshold => "s3:Replication:OperationMissedThreshold",
+            ObjectReplicationReplicatedAfterThreshold => "s3:Replication:OperationReplicatedAfterThreshold",
+            ObjectReplicationNotTracked => "s3:Replication:OperationNotTracked",
+            ObjectRestoreAll => "s3:ObjectRestore:*",
+            ObjectRestorePost => "s3:ObjectRestore:Post",
+            ObjectRestoreCompleted => "s3:ObjectRestore:Completed",
+            ObjectTransitionFailed => "s3:ObjectTransition:Failed",
+            ObjectTransitionComplete => "s3:ObjectTransition:Complete",
+            ObjectTransitionAll => "s3:ObjectTransition:*",
+            LifecycleTransition => "s3:LifecycleTransition",
+            IntelligentTiering => "s3:IntelligentTiering",
+            ScannerManyVersions => "s3:Scanner:ManyVersions",
+            ScannerLargeVersions => "s3:Scanner:LargeVersions",
+            ScannerBigPrefix => "s3:Scanner:BigPrefix",
+            ObjectScannerAll => "s3:Scanner:*",
+            MultipartUploadAll => "s3:MultipartUpload:*",
+            MultipartUploadPartUploaded => "s3:MultipartUpload:PartUploaded",
+            MultipartUploadPartCopied => "s3:MultipartUpload:PartCopied",
+            MultipartUploadAborted => "s3:MultipartUpload:Aborted",
             // KMS events use their own namespace so a `s3:` wildcard in a bucket
             // notification config can never select them. They still round-trip
             // because audit entries are persisted and replayed by the store targets.
-            "kms:Key:Created" => Ok(EventName::KmsKeyCreated),
-            "kms:Key:Rotated" => Ok(EventName::KmsKeyRotated),
-            "kms:Key:Enabled" => Ok(EventName::KmsKeyEnabled),
-            "kms:Key:Disabled" => Ok(EventName::KmsKeyDisabled),
-            "kms:Key:DeletionScheduled" => Ok(EventName::KmsKeyDeletionScheduled),
-            "kms:Key:DeletionCancelled" => Ok(EventName::KmsKeyDeletionCancelled),
-            "kms:Key:Deleted" => Ok(EventName::KmsKeyDeleted),
-            "kms:Key:Accessed" => Ok(EventName::KmsKeyAccessed),
-            "kms:Service:Configured" => Ok(EventName::KmsServiceConfigured),
-            "kms:Service:Started" => Ok(EventName::KmsServiceStarted),
-            "kms:Service:Stopped" => Ok(EventName::KmsServiceStopped),
+            KmsKeyCreated => "kms:Key:Created",
+            KmsKeyRotated => "kms:Key:Rotated",
+            KmsKeyEnabled => "kms:Key:Enabled",
+            KmsKeyDisabled => "kms:Key:Disabled",
+            KmsKeyDeletionScheduled => "kms:Key:DeletionScheduled",
+            KmsKeyDeletionCancelled => "kms:Key:DeletionCancelled",
+            KmsKeyDeleted => "kms:Key:Deleted",
+            KmsKeyAccessed => "kms:Key:Accessed",
+            KmsServiceConfigured => "kms:Service:Configured",
+            KmsServiceStarted => "kms:Service:Started",
+            KmsServiceStopped => "kms:Service:Stopped",
             // IAM events use their own namespace for the same reason KMS does.
-            "iam:Identity:CredentialChanged" => Ok(EventName::IamIdentityCredentialChanged),
-            "iam:Identity:AuthChallenge" => Ok(EventName::IamIdentityAuthChallenge),
-            // `Everything` has no string representation (`as_str` yields ""), so it
-            // cannot be parsed back from a string. Every other variant round-trips.
-            _ => Err(ParseEventNameError(s.to_string())),
+            IamIdentityCredentialChanged => "iam:Identity:CredentialChanged",
+            IamIdentityAuthChallenge => "iam:Identity:AuthChallenge",
         }
-    }
-
-    /// Parses the string form of the internal events that `parse` rejects.
-    ///
-    /// These events are never valid in a bucket notification configuration, so
-    /// `parse` and the default `Deserialize` stay strict. They do reach the audit
-    /// sink and are persisted by the store targets, which read them back through
-    /// [`deserialize_persisted_event_name`].
-    fn parse_internal(s: &str) -> Option<Self> {
-        match s {
-            "s3:ObjectRemoved:AbortMultipartUpload" => Some(EventName::ObjectRemovedAbortMultipartUpload),
-            "s3:ObjectCreated:CreateMultipartUpload" => Some(EventName::ObjectCreatedCreateMultipartUpload),
-            "s3:ObjectRemoved:DeleteObjects" => Some(EventName::ObjectRemovedDeleteObjects),
-            // Audit-only S3 operations: reach the audit sink, never a notification rule.
-            "audit:S3:Operation" => Some(EventName::AuditS3Operation),
-            _ => None,
+        persisted_only {
+            ObjectRemovedAbortMultipartUpload => "s3:ObjectRemoved:AbortMultipartUpload",
+            ObjectCreatedCreateMultipartUpload => "s3:ObjectCreated:CreateMultipartUpload",
+            ObjectRemovedDeleteObjects => "s3:ObjectRemoved:DeleteObjects",
+            // Only the audit sink records these S3 operations.
+            AuditS3Operation => "audit:S3:Operation",
         }
     }
 
@@ -304,80 +324,6 @@ impl EventName {
     #[inline]
     pub fn try_from_event_str(s: &str) -> Result<Self, ParseEventNameError> {
         Self::parse(s)
-    }
-
-    /// Returns a string representation of the event type.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EventName::BucketCreated => "s3:BucketCreated:*",
-            EventName::BucketRemoved => "s3:BucketRemoved:*",
-            EventName::ObjectAccessedAll => "s3:ObjectAccessed:*",
-            EventName::ObjectAccessedGet => "s3:ObjectAccessed:Get",
-            EventName::ObjectAccessedGetRetention => "s3:ObjectAccessed:GetRetention",
-            EventName::ObjectAccessedGetLegalHold => "s3:ObjectAccessed:GetLegalHold",
-            EventName::ObjectAccessedHead => "s3:ObjectAccessed:Head",
-            EventName::ObjectAccessedAttributes => "s3:ObjectAccessed:Attributes",
-            EventName::ObjectCreatedAll => "s3:ObjectCreated:*",
-            EventName::ObjectCreatedCompleteMultipartUpload => "s3:ObjectCreated:CompleteMultipartUpload",
-            EventName::ObjectCreatedCopy => "s3:ObjectCreated:Copy",
-            EventName::ObjectCreatedPost => "s3:ObjectCreated:Post",
-            EventName::ObjectCreatedPut => "s3:ObjectCreated:Put",
-            EventName::ObjectCreatedPutRetention => "s3:ObjectCreated:PutRetention",
-            EventName::ObjectCreatedPutLegalHold => "s3:ObjectCreated:PutLegalHold",
-            EventName::ObjectTaggingAll => "s3:ObjectTagging:*",
-            EventName::ObjectTaggingPut => "s3:ObjectTagging:Put",
-            EventName::ObjectTaggingDelete => "s3:ObjectTagging:Delete",
-            EventName::ObjectAclPut => "s3:ObjectAcl:Put",
-            EventName::ObjectRemovedAll => "s3:ObjectRemoved:*",
-            EventName::ObjectRemovedDelete => "s3:ObjectRemoved:Delete",
-            EventName::ObjectRemovedDeleteMarkerCreated => "s3:ObjectRemoved:DeleteMarkerCreated",
-            EventName::ObjectRemovedNoOP => "s3:ObjectRemoved:NoOP",
-            EventName::ObjectRemovedDeleteAllVersions => "s3:ObjectRemoved:DeleteAllVersions",
-            EventName::LifecycleDelMarkerExpirationDelete => "s3:LifecycleDelMarkerExpiration:Delete",
-            EventName::LifecycleExpirationAll => "s3:LifecycleExpiration:*",
-            EventName::LifecycleExpirationDelete => "s3:LifecycleExpiration:Delete",
-            EventName::LifecycleExpirationDeleteMarkerCreated => "s3:LifecycleExpiration:DeleteMarkerCreated",
-            EventName::ObjectReplicationAll => "s3:Replication:*",
-            EventName::ObjectReplicationFailed => "s3:Replication:OperationFailedReplication",
-            EventName::ObjectReplicationComplete => "s3:Replication:OperationCompletedReplication",
-            EventName::ObjectReplicationNotTracked => "s3:Replication:OperationNotTracked",
-            EventName::ObjectReplicationMissedThreshold => "s3:Replication:OperationMissedThreshold",
-            EventName::ObjectReplicationReplicatedAfterThreshold => "s3:Replication:OperationReplicatedAfterThreshold",
-            EventName::ObjectRestoreAll => "s3:ObjectRestore:*",
-            EventName::ObjectRestorePost => "s3:ObjectRestore:Post",
-            EventName::ObjectRestoreCompleted => "s3:ObjectRestore:Completed",
-            EventName::ObjectTransitionAll => "s3:ObjectTransition:*",
-            EventName::ObjectTransitionFailed => "s3:ObjectTransition:Failed",
-            EventName::ObjectTransitionComplete => "s3:ObjectTransition:Complete",
-            EventName::LifecycleTransition => "s3:LifecycleTransition",
-            EventName::IntelligentTiering => "s3:IntelligentTiering",
-            EventName::ScannerManyVersions => "s3:Scanner:ManyVersions",
-            EventName::ScannerLargeVersions => "s3:Scanner:LargeVersions",
-            EventName::ScannerBigPrefix => "s3:Scanner:BigPrefix",
-            EventName::ObjectScannerAll => "s3:Scanner:*", // round-trips via `parse`
-            EventName::MultipartUploadAll => "s3:MultipartUpload:*",
-            EventName::MultipartUploadPartUploaded => "s3:MultipartUpload:PartUploaded",
-            EventName::MultipartUploadPartCopied => "s3:MultipartUpload:PartCopied",
-            EventName::MultipartUploadAborted => "s3:MultipartUpload:Aborted",
-            EventName::Everything => "", // no string form; cannot be parsed back
-            EventName::ObjectRemovedAbortMultipartUpload => "s3:ObjectRemoved:AbortMultipartUpload",
-            EventName::ObjectCreatedCreateMultipartUpload => "s3:ObjectCreated:CreateMultipartUpload",
-            EventName::ObjectRemovedDeleteObjects => "s3:ObjectRemoved:DeleteObjects",
-            EventName::KmsKeyCreated => "kms:Key:Created",
-            EventName::KmsKeyRotated => "kms:Key:Rotated",
-            EventName::KmsKeyEnabled => "kms:Key:Enabled",
-            EventName::KmsKeyDisabled => "kms:Key:Disabled",
-            EventName::KmsKeyDeletionScheduled => "kms:Key:DeletionScheduled",
-            EventName::KmsKeyDeletionCancelled => "kms:Key:DeletionCancelled",
-            EventName::KmsKeyDeleted => "kms:Key:Deleted",
-            EventName::KmsKeyAccessed => "kms:Key:Accessed",
-            EventName::KmsServiceConfigured => "kms:Service:Configured",
-            EventName::KmsServiceStarted => "kms:Service:Started",
-            EventName::KmsServiceStopped => "kms:Service:Stopped",
-            EventName::IamIdentityCredentialChanged => "iam:Identity:CredentialChanged",
-            EventName::IamIdentityAuthChallenge => "iam:Identity:AuthChallenge",
-            EventName::AuditS3Operation => "audit:S3:Operation",
-        }
     }
 
     /// Returns the extended value of the abbreviation event type.

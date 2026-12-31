@@ -2518,7 +2518,7 @@ impl HealManager {
 
     /// Submit heal request
     pub async fn submit_heal_request_with_receipt(&self, request: HealRequest) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_and_alias(request, false).await
+        self.submit_heal_request_with_receipt_and_alias(request, false, false).await
     }
 
     pub(crate) async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
@@ -2537,8 +2537,9 @@ impl HealManager {
         &self,
         request: HealRequest,
         preserve_alias: bool,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None)
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None, require_new)
             .await
     }
 
@@ -2578,7 +2579,7 @@ impl HealManager {
         mrf_notice_target: MrfRepairNoticeTarget,
     ) -> Result<HealAdmissionReceipt> {
         let preserve_alias = !mrf_notice_target.kind.is_durable();
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target))
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target), false)
             .await
     }
 
@@ -2652,7 +2653,11 @@ impl HealManager {
         preserve_alias: bool,
         accept_same_request_id_replay: bool,
         mrf_notice_target: Option<MrfRepairNoticeTarget>,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
+        if require_new && (request.force_start || request.source != HealRequestSource::Admin) {
+            return Err(Error::Other("An exclusive heal requires a non-forced admin request".to_string()));
+        }
         let admission_start = self.runtime.now_instant();
         if request.id.is_empty() {
             request.id = self.runtime.gen_uuid_v4().to_string();
@@ -2697,6 +2702,13 @@ impl HealManager {
         }
 
         let config = self.config.read().await;
+        // Evaluate exclusive starts under the same ownership locks as normal
+        // duplicates. Reject before merging options or scheduling a rescan.
+        let overlap_policy = if require_new {
+            HealOverlapPolicy::MinioError
+        } else {
+            config.overlap_policy
+        };
         let dedup_key = PriorityHealQueue::make_dedup_key(&request);
 
         // Match the scheduler's active -> queue order and keep retry ownership
@@ -2853,8 +2865,7 @@ impl HealManager {
                     if let Some(ids) = &mut live_ids {
                         ids.insert(id);
                     }
-                    admin_overlap_rejection(&request, heal_type, options, owner_source, config.overlap_policy)
-                        .map(|reason| (reason, id))
+                    admin_overlap_rejection(&request, heal_type, options, owner_source, overlap_policy).map(|reason| (reason, id))
                 })
                 .min_by_key(|&(reason, id)| (reason != HealAdmissionDropReason::AlreadyRunning, id));
             let durable_rejections = durable_owners
@@ -2903,7 +2914,7 @@ impl HealManager {
                 _ => false,
             };
             let mut admission = if metadata_only_owner
-                || (request.source == HealRequestSource::Admin && config.overlap_policy == HealOverlapPolicy::MinioError)
+                || (request.source == HealRequestSource::Admin && overlap_policy == HealOverlapPolicy::MinioError)
                 || (duplicate_state != "queued" && mrf_notice_target.as_ref().is_some_and(|target| target.kind.is_durable()))
             {
                 // A metadata-only owner cannot certify an ordinary set sweep.
@@ -3219,7 +3230,19 @@ impl HealManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&request.id);
-        let admission_decision = Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement);
+        let admission_decision = if Self::mrf_standby_full(
+            &self.quorum_cooldowns,
+            &self.runtime,
+            &request,
+            &active_heals,
+            &queue,
+            config.queue_size,
+        ) {
+            Self::record_admission_metric(source, HealAdmissionResult::Full, "quorum_cooldown");
+            HealAdmissionDecision::new(HealAdmissionResult::Full)
+        } else {
+            Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement)
+        };
         let admission = admission_decision.result;
         if durable_handoff_required && !admission.is_admitted() {
             self.root_recovery
@@ -3298,7 +3321,7 @@ impl HealManager {
     /// Submit heal request.
     pub async fn submit_heal_request(&self, request: HealRequest) -> Result<HealAdmissionResult> {
         Ok(self
-            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None)
+            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None, false)
             .await?
             .result)
     }
@@ -3329,8 +3352,11 @@ impl HealManager {
     }
 
     async fn lookup_memory_task_state(&self, canonical_task_id: &str, heal_path: Option<&str>) -> TaskStateLookup {
-        let matches_path = |heal_type: &HealType| heal_path.is_none_or(|path| heal_type_matches_path(heal_type, path));
+        self.lookup_matching_task(canonical_task_id, |ty| heal_path.is_none_or(|path| heal_type_matches_path(ty, path)))
+            .await
+    }
 
+    async fn lookup_matching_task(&self, canonical_task_id: &str, matches_path: impl Fn(&HealType) -> bool) -> TaskStateLookup {
         {
             let active_heals = self.active_heals.lock().await;
             if let Some(task) = active_heals
@@ -3369,7 +3395,7 @@ impl HealManager {
 
         {
             let queue = self.heal_queue.lock().await;
-            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, heal_path) {
+            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, &matches_path) {
                 return TaskStateLookup::Queued(request.options.clone(), request.source);
             }
         }
@@ -3492,11 +3518,45 @@ impl HealManager {
         task_id: &str,
         since: Option<u64>,
     ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, since, |ty| heal_type_matches_path(ty, heal_path))
+            .await
+    }
+
+    /// V5 authorizes a single S3 object. Legacy traversal matching permits bucket
+    /// selectors and trims slashes, which would widen that authorization.
+    pub(super) async fn local_automatic_object_report(
+        &self,
+        task_id: &str,
+        bucket: &str,
+        object: &str,
+    ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, None, |ty| match ty {
+            HealType::Object {
+                bucket: b, object: o, ..
+            }
+            | HealType::Metadata { bucket: b, object: o }
+            | HealType::ECDecode {
+                bucket: b, object: o, ..
+            }
+            | HealType::DeleteMarkerPurge {
+                bucket: b, object: o, ..
+            } => b == bucket && o == object,
+            _ => false,
+        })
+        .await
+    }
+
+    async fn local_automatic_report(
+        &self,
+        task_id: &str,
+        since: Option<u64>,
+        matches_path: impl Fn(&HealType) -> bool,
+    ) -> Result<Option<HealTaskReport>> {
         let canonical_task_id = self.canonical_task_id(task_id).await;
         if canonical_task_id != task_id {
             return Ok(None);
         }
-        let state = self.lookup_memory_task_state(&canonical_task_id, Some(heal_path)).await;
+        let state = self.lookup_matching_task(&canonical_task_id, matches_path).await;
         let source = match &state {
             TaskStateLookup::Active(task) => task.source,
             TaskStateLookup::Retrying(_, _, source) | TaskStateLookup::Queued(_, source) => *source,
@@ -4052,6 +4112,8 @@ use unclean_shutdown::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::heal) use tests::process_manager_queue_once;
 
 #[cfg(test)]
 mod coalescing_rescan_tests {
@@ -4397,6 +4459,17 @@ mod coalescing_rescan_tests {
 
         let mut admin_req = admin_deep_bucket_request("queued-merge-bucket");
         admin_req.options.remove_corrupted = true;
+        let mut exclusive = admin_deep_bucket_request("queued-merge-bucket");
+        exclusive.options.remove_corrupted = true;
+        let rejected = manager
+            .submit_heal_request_with_receipt_and_alias(exclusive, false, true)
+            .await
+            .unwrap();
+        assert_eq!(rejected.result, HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning));
+        let unchanged = manager.get_task_report(&first.task_id).await.unwrap().options.unwrap();
+        assert_eq!(unchanged.scan_mode, HealScanMode::Normal);
+        assert!(!unchanged.recursive && !unchanged.remove_corrupted);
+
         let second = manager
             .submit_heal_request_with_receipt(admin_req)
             .await

@@ -885,10 +885,15 @@ impl PriorityHealQueue {
         self.task_sources.contains_key(request_id)
     }
 
-    pub(super) fn request_matching_id_and_path(&self, request_id: &str, heal_path: Option<&str>) -> Option<&HealRequest> {
-        self.heap.iter().map(|item| &item.request).find(|request| {
-            request.id == request_id && heal_path.is_none_or(|path| heal_type_matches_path(&request.heal_type, path))
-        })
+    pub(super) fn request_matching_id_and_path(
+        &self,
+        request_id: &str,
+        matches_path: impl Fn(&HealType) -> bool,
+    ) -> Option<&HealRequest> {
+        self.heap
+            .iter()
+            .map(|item| &item.request)
+            .find(|request| request.id == request_id && matches_path(&request.heal_type))
     }
 
     pub(super) fn queued_request_id_for_dedup_key(&self, key: &str) -> Option<&str> {

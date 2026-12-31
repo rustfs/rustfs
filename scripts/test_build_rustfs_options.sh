@@ -50,11 +50,15 @@ if [[ -n "${CARGO_ARG_LOG:-}" ]]; then
 fi
 
 target=""
+binary="rustfs"
 profile="debug"
 prev=""
 for arg in "$@"; do
   if [[ "$prev" == "--target" ]]; then
     target="$arg"
+  fi
+  if [[ "$prev" == "--bin" ]]; then
+    binary="$arg"
   fi
   if [[ "$arg" == "--release" ]]; then
     profile="release"
@@ -62,10 +66,18 @@ for arg in "$@"; do
   prev="$arg"
 done
 
+case "$binary" in
+  rustfs|rustfs-cli) ;;
+  *) exit 1 ;;
+esac
+
 if [[ -n "$target" ]]; then
+  if [[ "$target" == *windows* ]]; then
+    binary+=".exe"
+  fi
   mkdir -p "target/$target/$profile"
-  printf '#!/usr/bin/env bash\nexit 0\n' >"target/$target/$profile/rustfs"
-  chmod +x "target/$target/$profile/rustfs"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"target/$target/$profile/$binary"
+  chmod +x "target/$target/$profile/$binary"
 fi
 STUB
 
@@ -86,6 +98,40 @@ rustflags_log="$TMP_DIR/rustflags.log"
 
 grep -q -- "Features: webdav" "$run_log"
 grep -q -- "--features webdav" "$cargo_log"
+grep -q -- "-p rustfs --bin rustfs " "$cargo_log"
+if grep -q -- "--bins" "$cargo_log"; then
+  echo "The server build should not link the CLI" >&2
+  exit 1
+fi
+
+(
+  cd "$PROJECT_DIR"
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/cli.log" ./build-rustfs.sh \
+    --no-console --binary-name rustfs-cli --output-dir "$TMP_DIR/out-cli" >"$TMP_DIR/run-cli.log"
+)
+grep -q -- "--release .*--bin rustfs-cli" "$TMP_DIR/cli.log"
+test -x "$TMP_DIR/out-cli/"*/rustfs-cli
+
+ln -s cargo "$BIN_DIR/cross"
+(
+  cd "$PROJECT_DIR"
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/windows.log" ./build-rustfs.sh \
+    --no-console --platform x86_64-pc-windows-msvc --binary-name rustfs.exe \
+    --output-dir "$TMP_DIR/out-win" >"$TMP_DIR/run-win.log"
+)
+grep -q -- "--bin rustfs$" "$TMP_DIR/windows.log"
+test -x "$TMP_DIR/out-win/x86_64-pc-windows-msvc/rustfs.exe"
+
+if (
+  cd "$PROJECT_DIR"
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/unknown.log" ./build-rustfs.sh \
+    --no-console --binary-name unknown --output-dir "$TMP_DIR/out-unknown" >"$TMP_DIR/run-unknown.log" 2>&1
+); then
+  echo "An unknown binary target must fail" >&2
+  exit 1
+fi
+grep -q -- "--bin unknown" "$TMP_DIR/unknown.log"
+
 if grep -q -- "--cfg tokio_unstable" "$rustflags_log"; then
   echo "Default build must not enable tokio_unstable" >&2
   exit 1
@@ -186,3 +232,35 @@ for option in --registry --namespace --platforms --release --channel; do
     grep -qF -- "Error: $option requires a value" "$missing_log"
   done
 done
+
+# cargo run builds its selected binary. A separate cargo build would also link
+# the CLI and, for run.sh, compile a second profile.
+(
+  cd "$PROJECT_DIR"
+  mkdir -p rustfs/static
+  mkdir -p scripts/release
+  cp "$ROOT_DIR/scripts/release/"{candidate,console_assets}.py scripts/release/
+  printf '<html></html>\n' > rustfs/static/index.html
+  printf '%s\n' /rustfs/admin/v5/apiCapabilities /rustfs/admin/v5/account:checkPermissions \
+    /rustfs/admin/auth/v5/oidc > rustfs/static/app.js
+  printf '%s\n' /rustfs/admin/v3/info > rustfs/static/stale.js
+  if PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/stale.log" ./build-rustfs.sh --dev --skip-verification \
+      >"$TMP_DIR/stale-console.log" 2>&1; then
+    echo "The build accepted an incompatible Console" >&2
+    exit 1
+  fi
+  grep -q 'legacy Admin dependency' "$TMP_DIR/stale-console.log"
+  test ! -s "$TMP_DIR/stale.log"
+  rm rustfs/static/stale.js
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/embedded.log" ./build-rustfs.sh --dev --skip-verification \
+    --output-dir "$TMP_DIR/embedded" >/dev/null
+  grep -Eq -- '-p rustfs --bin rustfs( |$)' "$TMP_DIR/embedded.log"
+  unset SKIP_BUILD
+  export PATH="$BIN_DIR:$PATH"
+  CARGO_LOG="$TMP_DIR/run-sh.log" bash "$ROOT_DIR/scripts/run.sh" > /dev/null
+  test "$(cat "$TMP_DIR/run-sh.log")" = "run --profile release --bin rustfs"
+  if command -v pwsh >/dev/null; then
+    CARGO_LOG="$TMP_DIR/run-ps.log" pwsh -NoProfile -File "$ROOT_DIR/scripts/run.ps1" > /dev/null
+    test "$(cat "$TMP_DIR/run-ps.log")" = "run --bin rustfs"
+  fi
+)

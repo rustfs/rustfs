@@ -268,6 +268,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         PublicRouteKind::OidcBootstrap,
         RouteRiskLevel::Sensitive,
     ),
+    public(
+        HttpMethod::Post,
+        "/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/media/v5/replicaRepair",
+        REPLICATION_DIFF,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/media/v5/replicaRepair",
+        REPAIR_REPLICATION_METADATA,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
@@ -590,6 +608,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serverLicense:import",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/pools:checkConfig", DECOMMISSION, RouteRiskLevel::High),
     admin(
         HttpMethod::Post,
@@ -720,6 +745,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HEAL,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/topLocks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Post,
@@ -3247,6 +3273,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/accessKeys:revokeSessions",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/accessKeys:search",
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
@@ -4459,6 +4490,14 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", SERVER_INFO);
         assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", HEAL);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", SERVER_INFO);
+    }
+
+    #[test]
+    fn license_inspection_and_installation_have_distinct_permissions() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", CONFIG_UPDATE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/serverLicense:import", CONFIG_UPDATE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/serverLicense:import", SERVER_INFO);
     }
 
     #[test]

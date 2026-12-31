@@ -1750,7 +1750,7 @@ fn live_admin_covers_root_request(
     req_type: &HealType,
     req_opts: &HealOptions,
 ) -> bool {
-    if live_opts.dry_run && !req_opts.dry_run {
+    if (live_opts.dry_run && !req_opts.dry_run) || (req_opts.recursive && !live_opts.recursive) {
         return false;
     }
     if scan_mode_rank(live_opts.scan_mode) < scan_mode_rank(req_opts.scan_mode)
@@ -1760,13 +1760,23 @@ fn live_admin_covers_root_request(
     {
         return false;
     }
+    // Bucket metadata removal is disabled during recursive traversal, even with remove_corrupted.
+    if matches!(req_type, HealType::Cluster | HealType::Bucket { .. })
+        && (req_opts.remove_corrupted && !req_opts.recursive) != (live_opts.remove_corrupted && !live_opts.recursive)
+    {
+        return false;
+    }
     let live_scope = heal_scope_indices(live_type, live_opts);
     let req_scope = heal_scope_indices(req_type, req_opts);
     if (live_scope.0.is_some() && live_scope.0 != req_scope.0) || (live_scope.1.is_some() && live_scope.1 != req_scope.1) {
         return false;
     }
     match (live_type, req_type) {
-        (HealType::Cluster, _) => true,
+        (HealType::Cluster, HealType::Cluster | HealType::Bucket { .. }) => true,
+        (
+            HealType::Cluster,
+            HealType::Prefix { .. } | HealType::Object { .. } | HealType::Metadata { .. } | HealType::ECDecode { .. },
+        ) => live_opts.recursive,
         (
             HealType::ErasureSet {
                 buckets: live_bkts,
@@ -1787,13 +1797,13 @@ fn live_admin_covers_root_request(
             | HealType::Object { bucket: rb, .. }
             | HealType::Metadata { bucket: rb, .. }
             | HealType::ECDecode { bucket: rb, .. },
-        ) => lb == rb,
+        ) => live_opts.recursive && lb == rb,
         (HealType::Prefix { bucket: lb, prefix: lp }, HealType::Prefix { bucket: rb, prefix: rp }) => {
             lb == rb
                 && if live_opts.recursive {
                     rp.starts_with(lp.as_str())
                 } else {
-                    !req_opts.recursive && lp == rp
+                    lp == rp
                 }
         }
         (
@@ -1823,7 +1833,7 @@ fn live_admin_covers_root_request(
                 version_id: rv,
             },
         ) => lb == rb && lo == ro && (lv.is_none() || lv == rv),
-        _ => live_type == req_type && live_scope == req_scope && (!req_opts.recursive || live_opts.recursive),
+        _ => live_type == req_type && live_scope == req_scope,
     }
 }
 
@@ -2147,5 +2157,60 @@ mod tests {
                 .expect("committed CAS file should be readable"),
             EcstoreDiskBytes::from_static(b"committed")
         );
+    }
+
+    #[test]
+    fn live_admin_heal_must_perform_the_requested_work() {
+        let shallow = HealOptions::default();
+        let recursive = HealOptions {
+            recursive: true,
+            ..Default::default()
+        };
+        let bucket = HealType::Bucket { bucket: "bucket".into() };
+        let set = HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_0".into(),
+        };
+        for scope in [&HealType::Cluster, &bucket, &set] {
+            assert!(!live_admin_covers_root_request(scope, &shallow, scope, &recursive));
+            assert!(live_admin_covers_root_request(scope, &recursive, scope, &recursive));
+        }
+        assert!(!live_admin_covers_root_request(&HealType::Cluster, &recursive, &set, &shallow));
+        let remove = HealOptions {
+            remove_corrupted: true,
+            ..Default::default()
+        };
+        let sweep = HealOptions {
+            recursive: true,
+            ..remove
+        };
+        for live in [&HealType::Cluster, &bucket] {
+            assert!(!live_admin_covers_root_request(live, &sweep, &bucket, &remove));
+            assert!(!live_admin_covers_root_request(live, &remove, &bucket, &shallow));
+            assert!(live_admin_covers_root_request(live, &remove, &bucket, &remove));
+            for request in [
+                HealType::Prefix {
+                    bucket: "bucket".into(),
+                    prefix: "p/".into(),
+                },
+                HealType::Object {
+                    bucket: "bucket".into(),
+                    object: "o".into(),
+                    version_id: None,
+                },
+                HealType::Metadata {
+                    bucket: "bucket".into(),
+                    object: "o".into(),
+                },
+                HealType::ECDecode {
+                    bucket: "bucket".into(),
+                    object: "o".into(),
+                    version_id: None,
+                },
+            ] {
+                assert!(!live_admin_covers_root_request(live, &shallow, &request, &shallow));
+                assert!(live_admin_covers_root_request(live, &recursive, &request, &shallow));
+            }
+        }
     }
 }

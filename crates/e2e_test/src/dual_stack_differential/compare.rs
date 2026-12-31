@@ -50,7 +50,7 @@ pub(crate) fn compared_header(name: &str) -> Option<String> {
 /// A version ID is minted per process, so its value never matches across two servers; only
 /// whether it is the literal `null` (an unversioned write) carries meaning.
 fn normalized_header_value(name: &str, value: &str) -> String {
-    if name == "x-amz-version-id" && value != "null" {
+    if name == "x-amz-version-id" && !value.is_empty() && value != "null" {
         "<version-id>".to_owned()
     } else {
         value.to_owned()
@@ -328,6 +328,39 @@ pub(crate) struct AcceptedDifference {
     #[serde(flatten)]
     pub difference: Difference,
     pub ruling: String,
+}
+
+/// The released 1.0.5 binary omitted the version on successful tagging mutations.
+/// Keep this ruling tied to both observed responses, even when both sides return the same error.
+pub(super) fn compare_stacks(
+    a: &[Observation],
+    b: &[Observation],
+    mode: ComparisonMode,
+    version_a: &str,
+) -> (Vec<Difference>, Vec<AcceptedDifference>) {
+    let raw = compare(a, b);
+    if mode != ComparisonMode::Reference || version_a.lines().next() != Some("rustfs 1.0.5") {
+        return partition_differences(raw, mode, ACCEPTED_REFERENCE_CHANGES);
+    }
+
+    let mut rules = ACCEPTED_REFERENCE_CHANGES.to_vec();
+    for (op, status) in [("PutObjectTagging", 200), ("DeleteObjectTagging", 204)] {
+        if [a, b].iter().all(|side| {
+            side.iter().any(|response| {
+                response.op == op && response.case == "normal" && response.status == status && response.error_code.is_none()
+            })
+        }) {
+            rules.push(AcceptedChange {
+                op,
+                case: "normal",
+                field: "header.x-amz-version-id",
+                reference_value: ABSENT,
+                candidate_value: "<version-id>",
+                ruling: "1.0.5 drift: object tagging returns the modified version (#11001, 754e1e452)",
+            });
+        }
+    }
+    partition_differences(raw, mode, &rules)
 }
 
 /// Separates raw differences into unruled failures and maintainer-signed accepted changes.
@@ -1031,6 +1064,57 @@ mod tests {
         assert!(drift_unruled.is_empty(), "expected 0 unruled drifts, got: {drift_unruled:?}");
         assert_eq!(drift_accepted.len(), drift.len());
         assert!(drift_accepted.iter().all(|change| !change.ruling.is_empty()));
+    }
+
+    #[test]
+    fn tagging_version_headers_require_success_on_both_sides_and_the_exact_1_0_5_reference() {
+        let version = "rustfs 1.0.5\nbuild profile: release";
+        for (op, status) in [("PutObjectTagging", 200), ("DeleteObjectTagging", 204)] {
+            let old = [Observation::new(op, "normal", status, None, [])];
+            let new = [Observation::new(op, "normal", status, None, [("x-amz-version-id", "v1")])];
+            let (unruled, accepted) = compare_stacks(&old, &new, ComparisonMode::Reference, version);
+            assert!(unruled.is_empty());
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0].difference, compare(&old, &new)[0]);
+
+            for (mode, other_version) in [
+                (ComparisonMode::SameBinary, version),
+                (ComparisonMode::Reference, "rustfs 1.0.6"),
+                (ComparisonMode::Reference, "rustfs 1.0.50"),
+                (ComparisonMode::Reference, "rustfs 1.0.5-rc.1"),
+            ] {
+                assert_eq!(compare_stacks(&old, &new, mode, other_version), (compare(&old, &new), vec![]));
+            }
+            let reject = |a: &[Observation], b: &[Observation]| {
+                let raw = compare(a, b);
+                assert!(!raw.is_empty());
+                assert_eq!(compare_stacks(a, b, ComparisonMode::Reference, version), (raw, vec![]));
+            };
+            reject(&new, &old);
+            for value in ["null", ""] {
+                reject(&old, &[Observation::new(op, "normal", status, None, [("x-amz-version-id", value)])]);
+            }
+            let mut extra = new;
+            extra[0].status = 500;
+            reject(&old, &extra);
+            for (case, code, error) in [
+                ("negative", status, None),
+                ("normal", 404, Some("NoSuchKey")),
+                ("normal", status, Some("SdkError")),
+                ("normal", 201, None),
+            ] {
+                reject(
+                    &[Observation::new(op, case, code, error.map(str::to_owned), [])],
+                    &[Observation::new(
+                        op,
+                        case,
+                        code,
+                        error.map(str::to_owned),
+                        [("x-amz-version-id", "v1")],
+                    )],
+                );
+            }
+        }
     }
 
     #[test]

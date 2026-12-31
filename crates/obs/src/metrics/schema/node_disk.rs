@@ -12,38 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{MetricDescriptor, MetricName, MetricSubsystem, new_gauge_md};
-use std::sync::LazyLock;
+use crate::MetricSubsystem;
 
 const SERVER_LABEL: &str = "server";
 const DRIVE_LABEL: &str = "drive";
 
-/// Total disk capacity in bytes
-pub static NODE_DISK_TOTAL_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("disk_total_bytes".to_string()),
+metric_descriptors! {
+    MetricSubsystem::new("/node");
+
+    /// Total disk capacity in bytes
+    NODE_DISK_TOTAL_BYTES_MD = new_gauge_md(
+        "disk_total_bytes",
         "Total disk capacity in bytes",
         &[SERVER_LABEL, DRIVE_LABEL],
-        MetricSubsystem::new("/node"),
-    )
-});
+    );
 
-/// Used disk space in bytes
-pub static NODE_DISK_USED_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("disk_used_bytes".to_string()),
+    /// Used disk space in bytes
+    NODE_DISK_USED_BYTES_MD = new_gauge_md(
+        "disk_used_bytes",
         "Used disk space in bytes",
         &[SERVER_LABEL, DRIVE_LABEL],
-        MetricSubsystem::new("/node"),
-    )
-});
+    );
 
-/// Free disk space in bytes
-pub static NODE_DISK_FREE_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("disk_free_bytes".to_string()),
+    /// Free disk space in bytes
+    NODE_DISK_FREE_BYTES_MD = new_gauge_md(
+        "disk_free_bytes",
         "Free disk space in bytes",
         &[SERVER_LABEL, DRIVE_LABEL],
-        MetricSubsystem::new("/node"),
-    )
-});
+    );
+}

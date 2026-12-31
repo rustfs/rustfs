@@ -866,32 +866,44 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .boxed()
     }
 
-    pub(super) fn write_base<'a>(
-        &'a self,
-        access: &'a ManagedObjectAccess,
-        request: &'a ManifestPrepareRequest,
-    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
+    pub(super) async fn write_base(
+        &self,
+        access: &ManagedObjectAccess,
+        request: &ManifestPrepareRequest,
+    ) -> Result<DatasetSnapshot<B>, LanceManifestError> {
         self.open_write_base(access, request, Some(request.parts.expected_head.clone()))
+            .await?
+            .ok_or(LanceManifestError::ExpectedHeadConflict)
     }
 
-    pub(super) fn maintenance_base<'a>(
-        &'a self,
-        access: &'a ManagedObjectAccess,
-        request: &'a ManifestPrepareRequest,
-    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
+    #[cfg(test)]
+    pub(super) async fn maintenance_base(
+        &self,
+        access: &ManagedObjectAccess,
+        request: &ManifestPrepareRequest,
+    ) -> Result<DatasetSnapshot<B>, LanceManifestError> {
         self.open_write_base(access, request, None)
+            .await?
+            .ok_or(LanceManifestError::ExpectedHeadConflict)
     }
 
-    fn open_write_base<'a>(
+    pub(super) fn open_write_base<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         request: &'a ManifestPrepareRequest,
         computation_base: Option<CatalogExpectedHead>,
-    ) -> BoxFuture<'a, Result<DatasetSnapshot<B>, LanceManifestError>> {
+    ) -> BoxFuture<'a, Result<Option<DatasetSnapshot<B>>, LanceManifestError>> {
         Box::pin(async move {
             self.inner.check_access(access)?;
             self.inner.check_request(request)?;
-            if self.inner.head().await?.expected_head() != request.parts.expected_head {
+            let current = self.inner.head().await?;
+            if computation_base.is_none()
+                && request.parts.operation == "reserve-fragments"
+                && SupersededReservation::input_advanced(&current, &request.parts.expected_head)
+            {
+                return Ok(None);
+            }
+            if current.expected_head() != request.parts.expected_head {
                 return Err(LanceManifestError::ExpectedHeadConflict);
             }
             let reference = request
@@ -909,7 +921,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     reason: "Dataset writes require an existing Catalog descriptor",
                 })?;
             let version = LanceManifestDescriptorV1::decode(descriptor, &self.inner.resource, &request.index)?.manifest_version();
-            self.open_selected(reference, descriptor, version, computation_base).await
+            self.open_selected(reference, descriptor, version, computation_base)
+                .await
+                .map(Some)
         })
     }
 
@@ -2921,7 +2935,16 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
                     .catalog
                     .commit_vector_prepared_with_guard(guard, prepared, definition)
                     .await
-                    .map_err(|source| to_commit_error(source.into()))?
+                    .map_err(|source| {
+                        if request.parts.operation == "reserve-fragments"
+                            && self.adapter.objects.has_maintenance_control()
+                            && source.is_version_token_conflict()
+                        {
+                            CommitError::OtherError(SupersededReservation::wrap(source.into()))
+                        } else {
+                            to_commit_error(source.into())
+                        }
+                    })?
             } else {
                 self.adapter
                     .catalog
@@ -3253,6 +3276,22 @@ fn from_commit_error(error: CommitError) -> LanceManifestError {
     }
 }
 
+// Preserve the exact cause through Lance before CommitConflict erases the distinction
+// between a superseded compaction input and an unrelated catalog conflict.
+#[derive(Debug, thiserror::Error)]
+#[error("compaction input changed before fragment reservation")]
+struct SupersededReservation(#[source] LanceManifestError);
+
+impl SupersededReservation {
+    fn input_advanced(current: &CatalogHead, expected: &CatalogExpectedHead) -> bool {
+        current.generation().get() > expected.generation().get() && current.version_token() != expected.version_token()
+    }
+
+    fn wrap(source: LanceManifestError) -> lance_core::Error {
+        lance_core::Error::wrapped(Box::new(Self(source)))
+    }
+}
+
 pub(super) struct CompactionCommitHandler<B: TableCatalogObjectBackend> {
     pub(super) reserve: CatalogCommitHandler<B>,
     pub(super) rewrite: OnceLock<CatalogCommitHandler<B>>,
@@ -3289,6 +3328,13 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
         self.rewrite.get().unwrap_or(&self.reserve)
     }
 
+    pub(super) fn reservation_superseded(&self, error: &lance_core::Error) -> bool {
+        self.rewrite.get().is_none()
+            && self.reserve.published_record.get().is_none()
+            && self.reserve.published_head.get().is_none()
+            && matches!(error.find_root(), lance_core::Error::Wrapped { error, .. } if error.is::<SupersededReservation>())
+    }
+
     fn check_head(&self) -> BoxFuture<'_, lance_core::Result<()>> {
         Box::pin(async move {
             self.control
@@ -3300,6 +3346,9 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
                 .as_ref()
                 .ok_or_else(|| lance_core::Error::prerequisite_failed("compaction stage has no bound request"))?;
             let head = handler.adapter.head().await.map_err(to_engine_error)?;
+            if self.rewrite.get().is_none() && SupersededReservation::input_advanced(&head, &expected.parts.expected_head) {
+                return Err(SupersededReservation::wrap(LanceManifestError::ExpectedHeadConflict));
+            }
             if head.expected_head() != expected.parts.expected_head {
                 return Err(to_engine_error(LanceManifestError::ExpectedHeadConflict));
             }
@@ -3975,10 +4024,15 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     reason: VectorMaintenanceFailureCode::UnknownOutcome,
                 });
             }
-            let snapshot = self
-                .maintenance_base(self.inner.objects.access(), &request)
+            let Some(snapshot) = self
+                .open_write_base(self.inner.objects.access(), &request, None)
                 .await
-                .map_err(maintenance_execution_error)?;
+                .map_err(maintenance_execution_error)?
+            else {
+                return Ok(VectorMaintenanceExecutionOutcome::Unknown {
+                    reason: VectorMaintenanceFailureCode::Conflict,
+                });
+            };
             let outcome = match job.kind() {
                 VectorMaintenanceKind::TextBuild => {
                     let handler = self
@@ -4065,14 +4119,21 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         .await
                         .map_err(maintenance_execution_error)?;
                     control.check_admission()?;
-                    lance::dataset::optimize::commit_compaction(
+                    if let Err(error) = lance::dataset::optimize::commit_compaction(
                         &mut dataset,
                         results,
                         Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
                         &options,
                     )
                     .await
-                    .map_err(maintenance_execution_error)?;
+                    {
+                        if handler.reservation_superseded(&error) {
+                            return Ok(VectorMaintenanceExecutionOutcome::Unknown {
+                                reason: VectorMaintenanceFailureCode::Conflict,
+                            });
+                        }
+                        return Err(maintenance_execution_error(error));
+                    }
                     let reserve = self
                         .maintenance_stage_result(&work, &control, "reserve-fragments", base_record.clone(), &handler.reserve)
                         .await?;

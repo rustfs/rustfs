@@ -17,6 +17,7 @@ use crate::metrics::record_memory_pressure;
 use crate::runtime_memory::resolve_effective_memory;
 use crate::stats::ObjectDataCacheStats;
 use bytes::Bytes;
+use rustfs_cgroup_resources::memory::MemoryPressure;
 use std::hint::spin_loop;
 use std::sync::Arc;
 #[cfg(test)]
@@ -552,6 +553,10 @@ impl ObjectDataCacheMemoryGate {
         _cache_growth_headroom: u64,
         before_claim: impl FnOnce(),
     ) -> Option<ObjectDataCacheMemoryReservation> {
+        if MemoryPressure::current() != MemoryPressure::Normal {
+            record_memory_pressure(&self.stats, "moka");
+            return None;
+        }
         if self.min_free_memory_percent == 0 {
             return Some(ObjectDataCacheMemoryReservation {
                 snapshot: None,

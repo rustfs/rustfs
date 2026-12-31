@@ -104,14 +104,23 @@ impl DataUsageCacheRevision {
     }
 }
 
+fn scanner_revision_read_options(path: &str) -> ObjectOptions {
+    let dual_recovery_prefix = format!("{}.dual-recovery/", DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    if path == DATA_USAGE_RECOVERY_PATH.as_str()
+        || path == DATA_USAGE_BLOOM_RECOVERY_PATH.as_str()
+        || path.starts_with(&dual_recovery_prefix)
+    {
+        crate::scanner_internal_control_read_options()
+    } else {
+        crate::scanner_internal_read_options()
+    }
+}
+
 pub(crate) async fn read_config_with_revision<S: ScannerObjectIO>(
     store: Arc<S>,
     path: &str,
 ) -> StorageResult<(Option<Vec<u8>>, DataUsageCacheRevision)> {
-    let opts = ObjectOptions {
-        no_lock: true,
-        ..Default::default()
-    };
+    let opts = scanner_revision_read_options(path);
     let read = store.get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &opts);
     #[cfg(feature = "diagnostic-read-version-caller")]
     let read = crate::storage_api::ecstore_diagnostic::with_read_version_entry(
@@ -176,10 +185,7 @@ fn error_chain_has_usage_floor_corruption_signature(error: &(dyn std::error::Err
 
 /// Read only the object revision without materializing its body.
 pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path: &str) -> StorageResult<DataUsageCacheRevision> {
-    let opts = ObjectOptions {
-        no_lock: true,
-        ..Default::default()
-    };
+    let opts = scanner_revision_read_options(path);
     let read = store.get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &opts);
     #[cfg(feature = "diagnostic-read-version-caller")]
     let read = crate::storage_api::ecstore_diagnostic::with_read_version_entry(
@@ -2514,63 +2520,13 @@ impl DataUsageCache {
 
     /// Convert cache to DataUsageInfo for a specific path
     pub fn dui(&self, path: &str, buckets: &[String]) -> DataUsageInfo {
-        let e = match self.find(path) {
-            Some(e) => e,
-            None => return DataUsageInfo::default(),
+        let flattened = |key: &str| self.find(key).map(|entry| self.flatten(entry));
+        let Some(root) = flattened(path) else {
+            return DataUsageInfo::default();
         };
-        let flat = self.flatten(e);
-
-        let mut buckets_usage = HashMap::new();
-        for bucket_name in buckets.iter() {
-            let e = match self.find(bucket_name) {
-                Some(e) => e,
-                None => continue,
-            };
-            let flat = self.flatten(e);
-            let mut bui = BucketUsageInfo {
-                size: flat.size as u64,
-                versions_count: flat.versions as u64,
-                objects_count: flat.objects as u64,
-                delete_markers_count: flat.delete_markers as u64,
-                object_size_histogram: flat.obj_sizes.to_map(),
-                object_versions_histogram: flat.obj_versions.to_map(),
-                ..Default::default()
-            };
-
-            if let Some(rs) = &flat.replication_stats {
-                bui.replica_size = rs.replica_size;
-                bui.replica_count = rs.replica_count;
-
-                for (arn, stat) in rs.targets.iter() {
-                    bui.replication_info.insert(
-                        clone_cache_value(arn),
-                        BucketTargetUsageInfo {
-                            replication_pending_size: stat.pending_size,
-                            replicated_size: stat.replicated_size,
-                            replication_failed_size: stat.failed_size,
-                            replication_pending_count: stat.pending_count,
-                            replication_failed_count: stat.failed_count,
-                            replicated_count: stat.replicated_count,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            buckets_usage.insert(clone_cache_value(bucket_name), bui);
-        }
-
-        DataUsageInfo {
-            last_update: self.info.last_update,
-            objects_total_count: flat.objects as u64,
-            versions_total_count: flat.versions as u64,
-            delete_markers_total_count: flat.delete_markers as u64,
-            objects_total_size: flat.size as u64,
-            tier_stats: flat.all_tier_stats.filter(|tiers| !tiers.is_empty()),
-            unknown_tier_stats: flat.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-            buckets_count: u64::try_from(buckets.len()).unwrap_or(u64::MAX),
-            buckets_usage,
-            ..Default::default()
-        }
+        let mut usage = DataUsageInfo::from_flattened_entries(root, buckets, flattened);
+        usage.last_update = self.info.last_update;
+        usage
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {

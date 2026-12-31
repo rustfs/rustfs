@@ -299,8 +299,7 @@ Environment Variables:
   S3_HOST                - S3 service host (default: 127.0.0.1)
   S3_PORT                - S3 service port (default: 9000)
   S3_ADMIN_PORT          - Local management port for a managed server (default: 9001)
-  RUSTFS_ADMIN_ENDPOINT  - Management origin for DEPLOY_MODE=existing (legacy default: S3 origin)
-  RUSTFS_ADMIN_LEGACY_ON_S3 - Set true to provision through S3 with an older binary
+  RUSTFS_ADMIN_ENDPOINT  - Required V5 management origin for DEPLOY_MODE=existing
   S3_ACCESS_KEY          - Main user access key (default: rustfsadmin)
   S3_SECRET_KEY          - Main user secret key (default: rustfsadmin)
   S3_ALT_ACCESS_KEY      - Alt user access key (default: rustfsalt)
@@ -536,13 +535,13 @@ fi
 
 # Select the provisioning origin before the first signed request. Never retry a
 # management write on the data listener after a failed request.
+REFERENCE_PROVISIONING=false
 if [[ "$DEPLOY_MODE" == existing ]]; then
-    if [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == false && -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
-        echo "Set RUSTFS_ADMIN_ENDPOINT for a split service" >&2
+    if [[ -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
+        echo "Set RUSTFS_ADMIN_ENDPOINT for an existing service" >&2
         exit 1
     fi
-    ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT-${S3_ENDPOINT}}"
-    ADMIN_ENDPOINT="${ADMIN_ENDPOINT%/}"
+    ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT%/}"
     python3 - "$ADMIN_ENDPOINT" <<'PY'
 import sys
 from urllib.parse import urlsplit
@@ -557,7 +556,8 @@ except ValueError:
 if not valid:
     sys.exit("RUSTFS_ADMIN_ENDPOINT must be an HTTP(S) origin")
 PY
-elif [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == true ]]; then
+elif [[ "$DEPLOY_MODE" == binary && "${TARGET_KIND:-}" == reference && "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == true ]]; then
+    REFERENCE_PROVISIONING=true
     ADMIN_ENDPOINT="$S3_ENDPOINT"
 else
     export RUSTFS_ADMIN_LEGACY_ON_S3=false
@@ -1080,7 +1080,7 @@ install_python_package() {
 }
 
 if ! command -v awscurl >/dev/null 2>&1; then
-    install_python_package "awscurl==0.44" || {
+    install_python_package "awscurl==0.45" || {
         log_error "Failed to install awscurl"
         exit 1
     }
@@ -1102,30 +1102,36 @@ fi
 # Provision alt user (required by suite)
 log_info "Provisioning alt user..."
 provision_error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
-# awscurl 0.44 encodes '%' again when signing a pre-escaped query. Sign
-# management URLs exactly as sent, including literal '+' and '&' in user IDs.
-admin_put() {
-    local desc="$1"
-    shift
-    local response
-    if ! response=$(s3_curl --silent --max-time 30 --write-out '%{http_code}' \
-        --aws-sigv4 "aws:amz:${S3_REGION}:s3" --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
-        -X PUT "$@" 2>/dev/null) || [[ ! "$response" =~ 2[0-9][0-9]$ || "$response" =~ $provision_error_element ]]; then
-        log_error "$desc"
-        return 1
-    fi
-}
+if [[ "$REFERENCE_PROVISIONING" == true ]]; then
+    # Only the pinned pre-V5 binary in the reference parity lane uses V3.
+    # Avoid double-encoding '%' in pre-escaped queries. Sign
+    # management URLs exactly as sent, including literal '+' and '&' in user IDs.
+    admin_put() {
+        local desc="$1"
+        shift
+        local response
+        if ! response=$(s3_curl --silent --max-time 30 --write-out '%{http_code}' \
+            --aws-sigv4 "aws:amz:${S3_REGION}:s3" --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+            -X PUT "$@" 2>/dev/null) || [[ ! "$response" =~ 2[0-9][0-9]$ || "$response" =~ $provision_error_element ]]; then
+            log_error "$desc"
+            return 1
+        fi
+    }
 
-alt_user_payload=$(python3 -c 'import json, os; print(json.dumps({"secretKey": os.environ["S3_ALT_SECRET_KEY"], "status": "enabled"}))')
-alt_user_query=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["S3_ALT_ACCESS_KEY"], safe=""))')
-admin_put "Failed to add alt user" \
-    -H 'Content-Type: application/json' \
-    -d "$alt_user_payload" \
-    "${ADMIN_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
+    alt_user_payload=$(python3 -c 'import json, os; print(json.dumps({"secretKey": os.environ["S3_ALT_SECRET_KEY"], "status": "enabled"}))')
+    alt_user_query=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["S3_ALT_ACCESS_KEY"], safe=""))')
+    admin_put "Failed to add alt user" \
+        -H 'Content-Type: application/json' \
+        -d "$alt_user_payload" \
+        "${ADMIN_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
 
-# Explicitly attach built-in policy via policy mapping
-admin_put "Failed to set user policy" \
-    "${ADMIN_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName=readwrite&userOrGroup=${alt_user_query}" || exit 1
+    # Explicitly attach built-in policy via policy mapping
+    admin_put "Failed to set user policy" \
+        "${ADMIN_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName=readwrite&userOrGroup=${alt_user_query}" || exit 1
+else
+    ADMIN_ENDPOINT="$ADMIN_ENDPOINT" S3_REGION="$S3_REGION" S3_TLS_DIR="$S3_TLS_DIR" \
+        python3 "$SCRIPT_DIR/provision_alt_user.py" || exit 1
+fi
 
 # Sanity check: alt user can list buckets
 if ! alt_buckets=$(s3_awscurl --fail-with-body \
@@ -1175,15 +1181,15 @@ cd "${PROJECT_ROOT}/s3-tests"
 
 # Match the weekly compatibility workflow even on runners with an older tox.
 TOX_VERSION="$(tox --version 2>/dev/null || true)"
-if [[ "${TOX_VERSION%% *}" != "4.60.0" ]]; then
-    install_python_package "tox==4.60.0" || {
-        log_error "Failed to install tox 4.60.0"
+if [[ "${TOX_VERSION%% *}" != "4.71.1" ]]; then
+    install_python_package "tox==4.71.1" || {
+        log_error "Failed to install tox 4.71.1"
         exit 1
     }
 fi
 TOX_VERSION="$(tox --version 2>/dev/null || true)"
-if [[ "${TOX_VERSION%% *}" != "4.60.0" ]]; then
-    log_error "Expected tox 4.60.0, found: ${TOX_VERSION:-unavailable}"
+if [[ "${TOX_VERSION%% *}" != "4.71.1" ]]; then
+    log_error "Expected tox 4.71.1, found: ${TOX_VERSION:-unavailable}"
     exit 1
 fi
 
@@ -1198,7 +1204,7 @@ if [ "${XDIST}" != "0" ]; then
     XDIST_ARGS="-n ${XDIST} --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
 fi
 grep -qxF "pytest-timeout==2.4.0" requirements.txt || echo "pytest-timeout==2.4.0" >> requirements.txt
-grep -qxF "tox==4.60.0" requirements.txt || echo "tox==4.60.0" >> requirements.txt
+grep -qxF "tox==4.71.1" requirements.txt || echo "tox==4.71.1" >> requirements.txt
 
 # Resolve config path (absolute path for tox)
 if [[ "${S3TESTS_CONF}" = /* ]]; then

@@ -1325,6 +1325,8 @@ fn submit_cluster_heal_channel_command<'a>(
 struct HealTaskStatusPayload {
     #[serde(default, skip_serializing)]
     cancelled: bool,
+    #[serde(default, skip_serializing)]
+    delete_recovery_dry_run: Option<(usize, usize)>,
     #[serde(skip)]
     adapted_detail: Option<String>,
     #[serde(default, rename = "settings", skip_serializing)]
@@ -4463,6 +4465,7 @@ mod tests {
         let encoded = encode_heal_task_status(
             super::HealTaskStatusPayload {
                 summary: "Heal status query accepted".to_string(),
+                delete_recovery_dry_run: Some((0, 2)),
                 ..Default::default()
             },
             String::new(),
@@ -4474,6 +4477,7 @@ mod tests {
         assert_eq!(json["summary"], "Heal status query accepted");
         assert_eq!(json["detail"], "");
         assert!(json["items"].is_null());
+        assert!(json.get("delete_recovery_dry_run").is_none());
         assert!(json["truncated"].is_null());
         assert!(json["settings"].is_object());
         let start_time = json["startTime"].as_str().expect("startTime should be a string");
@@ -4684,8 +4688,14 @@ mod tests {
             rustfs_protos::heal_control::encode_envelope(&envelope).expect("admin heal-control envelope should serialize");
         let decoded =
             rustfs_protos::heal_control::decode_envelope(&encoded).expect("admin heal-control envelope should deserialize");
-        let (_, _, rustfs_protos::heal_control::ExecutableCommand::Start { request }) =
-            decoded.into_execution().expect("admin heal start should decode")
+        let (
+            _,
+            _,
+            rustfs_protos::heal_control::ExecutableCommand::Start {
+                request,
+                require_new: false,
+            },
+        ) = decoded.into_execution().expect("admin heal start should decode")
         else {
             panic!("expected admin heal start command");
         };

@@ -112,6 +112,13 @@ pub(crate) mod error {
     pub(crate) use crate::storage::storage_api::{QuotaError, StorageError};
 }
 
+pub(crate) mod license {
+    pub(crate) use crate::storage::storage_api::{
+        ECStore, StorageError, ecstore_config::com::read_config_limited_no_lock, save_config_no_lock, supports_revisioned_writes,
+        with_config_object_read_lock, with_config_object_write_lock,
+    };
+}
+
 pub(crate) mod kms {
     pub(crate) mod contract {
         pub(crate) mod bucket {
@@ -227,6 +234,9 @@ pub(crate) mod server {
             RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
             RpcReplayCacheAdmissionError,
         };
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::{
+            TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client,
+        };
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
@@ -292,6 +302,7 @@ pub(crate) mod server {
         }
 
         pub(crate) mod tonic_service {
+            pub(crate) use crate::storage::storage_api::tonic_service_consumer::RenameStreamPeer;
             #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_scanner_control_server;
             #[cfg(test)]
@@ -362,7 +373,7 @@ pub(crate) mod server {
     }
 
     pub(crate) mod runtime_sources {
-        pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools};
+        pub(crate) use crate::storage::storage_api::ECStore;
     }
 }
 
@@ -506,6 +517,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        pub(crate) use crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
         #[cfg(test)]
@@ -525,6 +537,7 @@ pub(crate) mod startup {
 
     pub(crate) mod shutdown {
         pub(crate) use crate::storage::storage_api::helper_consumer::drain_background_deliveries;
+        pub(crate) use crate::storage::storage_api::scanner_journal_consumer::flush_durable_dirty_usage_journal_on_shutdown;
         pub(crate) use crate::storage::storage_api::{
             mark_get_metadata_read_version_coalescing_service_ready, shutdown_background_monitors, shutdown_background_services,
             store_compression_total_in_backend, wait_for_detached_mutations,
@@ -607,9 +620,9 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use super::storage_contracts::NamespaceLocking;
-    pub(crate) use crate::storage::storage_api::ecstore_config::com::{
-        read_config, read_config_limited_preserve_empty_with_metadata_opts,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::read_config_limited_preserve_empty_with_metadata_opts;
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
     pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{

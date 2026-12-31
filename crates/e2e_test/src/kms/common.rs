@@ -22,23 +22,18 @@
 //! - KMS backend configuration (Local and Vault)
 //! - SSE encryption testing utilities
 
-use crate::common::{RustFSTestEnvironment, admin_ok, awscurl_post, init_logging as common_init_logging, local_http_client};
+use crate::common::{RustFSTestEnvironment, admin_ok, admin_request, init_logging as common_init_logging, local_http_client};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ServerSideEncryption;
 use base64_simd::STANDARD as BASE64;
-use http::header::{CONTENT_TYPE, HOST};
 use jiff::Timestamp;
 use md5::{Digest as Md5Digest, Md5};
-use rustfs_s3_types::Body;
-use rustfs_signer::constants::UNSIGNED_PAYLOAD;
-use rustfs_signer::sign_v4;
 use serde_json;
 use std::process::{Child, Command};
 use std::time::Duration;
 use tokio::fs;
-use tokio::net::TcpStream;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -46,9 +41,6 @@ use tracing::{debug, error, info, warn};
 pub const TEST_BUCKET: &str = "kms-test-bucket";
 
 // Vault constants
-pub const VAULT_URL: &str = "http://127.0.0.1:8200";
-pub const VAULT_ADDRESS: &str = "127.0.0.1:8200";
-pub const VAULT_TOKEN: &str = "dev-root-token";
 pub const VAULT_TRANSIT_PATH: &str = "transit";
 pub const VAULT_KEY_NAME: &str = "rustfs-master-key";
 pub const ENV_TEST_VAULT_BIN: &str = "RUSTFS_TEST_VAULT_BIN";
@@ -94,96 +86,76 @@ pub async fn kms_admin_request(
     access_key: &str,
     secret_key: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{base_url}{path_and_query}");
-    let uri = url.parse::<http::Uri>()?;
-    let authority = uri.authority().ok_or("KMS admin URL missing authority")?.to_string();
-    let mut builder = http::Request::builder()
-        .method(method.clone())
-        .uri(uri)
-        .header(HOST, authority)
-        .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
-    if body.is_some() {
-        builder = builder.header(CONTENT_TYPE, "application/json");
-    }
-
-    let content_len = match body {
-        Some(value) => i64::try_from(value.len())?,
-        None => 0,
-    };
-    let signed = sign_v4(builder.body(Body::empty())?, content_len, access_key, secret_key, "", "us-east-1");
-
-    let mut request = local_http_client().request(method.clone(), &url);
-    for (name, value) in signed.headers() {
-        request = request.header(name, value);
-    }
-    if let Some(value) = body {
-        request = request.body(value.to_owned());
-    }
-
-    let response = request.send().await?;
-    let status = response.status();
-    let response_body = response.text().await?;
+    let (status, response) =
+        admin_request(base_url, method.clone(), path_and_query, body.map(str::to_owned), access_key, secret_key).await?;
     if !status.is_success() {
-        return Err(format!("{method} {path_and_query} failed with {status}: {response_body}").into());
+        return Err(format!("{method} {path_and_query} failed with {status}: {response}").into());
     }
-    Ok(response_body)
+    Ok(response)
 }
 
-// KMS-specific helper functions
-/// Configure KMS backend via admin API
+pub(super) async fn key_etag(env: &RustFSTestEnvironment, key: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let body = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v5/kmsKeys/{key}"), None).await?;
+    let resource: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(resource["name"], format!("kmsKeys/{key}"));
+    Ok(resource["etag"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("missing key etag")?
+        .to_owned())
+}
+
+pub(super) async fn clear_cache(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    admin_ok(env, http::Method::POST, "/rustfs/admin/v5/kms:clearCache", Some("{}".into())).await?;
+    Ok(())
+}
+
+async fn service_change(
+    env: &RustFSTestEnvironment,
+    action: &str,
+    configuration: Option<&str>,
+    expected: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut body = serde_json::json!({"requestId":uuid::Uuid::new_v4().to_string()});
+    // Only a forced restart takes a revision. A normal start rejects one.
+    if action != "start" {
+        let current = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms", None).await?;
+        let current: serde_json::Value = serde_json::from_str(&current)?;
+        body["etag"] = serde_json::json!(
+            current["etag"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or("KMS revision is missing")?
+        );
+    }
+    if let Some(config) = configuration {
+        body["configuration"] = serde_json::from_str(config)?;
+    }
+    let result = admin_ok(env, http::Method::POST, &format!("/rustfs/admin/v5/kms:{action}"), Some(body.to_string())).await?;
+    let result: serde_json::Value = serde_json::from_str(&result)?;
+    if result["name"] != "kms" || result["state"] != expected {
+        return Err(format!("KMS {action} did not publish {expected}").into());
+    }
+    Ok(())
+}
+
 pub async fn configure_kms(
     env: &RustFSTestEnvironment,
     config_json: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/configure", Some(config_json.to_owned())).await?;
-    let response: serde_json::Value = serde_json::from_str(&response)?;
-    if response["success"] != true {
-        return Err(format!("KMS configuration failed: {}", response["message"].as_str().unwrap_or("unknown error")).into());
-    }
-    info!("KMS configured successfully");
-    Ok(())
+    service_change(env, "configure", Some(config_json), "CONFIGURED").await
 }
 
-/// Start KMS service via admin API
 pub async fn start_kms(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/start", Some("{}".to_owned())).await?;
-    let response: serde_json::Value = serde_json::from_str(&response)?;
-    if response["success"] != true {
-        return Err(format!("KMS start failed: {}", response["message"].as_str().unwrap_or("unknown error")).into());
-    }
-    info!("KMS started successfully");
-    Ok(())
+    service_change(env, "start", None, "RUNNING").await
 }
 
-/// Stop the running KMS service via admin API, keeping its configuration so
-/// `start_kms` can bring it back.
-pub async fn stop_kms(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/stop",
-        Some("{}"),
-        access_key,
-        secret_key,
-    )
-    .await?;
-    let response: serde_json::Value = serde_json::from_str(&response)?;
-    if response["success"] != true {
-        return Err(format!("KMS stop failed: {}", response["message"].as_str().unwrap_or("unknown error")).into());
-    }
-    info!("KMS stopped successfully");
-    Ok(())
+pub async fn stop_kms(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    service_change(env, "stop", None, "CONFIGURED").await
 }
 
-/// Get KMS status via admin API
 pub async fn get_kms_status(env: &RustFSTestEnvironment) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let status = admin_ok(env, http::Method::GET, "/rustfs/admin/v3/kms/status", None).await?;
-    info!("KMS status retrieved: {}", status);
-    Ok(status)
+    admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms/status", None).await
 }
 
 /// Poll the KMS status endpoint until the backend reports ready or the timeout
@@ -211,7 +183,7 @@ async fn wait_for_kms_ready_with_timeout(
             Ok(Ok(status)) => {
                 let backend_status = serde_json::from_str::<serde_json::Value>(&status)
                     .ok()
-                    .and_then(|value| value.get("backend_status")?.as_str().map(str::to_owned));
+                    .and_then(|value| value.get("backendStatus")?.as_str().map(str::to_owned));
                 if backend_status.as_deref() == Some("healthy") {
                     info!("KMS is ready (status: {})", status);
                     return Ok(());
@@ -239,29 +211,29 @@ async fn wait_for_kms_ready_with_timeout(
 }
 
 /// Create a default KMS key for testing and return the created key ID
-pub async fn create_default_key(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
+pub async fn create_default_key(env: &RustFSTestEnvironment) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    create_key(env, "Default key for e2e testing", None).await
+}
+
+pub async fn create_key(
+    env: &RustFSTestEnvironment,
+    description: &str,
+    tags: Option<serde_json::Value>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let create_key_body = serde_json::json!({
-        "key_usage": "EncryptDecrypt",
-        "description": "Default key for e2e testing"
-    })
-    .to_string();
-
-    let url = format!("{base_url}/rustfs/admin/v3/kms/keys");
-    let response = awscurl_post(&url, &create_key_body, access_key, secret_key).await?;
-
-    // Parse response to get the actual key ID
-    let create_result: serde_json::Value = serde_json::from_str(&response)?;
-    let key_id = create_result["key_id"]
+    let mut input = serde_json::json!({"keyUsage":"ENCRYPT_DECRYPT","description":description});
+    if let Some(tags) = tags {
+        input["tags"] = tags;
+    }
+    let path = format!("/rustfs/admin/v5/kmsKeys?requestId={}", uuid::Uuid::new_v4());
+    let result = admin_ok(env, http::Method::POST, &path, Some(input.to_string())).await?;
+    let key: serde_json::Value = serde_json::from_str(&result)?;
+    assert_eq!(key["state"], "ENABLED");
+    let id = key["name"]
         .as_str()
-        .ok_or("Failed to get key_id from create response")?
-        .to_string();
-
-    info!("Default KMS key created: {}", key_id);
-    Ok(key_id)
+        .and_then(|n| n.strip_prefix("kmsKeys/"))
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .ok_or("missing key resource")?;
+    Ok(urlencoding::decode(id)?.into_owned())
 }
 
 /// Create a KMS key with a specific ID (by directly writing to the key directory)
@@ -420,42 +392,20 @@ pub async fn test_kms_key_management(env: &RustFSTestEnvironment) -> Result<(), 
     info!("Testing KMS key management APIs");
 
     // Test CreateKey
-    let create_key_body = serde_json::json!({
-        "key_usage": "EncryptDecrypt",
-        "description": "Test key for e2e testing"
-    })
-    .to_string();
-
-    let create_response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/keys", Some(create_key_body)).await?;
-
-    let create_result: serde_json::Value = serde_json::from_str(&create_response)?;
-    let key_id = create_result["key_id"]
-        .as_str()
-        .ok_or("Failed to get key_id from create response")?;
-    info!("Created key with ID: {}", key_id);
-
-    // Test DescribeKey
-    let describe_response = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v3/kms/keys/{key_id}"), None).await?;
-
-    info!("DescribeKey response: {}", describe_response);
-    let describe_result: serde_json::Value = serde_json::from_str(&describe_response)?;
-    info!("Parsed describe result: {:?}", describe_result);
-    assert_eq!(describe_result["key_metadata"]["key_id"], key_id);
-    info!("Successfully described key: {}", key_id);
-
-    // Test ListKeys
-    let list_response = admin_ok(env, http::Method::GET, "/rustfs/admin/v3/kms/keys", None).await?;
-
-    let list_result: serde_json::Value = serde_json::from_str(&list_response)?;
-    let keys = list_result["keys"]
-        .as_array()
-        .ok_or("Failed to get keys array from list response")?;
-
-    let found_key = keys.iter().any(|k| k["key_id"].as_str() == Some(key_id));
-    assert!(found_key, "Created key not found in list");
-    info!("Successfully listed keys, found created key");
-
-    info!("KMS key management API tests completed successfully");
+    let id = create_key(env, "Test key for e2e testing", None).await?;
+    let name = format!("kmsKeys/{id}");
+    let response = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v5/{name}"), None).await?;
+    let described: serde_json::Value = serde_json::from_str(&response)?;
+    assert_eq!(described["name"], name);
+    assert_eq!(described["state"], "ENABLED");
+    let response = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?;
+    let listed: serde_json::Value = serde_json::from_str(&response)?;
+    let keys = listed["kmsKeys"].as_array().ok_or("missing KMS keys")?;
+    let created = keys
+        .iter()
+        .find(|key| key["name"] == name)
+        .ok_or("created key not found in list")?;
+    assert!(created["version"].as_u64().is_some_and(|version| version > 0));
     Ok(())
 }
 
@@ -512,7 +462,9 @@ pub async fn test_error_scenarios(s3_client: &Client, bucket: &str) -> Result<()
 /// Vault test environment management
 pub struct VaultTestEnvironment {
     pub base_env: RustFSTestEnvironment,
-    pub vault_process: Option<Child>,
+    vault_process: Option<Child>,
+    pub(super) vault_url: String,
+    pub(super) vault_token: String,
 }
 
 impl VaultTestEnvironment {
@@ -533,6 +485,8 @@ impl VaultTestEnvironment {
         Self {
             base_env,
             vault_process: None,
+            vault_url: String::new(),
+            vault_token: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -540,49 +494,47 @@ impl VaultTestEnvironment {
     pub async fn start_vault(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Starting Vault server in development mode");
 
-        let vault_binary = Self::resolve_vault_binary();
-        let vault_process = Command::new(&vault_binary)
+        let port = self.base_env.allocate_vault_port().await?;
+        let address = format!("127.0.0.1:{port}");
+        self.vault_url = format!("http://{address}");
+        let child = Command::new(Self::resolve_vault_binary())
             .args([
                 "server",
                 "-dev",
+                "-dev-no-store-token",
                 "-dev-root-token-id",
-                VAULT_TOKEN,
+                &self.vault_token,
                 "-dev-listen-address",
-                VAULT_ADDRESS,
+                &address,
             ])
+            .stdout(std::process::Stdio::null())
             .spawn()?;
-
-        self.vault_process = Some(vault_process);
-
-        // Wait for Vault to start
-        self.wait_for_vault_ready().await?;
-
-        Ok(())
+        self.vault_process = Some(child);
+        self.wait_for_vault_ready().await
     }
 
-    async fn wait_for_vault_ready(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        info!("Waiting for Vault server to be ready...");
-
-        for i in 0..30 {
-            let port_check = TcpStream::connect(VAULT_ADDRESS).await.is_ok();
-            if port_check {
-                // Additional check by making a health request
-                if let Ok(response) = local_http_client().get(format!("{VAULT_URL}/v1/sys/health")).send().await
-                    && response.status().is_success()
-                {
-                    info!("Vault server is ready after {} seconds", i);
-                    return Ok(());
-                }
+    async fn wait_for_vault_ready(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let child = self.vault_process.as_mut().ok_or("Vault was not started")?;
+        let client = local_http_client();
+        // A health response alone might belong to a different server that won the port race.
+        for _ in 0..30 {
+            if let Some(status) = child.try_wait()? {
+                return Err(format!("Vault exited before readiness ({status})").into());
             }
-
-            if i == 29 {
-                return Err("Vault server failed to become ready".into());
+            if let Ok(response) = client
+                .get(format!("{}/v1/auth/token/lookup-self", self.vault_url))
+                .header("X-Vault-Token", &self.vault_token)
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await
+                && response.status().is_success()
+                && child.try_wait()?.is_none()
+            {
+                return Ok(());
             }
-
             sleep(Duration::from_secs(1)).await;
         }
-
-        Ok(())
+        Err("Vault server failed to become ready".into())
     }
 
     /// Setup Vault transit secrets engine
@@ -593,8 +545,8 @@ impl VaultTestEnvironment {
 
         // Enable transit secrets engine
         let enable_response = client
-            .post(format!("{VAULT_URL}/v1/sys/mounts/{VAULT_TRANSIT_PATH}"))
-            .header("X-Vault-Token", VAULT_TOKEN)
+            .post(format!("{}/v1/sys/mounts/{VAULT_TRANSIT_PATH}", self.vault_url))
+            .header("X-Vault-Token", &self.vault_token)
             .json(&serde_json::json!({
                 "type": "transit"
             }))
@@ -610,8 +562,8 @@ impl VaultTestEnvironment {
 
         // Create encryption key
         let key_response = client
-            .post(format!("{VAULT_URL}/v1/{VAULT_TRANSIT_PATH}/keys/{VAULT_KEY_NAME}"))
-            .header("X-Vault-Token", VAULT_TOKEN)
+            .post(format!("{}/v1/{VAULT_TRANSIT_PATH}/keys/{VAULT_KEY_NAME}", self.vault_url))
+            .header("X-Vault-Token", &self.vault_token)
             .json(&serde_json::json!({
                 "type": "aes256-gcm96"
             }))
@@ -636,10 +588,10 @@ impl VaultTestEnvironment {
     pub async fn configure_vault_transit_kms(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let kms_config = serde_json::json!({
             "backend_type": "VaultTransit",
-            "address": VAULT_URL,
+            "address": self.vault_url,
             "auth_method": {
                 "Token": {
-                    "token": VAULT_TOKEN
+                    "token": self.vault_token
                 }
             },
             "mount_path": VAULT_TRANSIT_PATH,
@@ -994,7 +946,7 @@ mod readiness_tests {
                 }
                 server_requests.fetch_add(1, Ordering::SeqCst);
 
-                let body = format!(r#"{{"backend_status":"{backend_status}"}}"#);
+                let body = format!(r#"{{"backendStatus":"{backend_status}"}}"#);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

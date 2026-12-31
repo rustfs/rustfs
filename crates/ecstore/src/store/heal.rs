@@ -54,13 +54,7 @@ fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -
 
 /// The retryable refusal of a bucket heal whose lifecycle writer lost its quorum.
 fn bucket_heal_lifecycle_writer_lost_error(bucket: &str) -> Error {
-    StorageError::NamespaceLockQuorumUnavailable {
-        mode: "bucket_heal_lifecycle_write",
-        bucket: bucket.to_string(),
-        object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
-        required: 1,
-        achieved: 0,
-    }
+    StorageError::namespace_lock_unavailable("bucket_heal_lifecycle_write", bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
 }
 
 /// Convert a peer's bucket heal error. A lost lifecycle writer crosses the
@@ -988,6 +982,7 @@ impl ECStore {
                 pending: summary.pending,
                 blocked: summary.blocked,
                 failed: summary.failed,
+                dry_run_discovered: opts.dry_run.then_some(summary.discovered),
             };
             if summary.discovered == 0 && !delete_recovery.has_unresolved() {
                 return Ok(None);
@@ -2268,8 +2263,15 @@ impl ECStore {
         version_id: &str,
         opts: &HealOpts,
     ) -> Result<HealObjectStorageResult> {
-        self.heal_object_with_absence_proof(bucket, object, version_id, opts, true)
-            .await
+        let mut result = self
+            .heal_object_with_absence_proof(bucket, object, version_id, opts, true)
+            .await?;
+        // The report carries the caller's ID. The selected storage version is
+        // recorded independently in resolved_version_id.
+        if version_id.is_empty() && result.item.version_id == crate::set_disk::SetDisks::MRF_NULL_VERSION {
+            result.item.version_id.clear();
+        }
+        Ok(result)
     }
 
     async fn heal_object_with_absence_proof(
@@ -2278,13 +2280,20 @@ impl ECStore {
         object: &str,
         version_id: &str,
         opts: &HealOpts,
-        allow_unversioned_absence: bool,
+        durable_mrf: bool,
     ) -> Result<HealObjectStorageResult> {
+        // A durable unversioned write targets the null slot even in diagnostic
+        // modes. Keep the original ID for the receipt that matches the intent.
+        let selector = if durable_mrf && version_id.is_empty() {
+            crate::set_disk::SetDisks::MRF_NULL_VERSION
+        } else {
+            version_id
+        };
         // Object heal may recreate a missing bucket volume before committing a
         // shard. Keep the current bucket generation fenced for the whole
         // operation, including the ordinary unversioned path.
         if opts.dry_run || opts.no_lock || super::utils::is_reserved_or_invalid_bucket(bucket, false) {
-            let (item, error) = self.handle_heal_object(bucket, object, version_id, opts).await?;
+            let (item, error) = self.handle_heal_object(bucket, object, selector, opts).await?;
             return Ok(HealObjectStorageResult {
                 item,
                 error,
@@ -2329,12 +2338,12 @@ impl ECStore {
             .handle_heal_object_with_absence(
                 bucket,
                 object,
-                version_id,
+                selector,
                 opts,
                 &mut proofs,
                 crate::set_disk::AbsenceProofRequest {
                     retirement: Some(&retirement),
-                    allow_unversioned: allow_unversioned_absence,
+                    allow_unversioned: durable_mrf,
                 },
             )
             .await?;
@@ -3484,6 +3493,84 @@ mod tests {
             )
             .await
             .expect("fresh target path cleanup");
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_repair_receipt_only_certifies_a_committed_protected_version() {
+        use crate::object_api::{ShardIntegrityWriteMode, WriteCompletion};
+
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("read-repair-receipt-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let set = store.pools[0].get_disks(0);
+        let opts = HealOpts {
+            read_repair: true,
+            pool: Some(0),
+            set: Some(0),
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        for (object, mode, expected) in [
+            ("protected.bin", ShardIntegrityWriteMode::Protected, true),
+            ("legacy.bin", ShardIntegrityWriteMode::Legacy, false),
+        ] {
+            let version = Uuid::new_v4().to_string();
+            set.put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(vec![0x19; 1024 * 1024]),
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version.clone()),
+                    shard_integrity_write_mode: Some(mode),
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put exact version");
+            let target = set.disks.read().await[0].clone().expect("target");
+            let meta = target
+                .read_version("", &bucket, object, &version, &Default::default())
+                .await
+                .expect("metadata");
+            let part = format!("{object}/{}/part.1", meta.data_dir.expect("external data"));
+            let baseline = target.read_all(&bucket, &part).await.expect("original shard");
+            target
+                .delete(
+                    &bucket,
+                    &part,
+                    DeleteOptions {
+                        immediate: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("remove one shard");
+            let repair = store
+                .heal_object_at_incarnation(&bucket, object, &version, incarnation, &opts)
+                .await
+                .expect("repair");
+            assert!(repair.error.is_none(), "{:?}", repair.error);
+            assert_eq!(repair.item.repair_verified, expected, "{object}");
+            assert!(!repair.item.integrity_verified && !repair.item.metadata_verified && repair.absence.is_none());
+            assert_eq!(target.read_all(&bucket, &part).await.expect("repaired shard"), baseline);
+            let repeat = store
+                .heal_object_at_incarnation(&bucket, object, &version, incarnation, &opts)
+                .await
+                .expect("repeat");
+            assert!(repeat.error.is_none(), "{:?}", repeat.error);
+            assert!(!repeat.item.repair_verified && !repeat.item.integrity_verified && repeat.absence.is_none());
+        }
         shutdown.cancel();
     }
 
@@ -5145,6 +5232,25 @@ mod tests {
                 .probe_mrf_unversioned_absence(&bucket, object, Some(&store))
                 .await
                 .expect("probe the live target")
+        );
+        let versioned_only = "versioned-only.bin";
+        target
+            .put_object(
+                &bucket,
+                versioned_only,
+                &mut PutObjReader::from_vec(b"newer version".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write only a UUID version");
+        assert!(
+            target
+                .probe_mrf_unversioned_absence(&bucket, versioned_only, Some(&store))
+                .await
+                .expect("a UUID version does not occupy the null slot")
         );
         shutdown.cancel();
     }

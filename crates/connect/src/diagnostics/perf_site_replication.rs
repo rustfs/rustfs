@@ -20,9 +20,8 @@
 //! unique task key on both sites and deletes every version, including versions
 //! that arrive after cancellation or timeout during a bounded grace window.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Read, Write as _};
+use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,18 +30,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact;
+use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
 
 pub const SITE_REPLICATION_SCHEMA_VERSION: u16 = 1;
@@ -54,59 +51,29 @@ const MAX_LATE_ARRIVAL_CLEANUP: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 1_064_960;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_RESULT_BYTES: usize = 262_144;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const OUTPUT_MODE: u32 = 0o600;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 
-static SITE_REPLICATION_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, SITE_REPLICATION_COLLECTOR_ACTIVE, SiteReplicationPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-    Unsupported,
-}
-
-impl SiteReplicationOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-            Self::Unsupported => "UNSUPPORTED",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
+        Unsupported => "UNSUPPORTED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationReasonCode {
-    Complete,
-    CollectionFailed,
-    PermissionDenied,
-    Cancelled,
-    UnsupportedTool,
-}
-
-impl SiteReplicationReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationReasonCode {
+        Complete => "COMPLETE",
+        CollectionFailed => "COLLECTION_FAILED",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
     }
 }
 
@@ -125,77 +92,7 @@ pub enum SiteReplicationTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiteReplicationProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: OsFamily,
-    architecture: Architecture,
-    build_features: Vec<String>,
-}
-
-impl SiteReplicationProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: OsFamily::current(),
-            architecture: Architecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum OsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl OsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Architecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl Architecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(SiteReplicationProvenance, OsFamily, Architecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSiteReplicationConsent {
@@ -240,40 +137,16 @@ pub struct SiteReplicationPerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Coverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiteReplicationDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: SiteReplicationOutcome,
-    reason_code: SiteReplicationReasonCode,
-    duration_millis: u64,
-    provenance: SiteReplicationProvenance,
-    coverage: Coverage,
-    data: Option<SiteReplicationPerformanceData>,
-}
-
-impl SiteReplicationDiagnosticResult {
-    pub fn outcome(&self) -> SiteReplicationOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> SiteReplicationReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&SiteReplicationPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    SiteReplicationDiagnosticResult(request: &SiteReplicationPerformanceRequest) {
+        schema_version: SITE_REPLICATION_SCHEMA_VERSION,
+        tool_id: SITE_REPLICATION_TOOL_ID,
+        capability: SITE_REPLICATION_CAPABILITY,
+        outcome: SiteReplicationOutcome,
+        reason_code: SiteReplicationReasonCode,
+        provenance: SiteReplicationProvenance,
+        coverage: Coverage { requested_units: 1, unit: "WINDOW" },
+        data: SiteReplicationPerformanceData,
     }
 }
 
@@ -744,6 +617,8 @@ pub enum SiteReplicationPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+artifact::impl_export_errors!(SiteReplicationPerformanceError);
+
 pub fn measure_site_replication<'a>(
     request: &'a SiteReplicationPerformanceRequest,
     probe: &'a impl SiteReplicationProbe,
@@ -751,13 +626,7 @@ pub fn measure_site_replication<'a>(
 ) -> futures::future::BoxFuture<'a, Result<SiteReplicationMeasurement, SiteReplicationPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if SITE_REPLICATION_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(SiteReplicationPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -795,24 +664,9 @@ pub fn measure_site_replication<'a>(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub outcome: SiteReplicationOutcome,
-    pub reason_code: SiteReplicationReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedSiteReplicationExport, SiteReplicationOutcome, SiteReplicationReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedSiteReplicationExport);
 
 pub fn sign_site_replication_export(
     request: &SiteReplicationPerformanceRequest,
@@ -861,8 +715,8 @@ pub fn sign_site_replication_export(
             source_deployment: &request.cluster_name,
             destination_deployment: &request.destination_cluster_name,
         },
-        payload: Payload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: u64::try_from(result_json.len()).map_err(|_| SiteReplicationPerformanceError::LimitExceeded)?,
             sha256: &result_sha256,
@@ -872,7 +726,7 @@ pub fn sign_site_replication_export(
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(SiteReplicationPerformanceError::LimitExceeded);
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
     let decompressed = result_json
         .len()
         .checked_add(envelope_json.len())
@@ -885,7 +739,7 @@ pub fn sign_site_replication_export(
     if unix_now()? >= request.expires_at_unix {
         return Err(SiteReplicationPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(SiteReplicationPerformanceError::LimitExceeded);
     }
@@ -915,46 +769,14 @@ pub fn save_signed_site_replication_export(
     {
         return Err(SiteReplicationPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(SiteReplicationPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes)
-            .map_err(SiteReplicationPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(SiteReplicationPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(SiteReplicationPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(SiteReplicationPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedSiteReplicationExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len())
                 .map_err(|_| SiteReplicationPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_site_replication_limits(
@@ -977,29 +799,13 @@ pub fn validate_site_replication_limits(
 }
 
 pub fn read_protected_site_replication_credential(path: &Path) -> Result<Zeroizing<String>, SiteReplicationPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(SiteReplicationPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(SiteReplicationPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(SiteReplicationPerformanceError::InvalidCredential);
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(SiteReplicationPerformanceError::Io)?;
-        let opened = file.metadata().map_err(SiteReplicationPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(SiteReplicationPerformanceError::InvalidCredential);
-        }
-        read_credential(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        read_credential(&mut File::open(path).map_err(SiteReplicationPerformanceError::Io)?)
-    }
+    use super::credential;
+
+    let mut file = credential::open(path).map_err(|err| match err {
+        credential::Error::Invalid => SiteReplicationPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => SiteReplicationPerformanceError::Io(err),
+    })?;
+    read_credential(&mut file)
 }
 
 fn read_credential(reader: &mut impl Read) -> Result<Zeroizing<String>, SiteReplicationPerformanceError> {
@@ -1026,23 +832,7 @@ impl SiteReplicationPerformanceRequest {
         if self.capability != SITE_REPLICATION_CAPABILITY {
             return Err(SiteReplicationPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(SiteReplicationPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(SiteReplicationPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(SiteReplicationPerformanceError::Expired)?;
-        if self.produced_at_unix > now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now
-        {
-            return Err(SiteReplicationPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now, SiteReplicationPerformanceError)?;
         validate_site_replication_limits(self.duration, self.traffic_bytes, self.late_arrival_cleanup)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
@@ -1064,14 +854,6 @@ impl SiteReplicationPerformanceRequest {
             return Err(SiteReplicationPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        SITE_REPLICATION_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -1135,32 +917,6 @@ fn terminal_measurement(
     }
 }
 
-fn result(
-    request: &SiteReplicationPerformanceRequest,
-    outcome: SiteReplicationOutcome,
-    reason_code: SiteReplicationReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<SiteReplicationPerformanceData>,
-) -> SiteReplicationDiagnosticResult {
-    SiteReplicationDiagnosticResult {
-        schema_version: SITE_REPLICATION_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: SITE_REPLICATION_TOOL_ID,
-        capability: SITE_REPLICATION_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: Coverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
 fn target_result(
     request: &SiteReplicationPerformanceRequest,
     outcome: SiteReplicationOutcome,
@@ -1221,7 +977,7 @@ struct Envelope<'a> {
     nonce: String,
     device_key_id: &'a str,
     targets: Targets<'a>,
-    payload: Payload<'a>,
+    payload: artifact::Payload<'a>,
 }
 
 #[derive(Serialize)]
@@ -1229,56 +985,6 @@ struct Envelope<'a> {
 struct Targets<'a> {
     source_deployment: &'a str,
     destination_deployment: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Payload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvelopeSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, SiteReplicationPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| SiteReplicationPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| SiteReplicationPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&EnvelopeSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| SiteReplicationPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, SiteReplicationPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| SiteReplicationPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(SiteReplicationPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| SiteReplicationPerformanceError::Encoding)
 }
 
 fn timestamp(value: i64) -> Result<String, SiteReplicationPerformanceError> {
@@ -1293,22 +999,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), SiteReplicationPerform
         Err(SiteReplicationPerformanceError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-fn map_create_error(error: std::io::Error) -> SiteReplicationPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        SiteReplicationPerformanceError::AlreadyExists
-    } else {
-        SiteReplicationPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> SiteReplicationPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        SiteReplicationPerformanceError::AlreadyExists
-    } else {
-        SiteReplicationPerformanceError::Io(error)
     }
 }
 
@@ -1442,12 +1132,6 @@ fn resource_names_match(request: &SiteReplicationPerformanceRequest) -> bool {
         && request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
 }
 
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
 fn opaque_alias(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1472,13 +1156,6 @@ fn scratch_bucket(value: &str) -> bool {
         && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && !value.contains("..")
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn build_feature(value: &str) -> bool {
@@ -1521,13 +1198,6 @@ fn unix_now() -> Result<i64, SiteReplicationPerformanceError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| SiteReplicationPerformanceError::InvalidRequest)?;
     i64::try_from(duration.as_secs()).map_err(|_| SiteReplicationPerformanceError::InvalidRequest)
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]

@@ -900,11 +900,28 @@ mod serial_tests {
             HealObjectDisposition::MetadataHealthy
         );
 
+        // An ordinary omitted selector resolves latest but cannot certify its UUID.
         let omitted = heal_storage
+            .heal_object_with_receipt(bucket, object, None, &mrf_opts)
+            .await
+            .expect("ordinary heal without an explicit marker ID");
+        assert!(omitted.receipt.is_none());
+
+        // Durable MRF instead targets the null slot. Only its absence is proven.
+        let missing_null = heal_storage
             .heal_mrf_object_at_incarnation(bucket, object, None, incarnation, &mrf_opts)
             .await
             .expect("null selector must not certify a UUID marker");
-        assert!(omitted.receipt.is_none());
+        assert!(missing_null.error.is_none(), "{:?}", missing_null.error);
+        let absence = missing_null.receipt.expect("the null slot is absent on every drive");
+        assert_eq!(absence.disposition, HealObjectDisposition::AuthoritativelyAbsent);
+        assert_eq!(absence.identity.bucket, bucket);
+        assert_eq!(absence.identity.object, object);
+        assert_eq!(absence.identity.version_id, None);
+        assert_eq!(absence.identity.bucket_incarnation_id, Some(incarnation));
+        assert_eq!(absence.identity.pool_index, mrf_opts.pool);
+        assert_eq!(absence.identity.set_index, mrf_opts.set);
+        assert!(!absence.deep_check_observed);
 
         let mut wrong_marker = physical_version(&disk_paths[0], bucket, object, &marker);
         let wrong_incarnation = uuid::Uuid::new_v4();

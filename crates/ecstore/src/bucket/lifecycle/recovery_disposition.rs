@@ -920,15 +920,7 @@ pub(crate) async fn create_recovery_disposition_if_absent(
         return Err(Error::PreconditionFailed);
     }
     let encoded = disposition.encode().map_err(disposition_store_error)?;
-    let mut write_options = ObjectOptions {
-        max_parity: true,
-        write_completion: WriteCompletion::TailDrained,
-        http_preconditions: Some(HTTPPreconditions {
-            if_none_match: Some("*".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut write_options = ObjectOptions::record_write_if_absent();
     write_options.add_namespace_lock_guard(&control_guard);
     write_options.add_namespace_lock_guard(&source_guard);
     if !locks_current() {
@@ -1738,15 +1730,7 @@ async fn save_recovery_disposition_step_fenced(
         return Err(Error::PreconditionFailed);
     }
     let encoded = next.encode().map_err(disposition_store_error)?;
-    let mut options = ObjectOptions {
-        max_parity: true,
-        write_completion: WriteCompletion::TailDrained,
-        http_preconditions: Some(HTTPPreconditions {
-            if_match: Some(current.etag.clone()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut options = ObjectOptions::record_write_if_match(current.etag.clone());
     options.add_namespace_lock_guard(control_guard);
     options.add_namespace_lock_guard(source_guard);
     let write_result = config_boundary::save_config_with_opts(api.clone(), &object, encoded, &options).await;

@@ -16,7 +16,7 @@ use super::harness::{
     DistCluster, DistLayout, TestResult, assert_object_bytes, cluster_admin_ok, get_object_bytes, payload_for, put_object,
     retrying_get_equals, retrying_put, s3_probe_client, s3_probe_error_code, unique_bucket, wait_for_ready, wait_until,
 };
-use crate::chaos::{census_object_version_on_disk, signed_admin_post};
+use crate::chaos::{census_object_version_on_disk, start_heal_job};
 use crate::common::{build_test_s3_config, init_logging};
 use crate::fault_proxy::FaultMode;
 use aws_sdk_s3::Client;
@@ -57,7 +57,7 @@ async fn ec4_partial_node_return_restores_read_write_quorum() -> TestResult {
         ],
     )
     .await?;
-    let storage = cluster_admin_ok(&dist.cluster, http::Method::GET, "/rustfs/admin/v3/storageinfo", None).await?;
+    let storage = cluster_admin_ok(&dist.cluster, http::Method::GET, "/rustfs/admin/v5/storage?view=DETAIL", None).await?;
     let storage: serde_json::Value = serde_json::from_str(&storage)?;
     let storage: rustfs_madmin::StorageInfo = serde_json::from_value(storage["info"].clone())?;
     assert_eq!(storage.disks.len(), 16);
@@ -225,8 +225,16 @@ async fn fresh_drive_replacement_is_physically_healed_without_data_change() -> T
     wait_for_ready(&dist.cluster).await?;
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-    let heal_url = format!("{}/rustfs/admin/v3/heal/{bucket}?forceStart=true", dist.cluster.nodes[1].admin_url());
-    signed_admin_post(&heal_url, Some(heal_body), &dist.cluster.access_key, &dist.cluster.secret_key).await?;
+    start_heal_job(
+        &dist.cluster.nodes[1].admin_url(),
+        Some(&bucket),
+        None,
+        heal_body,
+        true,
+        &dist.cluster.access_key,
+        &dist.cluster.secret_key,
+    )
+    .await?;
     wait_until(
         Duration::from_secs(90),
         || async {

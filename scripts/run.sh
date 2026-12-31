@@ -18,16 +18,7 @@ set -e
 # RustFS Startup Script
 # This script sets up environment variables and starts the RustFS service
 
-# check ./rustfs/static/index.html not exists
-if [ ! -f ./rustfs/static/index.html ]; then
-    echo "Downloading rustfs-console-latest.zip"
-    # download rustfs-console-latest.zip do not show log
-    curl -s -L "https://dl.rustfs.com/artifacts/console/rustfs-console-latest.zip" -o tempfile.zip && unzip -q -o tempfile.zip -d ./rustfs/static && rm tempfile.zip
-fi
-
-if [ -z "$SKIP_BUILD" ]; then
-    cargo build -p rustfs --bins
-fi
+python3 scripts/release/console_assets.py --reuse
 
 current_dir=$(pwd)
 echo "Current directory: $current_dir"
@@ -59,6 +50,7 @@ export RUSTFS_ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs-admin}"
 export RUSTFS_SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs-secret}"
 export RUSTFS_RPC_SECRET="${RUSTFS_RPC_SECRET:-rustfs-rpc-secret}"
 export RUSTFS_REGION="${RUSTFS_REGION:-us-east-1}"
+export RUSTFS_ADMIN_LEGACY_ON_S3="${RUSTFS_ADMIN_LEGACY_ON_S3:-false}"
 export RUSTFS_CONSOLE_ENABLE="${RUSTFS_CONSOLE_ENABLE:-true}"
 export RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS:-127.0.0.1:9001}"
 if [ -z "${RUSTFS_CORS_ALLOWED_ORIGINS+x}" ]; then

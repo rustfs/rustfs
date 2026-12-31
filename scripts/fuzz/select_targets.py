@@ -105,6 +105,7 @@ ALL_TARGETS = (
 FULL_TRIGGER_PATTERNS = (
     "fuzz/**",
     "scripts/fuzz/**",
+    ".github/actions/upload-fuzz-part/**",
     ".github/workflows/fuzz.yml",
     "Cargo.toml",
     "Cargo.lock",
@@ -220,6 +221,7 @@ MUTANT_TRIGGER_PATTERNS = (
     "crates/notify/**",
     "fuzz/**",
     "scripts/fuzz/**",
+    ".github/actions/upload-fuzz-part/**",
     ".github/workflows/fuzz.yml",
     "Cargo.toml",
     "Cargo.lock",

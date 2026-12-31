@@ -137,7 +137,7 @@ slab.workspace = true
 hashbrown.workspace = true
 hotpath.workspace = true
 rustfs-filemeta.workspace = true
-rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
+rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "smithy", "string"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
 rustfs-dst-runtime = { workspace = true, optional = true }
@@ -244,6 +244,7 @@ metrics = { workspace = true }
 # The guard scripts/check_no_tokio_io_uring.sh allows an explicit
 # io-uring integration; only the tokio "io-uring" runtime feature is banned.
 [target.'cfg(target_os = "linux")'.dependencies]
+rustfs-cgroup-resources.workspace = true
 # Native completion owners keep physical I/O leases alive after cancellation.
 rustfs-uring = "0.4.0"
 

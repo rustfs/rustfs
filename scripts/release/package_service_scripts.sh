@@ -54,13 +54,24 @@ reload_changed_unit() {
     if [ -f "$unit_state" ]; then
         before=$(cat "$unit_state")
         after=$(unit_fingerprint)
-        if [ "$before" != "$after" ]; then
+        if [ "$before" != "$after" ] || [ "${require_parse:-0}" -eq 1 ]; then
             systemctl daemon-reload
         fi
         rm -f "$unit_state"
-    elif [ "$(systemctl show -p NeedDaemonReload --value rustfs.service 2>/dev/null || true)" = yes ]; then
+    else
         # A manual reconfigure or a retry can run without the pre-install hook.
-        systemctl daemon-reload
+        if [ "${require_parse:-0}" -eq 1 ]; then
+            need_reload=$(systemctl show -p NeedDaemonReload --value rustfs.service)
+            case $need_reload in
+                yes|no) ;;
+                *) echo "error: unable to determine whether systemd needs a reload" >&2; return 1 ;;
+            esac
+        else
+            need_reload=$(systemctl show -p NeedDaemonReload --value rustfs.service 2>/dev/null || true)
+        fi
+        if [ "$need_reload" = yes ]; then
+            systemctl daemon-reload
+        fi
     fi
 }
 SCRIPT
@@ -109,9 +120,10 @@ SCRIPT
         ;;
     esac
     ;;
-  after-install)
+  after-install|refresh-paths)
     printf '%s\n' '#!/bin/sh' 'set -e'
     emit_unit_reload
+    if [[ "$1" == after-install ]]; then
     cat <<'SCRIPT'
 if ! getent passwd rustfs > /dev/null 2>&1; then
     useradd -r -s /bin/false -d /opt/rustfs rustfs
@@ -122,16 +134,68 @@ if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
     chown root:rustfs /etc/default/rustfs
     chmod 660 /etc/default/rustfs
 fi
+SCRIPT
+    else
+    cat <<'SCRIPT'
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+        echo "Usage: refresh-systemd-paths"
+        exit 0
+    fi
+    echo "Usage: refresh-systemd-paths" >&2
+    exit 2
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    echo "error: run this command as root" >&2
+    exit 1
+fi
+if [ ! -f /etc/default/rustfs ] || [ -L /etc/default/rustfs ]; then
+    echo "error: /etc/default/rustfs must be a regular, non-symlink file" >&2
+    exit 1
+fi
+if [ ! -d /run/systemd/system ]; then
+    echo "error: systemd is not running" >&2
+    exit 1
+fi
+if [ -L "$dropin_dir" ] || { [ -e "$dropin_dir" ] && [ ! -d "$dropin_dir" ]; } ||
+    [ -L "$dropin_file" ] || { [ -e "$dropin_file" ] && [ ! -f "$dropin_file" ]; }; then
+    echo "error: unsafe systemd drop-in path: $dropin_file" >&2
+    exit 1
+fi
+if [ -f "$dropin_file" ]; then
+    IFS= read -r first_line < "$dropin_file" || first_line=
+    if [ "$first_line" != "$dropin_marker" ]; then
+        echo "error: refusing to replace unmanaged systemd drop-in: $dropin_file" >&2
+        exit 1
+    fi
+fi
+exec 9< /etc/default/rustfs
+if ! flock -s -w 30 9; then
+    echo "error: unable to lock /etc/default/rustfs for reading" >&2
+    exit 1
+fi
+if [ -L /etc/default/rustfs ] ||
+    { [ -e /proc/self/fd/9 ] && ! [ /etc/default/rustfs -ef /proc/self/fd/9 ]; }; then
+    echo "error: configuration file changed while acquiring its lock; retry" >&2
+    exit 1
+fi
+require_parse=1
+SCRIPT
+    fi
+    cat <<'SCRIPT'
 input_snapshot=
 filtered_paths_file=
 path_check_cache=
+dropin_tmp=
 cleanup_path_temp() {
     if [ -n "${input_snapshot:-}" ]; then rm -rf "$input_snapshot"; fi
     if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi
     if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi
+    if [ -n "${dropin_tmp:-}" ]; then rm -f "$dropin_tmp"; fi
     input_snapshot=
     filtered_paths_file=
     path_check_cache=
+    dropin_tmp=
 }
 trap cleanup_path_temp EXIT
 trap 'cleanup_path_temp; trap - HUP; kill -s HUP $$' HUP
@@ -139,6 +203,7 @@ trap 'cleanup_path_temp; trap - INT; kill -s INT $$' INT
 trap 'cleanup_path_temp; trap - TERM; kill -s TERM $$' TERM
 path_has_symlink_component() {
     path=$1
+    symlinks_only=${2:-0}
     prefix=
     rest=${path#/}
     while [ -n "$rest" ]; do
@@ -148,7 +213,7 @@ path_has_symlink_component() {
         esac
         [ -n "$component" ] || continue
         prefix="$prefix/$component"
-        if [ -n "$rest" ] && [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
+        if [ "$symlinks_only" -eq 0 ] && [ -n "$rest" ] && [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
             continue
         fi
         if [ -L "$prefix" ]; then
@@ -156,6 +221,9 @@ path_has_symlink_component() {
         fi
         if [ ! -e "$prefix" ]; then
             return 1
+        fi
+        if [ "$symlinks_only" -eq 1 ]; then
+            continue
         fi
         if [ -z "$rest" ]; then
             continue
@@ -186,7 +254,12 @@ if input_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null)
     # before allowing awk to publish any part of the configuration.
     # Count raw bytes before CRLF normalization, including a possible extra
     # byte from head. Never parse a truncated configuration.
-    if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" ||
+    if [ "${require_parse:-0}" -eq 1 ]; then
+        head -c 1048577 <&9 > "$input_snapshot/raw" || parse_failed=1
+    else
+        head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" || parse_failed=1
+    fi
+    if [ "$parse_failed" -ne 0 ] ||
         ! input_bytes=$(wc -c < "$input_snapshot/raw") ||
         ! [ "$input_bytes" -le 1048576 ] ||
         ! LC_ALL=C tr '\000' '\037' < "$input_snapshot/raw" > "$input_snapshot/text"; then
@@ -197,7 +270,7 @@ else
     parse_failed=1
 fi
 if [ "$parse_failed" -eq 0 ]; then
-configured_paths=$(LC_ALL=C awk '
+configured_paths=$(LC_ALL=C awk -v strict_refresh="${require_parse:-0}" '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
@@ -219,6 +292,7 @@ BEGIN {
     word_total = 0
     expansion_total = 0
     parse_fatal = 0
+    saved_count = 0
 }
 function normalize_path(path) {
     gsub(/\/+/, "/", path)
@@ -236,13 +310,16 @@ function is_protected_path(path) {
     if (path ~ /^\/(opt|srv|mnt|media)$/) return 1
     return 0
 }
+function base_writable(path) {
+    return path ~ /^\/(data\/rustfs|opt\/rustfs|var\/lib\/rustfs|var\/log\/rustfs)(\/|$)/ || path == "/etc/default/rustfs"
+}
 function valid_path(path,    n, parts, i, comp) {
     if (path == "" || path == "/" || substr(path, 1, 1) != "/") return 0
     if (length(path) > MAX_PATH_LEN) return 0
     if (path ~ /[\001-\037\177]/) return 0
     if (index(path, "\\") > 0 || index(path, "\"") > 0) return 0
     if (path ~ /\/\//) return 0
-    if (is_protected_path(path)) return 0
+    if (is_protected_path(path) && !(strict_refresh && base_writable(path))) return 0
     n = split(path, parts, "/")
     for (i = 2; i <= n; i++) {
         comp = parts[i]
@@ -552,7 +629,44 @@ function parse_tokens(raw,    i, n, ch, next_ch, j, c) {
     }
     return 1
 }
-function process_line(logical,    eq, key, kind, k, count, words, j) {
+function process_assignment(key, raw,    kind, k, count, words, j, word, accepted, relative_path) {
+    kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
+    if (!parse_tokens(raw)) {
+        if (strict_refresh) parse_fatal = 1
+        return
+    }
+    if (kind == "volumes") {
+        for (k = 1; k <= tcount; k++) {
+            count = split(tokens[k], words, /[[:space:]]+/)
+            for (j = 1; j <= count; j++) {
+                word = words[j]
+                if (word == "") continue
+                if (++word_total > MAX_WORDS) {
+                    parse_fatal = 1
+                    return
+                }
+                if (word ~ /^https?:\/\//) accepted = emit_token(word, 1)
+                else if (substr(word, 1, 1) == "/") accepted = emit_token(word, 0)
+                else {
+                    accepted = (word !~ /(^|\/)\.\.(\/|$)/ && word !~ /:\/\//)
+                    if (strict_refresh && accepted) {
+                        relative_path = "/opt/rustfs/" word
+                        while (gsub(/\/\.\//, "/", relative_path)) {}
+                        sub(/\/\.$/, "", relative_path)
+                        accepted = emit_token(relative_path, 0)
+                    }
+                }
+                if (strict_refresh && !accepted) parse_fatal = 1
+            }
+        }
+    } else {
+        if (tcount == 0 || (tcount == 1 && tokens[1] == "")) return
+        if (tcount != 1 || !emit_literal_path(tokens[1])) {
+            if (strict_refresh) parse_fatal = 1
+        }
+    }
+}
+function process_line(logical,    eq, key) {
     sub(/^[ \t]+/, "", logical)
     sub(/^export[ \t]+/, "", logical)
     eq = index(logical, "=")
@@ -560,25 +674,9 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     key = substr(logical, 1, eq - 1)
     sub(/[ \t]+$/, "", key)
     if (key !~ /^(RUSTFS_CONFIG_FILE|RUSTFS_VOLUMES|MINIO_VOLUMES|RUSTFS_TARGET_STORE_DIR|RUSTFS_OBS_LOG_DIRECTORY|RUSTFS_KMS_KEY_DIR|RUSTFS_TLS_PUBLISH_DIR|RUSTFS_KMS_BACKUP_DIR|RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR|(RUSTFS|MINIO)_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?)$/) return
-    kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
-    if (!parse_tokens(substr(logical, eq + 1))) return
-    if (kind == "volumes") {
-        for (k = 1; k <= tcount; k++) {
-            count = split(tokens[k], words, /[[:space:]]+/)
-            for (j = 1; j <= count; j++) {
-                if (words[j] == "") continue
-                if (++word_total > MAX_WORDS) {
-                    parse_fatal = 1
-                    return 0
-                }
-                if (words[j] ~ /^https?:\/\//) emit_token(words[j], 1)
-                else if (substr(words[j], 1, 1) == "/") emit_token(words[j], 0)
-            }
-        }
-    } else {
-        if (tcount != 1) return
-        emit_literal_path(tokens[1])
-    }
+    # Environment files and the runtime parser keep the last assignment of each key.
+    if (!(key in saved_values)) saved_keys[++saved_count] = key
+    saved_values[key] = substr(logical, eq + 1)
 }
 {
     if (index($0, "\037") > 0 || length($0) > MAX_LINE_LEN) {
@@ -657,6 +755,12 @@ END {
         process_line(pending)
         if (parse_fatal) exit 2
     }
+    for (saved_i = 1; saved_i <= saved_count; saved_i++) {
+        key = saved_keys[saved_i]
+        if (substr(key, 1, 6) == "MINIO_" && (("RUSTFS_" substr(key, 7)) in saved_values)) continue
+        process_assignment(key, saved_values[key])
+        if (parse_fatal) exit 2
+    }
 }
 ' < "$input_snapshot/text") || parse_failed=1
 fi
@@ -671,25 +775,49 @@ fi
 if [ "$parse_failed" -ne 0 ]; then
     echo "warning: failed to parse /etc/default/rustfs; keeping existing systemd path drop-in" >&2
     configured_paths=
+    if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
 fi
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     filtered_paths_file=$(mktemp "${TMPDIR:-/tmp}/rustfs-paths.XXXXXX")
     path_check_cache=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-path-cache.XXXXXX")
     while IFS= read -r path; do
         [ -n "$path" ] || continue
+        base_path=0
         case $path in
-            /data/rustfs|/data/rustfs/*|/opt/rustfs|/opt/rustfs/*|/var/lib/rustfs|/var/lib/rustfs/*|/var/log/rustfs|/var/log/rustfs/*|/etc/default/rustfs) continue ;;
+            /data/rustfs|/data/rustfs/*|/opt/rustfs|/opt/rustfs/*|/var/lib/rustfs|/var/lib/rustfs/*|/var/log/rustfs|/var/log/rustfs/*|/etc/default/rustfs) base_path=1 ;;
         esac
-        if path_has_symlink_component "$path"; then
+        if [ "$base_path" -eq 1 ] && [ "${require_parse:-0}" -ne 1 ]; then continue; fi
+        if path_has_symlink_component "$path" "$base_path"; then
             echo "warning: ignoring configured path with unsafe or symlinked component: $path" >&2
+            if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
             continue
         fi
+        if [ "$base_path" -eq 1 ]; then continue; fi
         printf '%s\n' "$path" >> "$filtered_paths_file"
     done <<EOF
 $configured_paths
 EOF
     configured_paths=$(cat "$filtered_paths_file")
     cleanup_path_temp
+fi
+if [ "${require_parse:-0}" -eq 1 ] && {
+    [ -L /etc/default/rustfs ] ||
+    { [ -e /proc/self/fd/9 ] && ! [ /etc/default/rustfs -ef /proc/self/fd/9 ]; }
+}; then
+    echo "error: configuration file changed during refresh; retry" >&2
+    exit 1
+fi
+dropin_managed=0
+if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
+    IFS= read -r first_line < "$dropin_file" || first_line=
+    if [ "$first_line" != "$dropin_marker" ]; then
+        echo "warning: refusing to replace unmanaged systemd drop-in: $dropin_file" >&2
+        if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
+        configured_paths=
+        parse_failed=1
+    else
+        dropin_managed=1
+    fi
 fi
 if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
@@ -714,14 +842,31 @@ EOF
             rm -f "$dropin_tmp"
         else
             mark_unit_changed
-            mv -f "$dropin_tmp" "$dropin_file"
+            if [ "$dropin_managed" -eq 1 ]; then
+                mv -f "$dropin_tmp" "$dropin_file"
+            else
+                if ! ln -T "$dropin_tmp" "$dropin_file"; then
+                    echo "error: unable to create systemd drop-in without replacing an existing file: $dropin_file" >&2
+                    exit 1
+                fi
+                rm -f "$dropin_tmp"
+            fi
         fi
+        dropin_tmp=
     fi
-elif [ "$parse_failed" -eq 0 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+elif [ "$parse_failed" -eq 0 ] && [ "$dropin_managed" -eq 1 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
     mark_unit_changed
     rm -f "$dropin_file"
 fi
 fi
+SCRIPT
+    if [[ "$1" == refresh-paths ]]; then
+        cat <<'SCRIPT'
+reload_changed_unit
+echo "RustFS systemd paths refreshed; restart rustfs.service to apply them."
+SCRIPT
+    else
+    cat <<'SCRIPT'
 if [ -d /run/systemd/system ]; then
     reload_changed_unit
     if [ "${1:-}" = configure ]; then
@@ -752,6 +897,7 @@ if [ -d /run/systemd/system ]; then
     fi
 fi
 SCRIPT
+    fi
     ;;
   before-remove)
     printf '%s\n' '#!/bin/sh' 'set -e'
@@ -781,9 +927,12 @@ SCRIPT
     cat <<'SCRIPT'
 case ${1:-} in
     0|remove|purge)
-        if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
-            mark_unit_changed
-            rm -f "$dropin_file"
+        if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
+            IFS= read -r first_line < "$dropin_file" || first_line=
+            if [ "$first_line" = "$dropin_marker" ]; then
+                mark_unit_changed
+                rm -f "$dropin_file"
+            fi
         fi
         ;;
     disappear|deconfigure) ;;
@@ -807,7 +956,7 @@ fi
 SCRIPT
     ;;
   *)
-    echo "usage: $0 {before-install|after-install|before-remove|after-remove|rpm-before-install|rpm-before-upgrade|rpm-posttrans}" >&2
+    echo "usage: $0 {before-install|after-install|refresh-paths|before-remove|after-remove|rpm-before-install|rpm-before-upgrade|rpm-posttrans}" >&2
     exit 2
     ;;
 esac

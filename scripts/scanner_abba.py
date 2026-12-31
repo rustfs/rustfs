@@ -755,7 +755,7 @@ def collect_live(prepared, request, request_path, adapter):
     interval_seconds = 60
     sample_count = request["duration_seconds"] // interval_seconds + 1
     collector_timeout_seconds = (sample_count - 1) * interval_seconds + 300
-    args = ["bash", str(collector), "--alias", connection["alias"], "--endpoint", connection["endpoint"],
+    args = ["bash", str(collector), "--alias", connection["alias"], "--admin-endpoint", connection["endpoint"],
             "--metrics-endpoints", connection["metrics_endpoints"], "--deployment", "distributed",
             "--samples", str(sample_count), "--interval-secs", str(interval_seconds),
             "--out-dir", str(output)]

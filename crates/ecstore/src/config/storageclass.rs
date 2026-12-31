@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::kv;
 use crate::error::{Error, Result};
-use rustfs_config::server_config::{KV, KVS};
+use rustfs_config::server_config::KVS;
 use serde::{Deserialize, Serialize};
 use std::env::{self, VarError};
 use std::sync::LazyLock;
@@ -181,26 +182,10 @@ pub static DEFAULT_INLINE_BLOCK: usize = 128 * 1024;
 
 pub static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     let kvs = vec![
-        KV {
-            key: CLASS_STANDARD.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: CLASS_RRS.to_owned(),
-            value: DEFAULT_RRS_STORAGE_CLASS.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OPTIMIZE.to_owned(),
-            value: "availability".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: INLINE_BLOCK.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
+        kv(CLASS_STANDARD, "", false),
+        kv(CLASS_RRS, DEFAULT_RRS_STORAGE_CLASS, false),
+        kv(OPTIMIZE, "availability", false),
+        kv(INLINE_BLOCK, "", true),
     ];
 
     KVS(kvs)
@@ -337,6 +322,22 @@ impl Config {
             shard_size <= inline_block / 8
         } else {
             shard_size <= inline_block
+        }
+    }
+
+    /// Per-shard inline admission for writes. Versioned buckets normally use
+    /// one eighth of the per-shard budget so long version histories do not
+    /// grow `xl.meta` without bound. A single-drive `1+0` deployment has no
+    /// erasure fan-out (one shard is the whole object) and its versioned
+    /// histories are already bounded by [`Self::versioned_inline_history_fits`],
+    /// so a versioned write may use the same per-shard budget as an unversioned
+    /// object. Multi-drive erasure layouts, including `1+N` layouts with a
+    /// single data shard, keep the existing one-eighth policy.
+    pub(crate) fn should_inline_write(&self, shard_size: i64, data_shards: usize, parity_shards: usize, versioned: bool) -> bool {
+        if versioned && data_shards == 1 && parity_shards == 0 {
+            self.should_inline(shard_size, data_shards, false)
+        } else {
+            self.should_inline(shard_size, data_shards, versioned)
         }
     }
 
@@ -722,6 +723,10 @@ mod tests {
         assert!(!default.versioned_inline_history_fits(16 * 1024, 32));
         assert!(default.versioned_inline_history_fits(8 * 1024, 63));
         assert!(!default.versioned_inline_history_fits(8 * 1024, 64));
+        assert!(default.versioned_inline_history_fits(64 * 1024, 7));
+        assert!(!default.versioned_inline_history_fits(64 * 1024, 8));
+        assert!(default.versioned_inline_history_fits(128 * 1024, 3));
+        assert!(!default.versioned_inline_history_fits(128 * 1024, 4));
         assert!(default.versioned_inline_history_fits(0, usize::MAX));
         assert!(default.versioned_inline_history_fits(2048, usize::MAX));
         assert!(!default.versioned_inline_history_fits(16 * 1024, usize::MAX));
@@ -739,6 +744,31 @@ mod tests {
             ..Default::default()
         };
         assert!(explicit.versioned_inline_history_fits(16 * 1024, 128));
+    }
+
+    #[test]
+    fn single_drive_versioned_writes_use_the_full_inline_block_budget() {
+        let config = Config::default();
+        for size in [1, 16 * 1024, 16 * 1024 + 1, 64 * 1024, 128 * 1024] {
+            assert!(
+                config.should_inline_write(size, 1, 0, true),
+                "single-drive versioned size {size} should inline"
+            );
+        }
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, 0, true));
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, 0, false));
+        // Multi-drive erasure layouts, including 1+N, keep the MinIO-compatible
+        // one-eighth budget.
+        assert!(config.should_inline_write(16 * 1024, 8, 4, true));
+        assert!(!config.should_inline_write(16 * 1024 + 1, 8, 4, true));
+        for parity_shards in 1..=3 {
+            assert!(config.should_inline_write(16 * 1024, 1, parity_shards, true));
+            assert!(!config.should_inline_write(16 * 1024 + 1, 1, parity_shards, true));
+        }
+        // The read-side policy is unchanged; existing inline placement is read
+        // from persisted metadata, not recomputed from this write budget.
+        assert!(config.should_inline(16 * 1024, 1, true));
+        assert!(!config.should_inline(16 * 1024 + 1, 1, true));
     }
 
     #[test]

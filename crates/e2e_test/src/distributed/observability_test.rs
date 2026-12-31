@@ -164,7 +164,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
     let (status, body) = admin_request(
         &dist.cluster.nodes[0].url,
         Method::GET,
-        "/rustfs/admin/v3/info",
+        "/rustfs/admin/v5/cluster?view=DETAIL",
         None,
         &dist.cluster.access_key,
         &dist.cluster.secret_key,
@@ -172,7 +172,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND, "admin info on the S3 listener: {body}");
 
-    let info_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v3/info", None).await?;
+    let info_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v5/cluster?view=DETAIL", None).await?;
     let info: Value = serde_json::from_str(&info_body)?;
     assert!(info.get("inventory").is_none(), "inventory requires explicit opt-in");
     let servers = info["info"]["servers"]
@@ -180,7 +180,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
         .ok_or_else(|| format!("admin info omitted servers: {info}"))?;
     assert_eq!(servers.len(), 4, "admin info did not report all four nodes: {info}");
 
-    let storage_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v3/storageinfo", None).await?;
+    let storage_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v5/storage?view=DETAIL", None).await?;
     let storage: Value = serde_json::from_str(&storage_body)?;
     let disks = storage["info"]["disks"]
         .as_array()
@@ -200,7 +200,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
         let (status, metrics_body) = admin_request(
             &node.admin_url(),
             Method::GET,
-            "/rustfs/admin/v3/realtime?n=1&by-host=true&by-disk=true",
+            "/rustfs/admin/media/v5/realtime?n=1&by-host=true&by-disk=true",
             None,
             &dist.cluster.access_key,
             &dist.cluster.secret_key,
@@ -221,7 +221,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
             Duration::from_secs(30),
             || async {
                 let frame: Value = serde_json::from_str(
-                    &node_admin_body(&dist, node_idx, "/rustfs/admin/v3/realtime?scope=cluster&types=1&n=1").await?,
+                    &node_admin_body(&dist, node_idx, "/rustfs/admin/media/v5/realtime?scope=cluster&types=1&n=1").await?,
                 )?;
                 assert_eq!(frame["final"], true);
                 let summary = &frame["cluster_scanner"];
@@ -236,13 +236,13 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
         .await?;
     }
 
-    let targets_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v3/audit/target/list", None).await?;
+    let targets_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v5/auditTargets", None).await?;
     let targets: Value = serde_json::from_str(&targets_body)?;
-    let configured = targets["audit_endpoints"]
+    let configured = targets["auditTargets"]
         .as_array()
-        .ok_or_else(|| format!("audit target list omitted audit_endpoints: {targets}"))?
+        .ok_or_else(|| format!("audit target list omitted auditTargets: {targets}"))?
         .iter()
-        .any(|target| target["account_id"].as_str() == Some("distributed") && target["service"].as_str() == Some("webhook"));
+        .any(|target| target["name"] == "auditTargets/webhook:distributed");
     assert!(configured, "configured audit webhook was missing: {targets}");
 
     let bucket = unique_bucket("audit");
@@ -275,9 +275,31 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
     wait_until(
         Duration::from_secs(30),
         || async {
-            let body = node_admin_body(&dist, 1, "/rustfs/admin/v3/info?include=inventory").await?;
+            let body = node_admin_body(&dist, 1, "/rustfs/admin/v5/dataUsage").await?;
             let response: Value = serde_json::from_str(&body)?;
-            let inventory: rustfs_madmin::ClusterInventory = serde_json::from_value(response["inventory"].clone())?;
+            let count = |field: &str| -> TestResult<Option<u64>> {
+                response
+                    .get(field)
+                    .map(|value| {
+                        let decimal = value.as_str().ok_or_else(|| format!("{field} must be a decimal string"))?;
+                        Ok(decimal.parse::<u64>()?)
+                    })
+                    .transpose()
+            };
+            let inventory = rustfs_madmin::ClusterInventory {
+                current_buckets: count("currentBuckets")?,
+                measured_buckets: count("measuredBuckets")?,
+                measured_objects: count("objects")?,
+                measured_bytes: count("usedBytes")?,
+                converged: response
+                    .get("converged")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?,
+                snapshot_at: response
+                    .get("sampleTime")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?,
+            };
             if inventory.current_buckets != Some(2) {
                 return Ok(false);
             }
@@ -323,7 +345,7 @@ async fn node_admin_body(dist: &DistCluster, node: usize, path: &str) -> TestRes
 }
 
 async fn http_put_counts(dist: &DistCluster, node: usize) -> TestResult<[u64; 2]> {
-    let body = node_admin_body(dist, node, "/rustfs/admin/v3/realtime?types=512&by-host=true&n=1").await?;
+    let body = node_admin_body(dist, node, "/rustfs/admin/media/v5/realtime?types=512&by-host=true&n=1").await?;
     let sample: RealtimeMetrics = serde_json::from_str(body.lines().next().ok_or("empty HTTP metrics stream")?)?;
     assert!(sample.errors.is_empty(), "HTTP metrics returned errors: {:?}", sample.errors);
     let http = sample.aggregated.http.ok_or("HTTP metrics missing at WARN log level")?;
@@ -378,9 +400,9 @@ async fn verify_write_observations_during_peer_failure(dist: &DistCluster, bucke
     }
 
     // Refresh provenance immediately before the first failed probe, within the cache age budget.
-    node_admin_body(dist, 0, "/rustfs/admin/v3/storageinfo").await?;
+    node_admin_body(dist, 0, "/rustfs/admin/v5/storage?view=DETAIL").await?;
     let mut suspended = [dist.cluster.nodes[2].suspend()?, dist.cluster.nodes[3].suspend()?];
-    let storage: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v3/storageinfo").await?)?;
+    let storage: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v5/storage?view=DETAIL").await?)?;
     let observations = storage["info"]["observations"]
         .as_array()
         .ok_or("storageinfo omitted observations")?;
@@ -409,7 +431,7 @@ async fn verify_write_observations_during_peer_failure(dist: &DistCluster, bucke
         }
     }
 
-    let snapshot: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v4/cluster/snapshot").await?)?;
+    let snapshot: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v5/clusterSnapshot?view=DETAIL").await?)?;
     let metadata = &snapshot["snapshot"]["pool_meta_write_gate"];
     assert_eq!(
         metadata["state"], "writable",
@@ -434,7 +456,7 @@ async fn verify_write_observations_during_peer_failure(dist: &DistCluster, bucke
     wait_until(
         Duration::from_secs(90),
         || async {
-            let storage: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v3/storageinfo").await?)?;
+            let storage: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v5/storage?view=DETAIL").await?)?;
             let observations = storage["info"]["observations"]
                 .as_array()
                 .ok_or("recovery omitted observations")?;

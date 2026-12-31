@@ -1868,6 +1868,31 @@ impl ObjectOptions {
         self.shard_integrity_write_mode = Some(source.shard_integrity_write_mode());
     }
 
+    /// Internal record writes drain rename fan-out at maximum parity. Callers
+    /// retain responsibility for locks, commit guards and ETag validation.
+    pub(crate) fn conditional_record_write(http_preconditions: HTTPPreconditions) -> Self {
+        Self {
+            max_parity: true,
+            write_completion: WriteCompletion::TailDrained,
+            http_preconditions: Some(http_preconditions),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn record_write_if_absent() -> Self {
+        Self::conditional_record_write(HTTPPreconditions {
+            if_none_match: Some("*".to_owned()),
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn record_write_if_match(etag: String) -> Self {
+        Self::conditional_record_write(HTTPPreconditions {
+            if_match: Some(etag),
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn with_capacity_expected_data_bytes(expected_data_bytes: Option<usize>) -> Self {
         Self {
             decommission_capacity: expected_data_bytes.map(|expected_data_bytes| {

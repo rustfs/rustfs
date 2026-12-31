@@ -283,6 +283,57 @@ pub fn internode_rpc_max_message_size() -> usize {
 pub const READ_STREAM_REQUEST_LIMIT: usize = 16 * 1024;
 pub const READ_STREAM_RESPONSE_LIMIT: usize = 256 * 1024;
 pub const READ_STREAM_VERSION: u32 = 1;
+pub const RENAME_STREAM_PATH: &str = "/node_service.RenameStreamService/RenameDataStream";
+pub const RENAME_STREAM_VERSION_HEADER: &str = "x-rustfs-rename-stream-version";
+pub const RENAME_STREAM_VERSION: &str = "3";
+pub const RENAME_STREAM_SESSION_LIMIT: &str = "rename session limit";
+/// Admission bound for a new rename request, not for the overwritten metadata.
+pub const RENAME_STREAM_LIMIT: usize = 128 * 1024;
+pub const RENAME_STREAM_WINDOW: usize = 32;
+pub const RENAME_STREAM_LIFETIME: Duration = Duration::from_secs(300);
+
+// A small overwrite can return a large transitioned source after publication.
+// Match the normal internode reply budget while retaining the smaller request cap.
+impl<T> proto_gen::node_service::rename_stream_service_server::RenameStreamServiceServer<T> {
+    pub fn with_rename_limits(self) -> Self {
+        let max = internode_rpc_max_message_size();
+        self.max_decoding_message_size(RENAME_STREAM_LIMIT.min(max))
+            .max_encoding_message_size(max)
+    }
+}
+
+impl<T> proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    pub fn with_rename_limits(self) -> Self {
+        let max = internode_rpc_max_message_size();
+        self.max_encoding_message_size(RENAME_STREAM_LIMIT.min(max))
+            .max_decoding_message_size(max)
+    }
+}
+
+pub fn rename_stream_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_DATA_STREAM", false))
+}
+
+impl proto_gen::node_service::RenameDataBatchRequest {
+    pub fn fits_rename_stream(&self) -> bool {
+        // Two nonces, two signatures, timestamp, IDs and protobuf framing.
+        prost::Message::encoded_len(self).saturating_add(512) <= RENAME_STREAM_LIMIT.min(internode_rpc_max_message_size())
+    }
+}
+
+impl proto_gen::node_service::RenameStreamRequest {
+    pub fn fits_stream_limit(&self) -> bool {
+        prost::Message::encoded_len(self) <= RENAME_STREAM_LIMIT.min(internode_rpc_max_message_size())
+    }
+}
+
 pub const READ_STREAM_PATH: &str = "/node_service.ReadVersionService/ReadVersionStream";
 pub const READ_STREAM_TLS_RETIRED: &str = "read stream TLS generation retired";
 
@@ -1413,12 +1464,22 @@ pub fn canonical_rename_data_batch_request_body(
     request: &proto_gen::node_service::RenameDataBatchRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
     let exact_capacity = rename_data_batch_canonical_body_capacity(request);
-    let mut body = exact_capacity.map_or_else(
-        || CanonicalBodyBuilder::new(RENAME_DATA_BATCH_CANONICAL_DOMAIN),
-        |capacity| CanonicalBodyBuilder::with_capacity(RENAME_DATA_BATCH_CANONICAL_DOMAIN, capacity),
-    );
+    let mut out = Vec::with_capacity(exact_capacity.unwrap_or_default());
     #[cfg(debug_assertions)]
-    let initial_capacity = exact_capacity.map(|_| body.body.capacity());
+    let initial_capacity = exact_capacity.map(|_| out.capacity());
+    write_canonical_rename_data_batch_request_body(request, &mut out)?;
+    #[cfg(debug_assertions)]
+    if let Some(initial_capacity) = initial_capacity {
+        debug_assert_eq!(out.capacity(), initial_capacity, "exact rename batch capacity must avoid buffer growth");
+    }
+    Ok(out)
+}
+
+pub fn write_canonical_rename_data_batch_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::RenameDataBatchRequest,
+    sink: S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(RENAME_DATA_BATCH_CANONICAL_DOMAIN, sink);
     body.push_str(&request.src_volume)?;
     body.push_str(&request.src_path)?;
     body.push_str(&request.dst_volume)?;
@@ -1429,15 +1490,7 @@ pub fn canonical_rename_data_batch_request_body(
         body.push_str(&item.disk)?;
         body.push_bytes(&item.file_info_msgpack)?;
     }
-    #[cfg(debug_assertions)]
-    if let Some(initial_capacity) = initial_capacity {
-        debug_assert_eq!(
-            body.body.capacity(),
-            initial_capacity,
-            "exact rename batch capacity must avoid buffer growth"
-        );
-    }
-    Ok(body.finish())
+    Ok(())
 }
 
 /// The fixed-MPU recovery method authenticates every wire field in its own domain.
@@ -4545,6 +4598,22 @@ fn bulk_window_override(name: &str, inherited: Option<u32>) -> Option<u32> {
     }
 }
 
+/// Keep inline rename frames off the lock and health connection when the
+/// existing bulk pool has the same HTTP/2 flow-control settings. A custom
+/// bulk window must never change the window used by this experiment.
+pub fn rename_stream_channel_class() -> ChannelClass {
+    let stream = internode_rpc_http2_stream_window();
+    let conn = internode_rpc_http2_conn_window();
+    if channel_isolation_enabled()
+        && bulk_window_override(rustfs_config::ENV_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE, stream) == stream
+        && bulk_window_override(rustfs_config::ENV_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE, conn) == conn
+    {
+        ChannelClass::Bulk
+    } else {
+        ChannelClass::Control
+    }
+}
+
 fn checked_rpc_capacity(value: usize) -> std::io::Result<usize> {
     if value > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(std::io::Error::new(
@@ -7047,6 +7116,33 @@ mod tests {
             checked_rpc_capacity(usize::MAX).expect_err("oversized capacity").kind(),
             std::io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn rename_stream_uses_isolated_channel_only_with_matching_windows() {
+        use rustfs_config::{
+            ENV_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE as conn, ENV_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE as stream,
+            ENV_INTERNODE_CHANNEL_ISOLATION as isolation, ENV_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE as base_conn,
+            ENV_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE as base_stream,
+        };
+        for (on, s, c, expected) in [
+            ("true", None, None, ChannelClass::Bulk),
+            ("false", None, None, ChannelClass::Control),
+            ("true", Some("0"), None, ChannelClass::Control),
+            ("true", None, Some("8388608"), ChannelClass::Control),
+            ("true", Some("1048576"), Some("2097152"), ChannelClass::Bulk),
+        ] {
+            temp_env::with_vars(
+                [
+                    (isolation, Some(on)),
+                    (base_stream, Some("1048576")),
+                    (base_conn, Some("2097152")),
+                    (stream, s),
+                    (conn, c),
+                ],
+                || assert_eq!(rename_stream_channel_class(), expected),
+            );
+        }
     }
 
     #[test]

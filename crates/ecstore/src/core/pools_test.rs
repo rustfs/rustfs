@@ -9718,7 +9718,9 @@ mod decommission_lock_order_tests {
         run_large_stack_current_thread_async_test("reserved-replica-reconcile", async move || {
             let (_temp_dirs, store, other_store) =
                 test_three_pool_stores_with_three_disk_sets_with_isolated_node_contexts(None).await;
-            let object = "buckets/reserved-replica-routing.json";
+            // Exercise generic replica routing outside the retired system namespaces.
+            // Conflicts under buckets/ must stop before selecting a reserved target.
+            let object = "generic-replica/reserved-replica-routing.json";
             let body = br#"{"schemaVersion":1,"generation":2}"#.to_vec();
             let old_body = br#"{"schemaVersion":1,"generation":1}"#.to_vec();
             let source_time = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20);

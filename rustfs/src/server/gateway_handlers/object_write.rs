@@ -64,37 +64,31 @@ impl Served for dto::PutObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return Box::pin(super::s3_express::execute_put_object(
-                    context.as_deref(),
-                    envelope,
-                    &target,
-                    request.into_input(),
-                ))
-                .await;
-            }
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
-            }
-            let retain_until = put_object_retain_until(&request)?;
-            let mut input = native_input(request.into_input(), retain_until);
-            input.version_id = request_version_id(&envelope);
-            if let Some(algorithm) = trailer_checksum_algorithm(&envelope)? {
-                input.checksum_algorithm = Some(algorithm.wire_name().to_owned());
-                input.capture_frame_trailers();
-            }
-            let output = DefaultObjectUsecase::with_context(context)
-                .execute_put_object(envelope, input)
-                .await?;
-            native_output(output)
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return Box::pin(super::s3_express::execute_put_object(
+                context.as_deref(),
+                envelope,
+                &target,
+                request.into_input(),
+            ))
+            .await;
+        }
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
+        }
+        let retain_until = put_object_retain_until(&request)?;
+        let mut input = native_input(request.into_input(), retain_until);
+        input.version_id = request_version_id(&envelope);
+        if let Some(algorithm) = trailer_checksum_algorithm(&envelope)? {
+            input.checksum_algorithm = Some(algorithm.wire_name().to_owned());
+            input.capture_frame_trailers();
+        }
+        let output = DefaultObjectUsecase::with_context(context)
+            .execute_put_object(envelope, input)
+            .await?;
+        native_output(output)
+    });
 }
 
 impl Served for dto::UploadPart {
@@ -113,28 +107,22 @@ impl Served for dto::UploadPart {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return Box::pin(super::s3_express::execute_upload_part(
-                    context.as_deref(),
-                    envelope,
-                    &target,
-                    request.into_input(),
-                ))
-                .await;
-            }
-            let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
-            let output = DefaultMultipartUsecase::with_context(context)
-                .execute_upload_part_with_audit(envelope, input)
-                .await?;
-            native_part_output(output)
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return Box::pin(super::s3_express::execute_upload_part(
+                context.as_deref(),
+                envelope,
+                &target,
+                request.into_input(),
+            ))
+            .await;
+        }
+        let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
+        let output = DefaultMultipartUsecase::with_context(context)
+            .execute_upload_part_with_audit(envelope, input)
+            .await?;
+        native_part_output(output)
+    });
 }
 
 fn trailer_checksum_algorithm(envelope: &RequestEnvelope) -> S3Result<Option<ChecksumAlgorithm>> {

@@ -1560,13 +1560,11 @@ fn validate_quota_fleet_proof(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
 ) -> Result<()> {
     if !crate::services::notification_sys::cross_pool_fence_fleet_proof_matches(proof) {
-        return Err(Error::NamespaceLockQuorumUnavailable {
-            mode: "quota_capability",
-            bucket: bucket.to_string(),
-            object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(Error::namespace_lock_unavailable(
+            "quota_capability",
+            bucket,
+            rustfs_config::QUOTA_CONFIG_FILE,
+        ));
     }
     Ok(())
 }
@@ -1633,15 +1631,11 @@ pub(crate) async fn replace_quota_if_current(
         if quota.uses_sharded_reservations() && current.config.reservation_protocol != quota.reservation_protocol {
             let _ = fleet::acquire_or_probe_sharded_quota_fleet_proof().await;
         }
-        Some(fleet::acquire_or_probe_cross_pool_fence_fleet_proof().await.ok_or_else(|| {
-            Error::NamespaceLockQuorumUnavailable {
-                mode: "quota_capability",
-                bucket: bucket.to_string(),
-                object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
-                required: 1,
-                achieved: 0,
-            }
-        })?)
+        Some(
+            fleet::acquire_or_probe_cross_pool_fence_fleet_proof()
+                .await
+                .ok_or_else(|| Error::namespace_lock_unavailable("quota_capability", bucket, rustfs_config::QUOTA_CONFIG_FILE))?,
+        )
     } else {
         None
     };
@@ -2966,7 +2960,7 @@ impl BucketSettingsSnapshot {
         };
         self.policy
             .get_or_init(|| {
-                let policy: BucketPolicy = serde_json::from_slice(&row.policy_config_json).map_err(|_| ())?;
+                let policy = BucketPolicy::from_stored_json(&row.policy_config_json).map_err(|_| ())?;
                 policy.is_valid().map_err(|_| ())?;
                 Ok(policy)
             })
@@ -4088,7 +4082,7 @@ pub(crate) fn bump_local_meta_mutation_gen() {
 /// known non-authority scanner, data-usage, and shutdown-marker paths.
 ///
 /// Only exact paths for `unclean-shutdown`, scanner summaries, usage caches,
-/// bucket scan progress and scanner replay records skip the generation bump.
+/// paged usage-cache blocks, bucket scan progress and scanner replay records skip the generation bump.
 /// Transaction cleanup can target `/<uuid>` or its `xl.meta.bkp` rollback file.
 /// All bucket authority files (`.metadata.bin`, `.bucket-incarnation`), bucket
 /// metadata directories (including names ending in `.usage-cache.bin`), and any
@@ -4102,10 +4096,56 @@ pub(crate) fn maybe_bump_local_meta_mutation_gen_for_path(volume: &str, path: &s
     }
 }
 
-fn is_non_authority_meta_bucket_path(path: &str) -> bool {
+fn is_usage_cache_page_bundle(bundle: &str) -> bool {
+    Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
+}
+
+fn is_usage_cache_page_path(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(crate::data_usage::DATA_USAGE_CACHE_NAME)
+        .map(|rest| rest.strip_prefix(".bkp").unwrap_or(rest))
+        .and_then(|rest| rest.strip_prefix(".pages/"))
+    else {
+        return false;
+    };
+    match rest.split_once('/') {
+        None => is_usage_cache_page_bundle(rest),
+        Some((bundle, leaf)) => {
+            !leaf.contains('/')
+                && is_usage_cache_page_bundle(bundle)
+                && (rustfs_utils::crypto::is_sha256_checksum(leaf) || leaf == "staging")
+        }
+    }
+}
+
+fn is_usage_cache_page_meta_path(rest: &str) -> bool {
+    if is_usage_cache_page_path(rest) {
+        return true;
+    }
+    let Some((bucket, name)) = rest.split_once('/') else {
+        return false;
+    };
+    !bucket.is_empty()
+        && !bucket.contains('/')
+        && bucket != "."
+        && bucket != ".."
+        && is_usage_cache_page_path(name)
+        && !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
+}
+
+pub(crate) fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
         return false;
+    }
+    // Reclaim deletes a bundle directory directly without a block leaf; check it
+    // before transaction-UUID normalization strips the bundle name.
+    if let Some(rest) = trimmed
+        .strip_prefix(crate::disk::BUCKET_META_PREFIX)
+        .and_then(|rest| rest.strip_prefix('/'))
+        && is_usage_cache_page_meta_path(rest)
+    {
+        return true;
     }
     // Only unwrap a rollback file together with its transaction directory.
     // A bare backup name is not an alias for the object it follows.
@@ -4136,6 +4176,9 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
+    if is_usage_cache_page_meta_path(rest) {
+        return true;
+    }
     match rest.split_once('/') {
         None => {
             let base = rest.strip_suffix(".bkp").unwrap_or(rest);
@@ -4161,8 +4204,11 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
                 && !bucket.contains('/')
                 && bucket != "."
                 && bucket != ".."
-                && !name.contains('/')
-                && name.strip_suffix(".bkp").unwrap_or(name) == crate::data_usage::DATA_USAGE_CACHE_NAME
+                && if is_usage_cache_page_path(name) {
+                    !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
+                } else {
+                    !name.contains('/') && name.strip_suffix(".bkp").unwrap_or(name) == crate::data_usage::DATA_USAGE_CACHE_NAME
+                }
         }
     }
 }
@@ -5223,13 +5269,7 @@ impl BucketMetadataSys {
         if selects_sharded && !was_sharded {
             return crate::services::notification_sys::acquire_sharded_quota_activation()
                 .map(Some)
-                .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
-                    mode: "quota_sharded_capability",
-                    bucket: bucket.to_owned(),
-                    object: config_file.to_owned(),
-                    required: 1,
-                    achieved: 0,
-                });
+                .ok_or_else(|| Error::namespace_lock_unavailable("quota_sharded_capability", bucket, config_file));
         }
         Ok(None)
     }
@@ -5650,7 +5690,7 @@ impl BucketMetadataSys {
         if let Some(config) = &bm.policy_config {
             Ok((config.clone(), bm.policy_config_updated_at))
         } else if !bm.policy_config_json.is_empty() {
-            Ok((serde_json::from_slice(&bm.policy_config_json)?, bm.policy_config_updated_at))
+            Ok((BucketPolicy::from_stored_json(&bm.policy_config_json)?, bm.policy_config_updated_at))
         } else {
             Err(Error::ConfigNotFound)
         }
@@ -11749,6 +11789,18 @@ mod tests {
             format!("buckets/{bucket}/.usage-cache.bin"),
             format!("buckets/{bucket}/.usage-cache.bin.bkp"),
             format!("buckets/{bucket}/.usage-cache.bin.bkp/{tx_uuid}"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/.usage-cache.bin.bkp.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp.pages/{tx_uuid}/staging"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/.usage-cache.bin.bkp.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/{rollback}"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/{}/{rollback}", "b".repeat(64)),
             "buckets/.usage.v2.json".to_string(),
             "buckets/.usage.v2.json.bkp".to_string(),
             "buckets/.usage.v2.json.recovery-pending.json".to_string(),
@@ -11822,6 +11874,18 @@ mod tests {
             format!("{progress}/{rollback}/extra"),
             format!("buckets/{bucket}/.metadata.bin/{rollback}"),
             format!("buckets/{bucket}/.bucket-incarnation/{rollback}"),
+            format!("buckets/.usage-cache.bin.pages/not-a-uuid/{}", "b".repeat(64)),
+            "buckets/.usage-cache.bin.pages/00000000-0000-0000-0000-000000000000/staging".to_string(),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/staging/extra"),
+            format!("buckets/.usage-cache.bin.bkp.bkp.pages/{tx_uuid}/staging"),
+            "buckets/.usage-cache.bin.pages/not-a-uuid".to_string(),
+            format!("buckets/.rustfs.sys/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/.rustfs.sys/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/not-a-uuid"),
+            format!("buckets/{bucket}/nested/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/nested/.usage-cache.bin.pages/{tx_uuid}/staging"),
             format!("{replay}/.bucket-incarnation"),
             format!("{replay}.bkp"),
             format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "A".repeat(64)),

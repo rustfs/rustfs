@@ -23,7 +23,7 @@ use super::credentials::SignatureType;
 use crate::remote_error_code::RemoteErrorCode;
 use crate::{
     api_error_response::http_resp_to_error_response,
-    signer_error,
+    signer_error::signer_error_to_io_error,
     transition_api::{CreateBucketConfiguration, LocationConstraint, TransitionClient},
 };
 use http::Request;
@@ -34,10 +34,6 @@ use hyper::body::Incoming;
 use rustfs_config::MAX_S3_CLIENT_RESPONSE_SIZE;
 use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use std::collections::HashMap;
-
-fn signer_error_to_io_error(scope: &str, error: rustfs_signer::SignV4Error) -> std::io::Error {
-    signer_error::signer_error_to_io_error(scope, error)
-}
 
 #[derive(Debug, Clone)]
 pub struct BucketLocationCache {
@@ -64,10 +60,6 @@ impl BucketLocationCache {
 
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     pub async fn get_bucket_location(&self, bucket_name: &str) -> Result<String, std::io::Error> {
-        Ok(self.get_bucket_location_inner(bucket_name).await?)
-    }
-
-    async fn get_bucket_location_inner(&self, bucket_name: &str) -> Result<String, std::io::Error> {
         if self.region != "" {
             return Ok(self.region.clone());
         }

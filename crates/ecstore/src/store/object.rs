@@ -1254,6 +1254,10 @@ impl ObjectLockDiagGuard {
         }
     }
 
+    pub(crate) fn is_released(&self) -> bool {
+        self.guard.as_ref().is_released() || self.target.as_ref().is_some_and(|guard| guard.is_released())
+    }
+
     pub(crate) fn is_lock_lost(&self) -> bool {
         self.target.as_ref().is_some_and(|target| target.is_lock_lost()) || self.guard.as_ref().is_lock_lost() || {
             #[cfg(test)]
@@ -4895,6 +4899,16 @@ impl ECStore {
         resolve_latest_object_access(bucket, object, info, idx, opts)
     }
 
+    async fn metadata_write_pool_idx(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<usize> {
+        if self.single_pool() {
+            return Ok(0);
+        }
+        let (_, idx) = self
+            .get_latest_accessible_object_info_with_idx(bucket, object, &writer_pool_lookup_opts(opts, opts.no_lock))
+            .await?;
+        Ok(idx)
+    }
+
     pub(crate) async fn select_data_movement_pool_idx(
         &self,
         bucket: &str,
@@ -4910,7 +4924,16 @@ impl ECStore {
         {
             Ok((pinfo, _)) => {
                 if let Some(owner) = capacity_owner {
-                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await? {
+                    // A stale owned null record must be replaced in its own pool.
+                    // Normal capacity admission still has to reserve that pool.
+                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await?
+                        || (pinfo.index != owner.source_pool_index
+                            && opts
+                                .version_id
+                                .as_deref()
+                                .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                            && crate::data_movement::decommission_system_record_kind(bucket, object).is_some())
+                    {
                         return Ok(pinfo.index);
                     }
                 } else {
@@ -5462,6 +5485,20 @@ impl ECStore {
             };
             let result = if admit_at_commit {
                 publish(None).await
+            } else if let Some(owner) = capacity_owner
+                && !transition_opts.delete_marker
+                && crate::data_movement::decommission_system_record_kind(bucket, object_name).is_some()
+                && transition_opts
+                    .version_id
+                    .as_deref()
+                    .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                && transition_opts
+                    .http_preconditions
+                    .as_ref()
+                    .is_some_and(|p| p.if_none_match_value() == Some("*"))
+            {
+                self.run_decommission_capacity_system_record_put(idx, owner, expected_data_bytes, publish)
+                    .await
             } else {
                 self.run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
@@ -5926,13 +5963,11 @@ impl ECStore {
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "copy_object_bucket_generation",
-                bucket: dst_bucket.to_string(),
-                object: dst_object.clone(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "copy_object_bucket_generation",
+                dst_bucket,
+                &dst_object,
+            ));
         }
         if dst_opts.overwrites_existing_version() && !is_meta_bucketname(dst_bucket) {
             let incarnation_id =
@@ -8307,24 +8342,7 @@ impl ECStore {
             Some(guard)
         };
 
-        if self.single_pool() {
-            let pool = self.pools[0].clone();
-            let capacity_object = object.clone();
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    capacity_object.as_str(),
-                    capacity_object.as_str(),
-                    opts,
-                    |opts| async move { pool.put_object_metadata(bucket, object.as_str(), &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object.as_str(), &writer_pool_lookup_opts(&opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object.as_str(), &opts).await?;
 
         let pool = self.pools[idx].clone();
         let capacity_object = object.clone();
@@ -8370,22 +8388,7 @@ impl ECStore {
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 
-        if self.single_pool() {
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    object_name,
-                    object_name,
-                    opts.clone(),
-                    |opts| async move { self.pools[0].put_object_tags(bucket, object_name, tags, &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object_name, &writer_pool_lookup_opts(opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object_name, opts).await?;
 
         self.run_external_decommission_capacity_object_mutation(
             idx,
@@ -8426,22 +8429,7 @@ impl ECStore {
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 
-        if self.single_pool() {
-            return self
-                .run_external_decommission_capacity_object_mutation(
-                    0,
-                    bucket,
-                    object_name,
-                    object_name,
-                    opts.clone(),
-                    |opts| async move { self.pools[0].delete_object_tags(bucket, object_name, &opts).await },
-                )
-                .await;
-        }
-
-        let (_, idx) = self
-            .get_latest_accessible_object_info_with_idx(bucket, object_name, &writer_pool_lookup_opts(opts, opts.no_lock))
-            .await?;
+        let idx = self.metadata_write_pool_idx(bucket, object_name, opts).await?;
 
         self.run_external_decommission_capacity_object_mutation(
             idx,
