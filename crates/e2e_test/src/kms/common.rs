@@ -490,7 +490,7 @@ impl VaultTestEnvironment {
     pub async fn start_vault(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Starting Vault server in development mode");
 
-        let port = RustFSTestEnvironment::find_available_port().await?;
+        let port = self.base_env.allocate_vault_port().await?;
         let address = format!("127.0.0.1:{port}");
         self.vault_url = format!("http://{address}");
         let child = Command::new(Self::resolve_vault_binary())
