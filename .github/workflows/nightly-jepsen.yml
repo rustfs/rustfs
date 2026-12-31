@@ -100,12 +100,11 @@ jobs:
       candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
       candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}
 
-  # Nightly Jepsen reports are emailed. They are published to
-  # rustfs/performance only by release-test-reports.yml after a formal
-  # x.y.z release. Email never changes the Jepsen verdict: a missing
-  # mailbox or send error stays on this job and is not an alert input.
+  # Publishing records the gate in rustfs/performance reports/jespen/.
+  # Public publication stays in place until mailbox delivery is proven.
+  # Email is additional. Neither step changes the Jepsen verdict.
   publish-jepsen-report:
-    name: Email daily Jepsen report
+    name: Publish daily Jepsen report
     needs: [resolve-candidate, jepsen-expansion-gate]
     if: >-
       always() &&
@@ -123,6 +122,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout daily report publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rustfs/auto-testing
+          ref: main
+          path: auto-testing-publisher
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Download Jepsen expansion evidence
         if: always()
         continue-on-error: true
@@ -137,6 +145,26 @@ jobs:
         env:
           REPORT_FILE: artifacts/jepsen-daily-report.md
         run: python3 scripts/render_daily_test_report.py jepsen --evidence jepsen-evidence --output "$REPORT_FILE"
+
+      - name: Publish daily Jepsen report
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/jepsen-daily-report.md
+          SUITE: expansion-gate
+          SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
+          GITHUB_SHA: ${{ needs.resolve-candidate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
+            exit 1
+          fi
+          python3 auto-testing-publisher/scripts/publish_daily_report.py \
+            --category jespen \
+            --suite "${SUITE}" \
+            --report-file "${REPORT_FILE:-}"
 
       - name: Email daily Jepsen report
         if: always()

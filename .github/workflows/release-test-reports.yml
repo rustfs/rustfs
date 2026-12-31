@@ -12,14 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Publishes DST and Jepsen reports to rustfs/performance only after a formal
-# x.y.z GitHub Release. Prereleases are ignored. Functional and performance
-# suite reports are requested from rustfs/auto-testing with the same version.
+# Publishes DST and Jepsen reports to rustfs/performance after a formal x.y.z
+# release. release-publish.yml calls this workflow after successful
+# finalization because a GITHUB_TOKEN release event does not start another
+# workflow. workflow_dispatch remains the manual recovery path.
+#
+# The auto-testing dispatch contract is:
+#   event_type: formal-release-ready
+#   client_payload.event_type: formal-release-ready
+#   client_payload.source_repo: rustfs/rustfs
+#   client_payload.version: bare x.y.z tag
+#   client_payload.source_sha: 40-character commit of that tag
+#   client_payload.package_url: release download URL of the GNU amd64 deb
+#   client_payload.package_sha256: digest recorded in release-manifest.json
+# HTTP 204 means the dispatch was accepted. It does not mean a suite ran.
 name: Release Test Reports
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      version:
+        description: Formal release tag, for example 1.1.0
+        required: true
+        type: string
+    secrets:
+      PF_TESTING_GH_TOKEN:
+        required: true
+      AUTO_TESTING_DISPATCH_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       version:
@@ -31,6 +51,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: release-test-reports-${{ inputs.version }}
+  cancel-in-progress: false
+
 jobs:
   classify-release:
     name: Classify formal release
@@ -39,6 +63,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.classify.outputs.version }}
+      tag: ${{ steps.classify.outputs.tag }}
       source_sha: ${{ steps.classify.outputs.source_sha }}
       package_url: ${{ steps.classify.outputs.package_url }}
       package_sha256: ${{ steps.classify.outputs.package_sha256 }}
@@ -48,26 +73,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Accept only a published x.y.z release
+      - name: Bind the published release to its manifest
         id: classify
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_TAG: ${{ github.event.release.tag_name }}
-          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
-          EVENT_DRAFT: ${{ github.event.release.draft }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          tag="${INPUT_VERSION:-$EVENT_TAG}"
-          prerelease=false
-          draft=false
-          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            prerelease="${EVENT_PRERELEASE}"
-            draft="${EVENT_DRAFT}"
-          else
-            release_json="$(gh api "repos/rustfs/rustfs/releases/tags/${tag}")"
-            prerelease="$(printf '%s' "${release_json}" | jq -r '.prerelease')"
-            draft="$(printf '%s' "${release_json}" | jq -r '.draft')"
+          tag="${INPUT_VERSION}"
+          release_json="$(gh api "repos/rustfs/rustfs/releases/tags/${tag}")"
+          prerelease="$(printf '%s' "${release_json}" | jq -r '.prerelease')"
+          draft="$(printf '%s' "${release_json}" | jq -r '.draft')"
+          release_tag="$(printf '%s' "${release_json}" | jq -r '.tag_name')"
+          if [ "${release_tag}" != "${tag}" ]; then
+            echo "release tag ${release_tag} does not match requested tag ${tag}" >&2
+            exit 1
           fi
           classify_args=(--tag "${tag}")
           if [ "${prerelease}" = "true" ]; then
@@ -76,17 +96,20 @@ jobs:
           if [ "${draft}" = "true" ]; then
             classify_args+=(--draft)
           fi
-          if ! version="$(python3 scripts/test_report_delivery.py classify "${classify_args[@]}")"; then
-            echo "formal=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping report publication because ${tag} is not a formal x.y.z release"
-            exit 0
-          fi
-          source_sha="$(gh api "repos/rustfs/rustfs/commits/${version}" -q '.sha')"
-          package_url="https://github.com/rustfs/rustfs/releases/download/${version}/rustfs-linux-x86_64-gnu-v${version}.deb"
+          version="$(python3 scripts/test_report_delivery.py classify "${classify_args[@]}")"
+          curl --fail --silent --show-error --location --max-time 180 \
+            "https://github.com/rustfs/rustfs/releases/download/${tag}/release-manifest.json" \
+            -o "${RUNNER_TEMP}/release-manifest.json"
+          mapfile -t package < <(python3 scripts/test_report_delivery.py package \
+            --manifest "${RUNNER_TEMP}/release-manifest.json" --version "${version}")
+          package_url="${package[0]}"
+          package_sha256="${package[1]}"
           curl --fail --silent --show-error --location --max-time 180 "${package_url}" -o "${RUNNER_TEMP}/rustfs.deb"
-          package_sha256="$(sha256sum "${RUNNER_TEMP}/rustfs.deb" | awk '{print $1}')"
+          printf '%s  %s\n' "${package_sha256}" "${RUNNER_TEMP}/rustfs.deb" | sha256sum --check -
+          source_sha="$(gh api "repos/rustfs/rustfs/commits/${tag}" -q '.sha')"
           {
             echo "version=${version}"
+            echo "tag=${tag}"
             echo "source_sha=${source_sha}"
             echo "package_url=${package_url}"
             echo "package_sha256=${package_sha256}"
@@ -179,10 +202,22 @@ jobs:
           SUITE: production-ecstore
           SUITE_OUTCOME: ${{ needs.production-dst.result }}
           REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
+          REPORT_RELEASE_TAG: ${{ needs.classify-release.outputs.tag }}
+          REPORT_SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
+          REPORT_PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
           GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
         run: |
           set -euo pipefail
           python3 scripts/render_daily_test_report.py dst --evidence dst-evidence --output "$REPORT_FILE"
+          {
+            echo
+            echo "## Release identity"
+            echo
+            echo "- **Version**: ${REPORT_RELEASE_VERSION}"
+            echo "- **Tag**: ${REPORT_RELEASE_TAG}"
+            echo "- **Source**: ${REPORT_SOURCE_SHA}"
+            echo "- **Package SHA-256**: ${REPORT_PACKAGE_SHA256}"
+          } >> "$REPORT_FILE"
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; release report was not published" >&2
             exit 1
@@ -243,10 +278,22 @@ jobs:
           SUITE: expansion-gate
           SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
           REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
+          REPORT_RELEASE_TAG: ${{ needs.classify-release.outputs.tag }}
+          REPORT_SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
+          REPORT_PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
           GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
         run: |
           set -euo pipefail
           python3 scripts/render_daily_test_report.py jepsen --evidence jepsen-evidence --output "$REPORT_FILE"
+          {
+            echo
+            echo "## Release identity"
+            echo
+            echo "- **Version**: ${REPORT_RELEASE_VERSION}"
+            echo "- **Tag**: ${REPORT_RELEASE_TAG}"
+            echo "- **Source**: ${REPORT_SOURCE_SHA}"
+            echo "- **Package SHA-256**: ${REPORT_PACKAGE_SHA256}"
+          } >> "$REPORT_FILE"
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; release report was not published" >&2
             exit 1
@@ -267,6 +314,7 @@ jobs:
         env:
           DISPATCH_TOKEN: ${{ secrets.AUTO_TESTING_DISPATCH_TOKEN }}
           VERSION: ${{ needs.classify-release.outputs.version }}
+          TAG: ${{ needs.classify-release.outputs.tag }}
           SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
           PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
           PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
@@ -276,6 +324,7 @@ jobs:
           body="${RUNNER_TEMP}/formal-release-dispatch.json"
           jq -n \
             --arg version "${VERSION}" \
+            --arg tag "${TAG}" \
             --arg source_sha "${SOURCE_SHA}" \
             --arg package_url "${PACKAGE_URL}" \
             --arg package_sha256 "${PACKAGE_SHA256}" \
@@ -285,11 +334,22 @@ jobs:
                 event_type: "formal-release-ready",
                 source_repo: "rustfs/rustfs",
                 version: $version,
+                tag: $tag,
                 source_sha: $source_sha,
                 package_url: $package_url,
                 package_sha256: $package_sha256
               }
             }' > "${body}"
+          jq -e '
+            .event_type == "formal-release-ready"
+            and .client_payload.event_type == "formal-release-ready"
+            and .client_payload.source_repo == "rustfs/rustfs"
+            and (.client_payload.version | test("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))
+            and .client_payload.tag == .client_payload.version
+            and (.client_payload.source_sha | test("^[0-9a-f]{40}$"))
+            and (.client_payload.package_url | startswith("https://github.com/rustfs/rustfs/releases/download/"))
+            and (.client_payload.package_sha256 | test("^[0-9a-f]{64}$"))
+          ' "${body}" >/dev/null
           status="$(curl -sS --retry 3 --connect-timeout 15 --max-time 60 \
             -o "${RUNNER_TEMP}/formal-release-dispatch-response.txt" -w '%{http_code}' \
             -X POST \
@@ -303,4 +363,4 @@ jobs:
             echo "repository_dispatch to rustfs/auto-testing failed: HTTP ${status}" >&2
             exit 1
           fi
-          echo "dispatched formal-release-ready for ${VERSION}"
+          echo "dispatch accepted for ${VERSION}; HTTP 204 is not proof that a suite ran"

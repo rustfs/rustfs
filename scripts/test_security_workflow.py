@@ -20,7 +20,7 @@ from functional_case_report import generate_report
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rustfs-security-test.yml"
 CASE_ROW = "| IAM-101 | user CRUD lifecycle | PASS |"
-PERFORMANCE_REPORT_STEP = "Email performance report"
+PERFORMANCE_REPORT_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
 DATA_ORIGIN = "secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || 'http://rustfs-node1:9000'"
 ADMIN_ORIGIN = "secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001'"
 
@@ -1217,7 +1217,7 @@ emit_step_result() {
         self.assertEqual(version.returncode, 0, version.stderr)
         self.assertEqual(Path(self.env["VERSION_FILE"]).read_text(), "fixture-version\n")
         self.assertNotIn("rustfs/dashboard", self.source)
-        self.assertNotIn("repos/rustfs/performance/contents/", self.source)
+        self.assertIn("repos/rustfs/performance/contents/${REPORT_PATH}", self.source)
         self.assertIn("scripts/test_report_delivery.py email", self.source)
         old_summary = self.directory / "old-results/summary.md"
         old_summary.parent.mkdir()
@@ -1250,9 +1250,9 @@ emit_step_result() {
         for value in ("OLD RUN EVIDENCE", "## RustFS version", "rustfs-node", "10.1.2.3", "10.9.8.7", "结果",
                       "fixture-node"):
             self.assertNotIn(value, contents)
-        self.assertFalse(calls.exists())
-        self.assertNotIn("dashboard", self.source)
-        self.assertNotIn("rustfs/performance", Path(self.env["REPORT_FILE"]).read_text())
+        recorded = calls.read_text()
+        self.assertIn("repos/rustfs/performance/contents/reports/", recorded)
+        self.assertNotIn("dashboard", recorded)
 
     def test_performance_version_collection_reads_the_installed_binary(self):
         self.prepare("performance")

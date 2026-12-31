@@ -7,14 +7,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from test_report_delivery import deliver_email, formal_release_version, parse_recipients
+from test_report_delivery import deliver_email, formal_release_version, package_identity, parse_recipients
 
 
 class FormalReleaseTests(unittest.TestCase):
     def test_accepts_only_plain_xyz_releases(self):
         self.assertEqual(formal_release_version("1.0.7"), "1.0.7")
-        self.assertEqual(formal_release_version("v1.1.0"), "1.1.0")
         self.assertEqual(formal_release_version(" 1.1.0 "), "1.1.0")
+        self.assertIsNone(formal_release_version("v1.1.0"))
 
     def test_rejects_prerelease_draft_and_suffixed_tags(self):
         for tag in (
@@ -23,6 +23,7 @@ class FormalReleaseTests(unittest.TestCase):
             "1.0.0-beta.1",
             "1.0.0-alpha.1",
             "nightly",
+            "v1.1.0",
             "v1.0.0-beta.1",
             "1.1",
             "01.1.0",
@@ -47,6 +48,25 @@ class RecipientTests(unittest.TestCase):
             parse_recipients("not-an-email")
 
 
+class PackageIdentityTests(unittest.TestCase):
+    def test_binds_the_gnu_deb_digest_from_the_release_manifest(self):
+        manifest = {
+            "summary": {"version": "1.1.0", "release_profile": "stable", "publish_allowed": True},
+            "files": [{"name": "rustfs-linux-x86_64-gnu-v1.1.0.deb", "sha256": "a" * 64}],
+        }
+        url, digest = package_identity(manifest, "1.1.0")
+        self.assertEqual(url, "https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linux-x86_64-gnu-v1.1.0.deb")
+        self.assertEqual(digest, "a" * 64)
+
+    def test_rejects_a_manifest_for_another_version(self):
+        manifest = {
+            "summary": {"version": "1.0.7", "release_profile": "stable", "publish_allowed": True},
+            "files": [{"name": "rustfs-linux-x86_64-gnu-v1.1.0.deb", "sha256": "a" * 64}],
+        }
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            package_identity(manifest, "1.1.0")
+
+
 class EmailDeliveryTests(unittest.TestCase):
     def test_skips_when_recipient_list_is_unset(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -64,6 +84,90 @@ class EmailDeliveryTests(unittest.TestCase):
                     report,
                     "subject",
                     env={"TEST_REPORT_EMAIL_RECIPIENTS": "ops@example.com"},
+                )
+
+    def test_sends_the_report_to_the_configured_recipients(self):
+        sent = {}
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=30, context=None):
+                sent["host"] = host
+                sent["port"] = port
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def starttls(self, context=None):
+                sent["starttls"] = True
+
+            def login(self, username, password):
+                sent["username"] = username
+
+            def send_message(self, message):
+                sent["to"] = message["To"]
+                sent["subject"] = message["Subject"]
+                sent["body"] = message.get_content()
+
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.md"
+            report.write_text("# nightly report\n", encoding="utf-8")
+            result = deliver_email(
+                report,
+                "RustFS DST report",
+                env={
+                    "TEST_REPORT_EMAIL_RECIPIENTS": "ops@example.com,qa@example.com",
+                    "TEST_REPORT_SMTP_HOST": "smtp.example.com",
+                    "TEST_REPORT_SMTP_USERNAME": "mailer",
+                    "TEST_REPORT_SMTP_PASSWORD": "secret",
+                    "TEST_REPORT_EMAIL_FROM": "reports@example.com",
+                },
+                smtp_factory=FakeSMTP,
+            )
+        self.assertEqual(result, "emailed 2 recipient(s)")
+        self.assertEqual(sent["host"], "smtp.example.com")
+        self.assertEqual(sent["port"], 587)
+        self.assertTrue(sent["starttls"])
+        self.assertEqual(sent["to"], "ops@example.com, qa@example.com")
+        self.assertIn("# nightly report", sent["body"])
+
+    def test_send_failure_is_reported(self):
+        class FailingSMTP:
+            def __init__(self, host, port, timeout=30, context=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, username, password):
+                pass
+
+            def send_message(self, message):
+                raise OSError("mailbox unavailable")
+
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.md"
+            report.write_text("# nightly report\n", encoding="utf-8")
+            with self.assertRaisesRegex(OSError, "mailbox unavailable"):
+                deliver_email(
+                    report,
+                    "RustFS DST report",
+                    env={
+                        "TEST_REPORT_EMAIL_RECIPIENTS": "ops@example.com",
+                        "TEST_REPORT_SMTP_HOST": "smtp.example.com",
+                        "TEST_REPORT_SMTP_USERNAME": "mailer",
+                        "TEST_REPORT_SMTP_PASSWORD": "secret",
+                        "TEST_REPORT_EMAIL_FROM": "reports@example.com",
+                    },
+                    smtp_factory=FailingSMTP,
                 )
 
 

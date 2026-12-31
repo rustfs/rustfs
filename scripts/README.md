@@ -38,7 +38,7 @@ their issue closes.
 | `download_rc.sh` | ci-gate | Downloads and verifies the RustFS CLI release binary for container builds | `Dockerfile`, `Dockerfile.glibc`, `Dockerfile.source`, `Dockerfile.decommission-local` |
 | `check_migration_gate_count.sh` | ci-gate | Migration-critical test gate with committed count floor (`.config/migration-gate-floor.txt`) | ci.yml Test and Lint; `docs/testing/README.md` |
 | `check_no_planning_docs.sh` | ci-gate | Blocks committed planning-type documents | ci.yml Quick Checks; `make pre-commit` |
-| `test_report_delivery.py` | ci-gate | Classifies formal `x.y.z` releases and emails non-release test reports | `ci.yml`, `nightly-jepsen.yml`, `rustfs-performance-test.yml`, `release-test-reports.yml`; `docs/testing/test-report-delivery.md` |
+| `test_report_delivery.py` | ci-gate | Classifies bare formal `x.y.z` releases, binds the package digest from `release-manifest.json`, and emails non-release test reports | `ci.yml`, `nightly-jepsen.yml`, `rustfs-performance-test.yml`, `release-test-reports.yml`; `docs/testing/test-report-delivery.md` |
 | `test_test_report_delivery.py` | ci-gate | Contract tests for formal-release detection and nightly report email | `make script-tests` |
 | `render_daily_test_report.py` | ci-gate | Renders English DST and Jepsen case tables for report delivery | `ci.yml`, `nightly-jepsen.yml`, `release-test-reports.yml` |
 | `test_daily_test_report.py` | ci-gate | Renderer and workflow contract tests for DST and Jepsen reports | `make script-tests` |

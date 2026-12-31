@@ -235,3 +235,10 @@ jobs:
           path: publication.json
           if-no-files-found: error
           retention-days: 90
+  release-test-reports:
+    needs: [verify, version]
+    if: needs.version.result == 'success' && !contains(needs.verify.outputs.version, '-')
+    uses: ./.github/workflows/release-test-reports.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
+    secrets: inherit

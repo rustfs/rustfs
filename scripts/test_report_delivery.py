@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Classify formal RustFS releases and deliver non-release test reports by email.
 
-A formal release is a published GitHub Release whose tag is exactly x.y.z,
-optionally prefixed with v. Prereleases, drafts, and any tag with a suffix
-such as alpha, beta, rc, preview, or nightly are not formal releases.
+A formal release is a published GitHub Release whose tag is exactly x.y.z.
+A leading v is rejected so the tag, Git ref, and download URL stay identical.
+Prereleases, drafts, and any tag with a suffix such as alpha, beta, rc,
+preview, or nightly are not formal releases.
 
 Nightly and other non-release reports are emailed. The recipient list comes
 from TEST_REPORT_EMAIL_RECIPIENTS. SMTP settings come from secrets named
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from email.message import EmailMessage
+import json
 import os
 from pathlib import Path
 import re
@@ -23,7 +25,8 @@ import ssl
 import sys
 
 
-FORMAL_VERSION = re.compile(r"^(?:v)?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
+FORMAL_VERSION = re.compile(r"^((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
+PACKAGE_NAME = "rustfs-linux-x86_64-gnu-v{version}.deb"
 RECIPIENT = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 EMAIL_ENV = (
     "TEST_REPORT_EMAIL_RECIPIENTS",
@@ -40,6 +43,29 @@ def formal_release_version(tag: str | None, *, prerelease: bool = False, draft: 
         return None
     match = FORMAL_VERSION.fullmatch(tag.strip())
     return match.group(1) if match else None
+
+
+def package_identity(manifest: dict, version: str) -> tuple[str, str]:
+    """Return the manifest-bound Debian URL and SHA-256 for a formal release."""
+    if formal_release_version(version) != version:
+        raise ValueError("package identity requires a bare x.y.z version")
+    summary = manifest.get("summary") if isinstance(manifest, dict) else None
+    if not isinstance(summary, dict) or summary.get("version") != version:
+        raise ValueError("release manifest version does not match the release tag")
+    if summary.get("release_profile") != "stable" or summary.get("publish_allowed") is not True:
+        raise ValueError("release manifest is not a publishable stable release")
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise ValueError("release manifest files are missing")
+    name = PACKAGE_NAME.format(version=version)
+    matches = [item for item in files if isinstance(item, dict) and item.get("name") == name]
+    if len(matches) != 1:
+        raise ValueError("release manifest does not contain exactly one GNU amd64 Debian package")
+    digest = matches[0].get("sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("release manifest package SHA-256 is invalid")
+    url = f"https://github.com/rustfs/rustfs/releases/download/{version}/{name}"
+    return url, digest
 
 
 def parse_recipients(value: str | None) -> list[str]:
@@ -99,7 +125,13 @@ def send_report_email(
         smtp.send_message(message)
 
 
-def deliver_email(report_file: Path, subject: str, env: dict[str, str] | None = None) -> str:
+def deliver_email(
+    report_file: Path,
+    subject: str,
+    env: dict[str, str] | None = None,
+    smtp_factory=smtplib.SMTP,
+    smtp_ssl_factory=smtplib.SMTP_SSL,
+) -> str:
     source = os.environ if env is None else env
     recipients = parse_recipients(source.get("TEST_REPORT_EMAIL_RECIPIENTS"))
     if not recipients:
@@ -122,6 +154,8 @@ def deliver_email(report_file: Path, subject: str, env: dict[str, str] | None = 
         username=str(source["TEST_REPORT_SMTP_USERNAME"]).strip(),
         password=str(source["TEST_REPORT_SMTP_PASSWORD"]),
         sender=str(source["TEST_REPORT_EMAIL_FROM"]).strip(),
+        smtp_factory=smtp_factory,
+        smtp_ssl_factory=smtp_ssl_factory,
     )
     return f"emailed {len(recipients)} recipient(s)"
 
@@ -136,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
     email = sub.add_parser("email", help="Email one rendered report")
     email.add_argument("--report-file", required=True)
     email.add_argument("--subject", required=True)
+    package = sub.add_parser("package", help="Print the manifest-bound package URL and SHA-256")
+    package.add_argument("--manifest", required=True)
+    package.add_argument("--version", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "classify":
@@ -144,6 +181,12 @@ def main(argv: list[str] | None = None) -> int:
                 print("not a formal release", file=sys.stderr)
                 return 1
             print(version)
+            return 0
+        if args.command == "package":
+            manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+            url, digest = package_identity(manifest, args.version)
+            print(url)
+            print(digest)
             return 0
         print(deliver_email(Path(args.report_file), args.subject))
         return 0
