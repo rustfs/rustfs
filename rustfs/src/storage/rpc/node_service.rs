@@ -1002,7 +1002,7 @@ fn execute_heal_control_envelope_with_manager<'a>(
 
         // Reject invalid targets before replay admission or forceStart can mutate
         // task ownership. Both local and forwarded starts use this boundary.
-        if let rustfs_protos::heal_control::ExecutableCommand::Start { request } = &command {
+        if let rustfs_protos::heal_control::ExecutableCommand::Start { request, .. } = &command {
             validate_admin_heal_control_start(request, endpoints)?;
         }
 
@@ -1032,8 +1032,8 @@ fn execute_heal_control_envelope_with_manager<'a>(
         let processor = rustfs_heal::HealChannelProcessor::new(manager.clone());
         let remaining = heal_control_remaining(expires_at_unix_ms, now)?;
         let outcome = match command {
-            rustfs_protos::heal_control::ExecutableCommand::Start { request } => {
-                let receipt = timeout(remaining, processor.execute_start_request(request))
+            rustfs_protos::heal_control::ExecutableCommand::Start { request, require_new } => {
+                let receipt = timeout(remaining, processor.execute_start_with_admission(request, require_new))
                     .await
                     .map_err(|_| Status::deadline_exceeded("heal control start expired before admission"))?
                     .map_err(|_| Status::internal("heal control start admission failed"))?;
@@ -1851,6 +1851,7 @@ fn observe_scoped_dirty_usage_ack<'a>(
 #[tonic::async_trait]
 impl Node for NodeService {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        let observe_worker = request.metadata().contains_key(ServerContextSlot::VECTOR_WORKER_HEADER);
         let ping_req = request.into_inner();
         if ping_req.body.is_empty() {
             debug!(
@@ -1883,10 +1884,17 @@ impl Node for NodeService {
 
         let finished_data = fbb.finished_data();
 
-        Ok(Response::new(PingResponse {
+        let mut response = Response::new(PingResponse {
             version: 1,
             body: Bytes::copy_from_slice(finished_data),
-        }))
+        });
+        if observe_worker && let Some(state) = self.server_ctx.as_ref().and_then(|slot| slot.vector_worker_status()) {
+            response.metadata_mut().insert(
+                ServerContextSlot::VECTOR_WORKER_HEADER,
+                tonic::metadata::MetadataValue::from_static(state),
+            );
+        }
+        Ok(response)
     }
 
     async fn heal_bucket(&self, request: Request<HealBucketRequest>) -> Result<Response<HealBucketResponse>, Status> {
@@ -4969,6 +4977,29 @@ mod tests {
                 task_id,
                 admission: rustfs_protos::heal_control::Admission::Accepted,
             } if task_id == canonical_token
+        ));
+
+        let exclusive_id = uuid::Uuid::new_v4().to_string();
+        let exclusive =
+            rustfs_protos::heal_control::Envelope::start_with_admission(start(exclusive_id.clone()), metadata(), true).unwrap();
+        let wire = execute_heal_control_envelope_with_manager(
+            exclusive,
+            coordinator_epoch,
+            Some(Arc::clone(&manager)),
+            &heal_control_test_endpoints_with_coordinator("node-d", true),
+        )
+        .await
+        .unwrap();
+        let outcome = rustfs_protos::heal_control::decode_result(&wire)
+            .unwrap()
+            .into_outcome(&exclusive_id, coordinator_epoch)
+            .unwrap();
+        let rustfs_protos::heal_control::Outcome::Start { admission, .. } = outcome else {
+            panic!("expected exclusive start")
+        };
+        assert!(matches!(
+            admission.into_heal_admission_result(),
+            rustfs_heal_contracts::heal_channel::HealAdmissionResult::Dropped(_)
         ));
 
         let duplicate_id = uuid::Uuid::new_v4().to_string();
@@ -8086,6 +8117,37 @@ mod tests {
             .await
             .expect_err("invalid topology must fail closed");
         assert!(invalid_cache.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_reports_vector_drain_until_the_worker_finishes_on_this_server() {
+        let slot = super::ServerContextSlot::new();
+        let service = super::make_server_for_slot(slot.clone());
+        let other = super::make_server_for_slot(super::ServerContextSlot::new());
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let owner = slot.track_vector_worker(&stopping);
+        let header = super::ServerContextSlot::VECTOR_WORKER_HEADER;
+        let probe = || {
+            let mut request = Request::new(PingRequest {
+                version: 1,
+                body: Bytes::new(),
+            });
+            request
+                .metadata_mut()
+                .insert(header, tonic::metadata::MetadataValue::from_static("observe"));
+            request
+        };
+        let plain = Request::new(PingRequest {
+            version: 1,
+            body: Bytes::new(),
+        });
+        assert!(!service.ping(plain).await.unwrap().metadata().contains_key(header));
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "running");
+        stopping.cancel();
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "draining");
+        assert!(!other.ping(probe()).await.unwrap().metadata().contains_key(header));
+        drop(owner);
+        assert!(!service.ping(probe()).await.unwrap().metadata().contains_key(header));
     }
 
     #[tokio::test]

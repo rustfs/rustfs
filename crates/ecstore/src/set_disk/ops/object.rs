@@ -7526,10 +7526,7 @@ impl SetDisks {
             // A caller that fences another bucket's lifecycle, such as a write below
             // that bucket's metadata prefix, lends its guard until the last drive ends.
             // The tail alone would drop it with a slow drive still able to publish.
-            let commit_lent_fence = opts
-                .bucket_lifecycle_lock_owner
-                .clone()
-                .map(|owner| owner as Arc<dyn Send + Sync>);
+            let commit_lent_fence = opts.bucket_lifecycle_lock_owner.clone();
             let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
                 .take()
                 .map(Arc::new)
@@ -15577,12 +15574,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
             ensure_delete_commit_locks_held(_lock_guard.as_deref(), bucket, object, &opts)?;
             begin_scanner_publication_delete_mutation(scanner_publication_commit_scope.as_ref())?;
+            let metadata_owner = if opts.data_movement && is_meta_bucketname(bucket) {
+                opts.bucket_lifecycle_lock_owner
+                    .clone()
+                    .map(|owner| owner as Arc<dyn Send + Sync>)
+            } else {
+                None
+            };
             Self::delete_prefix_with_scanner_publication_lease(
                 &disks,
                 bucket,
                 object,
                 scanner_publication_lease_tokens.as_ref(),
                 scanner_publication_commit_scope.clone(),
+                metadata_owner,
                 observed_revision.is_some(),
             )
             .await

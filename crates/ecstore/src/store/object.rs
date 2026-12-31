@@ -1254,6 +1254,10 @@ impl ObjectLockDiagGuard {
         }
     }
 
+    pub(crate) fn is_released(&self) -> bool {
+        self.guard.as_ref().is_released() || self.target.as_ref().is_some_and(|guard| guard.is_released())
+    }
+
     pub(crate) fn is_lock_lost(&self) -> bool {
         self.target.as_ref().is_some_and(|target| target.is_lock_lost()) || self.guard.as_ref().is_lock_lost() || {
             #[cfg(test)]
@@ -4920,7 +4924,16 @@ impl ECStore {
         {
             Ok((pinfo, _)) => {
                 if let Some(owner) = capacity_owner {
-                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await? {
+                    // A stale owned null record must be replaced in its own pool.
+                    // Normal capacity admission still has to reserve that pool.
+                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await?
+                        || (pinfo.index != owner.source_pool_index
+                            && opts
+                                .version_id
+                                .as_deref()
+                                .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                            && crate::data_movement::decommission_system_record_kind(bucket, object).is_some())
+                    {
                         return Ok(pinfo.index);
                     }
                 } else {
@@ -5472,6 +5485,20 @@ impl ECStore {
             };
             let result = if admit_at_commit {
                 publish(None).await
+            } else if let Some(owner) = capacity_owner
+                && !transition_opts.delete_marker
+                && crate::data_movement::decommission_system_record_kind(bucket, object_name).is_some()
+                && transition_opts
+                    .version_id
+                    .as_deref()
+                    .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                && transition_opts
+                    .http_preconditions
+                    .as_ref()
+                    .is_some_and(|p| p.if_none_match_value() == Some("*"))
+            {
+                self.run_decommission_capacity_system_record_put(idx, owner, expected_data_bytes, publish)
+                    .await
             } else {
                 self.run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,

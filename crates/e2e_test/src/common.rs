@@ -164,6 +164,11 @@ impl TestPortAllocatorConfig {
     fn contains(self, port: &u16) -> bool {
         (u32::from(self.min)..self.max_exclusive()).contains(&u32::from(*port))
     }
+
+    fn allocation_end(self, first: u16, pair: bool, excluded: &[u16]) -> Option<u16> {
+        let last = first.checked_add(u16::from(pair))?;
+        (self.contains(&last) && !excluded.contains(&first) && !excluded.contains(&last)).then_some(last)
+    }
 }
 
 fn parse_test_port_allocator_config(
@@ -606,6 +611,34 @@ pub(crate) async fn admin_ok(
     Ok(response_body)
 }
 
+/// Replace direct policies using the access revision, independent of credential changes.
+pub(crate) async fn set_user_policies(
+    env: &RustFSTestEnvironment,
+    user: &str,
+    policies: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("/rustfs/admin/v5/users/{}", urlencoding::encode(user));
+    let current = admin_ok(env, http::Method::GET, &format!("{path}?view=DETAIL"), None).await?;
+    let current: serde_json::Value = serde_json::from_str(&current)?;
+    assert_eq!(current["name"], format!("users/{user}"));
+    let etag = current["accessEtag"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing user access revision")?;
+    let names: Vec<_> = policies.iter().map(|name| format!("policies/{name}")).collect();
+    let updated = admin_ok(
+        env,
+        http::Method::POST,
+        &format!("{path}:setAccess"),
+        Some(serde_json::json!({"etag":etag,"policies":names}).to_string()),
+    )
+    .await?;
+    let updated: serde_json::Value = serde_json::from_str(&updated)?;
+    assert_eq!(updated["name"], current["name"]);
+    assert!(updated["accessEtag"].as_str().is_some_and(|s| !s.is_empty()));
+    Ok(())
+}
+
 /// Resolve the RustFS binary relative to the workspace.
 pub fn rustfs_binary_path() -> PathBuf {
     rustfs_binary_path_with_features(requested_rustfs_build_features().as_deref())
@@ -897,6 +930,17 @@ impl RustFSTestEnvironment {
     }
 
     pub(crate) async fn find_available_port_excluding(excluded: &[u16]) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+        Self::allocate_test_port(excluded, false).await
+    }
+
+    /// Vault dev mode also binds its cluster listener on the following port.
+    pub(crate) async fn allocate_vault_port(&self) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+        let data = self.address.parse::<SocketAddr>()?.port();
+        let admin = self.admin_address().parse::<SocketAddr>()?.port();
+        Self::allocate_test_port(&[data, admin], true).await
+    }
+
+    async fn allocate_test_port(excluded: &[u16], pair: bool) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
         use std::net::TcpListener;
         // A cluster can reserve a port before the first single-node fixture exists.
         #[cfg(windows)]
@@ -909,14 +953,18 @@ impl RustFSTestEnvironment {
         for _ in 0..config.range {
             let port = next_port;
             next_port = advance_test_port(next_port, config);
-            write_next_test_port(next_port)?;
-            if excluded.contains(&port) {
+            let Some(last) = config.allocation_end(port, pair, excluded) else {
                 continue;
-            }
-
+            };
             match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(listener) => {
-                    drop(listener);
+                Ok(_listener) => {
+                    if last != port
+                        && let Err(err) = TcpListener::bind(("127.0.0.1", last))
+                    {
+                        last_error = Some(err);
+                        continue;
+                    }
+                    write_next_test_port(advance_test_port(last, config))?;
                     return Ok(port);
                 }
                 Err(err) => last_error = Some(err),
@@ -3260,6 +3308,14 @@ mod tests {
         assert!(config.contains(&31000));
         assert!(config.contains(&31127));
         assert!(!config.contains(&31128));
+        let last = config.allocation_end(31126, true, &[]).expect("last available pair");
+        assert_eq!(advance_test_port(last, config), 31000);
+        assert_eq!(config.allocation_end(31127, true, &[]), None);
+        assert_eq!(config.allocation_end(31127, false, &[]), Some(31127));
+        assert_eq!(config.allocation_end(31000, true, &[31001]), None);
+        assert_eq!(config.allocation_end(31000, true, &[31000]), None);
+        let high = parse_test_port_allocator_config(Some("65534"), Some("2")).unwrap();
+        assert_eq!(high.allocation_end(u16::MAX, true, &[]), None);
     }
 
     #[test]

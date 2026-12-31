@@ -1187,13 +1187,22 @@ impl SetDisks {
 
     async fn inspect_slot_overwrite_evidence(
         disk: &DiskStore,
+        #[cfg(feature = "test-util")] slot: usize,
         bucket: &str,
         object: &str,
         disk_object: &str,
         live_fi: &FileInfo,
         complete: &mut bool,
     ) -> SubWriteQuorumOverwriteEvidence {
-        let entries = match disk.list_dir("", bucket, disk_object, -1).await {
+        let listing = disk.list_dir("", bucket, disk_object, -1);
+        #[cfg(feature = "test-util")]
+        let listing = async {
+            if super::force_shard_timeout(bucket, slot) {
+                return Err(DiskError::Timeout);
+            }
+            listing.await
+        };
+        let entries = match listing.await {
             Ok(entries) => entries,
             Err(DiskError::VolumeNotFound) => {
                 *complete = false;
@@ -1282,18 +1291,23 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         selected: &FileInfo,
     ) -> (SubWriteQuorumOverwriteEvidence, bool) {
-        if crate::bucket::utils::is_meta_bucketname(bucket)
-            || !Self::is_null_version_request(version_id)
-            || disks.len() != self.set_drive_count
+        if disks.len() != self.set_drive_count
             || disks.is_empty()
             || parts_metadata.len() != disks.len()
             || errs.len() != disks.len()
             || !file_info_is_valid_for_metadata(selected)
+        {
+            return (SubWriteQuorumOverwriteEvidence::None, false);
+        }
+        // No secondary probe is required for these requests. Only an
+        // incomplete observation should suppress later object-local evidence.
+        if crate::bucket::utils::is_meta_bucketname(bucket)
+            || !Self::is_null_version_request(version_id)
             || selected.version_id.is_some_and(|id| !id.is_nil())
             || selected.num_versions > 1
             || selected.deleted
         {
-            return (SubWriteQuorumOverwriteEvidence::None, false);
+            return (SubWriteQuorumOverwriteEvidence::None, true);
         }
         let default_write_quorum = self.default_write_quorum();
         let mut selected_wq = selected.write_quorum(default_write_quorum);
@@ -1301,7 +1315,7 @@ impl SetDisks {
             selected_wq = selected_wq.min(parts_metadata.len() / 2 + 1);
         }
         if Self::fileinfo_copy_count(parts_metadata, errs, selected) >= selected_wq {
-            return (SubWriteQuorumOverwriteEvidence::None, false);
+            return (SubWriteQuorumOverwriteEvidence::None, true);
         }
 
         let full_set_provably_below_wq = self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs);
@@ -1331,7 +1345,18 @@ impl SetDisks {
                 has_unwitnessed = true;
                 continue;
             };
-            match Self::inspect_slot_overwrite_evidence(disk, bucket, object, &disk_object, fi, &mut complete).await {
+            match Self::inspect_slot_overwrite_evidence(
+                disk,
+                #[cfg(feature = "test-util")]
+                slot_index,
+                bucket,
+                object,
+                &disk_object,
+                fi,
+                &mut complete,
+            )
+            .await
+            {
                 SubWriteQuorumOverwriteEvidence::None => {}
                 SubWriteQuorumOverwriteEvidence::Witnessed => has_witnessed = true,
                 SubWriteQuorumOverwriteEvidence::UnwitnessedBackup => has_unwitnessed = true,

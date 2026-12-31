@@ -377,7 +377,7 @@ async fn apply_remote_target_update(
 /// has no Object Lock; clients written against MinIO match on it.
 const REPLICATION_DESTINATION_MISSING_LOCK_CODE: &str = "ReplicationDestinationMissingLockError";
 
-fn map_bucket_target_error(err: BucketTargetError) -> S3Error {
+pub(super) fn map_bucket_target_error(err: BucketTargetError) -> S3Error {
     match err {
         BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } => {
             let mut error = S3Error::with_message(

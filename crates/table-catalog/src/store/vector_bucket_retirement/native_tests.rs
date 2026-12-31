@@ -182,6 +182,13 @@ fn retired_vector_empty_registration_stops_discovery_for_only_the_deleted_incarn
             .ensure_vector_catalog_parent(&bucket, fixture.guard)
             .await
             .expect("register the parent and namespace without an index");
+        let backend = &fixture.backend;
+        let meta = catalog.catalog_bucket();
+        let id = bucket.storage_bucket_id().as_str();
+        let sidecar = format!("buckets/{id}/.bucket-incarnation");
+        let metadata = format!("buckets/{id}/.metadata.bin");
+        let identity = backend.read_object(meta, &sidecar).await.unwrap().expect("persisted sidecar");
+        let original = backend.read_object(meta, &metadata).await.unwrap().expect("bucket metadata");
         let captured = bucket.clone();
         let instance = fixture.storage.id;
         fixture
@@ -210,6 +217,52 @@ fn retired_vector_empty_registration_stops_discovery_for_only_the_deleted_incarn
         let failure = TableCatalogStoreError::NotFound("missing bucket".into());
         let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(&fixture.backend, &other, failure).await;
         assert!(matches!(result, Err(TableCatalogStoreError::NotFound(_))));
+
+        // Replay the two cleanup steps after the physical retirement was committed.
+        backend
+            .put_object(meta, &sidecar, identity.data, TableCatalogPutPrecondition::IfAbsent)
+            .await
+            .expect("restore the matching incarnation");
+        backend
+            .put_object(meta, &metadata, original.data, TableCatalogPutPrecondition::IfAbsent)
+            .await
+            .expect("restore the live metadata");
+        backend.revalidate_bucket_handle(&bucket).await.expect("matching live bucket");
+        assert!(!backend.physical_bucket_retired(&bucket).await.unwrap());
+
+        backend
+            .delete_object(meta, &metadata)
+            .await
+            .expect("interrupt cleanup before removing the sidecar");
+        let error = backend
+            .revalidate_bucket_handle(&bucket)
+            .await
+            .expect_err("only the sidecar remains");
+        assert!(matches!(error, TableCatalogStoreError::NotFound(_)), "{error:?}");
+        assert!(
+            !fixture
+                .storage
+                .is_bucket_incarnation_retired(id, bucket.incarnation().as_uuid())
+                .await
+                .unwrap(),
+            "general recovery must still respect the remaining sidecar"
+        );
+        ObjectTableCatalogStore::confirm_retired_vector_bucket(backend, &bucket, error)
+            .await
+            .expect("the retirement record covers a saved cursor even when the sidecar remains");
+
+        let record = format!("bucket-retirements/{id}/{}.json", bucket.incarnation().as_uuid());
+        backend
+            .delete_object(meta, &record)
+            .await
+            .expect("remove the only retirement proof");
+        let error = backend
+            .revalidate_bucket_handle(&bucket)
+            .await
+            .expect_err("sidecar without metadata");
+        let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(backend, &bucket, error).await;
+        assert!(matches!(result, Err(TableCatalogStoreError::NotFound(_))));
+        backend.delete_object(meta, &sidecar).await.expect("finish cleanup");
     });
 }
 

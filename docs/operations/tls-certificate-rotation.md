@@ -97,26 +97,17 @@ before a controller can connect to the HTTPS API. That bootstrap identity must
 cover the names the configured issuer will continue to renew; publication
 preserves existing SAN coverage.
 
-The controller signs requests using the existing S3 SigV4 authentication:
+Use the V5 certificate resource on the private management listener. The controller signs the request and RustFS must terminate TLS for publication.
 
-- `GET /rustfs/admin/v3/tls/certificate-state` requires
-  `admin:TLSCertificateStatus`.
-- `POST /rustfs/admin/v3/tls/certificate` requires
-  `admin:TLSCertificatePublish` and a connection terminated by RustFS TLS.
+- Reading the target revision, fingerprint and expiry requires `admin:TLSCertificateStatus`.
+- Publishing a new generation requires `admin:TLSCertificatePublish`.
 
 Grant only these two actions to the controller identity. Read permissions,
 general configuration permissions and forwarded HTTPS headers do not authorize
 private-key publication. Keep API requests and credentials out of access-body
 logs. The API does not add MinIO-compatible aliases.
 
-The `rustfs.tls-publish/v1alpha1` request fixes `resource_id` to `server-default`
-and carries an `issuance_id`, the captured `expected_target_revision`,
-`certificate_pem` and `private_key_pem`. Read the target token before issuance;
-retain it with that immutable candidate. Repeating the same issuance and payload
-recovers a lost receipt. A conflict stops that candidate; fetching a new token
-and replaying the old candidate would defeat this concurrency protection.
-An HTTP 503 or uncertain network result is retryable with the same issuance,
-payload and token; HTTP 409 indicates a revision or payload conflict.
+Read the current revision before issuance. Bind the V5 publish action to `resourceId`, `expectedTargetRevision`, `issuanceId` and the protected `upload`. Keep the candidate private and immutable. For a lost response, recover the original operation with the same request identity and payload. Never take a fresh revision and replay an old candidate over a concurrent publication.
 
 RustFS validates the complete candidate before publishing an immutable leaf
 generation and syncing its atomic pointer. It does not copy or overwrite CA
@@ -124,14 +115,7 @@ trust or client credentials. This mode rejects projected Kubernetes sources,
 multiple SNI identities and configurations that trust the serving leaf as a CA.
 Use the existing external-file/cert-manager integration for those deployments.
 
-The state reports the visible target revision and public leaf fingerprint. A
-successful POST receipt proves the publication was synced; a GET during an
-uncertain write does not replace that receipt. Retry the identical POST to
-confirm acceptance. `observed_certificate_fingerprint` is present only when
-this process's serving reload group has the exact current certificate chain;
-matching the leaf alone is insufficient. A durable receipt can precede that
-observation. Check convergence and a fresh TLS handshake on every relevant
-endpoint. One process's response does not prove another node has converged.
+The V5 state reports a revision, public fingerprint and expiry. Record the publication operation and verify its terminal result. A successful read alone cannot resolve an uncertain write. Check reload convergence and a fresh TLS handshake on every relevant endpoint. The state of one process cannot establish fleet-wide convergence.
 
 Use a stable local publication volume with one owner. Captured-token CAS and
 local process locking do not implement HA leadership, restore ordering or PITR

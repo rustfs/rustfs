@@ -234,37 +234,25 @@ impl MaintenanceExecutor {
                 .as_ref()
                 .filter(|scan| scan.resource == resource && scan.kind == kind)
                 .cloned();
-            self.source
-                .authorize_actions(
+            let authorized = self
+                .source
+                .authorized_resource(
                     &self.source.identity,
                     &resource,
                     &[S3VectorsAction::GetVectorsAction, S3VectorsAction::DeleteVectorsAction],
                 )
                 .await?;
+            // The operation guard rechecks this exact snapshot under the lifecycle lock.
+            let snapshot = authorized.resource();
             let identity = resource.identity()?;
-            let snapshot = catalog
-                .read_vector_maintenance_resource(
-                    &identity,
-                    &Namespace::parse(resource.namespace()).map_err(maintenance_execution_error)?,
-                    &CatalogName::parse(resource.name()).map_err(maintenance_execution_error)?,
-                )
-                .await?;
             if snapshot.head() != Some(&expected_head) {
                 return Err(TableCatalogStoreError::Conflict("GC input changed before preparation".into()).into());
             }
-            let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
-            let (bound, adapter) = self
-                .preparation_adapter(
-                    catalog.clone(),
-                    guard.clone(),
-                    uuid::Uuid::new_v4(),
-                    ManagedMaintenancePreparationPurpose::GarbageCollectionPlanning,
-                    control.clone(),
-                )
-                .await?;
+            let guard = catalog.begin_vector_maintenance_resource_operation(snapshot).await?;
+            control.check_admission()?;
             // Account for both exact references and map keys while constructing the bounded proof.
             let _proof_memory = control.reserve_memory(64 * 1024 * 1024)?;
-            let reclaimed_failed_commits = bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+            let reclaimed_failed_commits = catalog.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
             let bucket_committed_for_retirement = if snapshot.state() == VectorMaintenanceResourceState::Deleted
                 && let Some(vector_bucket) = identity.vector_bucket()
             {
@@ -290,7 +278,7 @@ impl MaintenanceExecutor {
                 .as_ref()
                 .filter(|scan| scan.head == expected_head)
                 .map(|scan| scan.next_key.as_str());
-            let page = bound
+            let page = catalog
                 .list_vector_maintenance_object_candidates(
                     &guard,
                     start_after,
@@ -325,6 +313,15 @@ impl MaintenanceExecutor {
                 }
                 return finish_empty_page(resource, expected_head, next_key);
             }
+            let (bound, adapter) = self
+                .preparation_adapter(
+                    catalog.clone(),
+                    guard.clone(),
+                    uuid::Uuid::new_v4(),
+                    ManagedMaintenancePreparationPurpose::GarbageCollectionPlanning,
+                    control.clone(),
+                )
+                .await?;
             let (history, expired_manifests) = bound
                 .read_vector_gc_history_with_guard(&guard, &mut objects, &retention)
                 .await?;

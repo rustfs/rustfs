@@ -62,6 +62,21 @@ fn independent_target_write_requires_a_named_input_and_an_exact_mask() {
 }
 
 #[test]
+fn site_binding_requires_an_existing_target_and_fresh_credentials() {
+    let row = BucketMetadata::new("source");
+    let mut input = patch(&row);
+    input.bind_site = Some(format!("replicationSites/{}", Uuid::new_v4()));
+    assert!(input.destination("source", Some(ARN.to_owned()), Some("options")).is_err());
+    let input: Input = serde_json::from_value(json!({
+        "bindSite":format!("replicationSites/{}", Uuid::new_v4()),
+        "source":{"provider":"S3","endpoint":"https://remote.test","bucket":"destination"},
+        "credentials":{"accessKey":"fixture","secretKey":"fixture-secret"},
+    }))
+    .unwrap();
+    assert!(input.destination("source", None, None).is_err());
+}
+
+#[test]
 fn standalone_patch_preserves_shared_rule_arn_and_verified_management_binding() {
     let mut row = BucketMetadata::new("source");
     row.replication_config_xml = format!("<ReplicationConfiguration><Role>{ARN}</Role>

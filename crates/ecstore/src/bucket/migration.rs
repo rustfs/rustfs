@@ -237,6 +237,24 @@ fn is_policy_mapping_path(path: &str) -> bool {
     path.starts_with(IAM_POLICY_DB_PREFIX) && path.ends_with(".json")
 }
 
+/// Keep the legacy import allowlist and decommission diagnostics in sync.
+/// Labels must never include identity names, policy contents or credentials.
+pub(crate) fn legacy_iam_migration_record_kind(path: &str) -> Option<&'static str> {
+    if path == IAM_FORMAT_FILE_PATH {
+        Some("IAM format")
+    } else if is_identity_path(path) {
+        Some("IAM identity")
+    } else if is_group_path(path) {
+        Some("IAM group")
+    } else if is_policy_doc_path(path) {
+        Some("IAM policy")
+    } else if is_policy_mapping_path(path) {
+        Some("IAM policy mapping")
+    } else {
+        None
+    }
+}
+
 fn is_resync_meta_path(path: &str) -> bool {
     path.ends_with(&format!("{REPLICATION_META_DIR}/{RESYNC_META_FILE}"))
 }
@@ -547,12 +565,7 @@ where
         for obj in list_result.objects {
             let path = &obj.name;
             // Unsupported records must not trigger target lookups, reads, or decryption.
-            if path != IAM_FORMAT_FILE_PATH
-                && !is_identity_path(path)
-                && !is_group_path(path)
-                && !is_policy_doc_path(path)
-                && !is_policy_mapping_path(path)
-            {
+            if legacy_iam_migration_record_kind(path).is_none() {
                 continue;
             }
             if migration_target_exists(store.as_ref(), path).await? {

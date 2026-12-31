@@ -93,7 +93,9 @@ impl StatusQuery {
         ];
         let mut fields = selected.iter().filter_map(|(k, v)| v.map(|v| (*k, v)));
         let Some((kind, id)) = fields.next() else {
-            return Ok(Uri::from_static("/?buckets=true&policies=true&users=true&groups=true"));
+            return Ok(Uri::from_static(
+                "/?buckets=true&policies=true&users=true&groups=true&ilm-expiry-rules=true",
+            ));
         };
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if fields.next().is_none() {
@@ -243,16 +245,48 @@ fn identity(result: &mut Value, local: Option<&str>, access: &Access) {
     }
 }
 
+// Only expose aggregate work on the health view. The retry queue can
+// contain raw errors and peer payloads that do not belong on this wire.
+fn operation_summary(state: &SiteReplicationState, local: Option<&str>, access: &Access) -> Option<Value> {
+    if !access.queue || !access.identity {
+        return None;
+    }
+    let peer = local.and_then(|id| state.peers.get(id));
+    if state.enabled() && peer.is_none() {
+        return None;
+    }
+    let failed = state.retry_queue.iter().filter(|event| event.failed).count();
+    let mut summary = json!({
+        "pendingRetries": (state.retry_queue.len() - failed).to_string(),
+        "failedRetries": failed.to_string(),
+    });
+    // A durable removal receipt can retain a historical account identifier
+    // after the last peer has left. It is not an active replicator.
+    if state.enabled() && !state.service_account_access_key.is_empty() {
+        summary["serviceAccountFingerprint"] =
+            json!(faster_hex::hex_string(&Sha256::digest(state.service_account_access_key.as_bytes())));
+    }
+    if let Some(pending) = peer.and_then(|peer| super::pending_operation_for_state(state, peer)) {
+        summary["pendingOperation"] = json!({"kind": pending.operation, "id": pending.id});
+    } else if operation_pending(state) {
+        summary["pendingOperation"] = json!({"kind": "PENDING"});
+    }
+    Some(summary)
+}
+
+fn operation_pending(state: &SiteReplicationState) -> bool {
+    state.removal_pending()
+        || state.pending_rotation.is_some()
+        || super::pending_endpoint_refresh(state).is_some()
+        || super::add_v5::has_running_addition(state)
+}
+
 // A local deployment ID alone cannot prove both members joined the same group.
 // Expose only an equality token and aggregate flags, never credentials or errors.
 fn consistency(result: &mut Value, state: &SiteReplicationState, rights: &Access, secret: Option<&str>) -> S3Result<()> {
     if rights.identity && rights.queue {
-        let pending = state.removal_pending()
-            || state.pending_rotation.is_some()
-            || super::pending_endpoint_refresh(state).is_some()
-            || super::add_v5::has_running_addition(state);
         let mut summary = json!({
-            "operationPending":pending,
+            "operationPending":operation_pending(state),
             "retryQueueEmpty":state.retry_queue.is_empty(),
         });
         // Every group uses the same account name. Only the IAM credential distinguishes rotations.
@@ -470,6 +504,15 @@ async fn status(
     let (rows, next) = page(snapshot, cursor, size, &drift)?;
     let mut result = json!({"name":"siteReplication/status","state":summary,"sampleTime":sampled,
         "unreachable":unreachable, "peers":peers,"drift":rows});
+    if access.queue && q.bucket.is_none() && q.user.is_none() && q.group.is_none() && q.policy.is_none() && q.site.is_none() {
+        result["inventoryMaxima"] = json!({
+            "buckets": sources.values().map(|i| i.buckets.len()).max().unwrap_or_default().to_string(),
+            "users": sources.values().map(|i| i.user_info_map.len()).max().unwrap_or_default().to_string(),
+            "groups": sources.values().map(|i| i.group_desc_map.len()).max().unwrap_or_default().to_string(),
+            "policies": sources.values().map(|i| i.policies.len()).max().unwrap_or_default().to_string(),
+            "ilmExpiryRules": sources.values().map(|i| i.ilm_expiry_rules.len()).max().unwrap_or_default().to_string(),
+        });
+    }
     if let Some(position) = next {
         result["nextPageToken"] = json!(scope.encode(&position)?);
     }
@@ -515,6 +558,9 @@ async fn read(req: AdminRequest, detail: bool) -> S3Result<AdminResponse> {
         result = status(&req, &state, local.as_deref(), q, &rights, &result["etag"], secret.as_deref()).await?;
     } else if health {
         identity(&mut result, local.as_deref(), &rights);
+        if let Some(summary) = operation_summary(&state, local.as_deref(), &rights) {
+            result["operationSummary"] = summary;
+        }
         consistency(&mut result, &state, &rights, secret.as_deref())?;
         if !state.enabled() {
             result["healthStatus"] = json!({"state":"NOT_CONFIGURED"});
@@ -578,6 +624,30 @@ mod tests {
     #[test]
     fn site_topology_excludes_health_and_secrets_and_never_guesses_local_identity() {
         let mut state = state();
+        let monitor = Access {
+            identity: true,
+            queue: true,
+            resync: false,
+        };
+        assert_eq!(
+            operation_summary(&state, Some("east"), &monitor),
+            Some(
+                json!({"pendingRetries":"0","failedRetries":"0","serviceAccountFingerprint":faster_hex::hex_string(&Sha256::digest(b"internal-service"))})
+            )
+        );
+        assert_eq!(operation_summary(&state, None, &monitor), None);
+        assert_eq!(operation_summary(&state, Some("east"), &Access { queue: false, ..monitor }), None);
+        assert_eq!(
+            operation_summary(
+                &state,
+                Some("east"),
+                &Access {
+                    identity: false,
+                    ..monitor
+                }
+            ),
+            None
+        );
         let original = topology(&state, &BTreeMap::new()).unwrap();
         let mut result = original.clone();
         assert_eq!(result["sites"][0]["name"], "replicationSites/east");
