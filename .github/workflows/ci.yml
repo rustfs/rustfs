@@ -583,12 +583,13 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-  # DST runs on every full CI event. The daily report records mainline
-  # results only: a push, schedule, or manual run on main. Pull requests
-  # and the merge queue stay CI gates. A missing token or publish error
-  # does not change the production-dst verdict or the alert.
+  # DST runs on every full CI event. Mainline reports are emailed and are
+  # not published to rustfs/performance. Formal x.y.z release reports are
+  # published by release-test-reports.yml. Pull requests and the merge
+  # queue stay CI gates. A missing mailbox or email error does not change
+  # the production-dst verdict or the alert.
   publish-production-dst-report:
-    name: Publish production DST daily report
+    name: Email production DST report
     needs: [production-dst]
     if: >-
       always() &&
@@ -608,15 +609,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout daily report publisher
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: rustfs/auto-testing
-          ref: main
-          path: auto-testing-publisher
-          fetch-depth: 1
-          persist-credentials: false
-
       - name: Download production DST evidence
         if: always()
         continue-on-error: true
@@ -632,24 +624,22 @@ jobs:
           REPORT_FILE: artifacts/production-dst-daily-report.md
         run: python3 scripts/render_daily_test_report.py dst --evidence dst-evidence --output "$REPORT_FILE"
 
-      - name: Publish daily DST report
+      - name: Email daily DST report
         if: always()
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
           REPORT_FILE: artifacts/production-dst-daily-report.md
-          SUITE: production-ecstore
-          SUITE_OUTCOME: ${{ needs.production-dst.result }}
+          TEST_REPORT_EMAIL_RECIPIENTS: ${{ vars.TEST_REPORT_EMAIL_RECIPIENTS }}
+          TEST_REPORT_SMTP_HOST: ${{ secrets.TEST_REPORT_SMTP_HOST }}
+          TEST_REPORT_SMTP_PORT: ${{ secrets.TEST_REPORT_SMTP_PORT }}
+          TEST_REPORT_SMTP_USERNAME: ${{ secrets.TEST_REPORT_SMTP_USERNAME }}
+          TEST_REPORT_SMTP_PASSWORD: ${{ secrets.TEST_REPORT_SMTP_PASSWORD }}
+          TEST_REPORT_EMAIL_FROM: ${{ secrets.TEST_REPORT_EMAIL_FROM }}
         run: |
           set -euo pipefail
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
-            exit 1
-          fi
-          python3 auto-testing-publisher/scripts/publish_daily_report.py \
-            --category dst \
-            --suite "${SUITE}" \
-            --report-file "${REPORT_FILE:-}"
+          python3 scripts/test_report_delivery.py email \
+            --report-file "${REPORT_FILE}" \
+            --subject "RustFS DST report (${GITHUB_EVENT_NAME})"
 
   connect-feature-boundaries:
     name: Connect Feature Boundaries

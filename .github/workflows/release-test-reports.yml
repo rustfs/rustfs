@@ -1,0 +1,306 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Publishes DST and Jepsen reports to rustfs/performance only after a formal
+# x.y.z GitHub Release. Prereleases are ignored. Functional and performance
+# suite reports are requested from rustfs/auto-testing with the same version.
+name: Release Test Reports
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Formal release tag, for example 1.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  classify-release:
+    name: Classify formal release
+    if: github.repository == 'rustfs/rustfs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.classify.outputs.version }}
+      source_sha: ${{ steps.classify.outputs.source_sha }}
+      package_url: ${{ steps.classify.outputs.package_url }}
+      package_sha256: ${{ steps.classify.outputs.package_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Accept only a published x.y.z release
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
+          EVENT_DRAFT: ${{ github.event.release.draft }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_VERSION:-$EVENT_TAG}"
+          prerelease=false
+          draft=false
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            prerelease="${EVENT_PRERELEASE}"
+            draft="${EVENT_DRAFT}"
+          else
+            release_json="$(gh api "repos/rustfs/rustfs/releases/tags/${tag}")"
+            prerelease="$(printf '%s' "${release_json}" | jq -r '.prerelease')"
+            draft="$(printf '%s' "${release_json}" | jq -r '.draft')"
+          fi
+          classify_args=(--tag "${tag}")
+          if [ "${prerelease}" = "true" ]; then
+            classify_args+=(--prerelease)
+          fi
+          if [ "${draft}" = "true" ]; then
+            classify_args+=(--draft)
+          fi
+          if ! version="$(python3 scripts/test_report_delivery.py classify "${classify_args[@]}")"; then
+            echo "formal=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping report publication because ${tag} is not a formal x.y.z release"
+            exit 0
+          fi
+          source_sha="$(gh api "repos/rustfs/rustfs/commits/${version}" -q '.sha')"
+          package_url="https://github.com/rustfs/rustfs/releases/download/${version}/rustfs-linux-x86_64-gnu-v${version}.deb"
+          curl --fail --silent --show-error --location --max-time 180 "${package_url}" -o "${RUNNER_TEMP}/rustfs.deb"
+          package_sha256="$(sha256sum "${RUNNER_TEMP}/rustfs.deb" | awk '{print $1}')"
+          {
+            echo "version=${version}"
+            echo "source_sha=${source_sha}"
+            echo "package_url=${package_url}"
+            echo "package_sha256=${package_sha256}"
+          } >> "$GITHUB_OUTPUT"
+
+  production-dst:
+    name: Production DST for formal release
+    needs: classify-release
+    if: needs.classify-release.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout formal release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.classify-release.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          cache-shared-key: ci-dst-hosted
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
+
+      - name: Run production DST tests
+        run: |
+          mkdir -p artifacts/production-dst
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest list --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --message-format json \
+            > artifacts/production-dst/test-listing.json
+          python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json
+          NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore \
+            --no-tests fail --status-level all --final-status-level all \
+            2>&1 | tee artifacts/production-dst/nextest.log
+          python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml
+          python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml
+
+      - name: Upload production DST evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            artifacts/production-dst
+            target/nextest/ci/junit.xml
+          retention-days: 14
+          if-no-files-found: warn
+
+  publish-dst-report:
+    name: Publish formal release DST report
+    needs: [classify-release, production-dst]
+    if: always() && needs.classify-release.outputs.version != '' && needs.production-dst.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout daily report publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rustfs/auto-testing
+          ref: main
+          path: auto-testing-publisher
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download production DST evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dst-evidence
+
+      - name: Render and publish DST report
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/production-dst-release-report.md
+          SUITE: production-ecstore
+          SUITE_OUTCOME: ${{ needs.production-dst.result }}
+          REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
+          GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_daily_test_report.py dst --evidence dst-evidence --output "$REPORT_FILE"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; release report was not published" >&2
+            exit 1
+          fi
+          python3 auto-testing-publisher/scripts/publish_daily_report.py \
+            --category dst \
+            --suite "${SUITE}" \
+            --report-file "${REPORT_FILE}"
+
+  jepsen-expansion-gate:
+    name: Jepsen expansion gate for formal release
+    needs: classify-release
+    if: needs.classify-release.outputs.version != ''
+    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@0343a9166b7569f4505e9c32a2f9aeaaa0bbee07
+    with:
+      jepsen_ref: 0343a9166b7569f4505e9c32a2f9aeaaa0bbee07
+      candidate_url: ${{ needs.classify-release.outputs.package_url }}
+      candidate_sha256: ${{ needs.classify-release.outputs.package_sha256 }}
+      candidate_kind: deb
+
+  publish-jepsen-report:
+    name: Publish formal release Jepsen report
+    needs: [classify-release, jepsen-expansion-gate]
+    if: always() && needs.classify-release.outputs.version != '' && needs.jepsen-expansion-gate.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout daily report publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rustfs/auto-testing
+          ref: main
+          path: auto-testing-publisher
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download Jepsen expansion evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jepsen-expansion-evidence
+          path: jepsen-evidence
+
+      - name: Render and publish Jepsen report
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/jepsen-release-report.md
+          SUITE: expansion-gate
+          SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
+          REPORT_RELEASE_VERSION: ${{ needs.classify-release.outputs.version }}
+          GITHUB_SHA: ${{ needs.classify-release.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_daily_test_report.py jepsen --evidence jepsen-evidence --output "$REPORT_FILE"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; release report was not published" >&2
+            exit 1
+          fi
+          python3 auto-testing-publisher/scripts/publish_daily_report.py \
+            --category jespen \
+            --suite "${SUITE}" \
+            --report-file "${REPORT_FILE}"
+
+  dispatch-auto-testing:
+    name: Request formal release functional reports
+    needs: classify-release
+    if: needs.classify-release.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Dispatch formal release candidate to auto-testing
+        env:
+          DISPATCH_TOKEN: ${{ secrets.AUTO_TESTING_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.classify-release.outputs.version }}
+          SOURCE_SHA: ${{ needs.classify-release.outputs.source_sha }}
+          PACKAGE_URL: ${{ needs.classify-release.outputs.package_url }}
+          PACKAGE_SHA256: ${{ needs.classify-release.outputs.package_sha256 }}
+        run: |
+          set -euo pipefail
+          : "${DISPATCH_TOKEN:?AUTO_TESTING_DISPATCH_TOKEN is required to dispatch rustfs/auto-testing}"
+          body="${RUNNER_TEMP}/formal-release-dispatch.json"
+          jq -n \
+            --arg version "${VERSION}" \
+            --arg source_sha "${SOURCE_SHA}" \
+            --arg package_url "${PACKAGE_URL}" \
+            --arg package_sha256 "${PACKAGE_SHA256}" \
+            '{
+              event_type: "formal-release-ready",
+              client_payload: {
+                event_type: "formal-release-ready",
+                source_repo: "rustfs/rustfs",
+                version: $version,
+                source_sha: $source_sha,
+                package_url: $package_url,
+                package_sha256: $package_sha256
+              }
+            }' > "${body}"
+          status="$(curl -sS --retry 3 --connect-timeout 15 --max-time 60 \
+            -o "${RUNNER_TEMP}/formal-release-dispatch-response.txt" -w '%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            --data-binary @"${body}" \
+            https://api.github.com/repos/rustfs/auto-testing/dispatches)"
+          if [ "${status}" != "204" ]; then
+            echo "repository_dispatch to rustfs/auto-testing failed: HTTP ${status}" >&2
+            exit 1
+          fi
+          echo "dispatched formal-release-ready for ${VERSION}"

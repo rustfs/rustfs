@@ -41,6 +41,8 @@ The [Scanner/Heal topology protection gates](scanner-heal-topology-gates.md) map
 
 The [immutable validation candidate reference](validation-candidates.md) describes isolated package builds and exact candidate resolution for the current auto-testing fleet.
 
+The [test report delivery guide](test-report-delivery.md) defines formal `x.y.z` publication to `rustfs/performance`, nightly email delivery, and the required mailbox variable and SMTP secrets.
+
 The [distributed multipart RPC delay gates](multipart-rpc-delay.md) define authenticated method-entry barriers, latency and peer-loss oracles, and the boundary between hook evidence and production incident attribution.
 
 The [Docker rejoin readiness reproduction](docker-rejoin-readiness.md) compares node and cluster admission gates with fixed-source HTTPS containers and preserves the first object failure across recovery.
