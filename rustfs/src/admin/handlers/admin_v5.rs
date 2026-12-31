@@ -1283,6 +1283,19 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "HealOverlappingPaths" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "HEAL_OVERLAPPING_PATHS",
+            "The requested scope overlaps another Heal task.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE && error.code().as_str() == "HealQueueFull" {
+        let body = error_details(status, "UNAVAILABLE", "HEAL_QUEUE_FULL", "The Heal queue is full.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "ReplicationTargetInUse" {
         let body = error_details(
             status,

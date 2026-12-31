@@ -9,6 +9,12 @@ use rustfs_s3_types::s3_error;
 
 const MAX_RECORD: usize = 24 * 1024;
 
+fn admission_error(code: &'static str, status: StatusCode) -> S3Error {
+    let mut error = S3Error::with_message(rustfs_s3_types::S3ErrorCode::Custom(code.into()), "Heal admission refused.");
+    error.set_status_code(status);
+    error
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Key {
@@ -138,6 +144,10 @@ pub(super) enum Disposition {
     Accepted,
     Busy,
     Rejected,
+    // Older Busy and Rejected records lack a specific scheduler decision.
+    // Never infer one from a retry or from the current queue depth.
+    QueueFull,
+    OverlappingPaths,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +225,9 @@ impl Claim {
                 job.token = id;
                 Disposition::Accepted
             }
-            HealAdmissionResult::Full | HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
+            HealAdmissionResult::Full => Disposition::QueueFull,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::OverlappingPaths) => Disposition::OverlappingPaths,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
             HealAdmissionResult::Dropped(_) => Disposition::Rejected,
         };
         Ok(())
@@ -224,6 +236,8 @@ impl Claim {
     pub(super) fn job(&self) -> S3Result<&Job> {
         match self.state {
             Disposition::Pending | Disposition::Accepted => self.job.as_ref().ok_or_else(unavailable),
+            Disposition::QueueFull => Err(admission_error("HealQueueFull", StatusCode::SERVICE_UNAVAILABLE)),
+            Disposition::OverlappingPaths => Err(admission_error("HealOverlappingPaths", StatusCode::CONFLICT)),
             Disposition::Busy => Err(s3_error!(SlowDown)),
             Disposition::Rejected => Err(s3_error!(OperationAborted)),
         }
@@ -389,6 +403,37 @@ mod tests {
             .err()
             .expect("the current explicit deny applies");
         assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn refused_admission_replays_the_scheduler_decision_without_a_job() {
+        let owner = [1; 32];
+        let input = Create::default().normalize().unwrap();
+        for (decision, code, status) in [
+            (HealAdmissionResult::Full, "HealQueueFull", 503),
+            (
+                HealAdmissionResult::Dropped(HealAdmissionDropReason::OverlappingPaths),
+                "HealOverlappingPaths",
+                409,
+            ),
+            (HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull), "SlowDown", 503),
+            (
+                HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning),
+                "OperationAborted",
+                409,
+            ),
+        ] {
+            let key = Key::derive(Uuid::new_v4(), CREATE, owner, Uuid::new_v4());
+            let binding = create_binding(&input, false).unwrap();
+            let mut claim = Claim::new(key, owner, binding, Some(Job::new(key, &input, 7)));
+            claim.admit(decision, "", false).unwrap();
+            let replay: Claim = serde_json::from_slice(&serde_json::to_vec(&claim).unwrap()).unwrap();
+            replay.validate(key).unwrap();
+            replay.check(owner, binding).unwrap();
+            let error = replay.job().map(|_| ()).unwrap_err();
+            assert_eq!(error.code().as_str(), code);
+            assert_eq!(error.status_code().unwrap().as_u16(), status);
+        }
     }
 
     #[test]
