@@ -840,51 +840,73 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(TableCatalogStoreError::Invalid(e.to_string()))))?;
             let name = CatalogName::parse(resource.name())
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(TableCatalogStoreError::Invalid(e.to_string()))))?;
-            let batch = store
-                .begin_vector_text_batch(&identity)
-                .await
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            let fence = TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]);
-            fence
-                .ensure_held()
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            control
-                .check_admission()
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            let observed = store
-                .read_vector_maintenance_resource(&identity, &namespace, &name)
-                .await
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
-                return Err(Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)));
+            let batch = match store.begin_vector_text_batch(&identity).await {
+                Ok(batch) => {
+                    let fence = TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]);
+                    fence
+                        .ensure_held()
+                        .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+                    Ok((batch, fence))
+                }
+                Err(error)
+                    if matches!(&error, TableCatalogStoreError::LockUnavailable { source, .. }
+                    if matches!(source.as_ref(), rustfs_lock::LockError::Timeout { .. })) =>
+                {
+                    Err(error)
+                }
+                Err(error) => return Err(Err(error.into())),
             };
-            if context
-                .source
-                .text_build_checkpoint(head)
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
-                != Some(checkpoint)
-            {
-                return Err(Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)));
-            }
-            let semantic = VectorMaintenanceSemanticSpec::try_new(
-                resource.clone(),
-                VectorMaintenanceKind::TextBuild,
-                VectorMaintenanceOrigin::MetadataUpdate,
-                VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)
-                    .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?,
-                context.identity.clone(),
-                None,
-                policy,
-            )
-            .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+            let current = control
+                .read_for_admission(async {
+                    let observed = store.read_vector_maintenance_resource(&identity, &namespace, &name).await?;
+                    let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
+                        return Ok(None);
+                    };
+                    if context.source.text_build_checkpoint(head)? != Some(checkpoint) {
+                        return Ok(None);
+                    }
+                    let semantic = VectorMaintenanceSemanticSpec::try_new(
+                        resource.clone(),
+                        VectorMaintenanceKind::TextBuild,
+                        VectorMaintenanceOrigin::MetadataUpdate,
+                        VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
+                        context.identity.clone(),
+                        None,
+                        policy,
+                    )?;
+                    VectorMaintenanceJobSpec::from_semantic(semantic).map(Some)
+                })
+                .await;
+            let spec = match current {
+                Ok(Some(spec)) => spec,
+                Ok(None) => {
+                    return Err(Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)));
+                }
+                Err(error) => return Err(Err(batch.err().map_or(error, VectorMaintenanceExecutionError::from))),
+            };
+            let (batch, fence) = match batch {
+                Ok(held) => held,
+                Err(timeout) => {
+                    // A peer may still own this checkpoint. Only a persisted deadline on
+                    // the exact job can defer it without acquiring the batch lock.
+                    if let Ok(Some(job)) = control
+                        .read_for_admission(store.read_vector_maintenance_job(&identity, spec.job_id()))
+                        .await
+                        && job.job().spec() == spec
+                        && let Ok(Some(due)) = text_build_retry_deadline(job.job())
+                        && due > OffsetDateTime::now_utc()
+                    {
+                        return Err(Ok(retry(due, None)));
+                    }
+                    return Err(Err(timeout.into()));
+                }
+            };
             fence
                 .ensure_held()
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             control
                 .check_admission()
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
-            let spec =
-                VectorMaintenanceJobSpec::from_semantic(semantic).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             let job = store
                 .create_vector_maintenance_job(spec)
                 .await
@@ -925,10 +947,17 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         };
         control = control.with_expected_kind(VectorMaintenanceKind::TextBuild);
         control.text_batch_fence = Some(fence.clone());
+        let stop_new_work = control.stop_new_work.clone();
+        let admission_deadline = control.admission_deadline;
         let result = execute_vector_maintenance_job(store.clone(), resource.clone(), job_id, worker, context, control).await;
         if result.as_ref().is_err_and(VectorMaintenanceExecutionError::is_admission_stop) {
             // A lost batch lock also stops admission. Report it before releasing ownership.
             fence.ensure_held()?;
+            // Claimed work has drained. Shutdown needs no retry timer, and reading its
+            // deadline could restart the very catalog read cancelled before the claim.
+            if stop_new_work.is_cancelled() && tokio::time::Instant::now() < admission_deadline {
+                return result;
+            }
         }
         // A failed response may follow a durable update. Only an observed
         // deadline on this job may rearm the checkpoint's timer.
@@ -1024,10 +1053,13 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let name = CatalogName::parse(resource.name().clone())
                 .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-            let snapshot = store
-                .read_vector_maintenance_job(&resource_identity, job_id)
-                .await
-                .and_then(|job| job.ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into())));
+            let read = async {
+                store
+                    .read_vector_maintenance_job(&resource_identity, job_id)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))
+            };
+            let snapshot = control.read_catalog_input(read).await?;
             let snapshot =
                 ObjectTableCatalogStore::maintenance_input(store.backend(), &resource.bucket().to_handle()?, snapshot).await?;
             let kind = *snapshot.job().kind();
@@ -1041,9 +1073,8 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             if snapshot.job().execution_identity() != &identity {
                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::IdentityDenied));
             }
-            control.check_admission()?;
-            let observed = store
-                .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
+            let observed = control
+                .read_for_admission(store.read_vector_maintenance_resource(&resource_identity, &namespace, &name))
                 .await?;
             if kind == VectorMaintenanceKind::TextBuild && control.text_batch_fence.is_none() {
                 // Periodic recovery only resolves stale results. Execution always enters
@@ -1380,18 +1411,18 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
             let name = CatalogName::parse(resource.name().clone())
                 .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let expected: CatalogMetadataRef = (&expected).try_into()?;
-            control.check_admission()?;
-            let snapshot = store
-                .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
+            let snapshot = control
+                .read_for_admission(store.read_vector_maintenance_resource(&resource_identity, &namespace, &name))
                 .await?;
             if snapshot.observed_object() != &expected {
                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
             }
             match kind {
                 super::periodic::VectorMaintenancePreparationKind::Current => {
-                    control.check_admission()?;
                     let bucket = resource.bucket().to_handle()?;
-                    let operation = store.begin_vector_operation(&bucket, &namespace, &name).await;
+                    let operation = control
+                        .read_catalog_input(store.begin_vector_operation(&bucket, &namespace, &name))
+                        .await?;
                     let (guard, entry) = ObjectTableCatalogStore::maintenance_input(store.backend(), &bucket, operation).await?;
                     let head = VectorMaintenanceHeadV1::from_entry(&entry)?;
                     if entry.head().resource_identity() != &resource_identity || snapshot.head() != Some(&head) {

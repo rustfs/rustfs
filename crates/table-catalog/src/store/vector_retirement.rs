@@ -662,6 +662,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 retirement_count: binding.retirement_count + 1,
                 retirement_tip: Some((&reference).into()),
             };
+            // Keep the publication fence's owners through the initial progress write.
+            // Lock order: GC, delete intent (deleted resources only), then progress.
+            let active_operation;
+            let intent_lock;
             match current.state {
                 VectorMaintenanceResourceState::Active => {
                     let object = self.maintenance_read_ref(&current.observed_object).await?;
@@ -669,7 +673,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                     let expected = VectorCatalogEntry::from_entry(entry)?;
                     let native_lifecycle = lifecycle.lifecycle_guard.clone();
-                    let operation = VectorCatalogOperationGuard {
+                    active_operation = VectorCatalogOperationGuard {
                         inner: Arc::new(VectorCatalogOperationState {
                             owner: self.vector_owner.clone(),
                             retirement_validation_owner: Arc::new(()),
@@ -714,6 +718,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     })?;
                     let store = self.clone();
                     let dispatch = guard.clone();
+                    let operation = active_operation.clone();
                     object::run_vector_catalog_mutation(async move {
                         let publication = TableCommitLockPublication::new(&store.backend, &store.paths);
                         store
@@ -730,8 +735,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
                 VectorMaintenanceResourceState::Deleted => {
                     let path = current.observed_object.object_key().as_str();
-                    let lock = self.backend.acquire_write_lock(self.catalog_bucket(), path).await?;
-                    fence.extend_signals([lock.lock_lost_signal()]);
+                    intent_lock = self.backend.acquire_write_lock(self.catalog_bucket(), path).await?;
+                    fence.extend_signals([intent_lock.lock_lost_signal()]);
                     let object = self
                         .backend
                         .read_object_unlocked_limited(self.catalog_bucket(), path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
@@ -761,7 +766,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             path,
                             bytes.clone(),
                             TableCatalogPutPrecondition::IfMatch(etag),
-                            lock.write_commit_guards(),
+                            intent_lock.write_commit_guards(),
                             &fence,
                         )
                         .await;

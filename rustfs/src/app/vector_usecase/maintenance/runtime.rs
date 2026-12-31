@@ -40,6 +40,7 @@ pub(crate) fn spawn(
         };
         let config = app.server_config().get().unwrap_or_default();
         let enabled = super::super::s3vectors_enabled_from_env();
+        let _worker = server.track_vector_worker(&cancellation);
         if enabled {
             run_directory_pass_with_requests(&app, None, &cancellation).await;
         }
