@@ -58,10 +58,12 @@ enum Failure {
     Missing,
     Stale,
     Invalid,
+    CredentialsRejected,
     Exists,
     InUse,
     Cancelled,
     Unavailable,
+    Stalled,
 }
 
 impl Failure {
@@ -70,9 +72,11 @@ impl Failure {
             "NoSuchKey" => Self::Missing,
             "EtagMismatch" => Self::Stale,
             "InvalidArgument" => Self::Invalid,
+            "TierInvalidCredentials" => Self::CredentialsRejected,
             "TierAlreadyExists" => Self::Exists,
             "TierInUse" => Self::InUse,
             "TierMutationCancelled" => Self::Cancelled,
+            "TierProofStalled" => Self::Stalled,
             _ => Self::Unavailable,
         }
     }
@@ -82,6 +86,8 @@ impl Failure {
             Self::Missing => s3_error!(NoSuchKey),
             Self::Stale => etag_mismatch(),
             Self::Invalid => invalid(),
+            Self::CredentialsRejected => credentials_rejected(),
+            Self::Stalled => proof_stalled(),
             Self::Unavailable => unavailable(),
             Self::Exists => conflict("TierAlreadyExists"),
             Self::InUse => conflict("TierInUse"),
@@ -195,15 +201,17 @@ impl Record {
                 Ok(value) => operation["response"] = value.clone(),
                 Err(failure) => {
                     let code = match failure {
+                        Failure::Stalled => 4,
                         Failure::Cancelled => 1,
                         Failure::Missing => 5,
-                        Failure::Invalid => 3,
+                        Failure::Invalid | Failure::CredentialsRejected => 3,
                         Failure::Stale => 10,
                         Failure::InUse => 9,
                         Failure::Exists => 6,
                         Failure::Unavailable => 14,
                     };
                     let message = match failure {
+                        Failure::Stalled => "The tier reference check stopped making progress.",
                         Failure::Cancelled => "The tier mutation was cancelled.",
                         Failure::InUse => "The tier is still in use.",
                         _ => "Tier configuration change was not confirmed.",
@@ -249,6 +257,17 @@ mod tests {
     use http_body_util::BodyExt as _;
 
     #[tokio::test]
+    async fn rejected_credentials_remain_specific_after_replay() {
+        let error = update_error(TierConfigUpdateError::Mutation(ERR_TIER_INVALID_CREDENTIALS.clone()));
+        let replay = Failure::capture(&error).error();
+        let (http, _, body) = response(handler_error(replay)).into_parts();
+        assert_eq!(http, StatusCode::BAD_REQUEST);
+        let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(wire["error"]["details"][0]["reason"], "TIER_INVALID_CREDENTIALS");
+        assert_ne!(Failure::capture(&invalid()).error().code(), error.code());
+    }
+
+    #[tokio::test]
     async fn tier_proof_decisions_survive_receipt_replay() {
         for (code, state, rpc_code, status, reason) in [
             (ERR_TIER_BACKEND_IN_USE.code.as_str(), "FAILED", 9, "FAILED_PRECONDITION", "TIER_IN_USE"),
@@ -290,8 +309,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
+    #[tokio::test]
+    async fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
         for (code, status) in [
             ("TierProofStalled", StatusCode::GATEWAY_TIMEOUT),
             ("TierMutationCleanupPending", StatusCode::SERVICE_UNAVAILABLE),
@@ -299,6 +318,15 @@ mod tests {
             let failure = AdminError::new(code, "private backend diagnostic", status);
             let error = update_error(TierConfigUpdateError::Publish(failure));
             assert_eq!(Failure::capture(&error).error().status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            let replay = Failure::capture(&error).error();
+            let (_, _, body) = response(handler_error(replay)).into_parts();
+            let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+            let reason = if code == "TierProofStalled" {
+                "TIER_PROOF_STALLED"
+            } else {
+                "SERVICE_UNAVAILABLE"
+            };
+            assert_eq!(wire["error"]["details"][0]["reason"], reason);
         }
     }
 }

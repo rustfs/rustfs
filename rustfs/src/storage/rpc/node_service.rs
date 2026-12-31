@@ -1002,7 +1002,7 @@ fn execute_heal_control_envelope_with_manager<'a>(
 
         // Reject invalid targets before replay admission or forceStart can mutate
         // task ownership. Both local and forwarded starts use this boundary.
-        if let rustfs_protos::heal_control::ExecutableCommand::Start { request } = &command {
+        if let rustfs_protos::heal_control::ExecutableCommand::Start { request, .. } = &command {
             validate_admin_heal_control_start(request, endpoints)?;
         }
 
@@ -1032,8 +1032,8 @@ fn execute_heal_control_envelope_with_manager<'a>(
         let processor = rustfs_heal::HealChannelProcessor::new(manager.clone());
         let remaining = heal_control_remaining(expires_at_unix_ms, now)?;
         let outcome = match command {
-            rustfs_protos::heal_control::ExecutableCommand::Start { request } => {
-                let receipt = timeout(remaining, processor.execute_start_request(request))
+            rustfs_protos::heal_control::ExecutableCommand::Start { request, require_new } => {
+                let receipt = timeout(remaining, processor.execute_start_with_admission(request, require_new))
                     .await
                     .map_err(|_| Status::deadline_exceeded("heal control start expired before admission"))?
                     .map_err(|_| Status::internal("heal control start admission failed"))?;
@@ -4969,6 +4969,29 @@ mod tests {
                 task_id,
                 admission: rustfs_protos::heal_control::Admission::Accepted,
             } if task_id == canonical_token
+        ));
+
+        let exclusive_id = uuid::Uuid::new_v4().to_string();
+        let exclusive =
+            rustfs_protos::heal_control::Envelope::start_with_admission(start(exclusive_id.clone()), metadata(), true).unwrap();
+        let wire = execute_heal_control_envelope_with_manager(
+            exclusive,
+            coordinator_epoch,
+            Some(Arc::clone(&manager)),
+            &heal_control_test_endpoints_with_coordinator("node-d", true),
+        )
+        .await
+        .unwrap();
+        let outcome = rustfs_protos::heal_control::decode_result(&wire)
+            .unwrap()
+            .into_outcome(&exclusive_id, coordinator_epoch)
+            .unwrap();
+        let rustfs_protos::heal_control::Outcome::Start { admission, .. } = outcome else {
+            panic!("expected exclusive start")
+        };
+        assert!(matches!(
+            admission.into_heal_admission_result(),
+            rustfs_heal_contracts::heal_channel::HealAdmissionResult::Dropped(_)
         ));
 
         let duplicate_id = uuid::Uuid::new_v4().to_string();

@@ -1049,25 +1049,7 @@ where
             let operation = async move {
                 store.delete_user(&access_key, UserType::Sts).await?;
 
-                let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
-                for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
-                    let attempt_error =
-                        match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(&access_key, true))
-                            .await
-                        {
-                            Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
-                            Err(_) => Some(Error::other("peer STS invalidation timed out")),
-                        };
-                    let Some(err) = attempt_error else {
-                        return Ok(());
-                    };
-                    if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
-                        return Err(Error::other(err));
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay = delay.saturating_mul(2);
-                }
-                unreachable!("STS invalidation retry loop always returns")
+                Self::notify_sts_removal(&access_key).await
             };
 
             #[cfg(test)]
@@ -1082,6 +1064,77 @@ where
 
             task.await.map_err(Error::other)?
         })
+    }
+
+    async fn notify_sts_removal(access_key: &str) -> Result<()> {
+        let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
+        for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
+            let attempt_error =
+                match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(access_key, true)).await {
+                    Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
+                    Err(_) => Some(Error::other("peer STS invalidation timed out")),
+                };
+            let Some(err) = attempt_error else {
+                return Ok(());
+            };
+            if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
+                return Err(Error::other(err));
+            }
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2);
+        }
+        unreachable!("STS invalidation retry loop always returns")
+    }
+
+    /// Enumerate durable sessions rather than the asynchronously populated
+    /// node cache. Report committed removals even if a peer cannot refresh.
+    pub async fn revoke_parent_sessions_tracked(
+        &self,
+        parent: &str,
+        matches_provider: impl Fn(&Credentials) -> bool + Send + Sync,
+        removed: &mut Vec<String>,
+    ) -> Result<usize> {
+        use futures::StreamExt as _;
+        removed.clear();
+        if parent.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let notify = !self.has_watcher();
+        if notify && crate::runtime_sources::notification_sys().is_none() {
+            return Err(Error::other("IAM peer notification system is unavailable"));
+        }
+        let mut sessions = HashMap::new();
+        self.load_users(UserType::Sts, &mut sessions).await?;
+        sessions.retain(|_, session| {
+            let credentials = &session.credentials;
+            credentials.parent_user == parent
+                && credentials.is_temp()
+                && !credentials.is_service_account()
+                && matches_provider(credentials)
+        });
+        let mut stream = futures::stream::iter(sessions)
+            .map(|(key, session)| async move {
+                let _permit = STS_REVOCATION_PERMITS.acquire().await.map_err(Error::other)?;
+                let deleted = self.store.remove_sts_if_current(&key, &session).await?;
+                let result = if notify && deleted {
+                    Self::notify_sts_removal(&key).await
+                } else {
+                    Ok(())
+                };
+                Ok::<_, Error>((key, deleted, result))
+            })
+            .buffer_unordered(STS_REVOCATION_BATCH_CONCURRENCY);
+        let mut status = Ok(());
+        while let Some(outcome) = stream.next().await {
+            let result = outcome.and_then(|(key, deleted, result)| {
+                if deleted {
+                    removed.push(key);
+                }
+                result
+            });
+            status = status.and(result);
+        }
+        status.map(|()| removed.len())
     }
 
     /// Revoke a set of STS access keys, returning how many were deleted.

@@ -7120,8 +7120,21 @@ impl TierConfigMgr {
         names: Vec<String>,
         revision: [u8; 32],
     ) -> std::result::Result<(), TierConfigUpdateError> {
+        Self::remove_if_current_with_force(handle, api, names, revision, false).await
+    }
+
+    /// Force applies to a named tier only. The existing mutation still
+    /// requires proof that no persisted versions depend on it.
+    pub async fn remove_if_current_with_force(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<ECStore>,
+        names: Vec<String>,
+        revision: [u8; 32],
+        force: bool,
+    ) -> std::result::Result<(), TierConfigUpdateError> {
         let mutation = match names.as_slice() {
-            [name] => TierCandidateMutation::Remove(name.clone(), false),
+            [name] => TierCandidateMutation::Remove(name.clone(), force),
+            _ if force => return Err(TierConfigUpdateError::Mutation(ERR_TIER_INVALID_CONFIG.clone())),
             _ => TierCandidateMutation::RemoveSelected(names),
         };
         Self::update_candidate_if_current(handle, api, mutation, Some(revision)).await

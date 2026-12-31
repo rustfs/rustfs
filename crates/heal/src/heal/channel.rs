@@ -56,6 +56,13 @@ fn admission_response(request_id: String, admission: HealAdmissionResult) -> Hea
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Legacy,
+    Canonical,
+    Exclusive,
+}
+
 /// Heal channel processor
 pub struct HealChannelProcessor {
     /// Heal manager
@@ -188,8 +195,21 @@ impl HealChannelProcessor {
     /// Execute a start directly against the manager without entering the
     /// process-global unbounded command queue.
     pub async fn execute_start_request(&self, request: HealChannelRequest) -> Result<HealAdmissionReceipt> {
+        self.execute_start_with_admission(request, false).await
+    }
+
+    pub async fn execute_start_with_admission(
+        &self,
+        request: HealChannelRequest,
+        require_new: bool,
+    ) -> Result<HealAdmissionReceipt> {
+        let mode = if require_new {
+            StartMode::Exclusive
+        } else {
+            StartMode::Canonical
+        };
         let (response_tx, response_rx) = oneshot::channel();
-        self.process_start_request(request, false, true, response_tx).await?;
+        self.process_start_request(request, mode, response_tx).await?;
         response_rx
             .await
             .map_err(|err| Error::other(format!("heal receipt channel closed: {err}")))?
@@ -226,6 +246,20 @@ impl HealChannelProcessor {
     ) -> Result<Option<HealChannelResponse>> {
         self.heal_manager
             .get_local_automatic_task_report(heal_path, client_token, since_seq)
+            .await?
+            .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
+            .transpose()
+    }
+
+    /// Observe the exact node-local automatic object task without routing or mutation.
+    pub async fn execute_local_automatic_object_query(
+        &self,
+        bucket: &str,
+        object: &str,
+        client_token: &str,
+    ) -> Result<Option<HealChannelResponse>> {
+        self.heal_manager
+            .local_automatic_object_report(client_token, bucket, object)
             .await?
             .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
             .transpose()
@@ -337,7 +371,7 @@ impl HealChannelProcessor {
                     }
                     #[cfg(test)]
                     self.pause_selected_command().await;
-                    if let Err(e) = self.process_start_request(request, false, true, response_tx).await {
+                    if let Err(e) = self.process_start_request(request, StartMode::Canonical, response_tx).await {
                         error!(
                             target: "rustfs::heal::channel",
                             event = EVENT_HEAL_CHANNEL_REQUEST,
@@ -447,7 +481,7 @@ impl HealChannelProcessor {
         response_tx: oneshot::Sender<std::result::Result<HealAdmissionResult, String>>,
     ) -> Result<()> {
         let (receipt_tx, receipt_rx) = oneshot::channel();
-        self.process_start_request(request, true, false, receipt_tx).await?;
+        self.process_start_request(request, StartMode::Legacy, receipt_tx).await?;
         let result = receipt_rx
             .await
             .map_err(|err| Error::other(format!("heal receipt channel closed: {err}")))?
@@ -460,8 +494,7 @@ impl HealChannelProcessor {
     async fn process_start_request(
         &self,
         mut request: HealChannelRequest,
-        preserve_alias: bool,
-        publish_canonical_id: bool,
+        mode: StartMode,
         response_tx: oneshot::Sender<std::result::Result<HealAdmissionReceipt, String>>,
     ) -> Result<()> {
         if request.id.is_empty() {
@@ -498,7 +531,7 @@ impl HealChannelProcessor {
         // Submit to heal manager
         match self
             .heal_manager
-            .submit_heal_request_with_receipt_and_alias(heal_request, preserve_alias)
+            .submit_heal_request_with_receipt_and_alias(heal_request, mode == StartMode::Legacy, mode == StartMode::Exclusive)
             .await
         {
             Ok(receipt) => {
@@ -514,7 +547,7 @@ impl HealChannelProcessor {
                     "Heal admission decided"
                 );
 
-                let response_id = if publish_canonical_id {
+                let response_id = if mode != StartMode::Legacy {
                     receipt.task_id.clone()
                 } else {
                     request.id.clone()
@@ -1815,7 +1848,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(request.clone(), false, true, tx)
+            .process_start_request(request.clone(), StartMode::Canonical, tx)
             .await
             .expect("first admission should succeed");
         let first = rx
@@ -1829,7 +1862,7 @@ mod tests {
         duplicate.id = "duplicate-id".to_string();
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(duplicate, false, true, tx)
+            .process_start_request(duplicate, StartMode::Canonical, tx)
             .await
             .expect("duplicate admission should succeed");
         let merged = rx
@@ -2234,7 +2267,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         processor
-            .process_start_request(request, false, true, tx)
+            .process_start_request(request, StartMode::Canonical, tx)
             .await
             .expect("processor should surface invalid request through response channel");
         assert!(rx.await.expect("oneshot should resolve").is_err());

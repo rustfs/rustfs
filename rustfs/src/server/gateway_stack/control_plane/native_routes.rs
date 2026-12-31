@@ -256,6 +256,7 @@ native_routes!(
     patch_v5_site_replication::PatchV5SiteReplication,
     patch_v5_storage_units::PatchV5StorageUnits,
     patch_v5_tiers_by_tier::PatchV5TiersByTier,
+    post_v5_access_keys_revoke_sessions::PostV5AccessKeysRevokeSessions,
     post_v5_access_keys_search::PostV5AccessKeysSearch,
     post_v5_account_begin_mfa_challenge::PostV5AccountBeginMfaChallenge,
     post_v5_account_change_password::PostV5AccountChangePassword,

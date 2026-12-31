@@ -38,6 +38,10 @@ pub(super) async fn maintenance(req: &AdminRequest, app: &AppContext, names: &[S
         .map_err(|_| s3_error!(ServiceUnavailable))?
         .map_err(|_| s3_error!(ServiceUnavailable))?;
     let mut view = maintenance_view(store.id, names, record.as_ref().map(|snap| &snap.window));
+    // These observations belong to this serving process, not the persisted
+    // maintenance receipt. Read the same node before and after a reload.
+    view["processPid"] = json!(std::process::id());
+    view["topologyGeneration"] = json!(store.topology_generation().to_string());
     if let Some(volumes) = req
         .envelope()
         .server_context()
@@ -50,6 +54,46 @@ pub(super) async fn maintenance(req: &AdminRequest, app: &AppContext, names: &[S
         view["controlProtocol"] = json!("V5");
         super::pool_actions_v5::attach_recovery(req, &mut view, receipt).await;
     }
+    Ok(view)
+}
+
+/// Probe peers only for the explicit detail view. Keep filesystem paths,
+/// hashes, actor information and peer diagnostics out of the response.
+pub(super) async fn maintenance_detail(req: &AdminRequest, app: &AppContext, names: &[String]) -> S3Result<Value> {
+    let before = maintenance(req, app, names).await?;
+    let status = crate::pool_reload::get_maintenance_status(req.envelope().server_context())
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let mut view = maintenance(req, app, names).await?;
+    if view["etag"] != before["etag"]
+        || view["active"] != status.active
+        || view["pendingCommit"] != status.pending_commit.is_some()
+        || view["activeVolumes"] != json!(status.active_volumes)
+        || status.active_pools.len() != names.len()
+        || status.deployment_id != app.object_store().id.to_string()
+        || status.topology_generation != app.object_store().topology_generation()
+    {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+
+    view["deploymentId"] = json!(status.deployment_id);
+    view["activePoolCount"] = json!(status.active_pools.len());
+    view["activePools"] = json!(status.active_pools);
+    view["configFileExists"] = json!(status.config_file_exists);
+    view["configFileLocked"] = json!(status.config_file_locked);
+    view["configFileChanged"] = json!(status.config_file_changed);
+    view["peers"] = Value::Array(
+        status
+            .peers
+            .into_iter()
+            .map(|peer| {
+                json!({
+                "endpoint": peer.endpoint, "isLocal": peer.is_local, "reachable": peer.reachable,
+                "maintenanceActive": peer.maintenance_active, "topologyGeneration": peer.topology_generation.to_string(),
+                })
+            })
+            .collect(),
+    );
     Ok(view)
 }
 
@@ -72,6 +116,7 @@ pub(super) fn maintenance_view(deployment: Uuid, names: &[String], record: Optio
         "name": "poolMaintenance",
         "etag": format!("\"{}\"", faster_hex::hex_string(&revision.finalize())),
         "active": active.is_some(),
+        "configLocked": active.is_some_and(|state| state.config_locked),
         "pools": if active.is_some() { names } else { &[] },
         "pendingCommit": active.is_some_and(|state| state.pending_commit.is_some()),
     });
@@ -110,7 +155,7 @@ fn is_masked_owner(owner: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.@+=".contains(&b))
 }
 
-pub(super) async fn rebalance(app: &AppContext, names: &[String]) -> S3Result<Value> {
+pub(super) async fn rebalance(app: &AppContext, names: &[String], detail: bool) -> S3Result<Value> {
     let store = app.object_store();
     let record = timeout(STATUS_TIMEOUT, RebalanceMeta::read_admin_snapshot(&store))
         .await
@@ -119,7 +164,13 @@ pub(super) async fn rebalance(app: &AppContext, names: &[String]) -> S3Result<Va
     let Some(meta) = record else {
         return Ok(json!({"name":"rebalance", "state":"NOT_STARTED", "pools":[], "pendingTerminalReload":false}));
     };
-    current_rebalance_view(app, names, &meta)
+    let mut view = current_rebalance_view(app, names, &meta)?;
+    if detail {
+        let status = super::rebalance::rebalance_detail(&meta);
+        view["detail"] = serde_json::to_value(status).map_err(|_| s3_error!(ServiceUnavailable))?;
+        view["detail"]["usageBasis"] = json!("AT_START");
+    }
+    Ok(view)
 }
 
 pub(super) fn current_rebalance_view(app: &AppContext, names: &[String], meta: &RebalanceMeta) -> S3Result<Value> {

@@ -9,6 +9,12 @@ use rustfs_s3_types::s3_error;
 
 const MAX_RECORD: usize = 24 * 1024;
 
+fn admission_error(code: &'static str, status: StatusCode) -> S3Error {
+    let mut error = S3Error::with_message(rustfs_s3_types::S3ErrorCode::Custom(code.into()), "Heal admission refused.");
+    error.set_status_code(status);
+    error
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Key {
@@ -98,6 +104,10 @@ impl Job {
         AdminResourceScope::bucket_object(&self.bucket, &self.prefix)
     }
 
+    pub(super) fn covers(&self, bucket: &str, object: &str) -> bool {
+        self.bucket == bucket && object.starts_with(&self.prefix)
+    }
+
     pub(super) fn path(&self) -> String {
         encode_heal_control_path(&self.bucket, &self.prefix)
     }
@@ -115,6 +125,9 @@ impl Job {
 
     pub(super) fn accepted(&self) -> S3Result<Value> {
         let mut view = json!({"name": format!("healJobs/{}",self.key.id), "etag":self.etag()?, "progress":{"state":"ACCEPTED"}});
+        // A merged admission can refer to an existing task. Correlate it with
+        // the coordinator log without returning the internal control token.
+        view["taskIdDigest"] = json!(faster_hex::hex_string(&Sha256::digest(self.token.to_string().as_bytes())));
         if !self.bucket.is_empty() {
             view["bucket"] = json!(self.bucket);
         }
@@ -131,6 +144,11 @@ pub(super) enum Disposition {
     Accepted,
     Busy,
     Rejected,
+    // Older Busy and Rejected records lack a specific scheduler decision.
+    // Never infer one from a retry or from the current queue depth.
+    QueueFull,
+    OverlappingPaths,
+    AlreadyRunning,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -192,8 +210,11 @@ impl Claim {
         Ok(())
     }
 
-    pub(super) fn admit(&mut self, result: HealAdmissionResult, token: &str) -> S3Result<()> {
+    pub(super) fn admit(&mut self, result: HealAdmissionResult, token: &str, require_new: bool) -> S3Result<()> {
         self.state = match result {
+            // Persist rejection before returning. A merged task belongs to
+            // another start and must never become this claim's cancel target.
+            HealAdmissionResult::Merged if require_new => Disposition::Rejected,
             HealAdmissionResult::Accepted | HealAdmissionResult::Merged => {
                 let id = canonical_id(token).ok_or_else(unavailable)?;
                 let job = self.job.as_mut().ok_or_else(unavailable)?;
@@ -205,7 +226,10 @@ impl Claim {
                 job.token = id;
                 Disposition::Accepted
             }
-            HealAdmissionResult::Full | HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
+            HealAdmissionResult::Full => Disposition::QueueFull,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::OverlappingPaths) => Disposition::OverlappingPaths,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning) => Disposition::AlreadyRunning,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
             HealAdmissionResult::Dropped(_) => Disposition::Rejected,
         };
         Ok(())
@@ -214,6 +238,9 @@ impl Claim {
     pub(super) fn job(&self) -> S3Result<&Job> {
         match self.state {
             Disposition::Pending | Disposition::Accepted => self.job.as_ref().ok_or_else(unavailable),
+            Disposition::QueueFull => Err(admission_error("HealQueueFull", StatusCode::SERVICE_UNAVAILABLE)),
+            Disposition::OverlappingPaths => Err(admission_error("HealOverlappingPaths", StatusCode::CONFLICT)),
+            Disposition::AlreadyRunning => Err(admission_error("HealAlreadyRunning", StatusCode::CONFLICT)),
             Disposition::Busy => Err(s3_error!(SlowDown)),
             Disposition::Rejected => Err(s3_error!(OperationAborted)),
         }
@@ -311,6 +338,9 @@ mod tests {
         .unwrap();
         let key = Key::new(&access, CREATE, None);
         let job = Job::new(key, &input, 1);
+        assert!(job.covers("photos", "public/picture"));
+        assert!(!job.covers("other", "public/picture"));
+        assert!(!job.covers("photos", "private/picture"));
         let owner = access.caller();
         let claim = Claim::new(key, owner, digest(&input).unwrap(), Some(job));
         let saved = store.clone();
@@ -324,6 +354,41 @@ mod tests {
         .unwrap();
         let job = access.read_job(&req, key.id).await.expect("allowed stored prefix");
         assert_eq!(job.path(), "photos/public/picture");
+        iam.set_policy(user, Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/*"},{"Effect":"Deny","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/picture/private"}]}"#,
+        ).unwrap()).await.unwrap();
+        let job = access.read_job(&req, key.id).await.expect("the job prefix is still allowed");
+        let mut outcome = rustfs_heal::heal::outcome::HealTaskOutcome::default();
+        outcome.objects.push_back(rustfs_heal::heal::outcome::HealObjectOutcome {
+            identity: rustfs_heal_contracts::outcome::HealObjectIdentity {
+                kind: rustfs_heal_contracts::outcome::HealObjectKind::Object,
+                bucket: "photos".into(),
+                object: "public/picture/private".into(),
+                version_id: None,
+                bucket_incarnation_id: None,
+                pool_index: Some(0),
+                set_index: Some(0),
+            },
+            disposition: rustfs_heal_contracts::outcome::HealObjectDisposition::VerifiedHealthy,
+            detail: Some("hidden".into()),
+            quorum_selected_data_dir: None,
+            deep_check_observed: false,
+        });
+        outcome.counters.processed = 1;
+        outcome.counters.unchanged = 1;
+        let payload = HealTaskStatusPayload {
+            summary: "running".into(),
+            outcome: Some(json!(outcome)),
+            ..Default::default()
+        };
+        let error = execution::project(&access, &req, &job, &payload).await.unwrap_err();
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+        let root = Job::new(key, &HealInitParams::default(), 1);
+        let aggregate = execution::project(&access, &req, &root, &payload).await.unwrap();
+        assert_eq!(aggregate["outcome"]["objects"], json!([]));
+        assert_eq!(aggregate["outcome"]["objectsTruncated"], true);
+        assert_eq!(aggregate["outcome"]["counters"]["processed"], 1);
+        assert!(!aggregate.to_string().contains("private"));
         for scope in [
             AdminResourceScope::bucket(""),
             AdminResourceScope::bucket("photos"),
@@ -344,6 +409,37 @@ mod tests {
     }
 
     #[test]
+    fn refused_admission_replays_the_scheduler_decision_without_a_job() {
+        let owner = [1; 32];
+        let input = Create::default().normalize().unwrap();
+        for (decision, code, status) in [
+            (HealAdmissionResult::Full, "HealQueueFull", 503),
+            (
+                HealAdmissionResult::Dropped(HealAdmissionDropReason::OverlappingPaths),
+                "HealOverlappingPaths",
+                409,
+            ),
+            (HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull), "SlowDown", 503),
+            (
+                HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning),
+                "HealAlreadyRunning",
+                409,
+            ),
+        ] {
+            let key = Key::derive(Uuid::new_v4(), CREATE, owner, Uuid::new_v4());
+            let binding = create_binding(&input, false).unwrap();
+            let mut claim = Claim::new(key, owner, binding, Some(Job::new(key, &input, 7)));
+            claim.admit(decision, "", false).unwrap();
+            let replay: Claim = serde_json::from_slice(&serde_json::to_vec(&claim).unwrap()).unwrap();
+            replay.validate(key).unwrap();
+            replay.check(owner, binding).unwrap();
+            let error = replay.job().map(|_| ()).unwrap_err();
+            assert_eq!(error.code().as_str(), code);
+            assert_eq!(error.status_code().unwrap().as_u16(), status);
+        }
+    }
+
+    #[test]
     fn admission_claim_pins_the_deployment_caller_method_and_normalized_request() {
         let deployment = Uuid::new_v4();
         let request = Uuid::new_v4();
@@ -355,6 +451,32 @@ mod tests {
         assert!(key != Key::derive(Uuid::new_v4(), CREATE, owner, request));
         let input = Create::default().normalize().expect("cluster");
         let binding = digest(&input).expect("request");
+        assert_eq!(binding, create_binding(&input, false).unwrap());
+        let exclusive_binding = create_binding(&input, true).unwrap();
+        assert_ne!(binding, exclusive_binding);
+        let mut exclusive = Claim::new(key, owner, exclusive_binding, Some(Job::new(key, &input, 7)));
+        exclusive
+            .admit(HealAdmissionResult::Merged, &Uuid::new_v4().to_string(), true)
+            .unwrap();
+        let rejected: Claim = serde_json::from_slice(&serde_json::to_vec(&exclusive).unwrap()).unwrap();
+        rejected.validate(key).unwrap();
+        assert!(rejected.check(owner, binding).is_err());
+        assert!(matches!(rejected.state, Disposition::Rejected));
+        assert!(rejected.job().is_err());
+        let owned = Job::new(key, &input, 7);
+        let token = owned.token;
+        let mut fresh = Claim::new(key, owner, exclusive_binding, Some(owned));
+        fresh.admit(HealAdmissionResult::Accepted, &token.to_string(), true).unwrap();
+        assert_eq!(fresh.job().unwrap().token, token);
+        assert!(
+            Create {
+                require_new: true,
+                force_start: true,
+                ..Default::default()
+            }
+            .normalize()
+            .is_err()
+        );
         let job = Job::new(key, &input, 7);
         let mut claim = Claim::new(key, owner, binding, Some(job));
         let mut changed = input;
@@ -372,12 +494,12 @@ mod tests {
         );
         assert!(
             claim
-                .admit(HealAdmissionResult::Accepted, &Uuid::new_v4().to_string())
+                .admit(HealAdmissionResult::Accepted, &Uuid::new_v4().to_string(), false)
                 .is_err()
         );
         let existing = Uuid::new_v4();
         claim
-            .admit(HealAdmissionResult::Merged, &existing.to_string())
+            .admit(HealAdmissionResult::Merged, &existing.to_string(), false)
             .expect("merged generation");
         let snapshot = serde_json::to_vec(&claim).expect("encode admission");
         let stored: Claim = serde_json::from_slice(&snapshot).expect("read admission");
@@ -386,6 +508,10 @@ mod tests {
         assert_eq!(resumed.token, existing);
         let view = resumed.accepted().expect("public job");
         assert_eq!(view["name"], format!("healJobs/{}", key.id));
+        assert_eq!(
+            view["taskIdDigest"],
+            faster_hex::hex_string(&Sha256::digest(existing.to_string().as_bytes()))
+        );
         assert!(view.get("bucket").is_none() && view.get("prefix").is_none());
         assert!(!view.to_string().contains(&existing.to_string()));
         assert!(view.get("requestId").is_none());
