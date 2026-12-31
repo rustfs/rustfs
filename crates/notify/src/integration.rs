@@ -248,6 +248,22 @@ pub struct NotificationSystem {
     services: NotifyServices,
 }
 
+// Only direct async delegates belong here. Keep lifecycle transitions and
+// methods that transform the result explicit.
+macro_rules! forward_async {
+    ($(
+        $(#[$meta:meta])*
+        pub async fn $method:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $result:ty)? => $service:ident;
+    )+) => {
+        $(
+            $(#[$meta])*
+            pub async fn $method(&self, $($arg: $ty),*) $(-> $result)? {
+                self.services.$service.$method($($arg),*).await
+            }
+        )+
+    };
+}
+
 impl NotificationSystem {
     /// Creates a new NotificationSystem
     pub fn new(config: Config) -> Self {
@@ -284,17 +300,15 @@ impl NotificationSystem {
         }
     }
 
-    /// Initializes the notification system
-    pub async fn init(&self) -> Result<(), NotificationError> {
-        self.services.config_manager.init().await
-    }
+    forward_async! {
+        /// Initializes the notification system
+        pub async fn init(&self) -> Result<(), NotificationError> => config_manager;
 
-    /// Gets a list of Targets for all currently active (initialized).
-    ///
-    /// # Return
-    /// A Vec containing all active Targets `TargetID`.
-    pub async fn get_active_targets(&self) -> Vec<TargetID> {
-        self.services.runtime_view.get_active_targets().await
+        /// Gets a list of Targets for all currently active (initialized).
+        ///
+        /// # Return
+        /// A Vec containing all active Targets `TargetID`.
+        pub async fn get_active_targets(&self) -> Vec<TargetID> => runtime_view;
     }
 
     pub async fn config_snapshot(&self) -> Config {
@@ -307,17 +321,15 @@ impl NotificationSystem {
         self.services.runtime_view.get_all_targets()
     }
 
-    /// Gets all Target values, including both active and inactive Targets.
-    ///
-    /// # Return
-    /// A Vec containing all Targets.
-    pub async fn get_target_values(&self) -> Vec<SharedTarget<Event>> {
-        self.services.runtime_view.get_target_values().await
-    }
+    forward_async! {
+        /// Gets all Target values, including both active and inactive Targets.
+        ///
+        /// # Return
+        /// A Vec containing all Targets.
+        pub async fn get_target_values(&self) -> Vec<SharedTarget<Event>> => runtime_view;
 
-    /// Checks if there are active subscribers for the given bucket and event name.
-    pub async fn has_subscriber(&self, bucket: &str, event: &EventName) -> bool {
-        self.services.bucket_config_manager.has_subscriber(bucket, event).await
+        /// Checks if there are active subscribers for the given bucket and event name.
+        pub async fn has_subscriber(&self, bucket: &str, event: &EventName) -> bool => bucket_config_manager;
     }
 
     /// Binds server dispatch to the store-owned metadata cache. Local writes,
@@ -340,129 +352,106 @@ impl NotificationSystem {
         self.services.pipeline.subscribe_live_events()
     }
 
-    pub async fn recent_live_events_since(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-        supports_reset_replay: bool,
-        expected_incarnation_id: Option<&str>,
-    ) -> LiveEventBatch {
-        self.services
-            .pipeline
-            .recent_live_events_since(after_sequence, limit, supports_reset_replay, expected_incarnation_id)
-            .await
-    }
+    forward_async! {
+        pub async fn recent_live_events_since(
+            &self,
+            after_sequence: u64,
+            limit: usize,
+            supports_reset_replay: bool,
+            expected_incarnation_id: Option<&str>,
+        ) -> LiveEventBatch => pipeline;
 
-    pub async fn recent_live_events_since_filtered(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-        supports_reset_replay: bool,
-        expected_incarnation_id: Option<&str>,
-        filter: Option<&LiveEventFilter>,
-    ) -> LiveEventBatch {
-        self.services
-            .pipeline
-            .recent_live_events_since_filtered(after_sequence, limit, supports_reset_replay, expected_incarnation_id, filter)
-            .await
-    }
+        pub async fn recent_live_events_since_filtered(
+            &self,
+            after_sequence: u64,
+            limit: usize,
+            supports_reset_replay: bool,
+            expected_incarnation_id: Option<&str>,
+            filter: Option<&LiveEventFilter>,
+        ) -> LiveEventBatch => pipeline;
 
-    /// Returns the current history head and incarnation without events.
-    pub async fn live_event_head(&self) -> LiveEventHead {
-        self.services.pipeline.live_event_head().await
-    }
+        /// Returns the current history head and incarnation without events.
+        pub async fn live_event_head(&self) -> LiveEventHead => pipeline;
 
-    /// Accurately remove a Target and its related resources through TargetID.
-    ///
-    /// This process includes:
-    /// 1. Stop the event stream associated with the Target (if present).
-    /// 2. Remove the Target instance from the activity list of Notifier.
-    /// 3. Remove the configuration item of the Target from the system configuration.
-    ///
-    /// # Parameters
-    /// * `target_id` - The unique identifier of the Target to be removed.
-    ///
-    /// # return
-    /// If successful, return `Ok(())`.
-    pub async fn remove_target(&self, target_id: &TargetID, target_type: &str) -> Result<(), NotificationError> {
-        self.services.config_manager.remove_target(target_id, target_type).await
-    }
+        /// Accurately remove a Target and its related resources through TargetID.
+        ///
+        /// This process includes:
+        /// 1. Stop the event stream associated with the Target (if present).
+        /// 2. Remove the Target instance from the activity list of Notifier.
+        /// 3. Remove the configuration item of the Target from the system configuration.
+        ///
+        /// # Parameters
+        /// * `target_id` - The unique identifier of the Target to be removed.
+        ///
+        /// # return
+        /// If successful, return `Ok(())`.
+        pub async fn remove_target(
+            &self,
+            target_id: &TargetID,
+            target_type: &str,
+        ) -> Result<(), NotificationError> => config_manager;
 
-    /// Set or update a Target configuration.
-    /// If the configuration is changed, the entire notification system will be automatically reloaded to apply the changes.
-    ///
-    /// # Arguments
-    /// * `target_type` - Target type, such as "notify_webhook" or "notify_mqtt".
-    /// * `target_name` - A unique name for a Target, such as "1".
-    /// * `kvs` - The full configuration of the Target.
-    ///
-    /// # Returns
-    /// Result<(), NotificationError>
-    /// If the target configuration is successfully set, it returns Ok(()).
-    /// If the target configuration is invalid, it returns Err(NotificationError::Configuration).
-    pub async fn set_target_config(&self, target_type: &str, target_name: &str, kvs: KVS) -> Result<(), NotificationError> {
-        self.services
-            .config_manager
-            .set_target_config(target_type, target_name, kvs)
-            .await
-    }
+        /// Set or update a Target configuration.
+        /// If the configuration is changed, the entire notification system will be automatically reloaded to apply the changes.
+        ///
+        /// # Arguments
+        /// * `target_type` - Target type, such as "notify_webhook" or "notify_mqtt".
+        /// * `target_name` - A unique name for a Target, such as "1".
+        /// * `kvs` - The full configuration of the Target.
+        ///
+        /// # Returns
+        /// Result<(), NotificationError>
+        /// If the target configuration is successfully set, it returns Ok(()).
+        /// If the target configuration is invalid, it returns Err(NotificationError::Configuration).
+        pub async fn set_target_config(
+            &self,
+            target_type: &str,
+            target_name: &str,
+            kvs: KVS,
+        ) -> Result<(), NotificationError> => config_manager;
 
-    /// Replace a target only if its persisted configuration still matches the validated snapshot.
-    pub async fn set_target_config_if_unchanged(
-        &self,
-        target_type: &str,
-        target_name: &str,
-        expected: Option<KVS>,
-        expected_default: Option<KVS>,
-        expected_generation: Option<String>,
-        kvs: KVS,
-    ) -> Result<(), NotificationError> {
-        self.services
-            .config_manager
-            .set_target_config_if_unchanged(target_type, target_name, expected, expected_default, expected_generation, kvs)
-            .await
-    }
+        /// Replace a target only if its persisted configuration still matches the validated snapshot.
+        pub async fn set_target_config_if_unchanged(
+            &self,
+            target_type: &str,
+            target_name: &str,
+            expected: Option<KVS>,
+            expected_default: Option<KVS>,
+            expected_generation: Option<String>,
+            kvs: KVS,
+        ) -> Result<(), NotificationError> => config_manager;
 
-    /// Removes all notification configurations for a bucket.
-    /// If the configuration is successfully removed, the entire notification system will be automatically reloaded.
-    ///
-    /// # Arguments
-    /// * `bucket` - The name of the bucket whose notification configuration is to be removed.
-    ///
-    pub async fn remove_bucket_notification_config(&self, bucket: &str) {
-        self.services
-            .bucket_config_manager
-            .remove_bucket_notification_config(bucket)
-            .await;
-    }
+        /// Removes all notification configurations for a bucket.
+        /// If the configuration is successfully removed, the entire notification system will be automatically reloaded.
+        ///
+        /// # Arguments
+        /// * `bucket` - The name of the bucket whose notification configuration is to be removed.
+        ///
+        pub async fn remove_bucket_notification_config(&self, bucket: &str) => bucket_config_manager;
 
-    /// Removes a Target configuration.
-    /// If the configuration is successfully removed, the entire notification system will be automatically reloaded.
-    ///
-    /// # Arguments
-    /// * `target_type` - Target type, such as "notify_webhook" or "notify_mqtt".
-    /// * `target_name` - A unique name for a Target, such as "1".
-    ///
-    /// # Returns
-    /// Result<(), NotificationError>
-    ///
-    /// If the target configuration is successfully removed, it returns Ok(()).
-    /// If the target configuration does not exist, it returns Ok(()) without making any changes.
-    pub async fn remove_target_config(&self, target_type: &str, target_name: &str) -> Result<(), NotificationError> {
-        self.services
-            .config_manager
-            .remove_target_config(target_type, target_name)
-            .await
-    }
+        /// Removes a Target configuration.
+        /// If the configuration is successfully removed, the entire notification system will be automatically reloaded.
+        ///
+        /// # Arguments
+        /// * `target_type` - Target type, such as "notify_webhook" or "notify_mqtt".
+        /// * `target_name` - A unique name for a Target, such as "1".
+        ///
+        /// # Returns
+        /// Result<(), NotificationError>
+        ///
+        /// If the target configuration is successfully removed, it returns Ok(()).
+        /// If the target configuration does not exist, it returns Ok(()) without making any changes.
+        pub async fn remove_target_config(
+            &self,
+            target_type: &str,
+            target_name: &str,
+        ) -> Result<(), NotificationError> => config_manager;
 
-    /// Check the same bucket rule authority used when removing a configured notification target.
-    pub async fn is_target_bound(&self, id: &TargetID) -> bool {
-        self.services.config_manager.is_target_bound(id).await
-    }
+        /// Check the same bucket rule authority used when removing a configured notification target.
+        pub async fn is_target_bound(&self, id: &TargetID) -> bool => config_manager;
 
-    /// Reloads the configuration
-    pub async fn reload_config(&self, new_config: Config) -> Result<(), NotificationError> {
-        self.services.config_manager.reload_config(new_config).await
+        /// Reloads the configuration
+        pub async fn reload_config(&self, new_config: Config) -> Result<(), NotificationError> => config_manager;
     }
 
     /// Synchronously publishes a config generation without changing target mode.
@@ -470,15 +459,16 @@ impl NotificationSystem {
         self.services.config_manager.lifecycle().update_config(new_config)
     }
 
-    /// Reconciles the cached and active configuration with the persisted
-    /// server config without changing the target-runtime mode.
-    pub async fn reload_persisted_config(&self) -> Result<(), NotificationError> {
-        self.services.config_manager.reload_persisted_config().await
-    }
+    forward_async! {
+        /// Reconciles the cached and active configuration with the persisted
+        /// server config without changing the target-runtime mode.
+        pub async fn reload_persisted_config(&self) -> Result<(), NotificationError> => config_manager;
 
-    /// Reconciles from an explicitly selected storage context.
-    pub async fn reload_persisted_config_from_store(&self, store: Arc<crate::NotifyStore>) -> Result<(), NotificationError> {
-        self.services.config_manager.reload_persisted_config_from_store(store).await
+        /// Reconciles from an explicitly selected storage context.
+        pub async fn reload_persisted_config_from_store(
+            &self,
+            store: Arc<crate::NotifyStore>,
+        ) -> Result<(), NotificationError> => config_manager;
     }
 
     /// Enables or suspends configured notification targets without replacing
@@ -511,34 +501,24 @@ impl NotificationSystem {
         self.services.config_manager.lifecycle().all_targets_activated()
     }
 
-    /// Validates a bucket notification configuration against the runtime targets
-    /// without publishing it, so callers can reject a request before persisting.
-    pub async fn validate_bucket_notification_config(
-        &self,
-        bucket: &str,
-        cfg: &BucketNotificationConfig,
-    ) -> Result<(), NotificationError> {
-        self.services
-            .bucket_config_manager
-            .validate_bucket_notification_config(bucket, cfg)
-            .await
-    }
+    forward_async! {
+        /// Validates a bucket notification configuration against the runtime targets
+        /// without publishing it, so callers can reject a request before persisting.
+        pub async fn validate_bucket_notification_config(
+            &self,
+            bucket: &str,
+            cfg: &BucketNotificationConfig,
+        ) -> Result<(), NotificationError> => bucket_config_manager;
 
-    /// Loads the bucket notification configuration
-    pub async fn load_bucket_notification_config(
-        &self,
-        bucket: &str,
-        cfg: &BucketNotificationConfig,
-    ) -> Result<(), NotificationError> {
-        self.services
-            .bucket_config_manager
-            .load_bucket_notification_config(bucket, cfg)
-            .await
-    }
+        /// Loads the bucket notification configuration
+        pub async fn load_bucket_notification_config(
+            &self,
+            bucket: &str,
+            cfg: &BucketNotificationConfig,
+        ) -> Result<(), NotificationError> => bucket_config_manager;
 
-    /// Sends an event
-    pub async fn send_event(&self, event: Arc<Event>) {
-        self.services.pipeline.send_event(event).await;
+        /// Sends an event
+        pub async fn send_event(&self, event: Arc<Event>) => pipeline;
     }
 
     /// Obtain system status information
@@ -550,16 +530,12 @@ impl NotificationSystem {
         self.services.status_view.snapshot_metrics()
     }
 
-    pub async fn snapshot_target_metrics(&self) -> Vec<NotificationTargetMetricSnapshot> {
-        self.services.runtime_view.snapshot_target_metrics().await
-    }
+    forward_async! {
+        pub async fn snapshot_target_metrics(&self) -> Vec<NotificationTargetMetricSnapshot> => runtime_view;
 
-    pub async fn snapshot_target_health(&self) -> Vec<RuntimeTargetHealthSnapshot> {
-        self.services.runtime_view.snapshot_target_health().await
-    }
+        pub async fn snapshot_target_health(&self) -> Vec<RuntimeTargetHealthSnapshot> => runtime_view;
 
-    pub async fn runtime_status_snapshot(&self) -> rustfs_targets::RuntimeStatusSnapshot {
-        self.services.runtime_view.runtime_status_snapshot().await
+        pub async fn runtime_status_snapshot(&self) -> rustfs_targets::RuntimeStatusSnapshot => runtime_view;
     }
 
     pub async fn shutdown(&self) {
