@@ -82,12 +82,14 @@ impl Operation for GetObjectDataCacheV5Handler {
         let node = cluster_v5::local_node_name(&app)?;
         let cache = app.object_data_cache();
         let disabled = cache.is_disabled();
-        let snapshot = (!disabled).then(|| cache.stats());
-        let mut view = cache_view(&node, snapshot.as_ref().map(|stats| stats.entries));
+        let snapshot = (detail || !disabled).then(|| cache.stats());
+        let mut view = cache_view(&node, snapshot.as_ref().filter(|_| !disabled).map(|stats| stats.entries));
         if detail {
             view["mode"] = json!(cache.mode().as_str());
             view["disabled"] = json!(disabled);
             if let Some(stats) = snapshot {
+                view["peakEntries"] = json!(stats.peak_entries.to_string());
+                view["maxEntries"] = json!(cache.max_entries().to_string());
                 view["lookups"] = json!(stats.lookups.to_string());
                 view["hits"] = json!(stats.hits.to_string());
             }

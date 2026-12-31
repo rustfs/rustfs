@@ -3107,10 +3107,24 @@ impl SetDisks {
                             return Ok((result, Some(error)));
                         }
 
+                        // Only the exact protected repair committed under the revalidated
+                        // object lock and bucket incarnation can certify an automatic read.
+                        // This is not an integrity, metadata or absence proof.
+                        let read_repair_committed = opts.read_repair
+                            && !opts.dry_run
+                            && !opts.no_lock
+                            && opts.scan_mode == HealScanMode::Deep
+                            && selected_version_matches
+                            && bucket_heal_scope.is_some()
+                            && _read_repair_write_lock_guard
+                                .as_ref()
+                                .is_some_and(|guard| !guard.is_lock_lost())
+                            && rename_attempts > 0
+                            && rename_successes == rename_attempts;
                         result.repair_verified = protected
                             && !latest_meta.deleted
                             && !latest_meta.is_remote()
-                            && !opts.read_repair
+                            && (!opts.read_repair || read_repair_committed)
                             && result.drives_healed().is_some_and(|healed| healed > 0)
                             && result
                                 .after

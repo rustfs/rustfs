@@ -4014,7 +4014,7 @@
       "/healJobs/{job}": {
         "get": {
           "operationId": "GetHealJob",
-          "description": "Requires admin:Heal. Query the original coordinator without starting work. Without a paging argument only progress is returned. Set pageSize for a snapshot of retained results. Continue within the same authenticated management origin and job generation. Missing or expired tasks are not recreated.",
+          "description": "Requires admin:Heal. Query the original coordinator or the owner of an automatic task without starting work. Without a paging argument only progress is returned. Set pageSize for a snapshot of retained results. Continue within the same authenticated management origin and job generation. Missing or expired tasks are not recreated.",
           "parameters": [
             {
               "name": "job",
@@ -4026,6 +4026,9 @@
                 "format": "uuid"
               }
             },
+            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC"]},"description":"Read the exact automatic worker on its owning node. Requires bucket and object together. Paging and cancellation are unavailable for this view."},
+            {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC."},
+            {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC. Maximum 1024 bytes."},
             {
               "name": "pageSize",
               "in": "query",
@@ -5701,7 +5704,7 @@
         "get": {
           "operationId": "GetObjectDataCache",
           "parameters": [
-            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}, "description": "DETAIL adds cache mode, disabled state and measured lookup and hit counts."}
+            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}, "description": "DETAIL adds cache mode, disabled state, peak and maximum entries and measured lookup and hit counts, including adapter measurements while disabled."}
           ],
           "description": "Read the responding node's object data cache without listing keys. Requires admin:ServerInfo. A missing counter is unmeasured. A disabled cache omits the entry count.",
           "responses": {
@@ -5838,6 +5841,7 @@
         "get": {
           "operationId": "GetExpiryStatus",
           "description": "Read the responding node's lifecycle expiry backlog. Requires admin:ServerInfo. Pending counts queued and active work. Missing counters are unknown.",
+          "parameters": [{"name":"view","in":"query","schema":{"type":"string","enum":["DETAIL"]},"description":"Include the responding node's measured lifecycle counters when the queue is initialized."}],
           "responses": {
             "200": {
               "description": "The latest expiry queue sample, when available.",
@@ -16823,7 +16827,36 @@
               "type": "string",
               "pattern": "^healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             },
-            "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted coordinator task UUID in its canonical UTF-8 representation. For correlation only."},
+            "versionReceipt": {
+              "description": "Present only for a completed automatic task with complete coverage, one matching object result and no truncation. Missing identity fields are never proof of a match.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "versionId", "bucketIncarnationId", "poolIndex", "setIndex", "disposition", "counters"],
+              "properties": {
+                "kind": {"type":"string","enum":["object","metadata","decode","delete_marker_purge"]},
+                "versionId": {"type":["string","null"]},
+                "bucketIncarnationId": {"type":["string","null"],"format":"uuid"},
+                "poolIndex": {"type":["integer","null"],"minimum":0},
+                "setIndex": {"type":["integer","null"],"minimum":0},
+                "disposition": {"type":"string","enum":["REPAIRED","METADATA_HEALTHY","VERIFIED_HEALTHY","AUTHORITATIVELY_ABSENT"]},
+                "counters": {
+                  "type":"object",
+                  "additionalProperties":false,
+                  "required":["processed","healed","unchanged","skipped","failed","unknown","attemptFailures","overflowed"],
+                  "properties":{
+                    "processed":{"type":"integer","minimum":0},
+                    "healed":{"type":"integer","minimum":0},
+                    "unchanged":{"type":"integer","minimum":0},
+                    "skipped":{"type":"integer","minimum":0},
+                    "failed":{"type":"integer","minimum":0},
+                    "unknown":{"type":"integer","minimum":0},
+                    "attemptFailures":{"type":"integer","minimum":0},
+                    "overflowed":{"type":"boolean"}
+                  }
+                }
+              }
+            },
+            "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted task UUID in its canonical UTF-8 representation. For correlation only."},
             "bucket": {
               "type": "string",
               "minLength": 3,
@@ -17826,6 +17859,8 @@
             "mode": {"type": "string"},
             "disabled": {"type": "boolean"},
             "lookups": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "peakEntries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "maxEntries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "hits": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "entries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
@@ -18087,6 +18122,23 @@
           "required": ["name"],
           "properties": {
             "name": {"type": "string", "const": "expiryStatus"},
+            "lifecycleExpiry": {
+              "type":"object",
+              "additionalProperties":false,
+              "required":["current_queue_capacity", "current_queued", "current_active", "current_workers", "queue_missed", "scanner_queued", "scanner_missed", "scanner_blocked", "scanner_not_enqueued", "delete_failed"],
+              "properties":{
+                "current_queue_capacity":{"type":"integer","minimum":0},
+                "current_queued":{"type":"integer","minimum":0},
+                "current_active":{"type":"integer","minimum":0},
+                "current_workers":{"type":"integer","minimum":0},
+                "queue_missed":{"type":"integer","minimum":0},
+                "scanner_queued":{"type":"integer","minimum":0},
+                "scanner_missed":{"type":"integer","minimum":0},
+                "scanner_blocked":{"type":"integer","minimum":0},
+                "scanner_not_enqueued":{"type":"integer","minimum":0},
+                "delete_failed":{"type":"integer","minimum":0}
+              }
+            },
             "pending": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "sampleTime": {"type": "string", "format": "date-time"}
           }

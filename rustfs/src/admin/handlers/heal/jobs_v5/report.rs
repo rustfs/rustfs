@@ -30,7 +30,7 @@ impl State {
         }
     }
 
-    fn progress(self, payload: &HealTaskStatusPayload) -> Value {
+    pub(super) fn progress(self, payload: &HealTaskStatusPayload) -> Value {
         let mut result = json!({"state":self});
         if let Some(counts) = payload.progress.as_ref()
             && counts["counterUnknown"] != true
@@ -69,6 +69,9 @@ impl State {
 pub(super) struct Page {
     page_size: Option<String>,
     page_token: Option<String>,
+    view: Option<String>,
+    bucket: Option<String>,
+    object: Option<String>,
 }
 
 // Only the bounded, redacted observations go in the authenticated cursor.
@@ -170,6 +173,24 @@ pub(super) struct Window {
 }
 
 impl Page {
+    pub(super) fn automatic_target(&self) -> S3Result<Option<(&str, &str)>> {
+        match (self.view.as_deref(), self.bucket.as_deref(), self.object.as_deref()) {
+            (None, None, None) => Ok(None),
+            (Some("AUTOMATIC"), Some(bucket), Some(object))
+                if self.page_size.is_none()
+                    && self.page_token.is_none()
+                    && !bucket.is_empty()
+                    && !object.is_empty()
+                    && object.len() <= 1024
+                    && !object.contains('\0') =>
+            {
+                validate_heal_target(bucket, object)?;
+                Ok(Some((bucket, object)))
+            }
+            _ => Err(s3_error!(InvalidArgument)),
+        }
+    }
+
     pub(super) fn open(self, scope: &PageScope) -> S3Result<Window> {
         let details = self.page_size.is_some() || self.page_token.is_some();
         let size = details.then(|| page_size(self.page_size.as_deref())).transpose()?;

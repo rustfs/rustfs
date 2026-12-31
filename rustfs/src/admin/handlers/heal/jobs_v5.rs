@@ -4,6 +4,7 @@
 //! Admin heals share the v3 coordinator and its durable execution history.
 //! Only the admission binding is new. Neither polling nor replay starts a scan.
 
+mod automatic;
 mod claims;
 mod report;
 #[cfg(test)]
@@ -350,6 +351,13 @@ impl Operation for GetHealJobV5Handler {
         }
         let page: Page = parse_query(req.uri().query())?;
         let id = job_id(params)?;
+        if let Some((bucket, object)) = page.automatic_target()? {
+            access
+                .authorize(&req, AdminResourceScope::bucket_object(bucket, object))
+                .await?;
+            let result = automatic::read(id, bucket, object).await?;
+            return owned_json_response(StatusCode::OK, &result);
+        }
         let job = access.read_job(&req, id).await?;
         let scope = PageScope::new(&req, GET, &job.etag()?)?;
         let window = page.open(&scope)?;

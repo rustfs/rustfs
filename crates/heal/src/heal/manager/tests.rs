@@ -4452,6 +4452,26 @@ async fn local_automatic_query_preserves_source_path_token_and_state() {
                 _ => unreachable!("fixed test states"),
             };
             let automatic = !matches!(source, HealRequestSource::Admin | HealRequestSource::Internal);
+            let exact = manager
+                .local_automatic_object_report(&token, "bucket", "object")
+                .await
+                .expect("exact target");
+            assert_eq!(exact.is_some(), automatic, "{state} {source:?}");
+            for (bucket, object) in [
+                ("bucket", "/"),
+                ("bucket", "object/"),
+                ("bucket", "/object"),
+                ("other", "object"),
+            ] {
+                assert!(
+                    manager
+                        .local_automatic_object_report(&token, bucket, object)
+                        .await
+                        .expect("mismatch")
+                        .is_none(),
+                    "{state} {source:?} {bucket}/{object}"
+                );
+            }
             let report = manager
                 .get_local_automatic_task_report("bucket/object", &token, Some(2))
                 .await

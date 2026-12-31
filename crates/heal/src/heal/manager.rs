@@ -3235,8 +3235,11 @@ impl HealManager {
     }
 
     async fn lookup_memory_task_state(&self, canonical_task_id: &str, heal_path: Option<&str>) -> TaskStateLookup {
-        let matches_path = |heal_type: &HealType| heal_path.is_none_or(|path| heal_type_matches_path(heal_type, path));
+        self.lookup_matching_task(canonical_task_id, |ty| heal_path.is_none_or(|path| heal_type_matches_path(ty, path)))
+            .await
+    }
 
+    async fn lookup_matching_task(&self, canonical_task_id: &str, matches_path: impl Fn(&HealType) -> bool) -> TaskStateLookup {
         {
             let active_heals = self.active_heals.lock().await;
             if let Some(task) = active_heals
@@ -3275,7 +3278,7 @@ impl HealManager {
 
         {
             let queue = self.heal_queue.lock().await;
-            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, heal_path) {
+            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, &matches_path) {
                 return TaskStateLookup::Queued(request.options.clone(), request.source);
             }
         }
@@ -3398,11 +3401,45 @@ impl HealManager {
         task_id: &str,
         since: Option<u64>,
     ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, since, |ty| heal_type_matches_path(ty, heal_path))
+            .await
+    }
+
+    /// V5 authorizes a single S3 object. Legacy traversal matching permits bucket
+    /// selectors and trims slashes, which would widen that authorization.
+    pub(super) async fn local_automatic_object_report(
+        &self,
+        task_id: &str,
+        bucket: &str,
+        object: &str,
+    ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, None, |ty| match ty {
+            HealType::Object {
+                bucket: b, object: o, ..
+            }
+            | HealType::Metadata { bucket: b, object: o }
+            | HealType::ECDecode {
+                bucket: b, object: o, ..
+            }
+            | HealType::DeleteMarkerPurge {
+                bucket: b, object: o, ..
+            } => b == bucket && o == object,
+            _ => false,
+        })
+        .await
+    }
+
+    async fn local_automatic_report(
+        &self,
+        task_id: &str,
+        since: Option<u64>,
+        matches_path: impl Fn(&HealType) -> bool,
+    ) -> Result<Option<HealTaskReport>> {
         let canonical_task_id = self.canonical_task_id(task_id).await;
         if canonical_task_id != task_id {
             return Ok(None);
         }
-        let state = self.lookup_memory_task_state(&canonical_task_id, Some(heal_path)).await;
+        let state = self.lookup_matching_task(&canonical_task_id, matches_path).await;
         let source = match &state {
             TaskStateLookup::Active(task) => task.source,
             TaskStateLookup::Retrying(_, _, source) | TaskStateLookup::Queued(_, source) => *source,

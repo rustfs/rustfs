@@ -231,6 +231,20 @@ impl HealChannelProcessor {
             .transpose()
     }
 
+    /// Observe the exact node-local automatic object task without routing or mutation.
+    pub async fn execute_local_automatic_object_query(
+        &self,
+        bucket: &str,
+        object: &str,
+        client_token: &str,
+    ) -> Result<Option<HealChannelResponse>> {
+        self.heal_manager
+            .local_automatic_object_report(client_token, bucket, object)
+            .await?
+            .map(|report| Self::query_report_response(client_token.to_owned(), Ok(report)))
+            .transpose()
+    }
+
     /// Execute cancellation directly against the manager.
     pub async fn execute_cancel_request(&self, heal_path: String, client_token: String) -> Result<HealChannelResponse> {
         let (response_tx, response_rx) = oneshot::channel();
