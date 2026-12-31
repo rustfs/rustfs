@@ -959,6 +959,62 @@ impl PartialCycleObservation<'_> {
     }
 }
 
+// Queue updates replace current state. Scanner events accumulate independently
+// and must survive the next state update.
+macro_rules! lifecycle_queue_metrics {
+    ($name:ident, $update:ident, $snapshot:ident;
+        state { $($field:ident => $reported:ident,)+ }
+        totals { $($total:ident),+ $(,)? }
+    ) => {
+        #[derive(Default)]
+        struct $name {
+            $($field: AtomicU64,)+
+            $($total: AtomicU64,)+
+        }
+
+        impl $name {
+            fn update(&self, state: $update) {
+                $(self.$field.store(state.$field, Ordering::Relaxed);)+
+            }
+
+            fn snapshot(&self) -> $snapshot {
+                $snapshot {
+                    $($reported: self.$field.load(Ordering::Relaxed),)+
+                    $($total: self.$total.load(Ordering::Relaxed),)+
+                }
+            }
+        }
+    };
+}
+
+lifecycle_queue_metrics! {
+    ExpiryMetrics, ScannerLifecycleExpiryStateUpdate, ScannerLifecycleExpirySnapshot;
+    state {
+        queue_capacity => current_queue_capacity,
+        queued => current_queued,
+        active => current_active,
+        workers => current_workers,
+        queue_missed => queue_missed,
+    }
+    totals { scanner_queued, scanner_missed, scanner_blocked, scanner_not_enqueued, delete_failed }
+}
+
+lifecycle_queue_metrics! {
+    TransitionMetrics, ScannerLifecycleTransitionStateUpdate, ScannerLifecycleTransitionSnapshot;
+    state {
+        queue_capacity => current_queue_capacity,
+        queued => current_queued,
+        active => current_active,
+        workers => current_workers,
+        queue_full => queue_full,
+        queue_send_timeout => queue_send_timeout,
+        compensation_scheduled => compensation_scheduled,
+        compensation_pending => compensation_pending,
+        compensation_running => compensation_running,
+    }
+    totals { scanner_queued, scanner_missed, completed, failed }
+}
+
 pub struct Metrics {
     startup: crate::startup::ScannerStartupObservation,
     scan_observation: ScannerScanObservation,
@@ -1020,33 +1076,12 @@ pub struct Metrics {
     scanner_ilm_actions: AtomicU64,
     scanner_lifecycle_expiry_actions: AtomicU64,
     scanner_lifecycle_transition_actions: AtomicU64,
-    scanner_expiry_queue_capacity: AtomicU64,
-    scanner_expiry_queued: AtomicU64,
-    scanner_expiry_active: AtomicU64,
-    scanner_expiry_workers: AtomicU64,
-    scanner_expiry_queue_missed: AtomicU64,
-    scanner_expiry_queued_total: AtomicU64,
-    scanner_expiry_missed_total: AtomicU64,
-    scanner_expiry_blocked_total: AtomicU64,
-    scanner_expiry_not_enqueued_total: AtomicU64,
-    scanner_expiry_delete_failed_total: AtomicU64,
-    scanner_transition_queue_capacity: AtomicU64,
-    scanner_transition_queued: AtomicU64,
-    scanner_transition_active: AtomicU64,
-    scanner_transition_workers: AtomicU64,
-    scanner_transition_queue_full: AtomicU64,
-    scanner_transition_queue_send_timeout: AtomicU64,
-    scanner_transition_compensation_scheduled: AtomicU64,
-    scanner_transition_compensation_pending: AtomicU64,
-    scanner_transition_compensation_running: AtomicU64,
-    scanner_transition_queued_total: AtomicU64,
-    scanner_transition_missed_total: AtomicU64,
-    scanner_transition_completed: AtomicU64,
+    expiry: ExpiryMetrics,
+    transition: TransitionMetrics,
     /// Remote tier requests by operation and outcome. The width is fixed by
     /// the two label enums, so the series count cannot grow with tier names,
     /// endpoints or object keys.
     tier_requests: [AtomicU64; TIER_REQUEST_COUNTER_SLOTS],
-    scanner_transition_failed: AtomicU64,
     scanner_throttle_idle_mode_enabled: AtomicBool,
     scanner_throttle_sleep_factor_micros: AtomicU64,
     scanner_throttle_max_sleep_millis: AtomicU64,
@@ -2291,30 +2326,9 @@ impl Metrics {
             scanner_ilm_actions: AtomicU64::new(0),
             scanner_lifecycle_expiry_actions: AtomicU64::new(0),
             scanner_lifecycle_transition_actions: AtomicU64::new(0),
-            scanner_expiry_queue_capacity: AtomicU64::new(0),
-            scanner_expiry_queued: AtomicU64::new(0),
-            scanner_expiry_active: AtomicU64::new(0),
-            scanner_expiry_workers: AtomicU64::new(0),
-            scanner_expiry_queue_missed: AtomicU64::new(0),
-            scanner_expiry_queued_total: AtomicU64::new(0),
-            scanner_expiry_missed_total: AtomicU64::new(0),
-            scanner_expiry_blocked_total: AtomicU64::new(0),
-            scanner_expiry_not_enqueued_total: AtomicU64::new(0),
-            scanner_expiry_delete_failed_total: AtomicU64::new(0),
-            scanner_transition_queue_capacity: AtomicU64::new(0),
-            scanner_transition_queued: AtomicU64::new(0),
-            scanner_transition_active: AtomicU64::new(0),
-            scanner_transition_workers: AtomicU64::new(0),
-            scanner_transition_queue_full: AtomicU64::new(0),
-            scanner_transition_queue_send_timeout: AtomicU64::new(0),
-            scanner_transition_compensation_scheduled: AtomicU64::new(0),
-            scanner_transition_compensation_pending: AtomicU64::new(0),
-            scanner_transition_compensation_running: AtomicU64::new(0),
-            scanner_transition_queued_total: AtomicU64::new(0),
-            scanner_transition_missed_total: AtomicU64::new(0),
-            scanner_transition_completed: AtomicU64::new(0),
+            expiry: ExpiryMetrics::default(),
+            transition: TransitionMetrics::default(),
             tier_requests: std::array::from_fn(|_| AtomicU64::new(0)),
-            scanner_transition_failed: AtomicU64::new(0),
             scanner_throttle_idle_mode_enabled: AtomicBool::new(false),
             scanner_throttle_sleep_factor_micros: AtomicU64::new(0),
             scanner_throttle_max_sleep_millis: AtomicU64::new(0),
@@ -2526,54 +2540,36 @@ impl Metrics {
     pub fn record_scanner_expiry_enqueue_result(&self, count: u64, queued: bool) {
         self.record_scanner_ilm_enqueue_result(count, queued);
         if queued {
-            self.scanner_expiry_queued_total.fetch_add(count, Ordering::Relaxed);
+            self.expiry.scanner_queued.fetch_add(count, Ordering::Relaxed);
         } else {
-            self.scanner_expiry_missed_total.fetch_add(count, Ordering::Relaxed);
-            self.scanner_expiry_not_enqueued_total.fetch_add(count, Ordering::Relaxed);
+            self.expiry.scanner_missed.fetch_add(count, Ordering::Relaxed);
+            self.expiry.scanner_not_enqueued.fetch_add(count, Ordering::Relaxed);
         }
     }
 
     pub fn record_scanner_expiry_blocked(&self, count: u64) {
-        self.scanner_expiry_blocked_total.fetch_add(count, Ordering::Relaxed);
+        self.expiry.scanner_blocked.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn record_scanner_expiry_delete_failed(&self, count: u64) {
-        self.scanner_expiry_delete_failed_total.fetch_add(count, Ordering::Relaxed);
+        self.expiry.delete_failed.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn record_scanner_transition_enqueue_result(&self, count: u64, queued: bool) {
         self.record_scanner_ilm_enqueue_result(count, queued);
         if queued {
-            self.scanner_transition_queued_total.fetch_add(count, Ordering::Relaxed);
+            self.transition.scanner_queued.fetch_add(count, Ordering::Relaxed);
         } else {
-            self.scanner_transition_missed_total.fetch_add(count, Ordering::Relaxed);
+            self.transition.scanner_missed.fetch_add(count, Ordering::Relaxed);
         }
     }
 
     pub fn record_scanner_lifecycle_expiry_state(&self, state: ScannerLifecycleExpiryStateUpdate) {
-        self.scanner_expiry_queue_capacity
-            .store(state.queue_capacity, Ordering::Relaxed);
-        self.scanner_expiry_queued.store(state.queued, Ordering::Relaxed);
-        self.scanner_expiry_active.store(state.active, Ordering::Relaxed);
-        self.scanner_expiry_workers.store(state.workers, Ordering::Relaxed);
-        self.scanner_expiry_queue_missed.store(state.queue_missed, Ordering::Relaxed);
+        self.expiry.update(state);
     }
 
     pub fn record_scanner_lifecycle_transition_state(&self, state: ScannerLifecycleTransitionStateUpdate) {
-        self.scanner_transition_queue_capacity
-            .store(state.queue_capacity, Ordering::Relaxed);
-        self.scanner_transition_queued.store(state.queued, Ordering::Relaxed);
-        self.scanner_transition_active.store(state.active, Ordering::Relaxed);
-        self.scanner_transition_workers.store(state.workers, Ordering::Relaxed);
-        self.scanner_transition_queue_full.store(state.queue_full, Ordering::Relaxed);
-        self.scanner_transition_queue_send_timeout
-            .store(state.queue_send_timeout, Ordering::Relaxed);
-        self.scanner_transition_compensation_scheduled
-            .store(state.compensation_scheduled, Ordering::Relaxed);
-        self.scanner_transition_compensation_pending
-            .store(state.compensation_pending, Ordering::Relaxed);
-        self.scanner_transition_compensation_running
-            .store(state.compensation_running, Ordering::Relaxed);
+        self.transition.update(state);
     }
 
     /// Count one completed remote tier request.
@@ -2604,11 +2600,11 @@ impl Metrics {
     }
 
     pub fn record_scanner_transition_completed(&self, count: u64) {
-        self.scanner_transition_completed.fetch_add(count, Ordering::Relaxed);
+        self.transition.completed.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn record_scanner_transition_failed(&self, count: u64) {
-        self.scanner_transition_failed.fetch_add(count, Ordering::Relaxed);
+        self.transition.failed.fetch_add(count, Ordering::Relaxed);
         self.record_scanner_source_failed(ScannerWorkSource::Lifecycle, count);
         if !self.current_scan_cycle_work_active.load(Ordering::Acquire) {
             self.record_last_cycle_scanner_source_work(ScannerWorkSource::Lifecycle, ScannerSourceWorkUpdate::failed(count));
@@ -3863,33 +3859,8 @@ impl Metrics {
                     })
             })
             .collect();
-        m.lifecycle_expiry = ScannerLifecycleExpirySnapshot {
-            current_queue_capacity: self.scanner_expiry_queue_capacity.load(Ordering::Relaxed),
-            current_queued: self.scanner_expiry_queued.load(Ordering::Relaxed),
-            current_active: self.scanner_expiry_active.load(Ordering::Relaxed),
-            current_workers: self.scanner_expiry_workers.load(Ordering::Relaxed),
-            queue_missed: self.scanner_expiry_queue_missed.load(Ordering::Relaxed),
-            scanner_queued: self.scanner_expiry_queued_total.load(Ordering::Relaxed),
-            scanner_missed: self.scanner_expiry_missed_total.load(Ordering::Relaxed),
-            scanner_blocked: self.scanner_expiry_blocked_total.load(Ordering::Relaxed),
-            scanner_not_enqueued: self.scanner_expiry_not_enqueued_total.load(Ordering::Relaxed),
-            delete_failed: self.scanner_expiry_delete_failed_total.load(Ordering::Relaxed),
-        };
-        m.lifecycle_transition = ScannerLifecycleTransitionSnapshot {
-            current_queue_capacity: self.scanner_transition_queue_capacity.load(Ordering::Relaxed),
-            current_queued: self.scanner_transition_queued.load(Ordering::Relaxed),
-            current_active: self.scanner_transition_active.load(Ordering::Relaxed),
-            current_workers: self.scanner_transition_workers.load(Ordering::Relaxed),
-            queue_full: self.scanner_transition_queue_full.load(Ordering::Relaxed),
-            queue_send_timeout: self.scanner_transition_queue_send_timeout.load(Ordering::Relaxed),
-            compensation_scheduled: self.scanner_transition_compensation_scheduled.load(Ordering::Relaxed),
-            compensation_pending: self.scanner_transition_compensation_pending.load(Ordering::Relaxed),
-            compensation_running: self.scanner_transition_compensation_running.load(Ordering::Relaxed),
-            scanner_queued: self.scanner_transition_queued_total.load(Ordering::Relaxed),
-            scanner_missed: self.scanner_transition_missed_total.load(Ordering::Relaxed),
-            completed: self.scanner_transition_completed.load(Ordering::Relaxed),
-            failed: self.scanner_transition_failed.load(Ordering::Relaxed),
-        };
+        m.lifecycle_expiry = self.expiry.snapshot();
+        m.lifecycle_transition = self.transition.snapshot();
         m.usage_candidates = self.usage_candidate_counts();
         m.scan_observation = self.scan_observation.snapshot();
         let usage_save_result = ScannerUsageSaveResult::from_code(self.scanner_usage_last_save_result.load(Ordering::Relaxed));
