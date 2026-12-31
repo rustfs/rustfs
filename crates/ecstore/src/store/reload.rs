@@ -1041,6 +1041,79 @@ fn is_pool_meta_bootstrap_pending(err: &Error) -> bool {
     err.to_string().contains(POOL_META_BOOTSTRAP_PENDING_MARKER)
 }
 
+type ProbedCapacity = std::result::Result<(u64, u64, u64, String), String>;
+type ProbedFormat = (CandidateDiskFormatState, Option<String>, Option<usize>, Option<String>);
+
+impl CandidateDiskProbe {
+    fn offline(pool_index: usize, endpoint: String, host: String, is_local: bool, error: String) -> Self {
+        Self::observed(
+            pool_index,
+            endpoint,
+            host,
+            is_local,
+            Err(error),
+            (CandidateDiskFormatState::Offline, None, None, None),
+        )
+    }
+
+    fn observed(
+        pool_index: usize,
+        endpoint: String,
+        host: String,
+        is_local: bool,
+        capacity: ProbedCapacity,
+        format: ProbedFormat,
+    ) -> Self {
+        let (total_bytes, free_bytes, free_inodes, fs_type, info_error) = match capacity {
+            Ok((total, free, inodes, fs_type)) => (total, free, inodes, fs_type, None),
+            Err(error) => (0, 0, 0, String::new(), Some(error)),
+        };
+        let (format_state, deployment_id, on_disk_drives_per_set, format_error) = format;
+        Self {
+            pool_index,
+            endpoint,
+            host,
+            is_local,
+            reachable: info_error.is_none() && format_state != CandidateDiskFormatState::Offline,
+            format_state,
+            deployment_id,
+            total_bytes,
+            free_bytes,
+            free_inodes,
+            fs_type,
+            on_disk_drives_per_set,
+            error: format_error.or(info_error),
+        }
+    }
+}
+
+async fn probe_open_disk(
+    disk: &DiskStore,
+    cluster_id: uuid::Uuid,
+    expected_sets: usize,
+    expected_drives_per_set: usize,
+) -> (ProbedCapacity, ProbedFormat) {
+    let capacity = disk
+        .disk_info(&DiskInfoOptions::default())
+        .await
+        .map(|info| (info.total, info.free, info.free_inodes, info.fs_type))
+        .map_err(|err| err.to_string());
+    let format = match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
+        Ok(raw) => classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set),
+        Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
+            (CandidateDiskFormatState::Unformatted, None, None, None)
+        }
+        Err(err) => (
+            CandidateDiskFormatState::Offline,
+            None,
+            None,
+            Some(format!("failed to read disk format: {err}")),
+        ),
+    };
+
+    (capacity, format)
+}
+
 fn probe_local_unregistered_disk_sync(
     pool_idx: usize,
     ep_str: String,
@@ -1054,48 +1127,31 @@ fn probe_local_unregistered_disk_sync(
     let meta = match std::fs::metadata(&root) {
         Ok(meta) => meta,
         Err(err) => {
-            return CandidateDiskProbe {
-                pool_index: pool_idx,
-                endpoint: ep_str,
+            return CandidateDiskProbe::offline(
+                pool_idx,
+                ep_str,
                 host,
-                is_local: true,
-                reachable: false,
-                format_state: CandidateDiskFormatState::Offline,
-                deployment_id: None,
-                total_bytes: 0,
-                free_bytes: 0,
-                free_inodes: 0,
-                fs_type: String::new(),
-                on_disk_drives_per_set: None,
-                error: Some(format!("local drive path `{file_path}` unavailable: {err}")),
-            };
+                true,
+                format!("local drive path `{file_path}` unavailable: {err}"),
+            );
         }
     };
     if !meta.is_dir() {
-        return CandidateDiskProbe {
-            pool_index: pool_idx,
-            endpoint: ep_str,
+        return CandidateDiskProbe::offline(
+            pool_idx,
+            ep_str,
             host,
-            is_local: true,
-            reachable: false,
-            format_state: CandidateDiskFormatState::Offline,
-            deployment_id: None,
-            total_bytes: 0,
-            free_bytes: 0,
-            free_inodes: 0,
-            fs_type: String::new(),
-            on_disk_drives_per_set: None,
-            error: Some(format!("local drive path `{file_path}` is not a directory")),
-        };
+            true,
+            format!("local drive path `{file_path}` is not a directory"),
+        );
     }
 
-    let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match rustfs_utils::os::get_info(&file_path) {
-        Ok(info) => (info.total, info.free, info.ffree, info.fstype, None),
-        Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
-    };
+    let capacity = rustfs_utils::os::get_info(&file_path)
+        .map(|info| (info.total, info.free, info.ffree, info.fstype))
+        .map_err(|err| err.to_string());
 
     let fmt_path = root.join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE);
-    let (format_state, dep_id, on_disk_w, fmt_err) = match std::fs::read(&fmt_path) {
+    let format = match std::fs::read(&fmt_path) {
         Ok(raw) => classify_probed_format(&raw, cluster_id, expected_sets, expected_drives_per_set),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (CandidateDiskFormatState::Unformatted, None, None, None),
         Err(err) => (
@@ -1106,21 +1162,7 @@ fn probe_local_unregistered_disk_sync(
         ),
     };
 
-    CandidateDiskProbe {
-        pool_index: pool_idx,
-        endpoint: ep_str,
-        host,
-        is_local: true,
-        reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
-        format_state,
-        deployment_id: dep_id,
-        total_bytes,
-        free_bytes,
-        free_inodes,
-        fs_type,
-        on_disk_drives_per_set: on_disk_w,
-        error: fmt_err.or(info_err),
-    }
+    CandidateDiskProbe::observed(pool_idx, ep_str, host, true, capacity, format)
 }
 
 fn classify_probed_format(
@@ -1128,7 +1170,7 @@ fn classify_probed_format(
     cluster_id: uuid::Uuid,
     expected_sets: usize,
     expected_drives_per_set: usize,
-) -> (CandidateDiskFormatState, Option<String>, Option<usize>, Option<String>) {
+) -> ProbedFormat {
     match serde_json::from_slice::<FormatV3>(raw) {
         Ok(fmt) => {
             let observed_w = fmt.erasure.sets.first().map(Vec::len);
@@ -1465,43 +1507,9 @@ impl ECStore {
                             };
 
                             if let Some(disk) = existing {
-                                let info_res = disk.disk_info(&DiskInfoOptions::default()).await;
-                                let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match info_res {
-                                    Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
-                                    Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
-                                };
-                                let (format_state, dep_id, on_disk_w, fmt_err) = match disk
-                                    .read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
-                                    .await
-                                {
-                                    Ok(raw) => {
-                                        classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set)
-                                    }
-                                    Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
-                                        (CandidateDiskFormatState::Unformatted, None, None, None)
-                                    }
-                                    Err(err) => (
-                                        CandidateDiskFormatState::Offline,
-                                        None,
-                                        None,
-                                        Some(format!("failed to read disk format: {err}")),
-                                    ),
-                                };
-                                return CandidateDiskProbe {
-                                    pool_index: pool_idx,
-                                    endpoint: ep_str,
-                                    host,
-                                    is_local: true,
-                                    reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
-                                    format_state,
-                                    deployment_id: dep_id,
-                                    total_bytes,
-                                    free_bytes,
-                                    free_inodes,
-                                    fs_type,
-                                    on_disk_drives_per_set: on_disk_w,
-                                    error: fmt_err.or(info_err),
-                                };
+                                let (capacity, format) =
+                                    probe_open_disk(&disk, cluster_id, expected_sets, expected_drives_per_set).await;
+                                return CandidateDiskProbe::observed(pool_idx, ep_str, host, true, capacity, format);
                             }
 
                             // Pure read-only filesystem probe: NEVER call LocalDisk::new on unregistered paths!
@@ -1519,21 +1527,13 @@ impl ECStore {
                             .await
                             {
                                 Ok(probe) => probe,
-                                Err(err) => CandidateDiskProbe {
-                                    pool_index: pool_idx,
-                                    endpoint: ep_clone.to_string(),
-                                    host: ep_clone.host_port(),
-                                    is_local: true,
-                                    reachable: false,
-                                    format_state: CandidateDiskFormatState::Offline,
-                                    deployment_id: None,
-                                    total_bytes: 0,
-                                    free_bytes: 0,
-                                    free_inodes: 0,
-                                    fs_type: String::new(),
-                                    on_disk_drives_per_set: None,
-                                    error: Some(format!("local disk probe worker panicked: {err}")),
-                                },
+                                Err(err) => CandidateDiskProbe::offline(
+                                    pool_idx,
+                                    ep_clone.to_string(),
+                                    ep_clone.host_port(),
+                                    true,
+                                    format!("local disk probe worker panicked: {err}"),
+                                ),
                             };
                         }
 
@@ -1542,64 +1542,16 @@ impl ECStore {
                                 Ok(disk) => disk,
                                 Err(err) => {
                                     evict_unretained_peer_connection(&grid_host, &host, &active_hosts).await;
-                                    return CandidateDiskProbe {
-                                        pool_index: pool_idx,
-                                        endpoint: ep_str,
-                                        host,
-                                        is_local: false,
-                                        reachable: false,
-                                        format_state: CandidateDiskFormatState::Offline,
-                                        deployment_id: None,
-                                        total_bytes: 0,
-                                        free_bytes: 0,
-                                        free_inodes: 0,
-                                        fs_type: String::new(),
-                                        on_disk_drives_per_set: None,
-                                        error: Some(err.to_string()),
-                                    };
+                                    return CandidateDiskProbe::offline(pool_idx, ep_str, host, false, err.to_string());
                                 }
                             };
 
-                            let info_res = disk.disk_info(&DiskInfoOptions::default()).await;
-                            let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match info_res {
-                                Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
-                                Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
-                            };
-
-                            let (format_state, dep_id, on_disk_w, fmt_err) =
-                                match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
-                                    Ok(raw) => {
-                                        classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set)
-                                    }
-                                    Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
-                                        (CandidateDiskFormatState::Unformatted, None, None, None)
-                                    }
-                                    Err(err) => (
-                                        CandidateDiskFormatState::Offline,
-                                        None,
-                                        None,
-                                        Some(format!("failed to read disk format: {err}")),
-                                    ),
-                                };
-
+                            let (capacity, format) =
+                                probe_open_disk(&disk, cluster_id, expected_sets, expected_drives_per_set).await;
                             let _ = disk.close().await;
                             evict_unretained_peer_connection(&grid_host, &host, &active_hosts).await;
 
-                            CandidateDiskProbe {
-                                pool_index: pool_idx,
-                                endpoint: ep_str,
-                                host,
-                                is_local: false,
-                                reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
-                                format_state,
-                                deployment_id: dep_id,
-                                total_bytes,
-                                free_bytes,
-                                free_inodes,
-                                fs_type,
-                                on_disk_drives_per_set: on_disk_w,
-                                error: fmt_err.or(info_err),
-                            }
+                            CandidateDiskProbe::observed(pool_idx, ep_str, host, false, capacity, format)
                         })
                         .await
                     });
