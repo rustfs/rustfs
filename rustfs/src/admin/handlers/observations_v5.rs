@@ -390,14 +390,17 @@ impl Operation for ListObservationsV5Handler {
             return Err(invalid());
         }
         let (method, collection, action) = self.contract();
-        if matches!(self, Self::MetricSamples) && cluster_v5::detail::requested(&req)? {
-            let app = cluster_v5::authorize(&req, action).await?;
-            let http = cluster_v5::detail::running(&req, &app, async {
-                let _permit = SAMPLER.try_acquire().map_err(|_| unavailable())?;
-                http_detail(collect_local_metrics(MetricType::HTTP, &CollectMetricsOpts::default()).await)
-            })
-            .await?;
-            return owned_json_response(StatusCode::OK, &json!({"http": http}));
+        if matches!(self, Self::MetricSamples) {
+            let detailed = cluster_v5::detail::requested(&req)?;
+            if detailed {
+                let app = cluster_v5::authorize(&req, action).await?;
+                let http = cluster_v5::detail::running(&req, &app, async {
+                    let _permit = SAMPLER.try_acquire().map_err(|_| unavailable())?;
+                    http_detail(collect_local_metrics(MetricType::HTTP, &CollectMetricsOpts::default()).await)
+                })
+                .await?;
+                return owned_json_response(StatusCode::OK, &json!({"http": http}));
+            }
         }
         let query: Query = pagination_v5::parse_query(req.uri().query())?;
         let selection = query.selection(*self)?;
