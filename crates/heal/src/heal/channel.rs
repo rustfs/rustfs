@@ -592,7 +592,7 @@ impl HealChannelProcessor {
         let settings = report
             .as_ref()
             .ok()
-            .and_then(|report| report.options.as_ref().map(heal_options_to_wire));
+            .and_then(|report| report.options.as_ref().map(HealOptions::to_storage_opts));
         let (summary, detail, items, truncated, progress, next_seq, min_seq) = match report {
             Ok(HealTaskReport {
                 status: HealTaskStatus::Pending | HealTaskStatus::Running,
@@ -919,21 +919,6 @@ impl HealChannelProcessor {
     /// Get response sender for external use
     pub fn get_response_sender(&self) -> mpsc::UnboundedSender<HealChannelResponse> {
         self.response_sender.clone()
-    }
-}
-
-fn heal_options_to_wire(options: &HealOptions) -> HealOpts {
-    HealOpts {
-        recursive: options.recursive,
-        dry_run: options.dry_run,
-        remove: options.remove_corrupted,
-        recreate: options.recreate_missing,
-        scan_mode: options.scan_mode,
-        update_parity: options.update_parity,
-        no_lock: options.no_lock,
-        read_repair: false,
-        pool: options.pool_index,
-        set: options.set_index,
     }
 }
 
