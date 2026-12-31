@@ -130,16 +130,10 @@ macro_rules! config_delete {
                 })
             }
 
-            fn execute(
-                context: Option<Arc<AppContext>>,
-                envelope: RequestEnvelope,
-                request: Req<Self>,
-            ) -> futures::future::BoxFuture<'static, S3Result<Resp<Self>>> {
-                Box::pin(async move {
-                    DefaultBucketUsecase::with_context(context).$execute(envelope, request.input().as_str()).await?;
-                    Ok(Resp::new(()))
-                })
-            }
+            execute!(context, envelope, request, {
+                DefaultBucketUsecase::with_context(context).$execute(envelope, request.input().as_str()).await?;
+                Ok(Resp::new(()))
+            });
         }
     };
 }
