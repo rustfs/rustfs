@@ -49,7 +49,6 @@ pub const MAX_CLIENT_TRAFFIC_BYTES: u64 = 1_048_576;
 pub const MAX_CLIENT_BANDWIDTH_BYTES_PER_SECOND: u64 = 1_048_576;
 pub const MAX_CLIENT_RESULT_BYTES: usize = 262_144;
 
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
@@ -129,24 +128,6 @@ pub enum ClientTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetParameters {
-    pub operation: ClientOperation,
-    pub requested_bytes: u64,
-    pub duration_millis: u64,
-    pub concurrency: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetUnits {
-    pub bytes: &'static str,
-    pub duration: &'static str,
-    pub latency: &'static str,
-    pub operation_count: &'static str,
-}
-
 super::provenance::define_provenance!(ClientProvenance, ClientOsFamily, ClientArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,16 +158,6 @@ pub struct ClientPerformanceRequest {
     pub provenance: ClientProvenance,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientPerformanceData {
-    pub operation: ClientOperation,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub duration_millis: u64,
-    pub error_count: u64,
-}
-
 super::performance::define_result! {
     ClientDiagnosticResult(request: &ClientPerformanceRequest) {
         schema_version: CLIENT_SCHEMA_VERSION,
@@ -200,31 +171,19 @@ super::performance::define_result! {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetResult {
-    pub target_alias: String,
-    pub outcome: ClientOutcome,
-    pub reason_code: ClientTargetReasonCode,
-    pub parameters: ClientTargetParameters,
-    pub units: ClientTargetUnits,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub latency_micros: Option<u64>,
-    pub duration_millis: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClientMeasurement {
-    pub result: ClientDiagnosticResult,
-    pub target: ClientTargetResult,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientProbeMeasurement {
-    pub transferred_bytes: u64,
-    pub duration: Duration,
-    pub latency: Duration,
+super::performance::define_transfer_measurement! {
+    ClientMeasurement(ClientPerformanceRequest, ClientProbeMeasurement) {
+        result: ClientDiagnosticResult,
+        data: ClientPerformanceData,
+        operation: ClientOperation,
+        outcome: ClientOutcome,
+        reason_code: ClientReasonCode,
+        target: ClientTargetResult {
+            reason_code: ClientTargetReasonCode,
+            parameters: ClientTargetParameters,
+            units: ClientTargetUnits,
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,75 +720,6 @@ impl ClientPerformanceRequest {
     }
 }
 
-fn success_measurement(request: &ClientPerformanceRequest, sample: ClientProbeMeasurement) -> ClientMeasurement {
-    let duration_millis = elapsed_millis(sample.duration);
-    let data = ClientPerformanceData {
-        operation: request.operation,
-        transferred_bytes: sample.transferred_bytes,
-        completed_operations: 1,
-        duration_millis,
-        error_count: 0,
-    };
-    ClientMeasurement {
-        result: result(
-            request,
-            ClientOutcome::Succeeded,
-            ClientReasonCode::Complete,
-            duration_millis,
-            1,
-            Some(data),
-        ),
-        target: ClientTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome: ClientOutcome::Succeeded,
-            reason_code: ClientTargetReasonCode::Complete,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: sample.transferred_bytes,
-            completed_operations: 1,
-            latency_micros: Some(elapsed_micros(sample.latency)),
-            duration_millis,
-        },
-    }
-}
-
-fn failed_measurement(
-    request: &ClientPerformanceRequest,
-    elapsed: Duration,
-    target_reason: ClientTargetReasonCode,
-) -> ClientMeasurement {
-    let reason = match target_reason {
-        ClientTargetReasonCode::EndpointUnavailable => ClientReasonCode::SourceUnavailable,
-        ClientTargetReasonCode::PermissionDenied => ClientReasonCode::PermissionDenied,
-        _ => ClientReasonCode::CollectionFailed,
-    };
-    terminal_measurement(request, ClientOutcome::Failed, reason, target_reason, elapsed)
-}
-
-fn terminal_measurement(
-    request: &ClientPerformanceRequest,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    target_reason: ClientTargetReasonCode,
-    elapsed: Duration,
-) -> ClientMeasurement {
-    let duration_millis = elapsed_millis_allow_zero(elapsed);
-    ClientMeasurement {
-        result: result(request, outcome, reason_code, duration_millis, 0, None),
-        target: ClientTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome,
-            reason_code: target_reason,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: 0,
-            completed_operations: 0,
-            latency_micros: None,
-            duration_millis,
-        },
-    }
-}
-
 fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
     match error {
         ClientProbeError::EndpointUnavailable => ClientTargetReasonCode::EndpointUnavailable,
@@ -838,24 +728,6 @@ fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
         ClientProbeError::TimedOut => ClientTargetReasonCode::TimedOut,
         ClientProbeError::Cancelled => ClientTargetReasonCode::Cancelled,
         ClientProbeError::ProtocolFailure => ClientTargetReasonCode::ProtocolFailure,
-    }
-}
-
-fn target_parameters(request: &ClientPerformanceRequest) -> ClientTargetParameters {
-    ClientTargetParameters {
-        operation: request.operation,
-        requested_bytes: request.traffic_bytes,
-        duration_millis: elapsed_millis_allow_zero(request.duration),
-        concurrency: 1,
-    }
-}
-
-fn target_units() -> ClientTargetUnits {
-    ClientTargetUnits {
-        bytes: "BYTE",
-        duration: "MILLISECOND",
-        latency: "MICROSECOND",
-        operation_count: "OPERATION",
     }
 }
 
@@ -894,18 +766,6 @@ fn proxy_url(value: &str) -> Result<Url, ClientPerformanceError> {
         return Err(ClientPerformanceError::InvalidProxy);
     }
     Ok(url)
-}
-
-fn elapsed_millis(duration: Duration) -> u64 {
-    elapsed_millis_allow_zero(duration).max(1)
-}
-
-fn elapsed_millis_allow_zero(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
-}
-
-fn elapsed_micros(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
 }
 
 fn unix_now() -> Result<i64, ClientPerformanceError> {
