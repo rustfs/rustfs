@@ -437,16 +437,15 @@ pub(crate) async fn set_replication_target_with_options(
     if let Some(pem) = options.ca_cert_pem {
         body["options"]["caCertPem"] = serde_json::json!(pem);
     }
-    let response = signed_request_with_client(
-        &source_env.http_client_builder().build()?,
-        http::Method::POST,
-        &target_collection_url(source_env, source_bucket)?,
-        &source_env.access_key,
-        &source_env.secret_key,
-        Some(body.to_string().into_bytes()),
-        Some("application/json"),
-    )
-    .await?;
+    let response = source_env
+        .signed_s3_request(
+            http::Method::POST,
+            &target_collection_url(source_env, source_bucket)?,
+            Some(body.to_string()),
+            Some("application/json"),
+            &http::HeaderMap::new(),
+        )
+        .await?;
     if response.status() != StatusCode::OK {
         return Err(format!("create replication target failed: {}", response.status()).into());
     }
