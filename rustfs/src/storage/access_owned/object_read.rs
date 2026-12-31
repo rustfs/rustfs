@@ -33,17 +33,7 @@ use rustfs_s3_types::S3Result;
 use rustfs_utils::http::{SUFFIX_SOURCE_REPLICATION_CHECK, get_header};
 
 /// GET uses the same versioned read decision and ODM snapshot on both edges.
-pub(crate) fn authorize_get_object<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_get_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_get_object_erased<'a>(
+pub(crate) fn authorize_get_object<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -85,17 +75,7 @@ pub(crate) fn finish_early_authorized_read<R: AuthorizationRequest + ?Sized>(
 }
 
 /// Both HEAD edges retain the captured ODM generation and the additional replication decision.
-pub(crate) fn authorize_head_object<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_head_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_head_object_erased<'a>(
+pub(crate) fn authorize_head_object<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -119,16 +99,7 @@ fn authorize_head_object_erased<'a>(
 }
 
 /// Attributes require two IAM decisions on the same resource and original version.
-pub(crate) fn authorize_get_object_attributes<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_get_object_attributes_erased(req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_get_object_attributes_erased<'a>(
+pub(crate) fn authorize_get_object_attributes<'a>(
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
     key: &'a str,
