@@ -13,177 +13,242 @@
 // limitations under the License.
 
 use super::*;
-use crate::admin::operation::Operation;
 use crate::server::{TABLE_CATALOG_COMPAT_PREFIX, TABLE_CATALOG_PREFIX};
-
-const ROUTES: &[(Method, &str, &dyn Operation)] = &[
-    (Method::GET, "/config", &GET_CONFIG_HANDLER),
-    (Method::PUT, "/buckets/{warehouse}", &ENABLE_TABLE_BUCKET_HANDLER),
-    (Method::DELETE, "/buckets/{warehouse}", &DISABLE_TABLE_BUCKET_HANDLER),
-    (Method::GET, "/buckets/{warehouse}", &GET_TABLE_BUCKET_HANDLER),
-    (Method::GET, "/{warehouse}/catalog/directory", &GetTableDirectoryHandler {}),
-    (Method::POST, "/{warehouse}/catalog/directory", &AdvanceTableDirectoryHandler {}),
-    (Method::DELETE, "/{warehouse}/catalog/directory", &DisableTableDirectoryHandler {}),
-    (Method::POST, "/{warehouse}/catalog/backup", &CREATE_TABLE_CATALOG_BACKUP_HANDLER),
-    (Method::POST, "/{warehouse}/catalog/backup/export", &EXPORT_TABLE_CATALOG_BACKUP_HANDLER),
-    (Method::POST, "/{warehouse}/catalog/backup/import", &IMPORT_TABLE_CATALOG_BACKUP_HANDLER),
-    (
-        Method::POST,
-        "/{warehouse}/catalog/backup/prepare",
-        &PREPARE_TABLE_CATALOG_BACKUP_OBJECT_HANDLER,
-    ),
-    (Method::POST, "/{warehouse}/catalog/restore", &RESTORE_TABLE_CATALOG_BACKUP_HANDLER),
-    (
-        Method::POST,
-        "/{warehouse}/catalog/warehouse-index/backfill",
-        &BACKFILL_TABLE_WAREHOUSE_INDEX_HANDLER,
-    ),
-    (Method::GET, "/{warehouse}/namespaces", &LIST_NAMESPACES_HANDLER),
-    (Method::POST, "/{warehouse}/namespaces", &CREATE_NAMESPACE_HANDLER),
-    (Method::GET, "/{warehouse}/namespaces/{namespace}", &GET_NAMESPACE_HANDLER),
-    (Method::HEAD, "/{warehouse}/namespaces/{namespace}", &NAMESPACE_EXISTS_HANDLER),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/properties",
-        &UPDATE_NAMESPACE_PROPERTIES_HANDLER,
-    ),
-    (Method::DELETE, "/{warehouse}/namespaces/{namespace}", &DROP_NAMESPACE_HANDLER),
-    (Method::POST, "/{warehouse}/tables/rename", &RENAME_TABLE_HANDLER),
-    (Method::GET, "/{warehouse}/namespaces/{namespace}/tables", &LIST_TABLES_HANDLER),
-    (Method::POST, "/{warehouse}/namespaces/{namespace}/tables", &CREATE_TABLE_HANDLER),
-    (Method::POST, "/{warehouse}/namespaces/{namespace}/register", &REGISTER_TABLE_HANDLER),
-    (Method::GET, "/{warehouse}/namespaces/{namespace}/views", &LIST_VIEWS_HANDLER),
-    (Method::POST, "/{warehouse}/namespaces/{namespace}/views", &CREATE_VIEW_HANDLER),
-    (Method::GET, "/{warehouse}/namespaces/{namespace}/tables/{table}", &LOAD_TABLE_HANDLER),
-    (Method::HEAD, "/{warehouse}/namespaces/{namespace}/tables/{table}", &TABLE_EXISTS_HANDLER),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/credentials",
-        &LOAD_CREDENTIALS_HANDLER,
-    ),
-    (Method::POST, "/{warehouse}/namespaces/{namespace}/tables/{table}", &COMMIT_TABLE_HANDLER),
-    (Method::DELETE, "/{warehouse}/namespaces/{namespace}/tables/{table}", &DROP_TABLE_HANDLER),
-    (Method::GET, "/{warehouse}/namespaces/{namespace}/views/{view}", &LOAD_VIEW_HANDLER),
-    (Method::HEAD, "/{warehouse}/namespaces/{namespace}/views/{view}", &VIEW_EXISTS_HANDLER),
-    (Method::POST, "/{warehouse}/namespaces/{namespace}/views/{view}", &REPLACE_VIEW_HANDLER),
-    (Method::DELETE, "/{warehouse}/namespaces/{namespace}/views/{view}", &DROP_VIEW_HANDLER),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/refs",
-        &LIST_TABLE_REFS_HANDLER,
-    ),
-    (
-        Method::PUT,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        &PUT_TABLE_REF_HANDLER,
-    ),
-    (
-        Method::DELETE,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        &DELETE_TABLE_REF_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        &GET_TABLE_METADATA_LOCATION_HANDLER,
-    ),
-    (
-        Method::PUT,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata",
-        &TABLE_METADATA_MAINTENANCE_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        &GET_TABLE_MAINTENANCE_CONFIG_HANDLER,
-    ),
-    (
-        Method::PUT,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        &PUT_TABLE_MAINTENANCE_CONFIG_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}",
-        &GET_TABLE_MAINTENANCE_JOB_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler",
-        &GET_TABLE_MAINTENANCE_SCHEDULER_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler/run",
-        &RUN_TABLE_MAINTENANCE_SCHEDULER_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/worker/run",
-        &RUN_TABLE_MAINTENANCE_WORKER_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/heartbeat",
-        &HEARTBEAT_TABLE_MAINTENANCE_JOB_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/quarantine",
-        &TABLE_MAINTENANCE_QUARANTINE_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export",
-        &EXPORT_TABLE_CATALOG_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/import",
-        &IMPORT_TABLE_CATALOG_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        &EXTERNAL_CATALOG_BRIDGE_HANDLER,
-    ),
-    (
-        Method::PUT,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        &PUT_EXTERNAL_CATALOG_BRIDGE_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync",
-        &SYNC_EXTERNAL_CATALOG_BRIDGE_HANDLER,
-    ),
-    (
-        Method::GET,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics",
-        &GET_TABLE_CATALOG_DIAGNOSTICS_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery",
-        &RECOVER_TABLE_CATALOG_HANDLER,
-    ),
-    (
-        Method::POST,
-        "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback",
-        &ROLLBACK_TABLE_CATALOG_HANDLER,
-    ),
-];
 
 pub fn register_table_catalog_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     for prefix in [TABLE_CATALOG_PREFIX, TABLE_CATALOG_COMPAT_PREFIX] {
-        for (method, path, handler) in ROUTES {
-            r.insert(method.clone(), &format!("{prefix}{path}"), AdminOperation(*handler))?;
-        }
+        register_table_catalog_prefix_routes(r, prefix)?;
     }
+
+    Ok(())
+}
+
+fn register_table_catalog_prefix_routes(r: &mut S3Router<AdminOperation>, prefix: &str) -> std::io::Result<()> {
+    // The gateway inventory reads the method, path and handler from each insert.
+    const BUCKET: &str = "/buckets/{warehouse}";
+    const CATALOG: &str = "/{warehouse}/catalog";
+    const NAMESPACE: &str = "/{warehouse}/namespaces/{namespace}";
+    const TABLE: &str = "/{warehouse}/namespaces/{namespace}/tables/{table}";
+    const VIEW: &str = "/{warehouse}/namespaces/{namespace}/views/{view}";
+
+    r.insert(Method::GET, &format!("{prefix}/config"), AdminOperation(&GET_CONFIG_HANDLER))?;
+
+    r.insert(Method::PUT, &format!("{prefix}{BUCKET}"), AdminOperation(&ENABLE_TABLE_BUCKET_HANDLER))?;
+    r.insert(
+        Method::DELETE,
+        &format!("{prefix}{BUCKET}"),
+        AdminOperation(&DISABLE_TABLE_BUCKET_HANDLER),
+    )?;
+    r.insert(Method::GET, &format!("{prefix}{BUCKET}"), AdminOperation(&GET_TABLE_BUCKET_HANDLER))?;
+
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{CATALOG}/directory"),
+        AdminOperation(&GetTableDirectoryHandler {}),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/directory"),
+        AdminOperation(&AdvanceTableDirectoryHandler {}),
+    )?;
+    r.insert(
+        Method::DELETE,
+        &format!("{prefix}{CATALOG}/directory"),
+        AdminOperation(&DisableTableDirectoryHandler {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/backup"),
+        AdminOperation(&CREATE_TABLE_CATALOG_BACKUP_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/backup/export"),
+        AdminOperation(&EXPORT_TABLE_CATALOG_BACKUP_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/backup/import"),
+        AdminOperation(&IMPORT_TABLE_CATALOG_BACKUP_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/backup/prepare"),
+        AdminOperation(&PREPARE_TABLE_CATALOG_BACKUP_OBJECT_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/restore"),
+        AdminOperation(&RESTORE_TABLE_CATALOG_BACKUP_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{CATALOG}/warehouse-index/backfill"),
+        AdminOperation(&BACKFILL_TABLE_WAREHOUSE_INDEX_HANDLER),
+    )?;
+
+    r.insert(
+        Method::GET,
+        &format!("{prefix}/{{warehouse}}/namespaces"),
+        AdminOperation(&LIST_NAMESPACES_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}/{{warehouse}}/namespaces"),
+        AdminOperation(&CREATE_NAMESPACE_HANDLER),
+    )?;
+    r.insert(Method::GET, &format!("{prefix}{NAMESPACE}"), AdminOperation(&GET_NAMESPACE_HANDLER))?;
+    r.insert(Method::HEAD, &format!("{prefix}{NAMESPACE}"), AdminOperation(&NAMESPACE_EXISTS_HANDLER))?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{NAMESPACE}/properties"),
+        AdminOperation(&UPDATE_NAMESPACE_PROPERTIES_HANDLER),
+    )?;
+    r.insert(Method::DELETE, &format!("{prefix}{NAMESPACE}"), AdminOperation(&DROP_NAMESPACE_HANDLER))?;
+
+    r.insert(
+        Method::POST,
+        &format!("{prefix}/{{warehouse}}/tables/rename"),
+        AdminOperation(&RENAME_TABLE_HANDLER),
+    )?;
+    r.insert(Method::GET, &format!("{prefix}{NAMESPACE}/tables"), AdminOperation(&LIST_TABLES_HANDLER))?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{NAMESPACE}/tables"),
+        AdminOperation(&CREATE_TABLE_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{NAMESPACE}/register"),
+        AdminOperation(&REGISTER_TABLE_HANDLER),
+    )?;
+    r.insert(Method::GET, &format!("{prefix}{NAMESPACE}/views"), AdminOperation(&LIST_VIEWS_HANDLER))?;
+    r.insert(Method::POST, &format!("{prefix}{NAMESPACE}/views"), AdminOperation(&CREATE_VIEW_HANDLER))?;
+
+    r.insert(Method::GET, &format!("{prefix}{TABLE}"), AdminOperation(&LOAD_TABLE_HANDLER))?;
+    r.insert(Method::HEAD, &format!("{prefix}{TABLE}"), AdminOperation(&TABLE_EXISTS_HANDLER))?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/credentials"),
+        AdminOperation(&LOAD_CREDENTIALS_HANDLER),
+    )?;
+    r.insert(Method::POST, &format!("{prefix}{TABLE}"), AdminOperation(&COMMIT_TABLE_HANDLER))?;
+    r.insert(Method::DELETE, &format!("{prefix}{TABLE}"), AdminOperation(&DROP_TABLE_HANDLER))?;
+
+    r.insert(Method::GET, &format!("{prefix}{VIEW}"), AdminOperation(&LOAD_VIEW_HANDLER))?;
+    r.insert(Method::HEAD, &format!("{prefix}{VIEW}"), AdminOperation(&VIEW_EXISTS_HANDLER))?;
+    r.insert(Method::POST, &format!("{prefix}{VIEW}"), AdminOperation(&REPLACE_VIEW_HANDLER))?;
+    r.insert(Method::DELETE, &format!("{prefix}{VIEW}"), AdminOperation(&DROP_VIEW_HANDLER))?;
+
+    r.insert(Method::GET, &format!("{prefix}{TABLE}/refs"), AdminOperation(&LIST_TABLE_REFS_HANDLER))?;
+    r.insert(
+        Method::PUT,
+        &format!("{prefix}{TABLE}/refs/{{ref}}"),
+        AdminOperation(&PUT_TABLE_REF_HANDLER),
+    )?;
+    r.insert(
+        Method::DELETE,
+        &format!("{prefix}{TABLE}/refs/{{ref}}"),
+        AdminOperation(&DELETE_TABLE_REF_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/metadata-location"),
+        AdminOperation(&GET_TABLE_METADATA_LOCATION_HANDLER),
+    )?;
+    r.insert(
+        Method::PUT,
+        &format!("{prefix}{TABLE}/metadata-location"),
+        AdminOperation(&UPDATE_TABLE_METADATA_LOCATION_HANDLER),
+    )?;
+
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/maintenance/metadata"),
+        AdminOperation(&TABLE_METADATA_MAINTENANCE_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/maintenance/config"),
+        AdminOperation(&GET_TABLE_MAINTENANCE_CONFIG_HANDLER),
+    )?;
+    r.insert(
+        Method::PUT,
+        &format!("{prefix}{TABLE}/maintenance/config"),
+        AdminOperation(&PUT_TABLE_MAINTENANCE_CONFIG_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/maintenance/jobs/{{job}}"),
+        AdminOperation(&GET_TABLE_MAINTENANCE_JOB_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/maintenance/scheduler"),
+        AdminOperation(&GET_TABLE_MAINTENANCE_SCHEDULER_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/maintenance/scheduler/run"),
+        AdminOperation(&RUN_TABLE_MAINTENANCE_SCHEDULER_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/maintenance/worker/run"),
+        AdminOperation(&RUN_TABLE_MAINTENANCE_WORKER_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/maintenance/jobs/{{job}}/heartbeat"),
+        AdminOperation(&HEARTBEAT_TABLE_MAINTENANCE_JOB_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/maintenance/jobs/{{job}}/quarantine"),
+        AdminOperation(&TABLE_MAINTENANCE_QUARANTINE_HANDLER),
+    )?;
+
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/catalog/export"),
+        AdminOperation(&EXPORT_TABLE_CATALOG_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/catalog/import"),
+        AdminOperation(&IMPORT_TABLE_CATALOG_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/catalog/external"),
+        AdminOperation(&EXTERNAL_CATALOG_BRIDGE_HANDLER),
+    )?;
+    r.insert(
+        Method::PUT,
+        &format!("{prefix}{TABLE}/catalog/external"),
+        AdminOperation(&PUT_EXTERNAL_CATALOG_BRIDGE_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/catalog/external/sync"),
+        AdminOperation(&SYNC_EXTERNAL_CATALOG_BRIDGE_HANDLER),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{prefix}{TABLE}/catalog/diagnostics"),
+        AdminOperation(&GET_TABLE_CATALOG_DIAGNOSTICS_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/catalog/recovery"),
+        AdminOperation(&RECOVER_TABLE_CATALOG_HANDLER),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{prefix}{TABLE}/catalog/rollback"),
+        AdminOperation(&ROLLBACK_TABLE_CATALOG_HANDLER),
+    )?;
+
     Ok(())
 }
