@@ -18151,7 +18151,7 @@
               "$ref": "#/components/schemas/SectionStatus"
             },
             "consistency": {
-              "description": "HEALTH only, with both identity and queue access. Compare the opaque account revision across sites. Omitted revisions mean no account is configured.",
+              "description": "HEALTH only, with both identity and queue access. Compare the opaque account revision across sites. A missing revision means the current IAM credential could not be confirmed. Require a revision on both sites before comparing them.",
               "type": "object",
               "additionalProperties": false,
               "required": [
