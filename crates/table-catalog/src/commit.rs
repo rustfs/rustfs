@@ -418,24 +418,24 @@ pub fn record_table_commit_cas_result<T>(operation: &str, started: Instant, resu
     .record(elapsed.as_secs_f64());
 }
 
-fn record_table_commit_result(
+pub fn table_commit_result(
     table_bucket: &str,
     namespace: &str,
     table: &str,
     commit_id: &str,
     operation: &str,
     started: Instant,
-    result: &TableCatalogStoreResult<TableCommitResult>,
-) {
+    result: TableCatalogStoreResult<TableCommitResult>,
+) -> TableCatalogStoreResult<TableCommitResult> {
     let elapsed = started.elapsed();
-    let result_label = table_catalog_store_result_label(result);
+    let result_label = table_catalog_store_result_label(&result);
     counter!(
         "rustfs_table_catalog_commit_results_total",
         "operation" => operation.to_string(),
         "result" => result_label.to_string()
     )
     .increment(1);
-    if matches!(result, Err(TableCatalogStoreError::Conflict(_))) {
+    if matches!(&result, Err(TableCatalogStoreError::Conflict(_))) {
         counter!("rustfs_table_catalog_commit_conflicts_total", "operation" => operation.to_string()).increment(1);
     }
     histogram!(
@@ -445,7 +445,7 @@ fn record_table_commit_result(
     )
     .record(elapsed.as_secs_f64());
 
-    match result {
+    match &result {
         Ok(commit) if elapsed >= TABLE_COMMIT_SLOW_LOG_THRESHOLD => {
             tracing::warn!(
                 table_bucket,
@@ -484,18 +484,6 @@ fn record_table_commit_result(
             );
         }
     }
-}
-
-pub fn table_commit_result(
-    table_bucket: &str,
-    namespace: &str,
-    table: &str,
-    commit_id: &str,
-    operation: &str,
-    started: Instant,
-    result: TableCatalogStoreResult<TableCommitResult>,
-) -> TableCatalogStoreResult<TableCommitResult> {
-    record_table_commit_result(table_bucket, namespace, table, commit_id, operation, started, &result);
     result
 }
 
@@ -675,6 +663,22 @@ impl CatalogCommitFields {
             new_metadata_location: prepared.candidate_metadata().object_key().as_str().to_string(),
             writer: prepared.writer().map(str::to_string),
         }
+    }
+
+    pub(crate) fn record_result(
+        &self,
+        started: Instant,
+        result: TableCatalogStoreResult<TableCommitResult>,
+    ) -> TableCatalogStoreResult<TableCommitResult> {
+        table_commit_result(
+            &self.table_bucket,
+            &self.namespace,
+            &self.table,
+            &self.commit_id,
+            &self.operation,
+            started,
+            result,
+        )
     }
 }
 
