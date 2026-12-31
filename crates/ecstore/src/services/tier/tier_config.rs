@@ -178,6 +178,33 @@ impl Clone for TierConfig {
     }
 }
 
+// Read only the selected backend. Partial configurations can have an absent
+// active backend or carry settings for other providers.
+macro_rules! tier_location_field {
+    ($field:ident) => {
+        pub fn $field(&self) -> String {
+            match self.tier_type {
+                TierType::S3 => self.s3.as_ref().map(|backend| &backend.$field),
+                TierType::Wasabi => self.wasabi.as_ref().map(|backend| &backend.$field),
+                TierType::RustFS => self.rustfs.as_ref().map(|backend| &backend.$field),
+                TierType::MinIO => self.minio.as_ref().map(|backend| &backend.$field),
+                TierType::Aliyun => self.aliyun.as_ref().map(|backend| &backend.$field),
+                TierType::Tencent => self.tencent.as_ref().map(|backend| &backend.$field),
+                TierType::Huaweicloud => self.huaweicloud.as_ref().map(|backend| &backend.$field),
+                TierType::Azure => self.azure.as_ref().map(|backend| &backend.$field),
+                TierType::GCS => self.gcs.as_ref().map(|backend| &backend.$field),
+                TierType::R2 => self.r2.as_ref().map(|backend| &backend.$field),
+                TierType::Unsupported => {
+                    info!("unexpected tier type {}", self.tier_type);
+                    None
+                }
+            }
+            .cloned()
+            .unwrap_or_default()
+        }
+    };
+}
+
 impl TierConfig {
     pub(crate) fn is_native_azure(&self) -> bool {
         self.tier_type == TierType::Azure && self.version == AZURE_BLOB_TIER_VERSION
@@ -190,6 +217,16 @@ impl TierConfig {
             name: self.name.clone(),
             ..Default::default()
         };
+
+        macro_rules! copy_with_redacted_key {
+            ($field:ident) => {
+                redacted.$field = self.$field.clone().map(|mut backend| {
+                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
+                    backend
+                })
+            };
+        }
+
         match self.tier_type {
             TierType::S3 => {
                 redacted.s3 = self.s3.clone().map(|mut backend| {
@@ -200,42 +237,12 @@ impl TierConfig {
                     backend
                 });
             }
-            TierType::Wasabi => {
-                redacted.wasabi = self.wasabi.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
-            TierType::RustFS => {
-                redacted.rustfs = self.rustfs.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
-            TierType::MinIO => {
-                redacted.minio = self.minio.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
-            TierType::Aliyun => {
-                redacted.aliyun = self.aliyun.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
-            TierType::Tencent => {
-                redacted.tencent = self.tencent.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
-            TierType::Huaweicloud => {
-                redacted.huaweicloud = self.huaweicloud.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
+            TierType::Wasabi => copy_with_redacted_key!(wasabi),
+            TierType::RustFS => copy_with_redacted_key!(rustfs),
+            TierType::MinIO => copy_with_redacted_key!(minio),
+            TierType::Aliyun => copy_with_redacted_key!(aliyun),
+            TierType::Tencent => copy_with_redacted_key!(tencent),
+            TierType::Huaweicloud => copy_with_redacted_key!(huaweicloud),
             TierType::Azure => {
                 redacted.azure = self.azure.clone().map(|mut backend| {
                     backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
@@ -251,12 +258,7 @@ impl TierConfig {
                     backend
                 });
             }
-            TierType::R2 => {
-                redacted.r2 = self.r2.clone().map(|mut backend| {
-                    backend.secret_key = TIER_CREDENTIAL_REDACTED.to_string();
-                    backend
-                });
-            }
+            TierType::R2 => copy_with_redacted_key!(r2),
             TierType::Unsupported => {}
         }
         redacted
@@ -280,81 +282,10 @@ impl TierConfig {
         }
     }
 
-    pub fn endpoint(&self) -> String {
-        match self.tier_type {
-            TierType::S3 => self.s3.as_ref().map(|s| s.endpoint.clone()).unwrap_or_default(),
-            TierType::Wasabi => self.wasabi.as_ref().map(|w| w.endpoint.clone()).unwrap_or_default(),
-            TierType::RustFS => self.rustfs.as_ref().map(|r| r.endpoint.clone()).unwrap_or_default(),
-            TierType::MinIO => self.minio.as_ref().map(|m| m.endpoint.clone()).unwrap_or_default(),
-            TierType::Aliyun => self.aliyun.as_ref().map(|a| a.endpoint.clone()).unwrap_or_default(),
-            TierType::Tencent => self.tencent.as_ref().map(|t| t.endpoint.clone()).unwrap_or_default(),
-            TierType::Huaweicloud => self.huaweicloud.as_ref().map(|h| h.endpoint.clone()).unwrap_or_default(),
-            TierType::Azure => self.azure.as_ref().map(|a| a.endpoint.clone()).unwrap_or_default(),
-            TierType::GCS => self.gcs.as_ref().map(|g| g.endpoint.clone()).unwrap_or_default(),
-            TierType::R2 => self.r2.as_ref().map(|r| r.endpoint.clone()).unwrap_or_default(),
-            _ => {
-                info!("unexpected tier type {}", self.tier_type);
-                "".to_string()
-            }
-        }
-    }
-
-    pub fn bucket(&self) -> String {
-        match self.tier_type {
-            TierType::S3 => self.s3.as_ref().map(|s| s.bucket.clone()).unwrap_or_default(),
-            TierType::Wasabi => self.wasabi.as_ref().map(|w| w.bucket.clone()).unwrap_or_default(),
-            TierType::RustFS => self.rustfs.as_ref().map(|r| r.bucket.clone()).unwrap_or_default(),
-            TierType::MinIO => self.minio.as_ref().map(|m| m.bucket.clone()).unwrap_or_default(),
-            TierType::Aliyun => self.aliyun.as_ref().map(|a| a.bucket.clone()).unwrap_or_default(),
-            TierType::Tencent => self.tencent.as_ref().map(|t| t.bucket.clone()).unwrap_or_default(),
-            TierType::Huaweicloud => self.huaweicloud.as_ref().map(|h| h.bucket.clone()).unwrap_or_default(),
-            TierType::Azure => self.azure.as_ref().map(|a| a.bucket.clone()).unwrap_or_default(),
-            TierType::GCS => self.gcs.as_ref().map(|g| g.bucket.clone()).unwrap_or_default(),
-            TierType::R2 => self.r2.as_ref().map(|r| r.bucket.clone()).unwrap_or_default(),
-            _ => {
-                info!("unexpected tier type {}", self.tier_type);
-                "".to_string()
-            }
-        }
-    }
-
-    pub fn prefix(&self) -> String {
-        match self.tier_type {
-            TierType::S3 => self.s3.as_ref().map(|s| s.prefix.clone()).unwrap_or_default(),
-            TierType::Wasabi => self.wasabi.as_ref().map(|w| w.prefix.clone()).unwrap_or_default(),
-            TierType::RustFS => self.rustfs.as_ref().map(|r| r.prefix.clone()).unwrap_or_default(),
-            TierType::MinIO => self.minio.as_ref().map(|m| m.prefix.clone()).unwrap_or_default(),
-            TierType::Aliyun => self.aliyun.as_ref().map(|a| a.prefix.clone()).unwrap_or_default(),
-            TierType::Tencent => self.tencent.as_ref().map(|t| t.prefix.clone()).unwrap_or_default(),
-            TierType::Huaweicloud => self.huaweicloud.as_ref().map(|h| h.prefix.clone()).unwrap_or_default(),
-            TierType::Azure => self.azure.as_ref().map(|a| a.prefix.clone()).unwrap_or_default(),
-            TierType::GCS => self.gcs.as_ref().map(|g| g.prefix.clone()).unwrap_or_default(),
-            TierType::R2 => self.r2.as_ref().map(|r| r.prefix.clone()).unwrap_or_default(),
-            _ => {
-                info!("unexpected tier type {}", self.tier_type);
-                "".to_string()
-            }
-        }
-    }
-
-    pub fn region(&self) -> String {
-        match self.tier_type {
-            TierType::S3 => self.s3.as_ref().map(|s| s.region.clone()).unwrap_or_default(),
-            TierType::Wasabi => self.wasabi.as_ref().map(|w| w.region.clone()).unwrap_or_default(),
-            TierType::RustFS => self.rustfs.as_ref().map(|r| r.region.clone()).unwrap_or_default(),
-            TierType::MinIO => self.minio.as_ref().map(|m| m.region.clone()).unwrap_or_default(),
-            TierType::Aliyun => self.aliyun.as_ref().map(|a| a.region.clone()).unwrap_or_default(),
-            TierType::Tencent => self.tencent.as_ref().map(|t| t.region.clone()).unwrap_or_default(),
-            TierType::Huaweicloud => self.huaweicloud.as_ref().map(|h| h.region.clone()).unwrap_or_default(),
-            TierType::Azure => self.azure.as_ref().map(|a| a.region.clone()).unwrap_or_default(),
-            TierType::GCS => self.gcs.as_ref().map(|g| g.region.clone()).unwrap_or_default(),
-            TierType::R2 => self.r2.as_ref().map(|r| r.region.clone()).unwrap_or_default(),
-            _ => {
-                info!("unexpected tier type {}", self.tier_type);
-                "".to_string()
-            }
-        }
-    }
+    tier_location_field!(endpoint);
+    tier_location_field!(bucket);
+    tier_location_field!(prefix);
+    tier_location_field!(region);
 }
 
 impl std::fmt::Debug for TierConfig {
