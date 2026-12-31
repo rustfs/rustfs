@@ -192,6 +192,64 @@ fn rejects_legacy_delete_transaction(volume: &str, opts: &DeleteOptions) -> bool
         && !opts.undo_write
 }
 
+// Keep the failure payload explicit for each disk RPC. A new protocol field
+// must be accounted for here before its response can be built.
+trait DiskFailureResponse: Sized {
+    fn failed(error: DiskError) -> Response<Self>;
+
+    fn missing_disk() -> Response<Self> {
+        Self::failed(DiskError::other("cannot find disk".to_string()))
+    }
+}
+
+macro_rules! disk_failure_responses {
+    ($($response:ident { $($field:ident: $empty:expr),* $(,)? }),+ $(,)?) => {
+        $(
+            impl DiskFailureResponse for $response {
+                fn failed(error: DiskError) -> Response<Self> {
+                    Response::new(Self {
+                        success: false,
+                        error: Some(error.into()),
+                        $($field: $empty,)*
+                    })
+                }
+            }
+        )+
+    };
+}
+
+disk_failure_responses! {
+    DiskInfoResponse { disk_info: String::new() },
+    DeleteVolumeResponse {},
+    ReadMultipleResponse { read_multiple_resps: Vec::new(), read_multiple_resps_bin: Vec::new() },
+    BatchReadVersionResponse { batch_read_version_resps: Vec::new(), batch_read_version_resps_bin: Vec::new() },
+    DeleteVersionsResponse { errors: Vec::new(), item_errors: Vec::new() },
+    DeleteVersionResponse { raw_file_info: String::new() },
+    ReadXlResponse { raw_file_info: String::new(), raw_file_info_bin: Vec::new().into() },
+    ReadVersionResponse { file_info: String::new(), file_info_bin: Vec::new().into() },
+    WriteMetadataResponse {},
+    UpdateMetadataResponse {},
+    ReadMetadataResponse { data: Bytes::new() },
+    DeletePathsResponse {},
+    StatVolumeResponse { volume_info: String::new() },
+    ListVolumesResponse { volume_infos: Vec::new() },
+    MakeVolumeResponse {},
+    MakeVolumesResponse {},
+    RenameDataResponse { rename_data_resp: String::new(), rename_data_resp_bin: Vec::new().into() },
+    ListDirResponse { volumes: Vec::new() },
+    RenameFileResponse { durability_applied: false },
+    RenamePartResponse {},
+    PreparePartTransactionResponse {},
+    SettlePartTransactionResponse {},
+    CheckPartsResponse { check_parts_resp: String::new() },
+    ReadPartsResponse { object_part_infos: Bytes::new() },
+    VerifyFileResponse { check_parts_resp: String::new() },
+    DeleteResponse {},
+    WriteAllResponse {},
+    CompareAndUpdateFileResponse { outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32 },
+    ReadAllResponse { data: Bytes::new() },
+}
+
 fn snapshot_lease_response(result: Result<SnapshotLeaseToken, DiskError>) -> Response<SnapshotLeaseResponse> {
     match result {
         Ok(token) => Response::new(SnapshotLeaseResponse {
@@ -756,11 +814,7 @@ impl NodeService {
             let page = match disk.list_multipart_index_roots(&query.bucket, query.marker.as_deref()).await {
                 Ok(page) => page,
                 Err(error) => {
-                    return Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: String::new(),
-                        error: Some(error.into()),
-                    }));
+                    return Ok(DiskInfoResponse::failed(error));
                 }
             };
             let body = index_request
@@ -790,11 +844,9 @@ impl NodeService {
             let opts = match serde_json::from_str::<DiskInfoOptions>(&request.opts) {
                 Ok(opts) => opts,
                 Err(err) => {
-                    return Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: "".to_string(),
-                        error: Some(DiskError::other(format!("decode DiskInfoOptions failed: {err}")).into()),
-                    }));
+                    return Ok(DiskInfoResponse::failed(DiskError::other(format!(
+                        "decode DiskInfoOptions failed: {err}"
+                    ))));
                 }
             };
             match disk.disk_info(&opts).await {
@@ -804,24 +856,12 @@ impl NodeService {
                         disk_info,
                         error: None,
                     })),
-                    Err(err) => Ok(Response::new(DiskInfoResponse {
-                        success: false,
-                        disk_info: "".to_string(),
-                        error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                    })),
+                    Err(err) => Ok(DiskInfoResponse::failed(DiskError::other(format!("encode data failed: {err}")))),
                 },
-                Err(err) => Ok(Response::new(DiskInfoResponse {
-                    success: false,
-                    disk_info: "".to_string(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(DiskInfoResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(DiskInfoResponse {
-                success: false,
-                disk_info: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(DiskInfoResponse::missing_disk())
         }
     }
 
@@ -836,10 +876,7 @@ impl NodeService {
         )?;
         let request = request.into_inner();
         if let Err(err) = validate_delete_volume(&request.volume, false) {
-            return Ok(Response::new(DeleteVolumeResponse {
-                success: false,
-                error: Some(err.into()),
-            }));
+            return Ok(DeleteVolumeResponse::failed(err));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_volume(&request.volume, request.force).await {
@@ -847,16 +884,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(DeleteVolumeResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(DeleteVolumeResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(DeleteVolumeResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(DeleteVolumeResponse::missing_disk())
         }
     }
 
@@ -874,12 +905,9 @@ impl NodeService {
             ) {
                 Ok(read_multiple_req) => read_multiple_req,
                 Err(err) => {
-                    return Ok(Response::new(ReadMultipleResponse {
-                        success: false,
-                        read_multiple_resps: Vec::new(),
-                        read_multiple_resps_bin: Vec::new(),
-                        error: Some(DiskError::other(format!("decode ReadMultipleReq failed: {err}")).into()),
-                    }));
+                    return Ok(ReadMultipleResponse::failed(DiskError::other(format!(
+                        "decode ReadMultipleReq failed: {err}"
+                    ))));
                 }
             };
             match disk.read_multiple(read_multiple_req).await {
@@ -888,12 +916,7 @@ impl NodeService {
                         match encode_read_multiple_response_payloads(&read_multiple_resps) {
                             Ok(payloads) => payloads,
                             Err(err) => {
-                                return Ok(Response::new(ReadMultipleResponse {
-                                    success: false,
-                                    read_multiple_resps: Vec::new(),
-                                    read_multiple_resps_bin: Vec::new(),
-                                    error: Some(err.into()),
-                                }));
+                                return Ok(ReadMultipleResponse::failed(err));
                             }
                         };
 
@@ -904,20 +927,10 @@ impl NodeService {
                         error: None,
                     }))
                 }
-                Err(err) => Ok(Response::new(ReadMultipleResponse {
-                    success: false,
-                    read_multiple_resps: Vec::new(),
-                    read_multiple_resps_bin: Vec::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ReadMultipleResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ReadMultipleResponse {
-                success: false,
-                read_multiple_resps: Vec::new(),
-                read_multiple_resps_bin: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadMultipleResponse::missing_disk())
         }
     }
 
@@ -957,24 +970,16 @@ impl NodeService {
                 }
                 Err(err) => {
                     record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_DECODE, decode_started);
-                    return Ok(Response::new(BatchReadVersionResponse {
-                        success: false,
-                        batch_read_version_resps: Vec::new(),
-                        batch_read_version_resps_bin: Vec::new(),
-                        error: Some(DiskError::other(format!("decode BatchReadVersionReq failed: {err}")).into()),
-                    }));
+                    return Ok(BatchReadVersionResponse::failed(DiskError::other(format!(
+                        "decode BatchReadVersionReq failed: {err}"
+                    ))));
                 }
             };
             let request_decoded_from_msgpack = decoded_batch_read_version_req.from_msgpack;
             let batch_read_version_req = decoded_batch_read_version_req.value;
 
             if let Err(err) = validate_batch_read_version_item_count(batch_read_version_req.items.len()) {
-                return Ok(Response::new(BatchReadVersionResponse {
-                    success: false,
-                    batch_read_version_resps: Vec::new(),
-                    batch_read_version_resps_bin: Vec::new(),
-                    error: Some(err.into()),
-                }));
+                return Ok(BatchReadVersionResponse::failed(err));
             }
 
             let disk_read_started = internode_stage_timer(attribution_enabled);
@@ -986,12 +991,7 @@ impl NodeService {
                         {
                             Ok(payloads) => payloads,
                             Err(err) => {
-                                return Ok(Response::new(BatchReadVersionResponse {
-                                    success: false,
-                                    batch_read_version_resps: Vec::new(),
-                                    batch_read_version_resps_bin: Vec::new(),
-                                    error: Some(err.into()),
-                                }));
+                                return Ok(BatchReadVersionResponse::failed(err));
                             }
                         };
 
@@ -1004,21 +1004,11 @@ impl NodeService {
                 }
                 Err(err) => {
                     record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_DISK_READ, disk_read_started);
-                    Ok(Response::new(BatchReadVersionResponse {
-                        success: false,
-                        batch_read_version_resps: Vec::new(),
-                        batch_read_version_resps_bin: Vec::new(),
-                        error: Some(err.into()),
-                    }))
+                    Ok(BatchReadVersionResponse::failed(err))
                 }
             }
         } else {
-            Ok(Response::new(BatchReadVersionResponse {
-                success: false,
-                batch_read_version_resps: Vec::new(),
-                batch_read_version_resps_bin: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(BatchReadVersionResponse::missing_disk())
         }
     }
 
@@ -1043,12 +1033,7 @@ impl NodeService {
                 return Err(Status::invalid_argument("guarded capability probe must have no mutation payload"));
             }
             if let Err(error) = disk.supports_guarded_delete_versions().await {
-                return Ok(Response::new(DeleteVersionsResponse {
-                    success: false,
-                    errors: Vec::new(),
-                    error: Some(error.into()),
-                    item_errors: Vec::new(),
-                }));
+                return Ok(DeleteVersionsResponse::failed(error));
             }
             return Ok(Response::new(DeleteVersionsResponse {
                 success: true,
@@ -1088,33 +1073,20 @@ impl NodeService {
             let versions = match decode_delete_versions_request_versions(&request) {
                 Ok(versions) => versions,
                 Err(err) => {
-                    return Ok(Response::new(DeleteVersionsResponse {
-                        success: false,
-                        errors: Vec::new(),
-                        error: Some(err.into()),
-                        item_errors: Vec::new(),
-                    }));
+                    return Ok(DeleteVersionsResponse::failed(err));
                 }
             };
             let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
                 Ok(opts) => opts,
                 Err(err) => {
-                    return Ok(Response::new(DeleteVersionsResponse {
-                        success: false,
-                        errors: Vec::new(),
-                        error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                        item_errors: Vec::new(),
-                    }));
+                    return Ok(DeleteVersionsResponse::failed(DiskError::other(format!(
+                        "decode DeleteOptions failed: {err}"
+                    ))));
                 }
             };
 
             if rejects_legacy_delete_transaction(&request.volume, &opts) {
-                return Ok(Response::new(DeleteVersionsResponse {
-                    success: false,
-                    errors: Vec::new(),
-                    error: Some(DiskError::UnsupportedDisk.into()),
-                    item_errors: Vec::new(),
-                }));
+                return Ok(DeleteVersionsResponse::failed(DiskError::UnsupportedDisk));
             }
             let (errors, item_errors) =
                 encode_delete_versions_errors(disk.delete_versions(&request.volume, versions, opts).await);
@@ -1126,12 +1098,7 @@ impl NodeService {
                 item_errors,
             }))
         } else {
-            Ok(Response::new(DeleteVersionsResponse {
-                success: false,
-                errors: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-                item_errors: Vec::new(),
-            }))
+            Ok(DeleteVersionsResponse::missing_disk())
         }
     }
 
@@ -1173,21 +1140,15 @@ impl NodeService {
         let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
             Ok(file_info) => file_info,
             Err(err) => {
-                return Ok(Response::new(DeleteVersionResponse {
-                    success: false,
-                    raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                }));
+                return Ok(DeleteVersionResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}"))));
             }
         };
         let opts = match decode_msgpack_or_json::<DeleteOptions>(&request.opts_bin, &request.opts, "DeleteOptions") {
             Ok(opts) => opts,
             Err(err) => {
-                return Ok(Response::new(DeleteVersionResponse {
-                    success: false,
-                    raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                }));
+                return Ok(DeleteVersionResponse::failed(DiskError::other(format!(
+                    "decode DeleteOptions failed: {err}"
+                ))));
             }
         };
         let has_pool_meta_cas =
@@ -1220,11 +1181,7 @@ impl NodeService {
             return Err(Status::invalid_argument("invalid native pool metadata undo scope"));
         }
         if rejects_legacy_delete_transaction(&request.volume, &opts) {
-            return Ok(Response::new(DeleteVersionResponse {
-                success: false,
-                raw_file_info: String::new(),
-                error: Some(DiskError::UnsupportedDisk.into()),
-            }));
+            return Ok(DeleteVersionResponse::failed(DiskError::UnsupportedDisk));
         }
         if require_marker_condition && opts.expected_delete_marker.is_none() {
             return Err(Status::invalid_argument("retired marker deletion requires a marker precondition"));
@@ -1281,17 +1238,9 @@ impl NodeService {
                     raw_file_info,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(DeleteVersionResponse {
-                    success: false,
-                    raw_file_info: "".to_string(),
-                    error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                })),
+                Err(err) => Ok(DeleteVersionResponse::failed(DiskError::other(format!("encode data failed: {err}")))),
             },
-            Err(err) => Ok(Response::new(DeleteVersionResponse {
-                success: false,
-                raw_file_info: "".to_string(),
-                error: Some(err.into()),
-            })),
+            Err(err) => Ok(DeleteVersionResponse::failed(err)),
         }
     }
 
@@ -1309,34 +1258,14 @@ impl NodeService {
                             raw_file_info_bin: raw_file_info_bin.into(),
                             error: None,
                         })),
-                        (Err(err), _) => Ok(Response::new(ReadXlResponse {
-                            success: false,
-                            raw_file_info: String::new(),
-                            raw_file_info_bin: Vec::new().into(),
-                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                        })),
-                        (_, Err(err)) => Ok(Response::new(ReadXlResponse {
-                            success: false,
-                            raw_file_info: String::new(),
-                            raw_file_info_bin: Vec::new().into(),
-                            error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                        })),
+                        (Err(err), _) => Ok(ReadXlResponse::failed(DiskError::other(format!("encode data failed: {err}")))),
+                        (_, Err(err)) => Ok(ReadXlResponse::failed(DiskError::other(format!("encode data failed: {err}")))),
                     }
                 }
-                Err(err) => Ok(Response::new(ReadXlResponse {
-                    success: false,
-                    raw_file_info: String::new(),
-                    raw_file_info_bin: Vec::new().into(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ReadXlResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ReadXlResponse {
-                success: false,
-                raw_file_info: String::new(),
-                raw_file_info_bin: Vec::new().into(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadXlResponse::missing_disk())
         }
     }
 
@@ -1383,12 +1312,7 @@ impl NodeService {
                             INTERNODE_TRANSPORT_BACKEND_GRPC,
                         );
                     }
-                    return Ok(Response::new(ReadVersionResponse {
-                        success: false,
-                        file_info: String::new(),
-                        file_info_bin: Vec::new().into(),
-                        error: Some(DiskError::other(format!("decode ReadOptions failed: {err}")).into()),
-                    }));
+                    return Ok(ReadVersionResponse::failed(DiskError::other(format!("decode ReadOptions failed: {err}"))));
                 }
             };
             #[cfg(feature = "e2e-test-hooks")]
@@ -1435,12 +1359,7 @@ impl NodeService {
                                     INTERNODE_TRANSPORT_BACKEND_GRPC,
                                 );
                             }
-                            Ok(Response::new(ReadVersionResponse {
-                                success: false,
-                                file_info: String::new(),
-                                file_info_bin: Vec::new().into(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }))
+                            Ok(ReadVersionResponse::failed(DiskError::other(format!("encode data failed: {err}"))))
                         }
                         (_, Err(err)) => {
                             if read_version_attribution_enabled {
@@ -1449,12 +1368,7 @@ impl NodeService {
                                     INTERNODE_TRANSPORT_BACKEND_GRPC,
                                 );
                             }
-                            Ok(Response::new(ReadVersionResponse {
-                                success: false,
-                                file_info: String::new(),
-                                file_info_bin: Vec::new().into(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }))
+                            Ok(ReadVersionResponse::failed(DiskError::other(format!("encode data failed: {err}"))))
                         }
                     }
                 }
@@ -1466,12 +1380,7 @@ impl NodeService {
                             INTERNODE_TRANSPORT_BACKEND_GRPC,
                         );
                     }
-                    Ok(Response::new(ReadVersionResponse {
-                        success: false,
-                        file_info: String::new(),
-                        file_info_bin: Vec::new().into(),
-                        error: Some(err.into()),
-                    }))
+                    Ok(ReadVersionResponse::failed(err))
                 }
             }
         } else {
@@ -1481,12 +1390,7 @@ impl NodeService {
                     INTERNODE_TRANSPORT_BACKEND_GRPC,
                 );
             }
-            Ok(Response::new(ReadVersionResponse {
-                success: false,
-                file_info: String::new(),
-                file_info_bin: Vec::new().into(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadVersionResponse::missing_disk())
         }
     }
 
@@ -1532,10 +1436,7 @@ impl NodeService {
             let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
                 Ok(file_info) => file_info,
                 Err(err) => {
-                    return Ok(Response::new(WriteMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                    return Ok(WriteMetadataResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}"))));
                 }
             };
             #[cfg(feature = "e2e-test-hooks")]
@@ -1551,16 +1452,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(WriteMetadataResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(WriteMetadataResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(WriteMetadataResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(WriteMetadataResponse::missing_disk())
         }
     }
 
@@ -1578,20 +1473,16 @@ impl NodeService {
             let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
                 Ok(file_info) => file_info,
                 Err(err) => {
-                    return Ok(Response::new(UpdateMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                    return Ok(UpdateMetadataResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}"))));
                 }
             };
             let opts = match decode_msgpack_or_json::<UpdateMetadataOpts>(&request.opts_bin, &request.opts, "UpdateMetadataOpts")
             {
                 Ok(opts) => opts,
                 Err(err) => {
-                    return Ok(Response::new(UpdateMetadataResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode UpdateMetadataOpts failed: {err}")).into()),
-                    }));
+                    return Ok(UpdateMetadataResponse::failed(DiskError::other(format!(
+                        "decode UpdateMetadataOpts failed: {err}"
+                    ))));
                 }
             };
 
@@ -1600,16 +1491,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(UpdateMetadataResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(UpdateMetadataResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(UpdateMetadataResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(UpdateMetadataResponse::missing_disk())
         }
     }
 
@@ -1793,18 +1678,10 @@ impl NodeService {
                     data,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(ReadMetadataResponse {
-                    success: false,
-                    data: Bytes::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ReadMetadataResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ReadMetadataResponse {
-                success: false,
-                data: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadMetadataResponse::missing_disk())
         }
     }
 
@@ -1819,10 +1696,7 @@ impl NodeService {
         )?;
         let request = request.into_inner();
         if let Err(err) = validate_delete_volume(&request.volume, true) {
-            return Ok(Response::new(DeletePathsResponse {
-                success: false,
-                error: Some(err.into()),
-            }));
+            return Ok(DeletePathsResponse::failed(err));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_paths(&request.volume, &request.paths).await {
@@ -1830,16 +1704,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(DeletePathsResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(DeletePathsResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(DeletePathsResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(DeletePathsResponse::missing_disk())
         }
     }
 
@@ -1856,24 +1724,12 @@ impl NodeService {
                         volume_info,
                         error: None,
                     })),
-                    Err(err) => Ok(Response::new(StatVolumeResponse {
-                        success: false,
-                        volume_info: String::new(),
-                        error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                    })),
+                    Err(err) => Ok(StatVolumeResponse::failed(DiskError::other(format!("encode data failed: {err}")))),
                 },
-                Err(err) => Ok(Response::new(StatVolumeResponse {
-                    success: false,
-                    volume_info: String::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(StatVolumeResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(StatVolumeResponse {
-                success: false,
-                volume_info: String::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(StatVolumeResponse::missing_disk())
         }
     }
 
@@ -1899,25 +1755,13 @@ impl NodeService {
                             volume_infos,
                             error: None,
                         })),
-                        Err(err) => Ok(Response::new(ListVolumesResponse {
-                            success: false,
-                            volume_infos: Vec::new(),
-                            error: Some(err.into()),
-                        })),
+                        Err(err) => Ok(ListVolumesResponse::failed(err)),
                     }
                 }
-                Err(err) => Ok(Response::new(ListVolumesResponse {
-                    success: false,
-                    volume_infos: Vec::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ListVolumesResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ListVolumesResponse {
-                success: false,
-                volume_infos: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ListVolumesResponse::missing_disk())
         }
     }
 
@@ -1937,16 +1781,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(MakeVolumeResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(MakeVolumeResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(MakeVolumeResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(MakeVolumeResponse::missing_disk())
         }
     }
 
@@ -1966,16 +1804,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(MakeVolumesResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(MakeVolumesResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(MakeVolumesResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(MakeVolumesResponse::missing_disk())
         }
     }
 
@@ -2094,12 +1926,7 @@ impl NodeService {
                     return Err(Status::invalid_argument("invalid multipart rename FileInfo"));
                 }
                 let response_build_started = rustfs_io_metrics::put_stage_timer();
-                let response = Response::new(RenameDataResponse {
-                    success: false,
-                    rename_data_resp: String::new(),
-                    rename_data_resp_bin: Vec::new().into(),
-                    error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                });
+                let response = RenameDataResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}")));
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_BUILD,
                     response_build_started,
@@ -2247,19 +2074,9 @@ impl NodeService {
                     rename_data_resp_bin: rename_data_resp_bin.into(),
                     error: None,
                 }),
-                Err(err) => Response::new(RenameDataResponse {
-                    success: false,
-                    rename_data_resp: String::new(),
-                    rename_data_resp_bin: Vec::new().into(),
-                    error: Some(err.into()),
-                }),
+                Err(err) => RenameDataResponse::failed(err),
             },
-            Err(err) => Response::new(RenameDataResponse {
-                success: false,
-                rename_data_resp: String::new(),
-                rename_data_resp_bin: Vec::new().into(),
-                error: Some(err.into()),
-            }),
+            Err(err) => RenameDataResponse::failed(err),
         };
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_RESPONSE_ENCODE,
@@ -2470,18 +2287,10 @@ impl NodeService {
                     volumes,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(ListDirResponse {
-                    success: false,
-                    volumes: Vec::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ListDirResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ListDirResponse {
-                success: false,
-                volumes: Vec::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ListDirResponse::missing_disk())
         }
     }
 
@@ -2513,18 +2322,10 @@ impl NodeService {
                     durability_applied: request.durable,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(RenameFileResponse {
-                    success: false,
-                    durability_applied: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(RenameFileResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(RenameFileResponse {
-                success: false,
-                durability_applied: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(RenameFileResponse::missing_disk())
         }
     }
 
@@ -2563,16 +2364,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(RenamePartResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(RenamePartResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(RenamePartResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(RenamePartResponse::missing_disk())
         }
     }
 
@@ -2601,16 +2396,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(PreparePartTransactionResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(PreparePartTransactionResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(PreparePartTransactionResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(PreparePartTransactionResponse::missing_disk())
         }
     }
 
@@ -2955,16 +2744,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(SettlePartTransactionResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(SettlePartTransactionResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(SettlePartTransactionResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(SettlePartTransactionResponse::missing_disk())
         }
     }
 
@@ -2977,11 +2760,7 @@ impl NodeService {
             let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
                 Ok(file_info) => file_info,
                 Err(err) => {
-                    return Ok(Response::new(CheckPartsResponse {
-                        success: false,
-                        check_parts_resp: "".to_string(),
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                    return Ok(CheckPartsResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}"))));
                 }
             };
             match disk.check_parts(&request.volume, &request.path, &file_info).await {
@@ -2989,11 +2768,7 @@ impl NodeService {
                     let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
                         Ok(check_parts_resp) => check_parts_resp,
                         Err(err) => {
-                            return Ok(Response::new(CheckPartsResponse {
-                                success: false,
-                                check_parts_resp: String::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
+                            return Ok(CheckPartsResponse::failed(DiskError::other(format!("encode data failed: {err}"))));
                         }
                     };
                     Ok(Response::new(CheckPartsResponse {
@@ -3002,18 +2777,10 @@ impl NodeService {
                         error: None,
                     }))
                 }
-                Err(err) => Ok(Response::new(CheckPartsResponse {
-                    success: false,
-                    check_parts_resp: "".to_string(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(CheckPartsResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(CheckPartsResponse {
-                success: false,
-                check_parts_resp: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(CheckPartsResponse::missing_disk())
         }
     }
 
@@ -3028,11 +2795,7 @@ impl NodeService {
                     let data = match rmp_serde::to_vec(&data) {
                         Ok(data) => data,
                         Err(err) => {
-                            return Ok(Response::new(ReadPartsResponse {
-                                success: false,
-                                object_part_infos: Bytes::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
+                            return Ok(ReadPartsResponse::failed(DiskError::other(format!("encode data failed: {err}"))));
                         }
                     };
                     Ok(Response::new(ReadPartsResponse {
@@ -3042,18 +2805,10 @@ impl NodeService {
                     }))
                 }
 
-                Err(err) => Ok(Response::new(ReadPartsResponse {
-                    success: false,
-                    object_part_infos: Bytes::new(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(ReadPartsResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(ReadPartsResponse {
-                success: false,
-                object_part_infos: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadPartsResponse::missing_disk())
         }
     }
 
@@ -3066,11 +2821,7 @@ impl NodeService {
             let file_info = match serde_json::from_str::<FileInfo>(&request.file_info) {
                 Ok(file_info) => file_info,
                 Err(err) => {
-                    return Ok(Response::new(VerifyFileResponse {
-                        success: false,
-                        check_parts_resp: "".to_string(),
-                        error: Some(DiskError::other(format!("decode FileInfo failed: {err}")).into()),
-                    }));
+                    return Ok(VerifyFileResponse::failed(DiskError::other(format!("decode FileInfo failed: {err}"))));
                 }
             };
             match disk.verify_file(&request.volume, &request.path, &file_info).await {
@@ -3078,11 +2829,7 @@ impl NodeService {
                     let check_parts_resp = match serde_json::to_string(&check_parts_resp) {
                         Ok(check_parts_resp) => check_parts_resp,
                         Err(err) => {
-                            return Ok(Response::new(VerifyFileResponse {
-                                success: false,
-                                check_parts_resp: String::new(),
-                                error: Some(DiskError::other(format!("encode data failed: {err}")).into()),
-                            }));
+                            return Ok(VerifyFileResponse::failed(DiskError::other(format!("encode data failed: {err}"))));
                         }
                     };
                     Ok(Response::new(VerifyFileResponse {
@@ -3091,18 +2838,10 @@ impl NodeService {
                         error: None,
                     }))
                 }
-                Err(err) => Ok(Response::new(VerifyFileResponse {
-                    success: false,
-                    check_parts_resp: "".to_string(),
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(VerifyFileResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(VerifyFileResponse {
-                success: false,
-                check_parts_resp: "".to_string(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(VerifyFileResponse::missing_disk())
         }
     }
 
@@ -3154,10 +2893,7 @@ impl NodeService {
             let options = match serde_json::from_str::<DeleteOptions>(&request.options) {
                 Ok(options) => options,
                 Err(err) => {
-                    return Ok(Response::new(DeleteResponse {
-                        success: false,
-                        error: Some(DiskError::other(format!("decode DeleteOptions failed: {err}")).into()),
-                    }));
+                    return Ok(DeleteResponse::failed(DiskError::other(format!("decode DeleteOptions failed: {err}"))));
                 }
             };
             let scanner_publication_lease_token = if request.scanner_publication_lease_token.is_empty() {
@@ -3176,18 +2912,12 @@ impl NodeService {
             let scanner_publication_lease_guard: Option<Arc<dyn Send + Sync>> =
                 if let Some(token) = scanner_publication_lease_token {
                     let Some(store) = self.resolve_object_store() else {
-                        return Ok(Response::new(DeleteResponse {
-                            success: false,
-                            error: Some(DiskError::other("scanner publication lease owner is unavailable").into()),
-                        }));
+                        return Ok(DeleteResponse::failed(DiskError::other("scanner publication lease owner is unavailable")));
                     };
                     match store.acquire_scanner_publication_lease_guard(token).await {
                         Ok(guard) => Some(guard as Arc<dyn Send + Sync>),
                         Err(err) => {
-                            return Ok(Response::new(DeleteResponse {
-                                success: false,
-                                error: Some(DiskError::other(err.to_string()).into()),
-                            }));
+                            return Ok(DeleteResponse::failed(DiskError::other(err.to_string())));
                         }
                     }
                 } else {
@@ -3215,16 +2945,10 @@ impl NodeService {
                     success: true,
                     error: None,
                 })),
-                Err(err) => Ok(Response::new(DeleteResponse {
-                    success: false,
-                    error: Some(err.into()),
-                })),
+                Err(err) => Ok(DeleteResponse::failed(err)),
             }
         } else {
-            Ok(Response::new(DeleteResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(DeleteResponse::missing_disk())
         }
     }
 
@@ -3254,18 +2978,12 @@ impl NodeService {
                         INTERNODE_OPERATION_GRPC_WRITE_ALL,
                         INTERNODE_TRANSPORT_BACKEND_GRPC,
                     );
-                    Ok(Response::new(WriteAllResponse {
-                        success: false,
-                        error: Some(err.into()),
-                    }))
+                    Ok(WriteAllResponse::failed(err))
                 }
             }
         } else {
             metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-            Ok(Response::new(WriteAllResponse {
-                success: false,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(WriteAllResponse::missing_disk())
         }
     }
 
@@ -3303,10 +3021,7 @@ impl NodeService {
             Err(error) => {
                 metrics
                     .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-                Ok(Response::new(WriteAllResponse {
-                    success: false,
-                    error: Some(error.into()),
-                }))
+                Ok(WriteAllResponse::failed(error))
             }
         }
     }
@@ -3355,11 +3070,7 @@ impl NodeService {
                         INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
                         INTERNODE_TRANSPORT_BACKEND_GRPC,
                     );
-                    Ok(Response::new(CompareAndUpdateFileResponse {
-                        success: false,
-                        outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
-                        error: Some(err.into()),
-                    }))
+                    Ok(CompareAndUpdateFileResponse::failed(err))
                 }
             }
         } else {
@@ -3367,11 +3078,7 @@ impl NodeService {
                 INTERNODE_OPERATION_GRPC_COMPARE_AND_UPDATE_FILE,
                 INTERNODE_TRANSPORT_BACKEND_GRPC,
             );
-            Ok(Response::new(CompareAndUpdateFileResponse {
-                success: false,
-                outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32,
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(CompareAndUpdateFileResponse::missing_disk())
         }
     }
 
@@ -3404,20 +3111,12 @@ impl NodeService {
                         INTERNODE_OPERATION_GRPC_READ_ALL,
                         INTERNODE_TRANSPORT_BACKEND_GRPC,
                     );
-                    Ok(Response::new(ReadAllResponse {
-                        success: false,
-                        data: Bytes::new(),
-                        error: Some(err.into()),
-                    }))
+                    Ok(ReadAllResponse::failed(err))
                 }
             }
         } else {
             metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_READ_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-            Ok(Response::new(ReadAllResponse {
-                success: false,
-                data: Bytes::new(),
-                error: Some(DiskError::other("cannot find disk".to_string()).into()),
-            }))
+            Ok(ReadAllResponse::missing_disk())
         }
     }
 }
