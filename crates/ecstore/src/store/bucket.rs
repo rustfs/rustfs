@@ -880,6 +880,26 @@ impl ECStore {
         bucket: &'a str,
         expected: Uuid,
     ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        self.check_bucket_retirement(bucket, expected, false)
+    }
+
+    /// Vector maintenance can discard a saved cursor after physical retirement even
+    /// if cleanup stopped between removing the metadata and removing the sidecar.
+    /// Recovery and Heal must keep using the stricter `is_bucket_incarnation_retired`.
+    pub fn is_vector_bucket_retired_for_maintenance<'a>(
+        &'a self,
+        bucket: &'a str,
+        expected: Uuid,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        self.check_bucket_retirement(bucket, expected, true)
+    }
+
+    fn check_bucket_retirement<'a>(
+        &'a self,
+        bucket: &'a str,
+        expected: Uuid,
+        allow_sidecar_remnant: bool,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             if expected.is_nil() {
                 return Ok(false);
@@ -887,11 +907,32 @@ impl ECStore {
             let retirement_store = metadata_sys::object_store_if_initialized_in(&self.ctx).await.ok_or_else(|| {
                 StorageError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), "bucket-retirements".to_string())
             })?;
-            if crate::bucket::metadata::load_bucket_incarnation(retirement_store.clone(), bucket).await? == Some(expected) {
+            let matching_sidecar =
+                crate::bucket::metadata::load_bucket_incarnation(retirement_store.clone(), bucket).await? == Some(expected);
+            if matching_sidecar && !allow_sidecar_remnant {
                 return Ok(false);
             }
-            crate::bucket::retirement::is_retired(retirement_store, bucket, expected).await
+            let retired = crate::bucket::retirement::is_retired(retirement_store.clone(), bucket, expected).await?;
+            if !retired || !matching_sidecar {
+                return Ok(retired);
+            }
+
+            retirement_store.vector_bucket_metadata_absent(bucket).await
         })
+    }
+
+    async fn vector_bucket_metadata_absent(&self, bucket: &str) -> Result<bool> {
+        // An ordinary read can report NotFound with only one disk responding.
+        // Require the same proof of absence across all pools as replication fallback.
+        let path = format!("{BUCKET_META_PREFIX}/{bucket}/{}", crate::bucket::metadata::BUCKET_METADATA_FILE);
+        match self
+            .get_object_info_for_replication_proxy(RUSTFS_META_BUCKET, &path, &ObjectOptions::default())
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(Error::FileNotFound | Error::ObjectNotFound(_, _)) => Ok(true),
+            Err(err) => Err(err),
+        }
     }
 
     /// Reconcile bucket metadata after an operator removed all physical volume
@@ -3891,6 +3932,22 @@ mod tests {
                 result
             })
             .await
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn vector_bucket_metadata_absence_requires_read_quorum() {
+        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        let identity = managed_bucket_identity();
+        let bucket = identity.storage_bucket_id().as_str();
+        assert!(store.vector_bucket_metadata_absent(bucket).await.expect("healthy set"));
+
+        let set = &store.pools[0].disk_set[0];
+        let offline = take_set_disks_offline(&store, set, &[1, 2, 3]).await;
+        let result = store.vector_bucket_metadata_absent(bucket).await;
+        restore_set_disks(&store, set, offline).await;
+        let error = result.expect_err("a single missing reply cannot retire a saved cursor");
+        assert!(matches!(error, StorageError::InsufficientReadQuorum(_, _)), "{error:?}");
     }
 
     #[tokio::test]
