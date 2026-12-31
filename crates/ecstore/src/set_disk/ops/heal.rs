@@ -3413,8 +3413,9 @@ impl SetDisks {
                             && retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost())
                             && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                     };
+                    let owner = Arc::new((namespace_owner.cloned(), _write_lock_guard.clone(), bucket_heal_scope.clone()));
                     if let Some((cleanup, already_absent)) = self
-                        .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, true)
+                        .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, Some(owner))
                         .await?
                         .into_parts()
                     {
@@ -4276,8 +4277,12 @@ impl SetDisks {
         object: &str,
         disks: &[Option<DiskStore>],
         can_commit: &(dyn Fn() -> bool + Sync),
-        allow_live_discard: bool,
+        index_owner: Option<Arc<dyn Send + Sync>>,
     ) -> disk::error::Result<DiscardCorruptSingleDriveIndexOutcome> {
+        // A disabled manager issues a no-op guard, which cannot exclude a replacement PUT.
+        if self.local_lock_manager.is_disabled() {
+            return Ok(DiscardCorruptSingleDriveIndexOutcome::NotApplicable);
+        }
         let disk = match disks {
             [Some(disk)] => disk,
             [None] => return Err(DiskError::DiskNotFound),
@@ -4309,7 +4314,7 @@ impl SetDisks {
                 }
                 data_dir_paths.push(data_dir_path);
             } else if entry == crate::disk::STORAGE_FORMAT_FILE {
-                if !allow_live_discard {
+                if index_owner.is_none() {
                     return Ok(DiscardCorruptSingleDriveIndexOutcome::NotApplicable);
                 }
                 has_metadata = true;
@@ -4385,17 +4390,17 @@ impl SetDisks {
         if !can_commit() {
             return Err(DiskError::DiskOngoingReq);
         }
-        // Remove only the corrupt index file non-recursively. A populated object
-        // directory stays on disk (ENOTEMPTY is tolerated), so a concurrent
-        // child key cannot be moved into trash with it.
+        // A physical unlink can outlive a cancelled heal. Retain the exact-key
+        // locks until it finishes, and never recurse into a concurrent child key.
         match disk
-            .delete(
+            .delete_with_namespace_owner(
                 bucket,
                 &metadata_path,
                 DeleteOptions {
                     recursive: false,
                     ..Default::default()
                 },
+                Some(Arc::new((index_owner, self.ctx.begin_namespace_commit_for_bucket(bucket)))),
             )
             .await
         {
@@ -5310,8 +5315,14 @@ impl SetDisks {
             return Err(Error::from(DiskError::DiskOngoingReq));
         }
         let disks = self.get_disks_internal().await;
+        let owner = Arc::new((
+            write_lock_guard.clone(),
+            transaction_guard.clone(),
+            external.clone(),
+            bucket_heal_scope.clone(),
+        ));
         let Some((cleanup, already_absent)) = self
-            .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, true)
+            .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, Some(owner))
             .await?
             .into_parts()
         else {
@@ -5710,12 +5721,17 @@ impl SetDisks {
                 && _write_lock_guard.is_some()
                 && !crate::bucket::utils::is_meta_bucketname(bucket)
             {
+                // Do not fall through to unguarded orphan cleanup or certify absence.
+                if self.local_lock_manager.is_disabled() {
+                    let result = self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id).await;
+                    return Ok((result, Some(err)));
+                }
                 let bucket_heal_scope = crate::store::bucket_heal_scope_for_object(bucket, object);
                 let can_commit = || {
                     !locks_lost() && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                 };
                 let outcome = self
-                    .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, false)
+                    .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, None)
                     .await?;
                 if let Some((cleanup, already_absent)) = outcome.into_parts()
                     && (!already_absent || cleanup.matched > 0)
@@ -11368,6 +11384,121 @@ mod heal_result_report_tests {
                     .expect("metadata read uncertainty should be classified"),
                 DanglingDeleteSafety::Inconclusive
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn heal_remove_preserves_corrupt_index_when_locking_is_disabled() {
+        let (dir, mut set) = formatted_single_disk_no_parity_set().await;
+        let ctx = crate::runtime::instance::InstanceContext::with_lock_manager_for_test(Arc::new(
+            rustfs_lock::GlobalLockManager::Disabled(rustfs_lock::DisabledLockManager::new()),
+        ));
+        Arc::make_mut(&mut set).set_instance_ctx_for_test(Arc::new(ctx));
+
+        let bucket = "discard-disabled-locks";
+        let object = "object.bin";
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut reader = PutObjReader::from_vec(vec![0x42; BLOCK_SIZE_V2 + 17]);
+        let info = set
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("write object");
+        let path = dir.path().join(bucket).join(object);
+        let part = path
+            .join(info.data_dir.expect("external data directory").to_string())
+            .join("part.1");
+        let before = tokio::fs::read(&part).await.expect("read data part");
+        let index = path.join("xl.meta");
+        let damaged = b"damaged but nonempty index";
+        tokio::fs::write(&index, damaged).await.expect("damage index");
+
+        let opts = HealOpts {
+            scan_mode: HealScanMode::Deep,
+            remove: true,
+            ..Default::default()
+        };
+        let (_, error) = crate::storage_api_contracts::heal::HealOperations::heal_object(set.as_ref(), bucket, object, "", &opts)
+            .await
+            .expect("inspect corrupt object");
+        assert_eq!(tokio::fs::read(&index).await.expect("preserve corrupt index"), damaged);
+        assert_eq!(tokio::fs::read(&part).await.expect("preserve data part"), before);
+        assert!(error.is_some(), "a disabled lock must not authorize repair");
+
+        tokio::fs::remove_file(index).await.expect("simulate interrupted discard");
+        let (_, error) = crate::storage_api_contracts::heal::HealOperations::heal_object(set.as_ref(), bucket, object, "", &opts)
+            .await
+            .expect("inspect orphan directory");
+        assert!(error.is_some());
+        assert_eq!(tokio::fs::read(part).await.expect("preserve orphaned part"), before);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_corrupt_discard_retains_key_owner_until_unlink_finishes() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+        use std::time::Duration;
+
+        for dedicated in [false, true] {
+            let (dirs, disks, set) = hermetic_set_disks_isolated(1).await;
+            let bucket = "discard-cancelled";
+            let object = "object.bin";
+            disks[0].make_volume(bucket).await.expect("create bucket");
+            write_metadata_less_data_dir(dirs[0].path(), bucket, object, Uuid::new_v4()).await;
+            let index = disks[0]
+                .get_object_path_for_io_if_local(bucket, &format!("{object}/xl.meta"))
+                .expect("local disk")
+                .expect("index path");
+            tokio::fs::write(&index, b"damaged but nonempty index")
+                .await
+                .expect("damage index");
+            let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let _hook = install_at(Stage::Remove, &index, move || {
+                let _ = arrived_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            });
+            let worker = set.clone();
+            let heal = tokio::spawn(async move {
+                let opts = HealOpts {
+                    scan_mode: HealScanMode::Deep,
+                    remove: true,
+                    ..Default::default()
+                };
+                if dedicated {
+                    let proof = AbsenceProofRequest {
+                        retirement: None,
+                        allow_unversioned: false,
+                    };
+                    let _ = worker
+                        .discard_corrupt_single_drive_index_for_store(bucket, object, &opts, &mut None, proof, None)
+                        .await
+                        .expect("dedicated discard");
+                } else {
+                    crate::storage_api_contracts::heal::HealOperations::heal_object(worker.as_ref(), bucket, object, "", &opts)
+                        .await
+                        .expect("object heal");
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(10), arrived_rx)
+                .await
+                .expect("reach unlink")
+                .expect("remove hook");
+            heal.abort();
+            assert!(heal.await.expect_err("cancel heal").is_cancelled());
+            let namespace = set.new_ns_lock(bucket, object).await.expect("successor namespace");
+            let mut successor = Box::pin(namespace.get_write_lock(Duration::from_secs(30)));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut successor).await.is_err(),
+                "successor acquired the key before the old unlink finished (dedicated={dedicated})"
+            );
+            release_tx.send(()).expect("release index unlink");
+            let _guard = tokio::time::timeout(Duration::from_secs(10), successor)
+                .await
+                .expect("release key after unlink")
+                .expect("acquire successor lock");
+            assert!(!index.exists(), "old unlink must finish before the key is released");
         }
     }
 
