@@ -659,21 +659,7 @@ impl DefaultMultipartUsecase {
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
                 if completion_replication_decision.replicate_any() {
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_GENERATION,
-                        Uuid::new_v4().to_string(),
-                    );
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_TIMESTAMP,
-                        jiff::ZonedDateTime::now().to_string(),
-                    );
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_STATUS,
-                        completion_replication_decision.pending_status().unwrap_or_default(),
-                    );
+                    insert_pending_replication(&mut completion_replication_metadata, &completion_replication_decision);
                 }
                 // `Some(empty)` deliberately means that completion re-evaluated the
                 // session as not admitted; storage removes stale Create-MPU admission

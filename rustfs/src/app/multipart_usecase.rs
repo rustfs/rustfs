@@ -14,6 +14,7 @@
 
 //! Multipart application use-case contracts.
 
+use super::object::shared::insert_pending_replication;
 use super::storage_api::multipart_usecase::ECStore;
 use super::storage_api::multipart_usecase::access::{
     apply_bucket_generation_guard, apply_copy_source_bucket_generation_guard, has_bypass_governance_header,
@@ -105,8 +106,7 @@ use rustfs_utils::CompressionAlgorithm;
 use rustfs_utils::http::{AMZ_BUCKET_REPLICATION_STATUS, insert_header};
 use rustfs_utils::http::{
     SUFFIX_BUCKET_KEY_INHERITED, SUFFIX_ETAG_ALGORITHM, SUFFIX_MAX_TOTAL_OBJECT_SIZE, SUFFIX_PLAINTEXT_CHECKSUM,
-    SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT, SUFFIX_REPLICATION_STATUS,
-    SUFFIX_REPLICATION_TIMESTAMP, SUFFIX_SOURCE_REPLICATION_REQUEST, contains_key_str, get_consistent_str, get_header,
+    SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT, SUFFIX_SOURCE_REPLICATION_REQUEST, contains_key_str, get_consistent_str, get_header,
     headers::{AMZ_CHECKSUM_TYPE, AMZ_OBJECT_TAGGING, AMZ_STORAGE_CLASS},
     insert_str,
 };

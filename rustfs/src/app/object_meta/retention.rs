@@ -24,7 +24,9 @@
 use super::{ObjectMetaUsecase, locked_object_info};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
-use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
+use crate::app::object::shared::{
+    insert_pending_replication, reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation,
+};
 use crate::app::storage_api::object_meta_usecase::contract::{ObjectLockRetentionOptions, ObjectOperations as _};
 use crate::app::storage_api::object_meta_usecase::{
     check_retention_for_modification, load_bucket_object_lock_config_state, validate_bucket_object_lock_enabled_state,
@@ -47,7 +49,6 @@ use rustfs_gateway_types::dto::{PutObjectRetentionOutput, RequestCharged};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{EventName, S3Error, S3ErrorCode, S3Result};
 use rustfs_utils::http::{AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER};
-use rustfs_utils::http::{SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, insert_str};
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -153,9 +154,7 @@ impl ObjectMetaUsecase {
 
         let mut eval_metadata = parse_object_lock_retention_native(retention)?;
         if dsc.replicate_any() {
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
+            insert_pending_replication(&mut eval_metadata, &dsc);
         }
         opts.eval_metadata = Some(eval_metadata);
 
