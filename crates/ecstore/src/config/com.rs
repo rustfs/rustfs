@@ -307,123 +307,71 @@ fn heal_config_descriptor() -> ScalarConfigDescriptor {
     }
 }
 
-fn notify_target_descriptors() -> [TargetConfigDescriptor; 9] {
-    [
-        TargetConfigDescriptor {
-            external_key: "webhook",
-            subsystem_key: NOTIFY_WEBHOOK_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_WEBHOOK_KVS,
-            valid_keys: NOTIFY_WEBHOOK_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "amqp",
-            subsystem_key: NOTIFY_AMQP_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_AMQP_KVS,
-            valid_keys: NOTIFY_AMQP_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "kafka",
-            subsystem_key: NOTIFY_KAFKA_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_KAFKA_KVS,
-            valid_keys: NOTIFY_KAFKA_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "mqtt",
-            subsystem_key: NOTIFY_MQTT_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_MQTT_KVS,
-            valid_keys: NOTIFY_MQTT_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "mysql",
-            subsystem_key: NOTIFY_MYSQL_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_MYSQL_KVS,
-            valid_keys: NOTIFY_MYSQL_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "nats",
-            subsystem_key: NOTIFY_NATS_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_NATS_KVS,
-            valid_keys: NOTIFY_NATS_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "postgres",
-            subsystem_key: NOTIFY_POSTGRES_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_POSTGRES_KVS,
-            valid_keys: NOTIFY_POSTGRES_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "redis",
-            subsystem_key: NOTIFY_REDIS_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_REDIS_KVS,
-            valid_keys: NOTIFY_REDIS_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "pulsar",
-            subsystem_key: NOTIFY_PULSAR_SUB_SYS,
-            default_kvs: &notify::DEFAULT_NOTIFY_PULSAR_KVS,
-            valid_keys: NOTIFY_PULSAR_KEYS,
-        },
-    ]
+// Declare each target once, in initialization order. The external sections below
+// have a different order and share these descriptors with default registration.
+macro_rules! target_configs {
+    ($($id:ident: $key:literal, $subsystem:ident, $defaults:path, $keys:ident;)+) => {
+        $(
+            const $id: TargetConfigDescriptor = TargetConfigDescriptor {
+                external_key: $key,
+                subsystem_key: $subsystem,
+                default_kvs: &$defaults,
+                valid_keys: $keys,
+            };
+        )+
+
+        pub(super) fn insert_target_defaults(kvs: &mut HashMap<String, KVS>) {
+            for target in &[$($id,)+] {
+                kvs.insert(target.subsystem_key.to_owned(), (**target.default_kvs).clone());
+            }
+        }
+    };
 }
 
-fn audit_target_descriptors() -> [TargetConfigDescriptor; 9] {
-    [
-        TargetConfigDescriptor {
-            external_key: "webhook",
-            subsystem_key: AUDIT_WEBHOOK_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_WEBHOOK_KVS,
-            valid_keys: AUDIT_WEBHOOK_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "amqp",
-            subsystem_key: AUDIT_AMQP_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_AMQP_KVS,
-            valid_keys: AUDIT_AMQP_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "kafka",
-            subsystem_key: AUDIT_KAFKA_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_KAFKA_KVS,
-            valid_keys: AUDIT_KAFKA_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "mqtt",
-            subsystem_key: AUDIT_MQTT_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_MQTT_KVS,
-            valid_keys: AUDIT_MQTT_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "mysql",
-            subsystem_key: AUDIT_MYSQL_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_MYSQL_KVS,
-            valid_keys: AUDIT_MYSQL_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "nats",
-            subsystem_key: AUDIT_NATS_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_NATS_KVS,
-            valid_keys: AUDIT_NATS_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "postgres",
-            subsystem_key: AUDIT_POSTGRES_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_POSTGRES_KVS,
-            valid_keys: AUDIT_POSTGRES_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "pulsar",
-            subsystem_key: AUDIT_PULSAR_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_PULSAR_KVS,
-            valid_keys: AUDIT_PULSAR_KEYS,
-        },
-        TargetConfigDescriptor {
-            external_key: "redis",
-            subsystem_key: AUDIT_REDIS_SUB_SYS,
-            default_kvs: &audit::DEFAULT_AUDIT_REDIS_KVS,
-            valid_keys: AUDIT_REDIS_KEYS,
-        },
-    ]
+target_configs! {
+    NOTIFY_WEBHOOK: "webhook", NOTIFY_WEBHOOK_SUB_SYS, notify::DEFAULT_NOTIFY_WEBHOOK_KVS, NOTIFY_WEBHOOK_KEYS;
+    AUDIT_WEBHOOK: "webhook", AUDIT_WEBHOOK_SUB_SYS, audit::DEFAULT_AUDIT_WEBHOOK_KVS, AUDIT_WEBHOOK_KEYS;
+    NOTIFY_MQTT: "mqtt", NOTIFY_MQTT_SUB_SYS, notify::DEFAULT_NOTIFY_MQTT_KVS, NOTIFY_MQTT_KEYS;
+    AUDIT_MQTT: "mqtt", AUDIT_MQTT_SUB_SYS, audit::DEFAULT_AUDIT_MQTT_KVS, AUDIT_MQTT_KEYS;
+    NOTIFY_AMQP: "amqp", NOTIFY_AMQP_SUB_SYS, notify::DEFAULT_NOTIFY_AMQP_KVS, NOTIFY_AMQP_KEYS;
+    AUDIT_AMQP: "amqp", AUDIT_AMQP_SUB_SYS, audit::DEFAULT_AUDIT_AMQP_KVS, AUDIT_AMQP_KEYS;
+    NOTIFY_NATS: "nats", NOTIFY_NATS_SUB_SYS, notify::DEFAULT_NOTIFY_NATS_KVS, NOTIFY_NATS_KEYS;
+    AUDIT_NATS: "nats", AUDIT_NATS_SUB_SYS, audit::DEFAULT_AUDIT_NATS_KVS, AUDIT_NATS_KEYS;
+    NOTIFY_REDIS: "redis", NOTIFY_REDIS_SUB_SYS, notify::DEFAULT_NOTIFY_REDIS_KVS, NOTIFY_REDIS_KEYS;
+    AUDIT_REDIS: "redis", AUDIT_REDIS_SUB_SYS, audit::DEFAULT_AUDIT_REDIS_KVS, AUDIT_REDIS_KEYS;
+    NOTIFY_POSTGRES: "postgres", NOTIFY_POSTGRES_SUB_SYS, notify::DEFAULT_NOTIFY_POSTGRES_KVS, NOTIFY_POSTGRES_KEYS;
+    AUDIT_POSTGRES: "postgres", AUDIT_POSTGRES_SUB_SYS, audit::DEFAULT_AUDIT_POSTGRES_KVS, AUDIT_POSTGRES_KEYS;
+    NOTIFY_PULSAR: "pulsar", NOTIFY_PULSAR_SUB_SYS, notify::DEFAULT_NOTIFY_PULSAR_KVS, NOTIFY_PULSAR_KEYS;
+    AUDIT_PULSAR: "pulsar", AUDIT_PULSAR_SUB_SYS, audit::DEFAULT_AUDIT_PULSAR_KVS, AUDIT_PULSAR_KEYS;
+    NOTIFY_KAFKA: "kafka", NOTIFY_KAFKA_SUB_SYS, notify::DEFAULT_NOTIFY_KAFKA_KVS, NOTIFY_KAFKA_KEYS;
+    AUDIT_KAFKA: "kafka", AUDIT_KAFKA_SUB_SYS, audit::DEFAULT_AUDIT_KAFKA_KVS, AUDIT_KAFKA_KEYS;
+    NOTIFY_MYSQL: "mysql", NOTIFY_MYSQL_SUB_SYS, notify::DEFAULT_NOTIFY_MYSQL_KVS, NOTIFY_MYSQL_KEYS;
+    AUDIT_MYSQL: "mysql", AUDIT_MYSQL_SUB_SYS, audit::DEFAULT_AUDIT_MYSQL_KVS, AUDIT_MYSQL_KEYS;
 }
+
+const NOTIFY_TARGETS: &[TargetConfigDescriptor; 9] = &[
+    NOTIFY_WEBHOOK,
+    NOTIFY_AMQP,
+    NOTIFY_KAFKA,
+    NOTIFY_MQTT,
+    NOTIFY_MYSQL,
+    NOTIFY_NATS,
+    NOTIFY_POSTGRES,
+    NOTIFY_REDIS,
+    NOTIFY_PULSAR,
+];
+
+const AUDIT_TARGETS: &[TargetConfigDescriptor; 9] = &[
+    AUDIT_WEBHOOK,
+    AUDIT_AMQP,
+    AUDIT_KAFKA,
+    AUDIT_MQTT,
+    AUDIT_MYSQL,
+    AUDIT_NATS,
+    AUDIT_POSTGRES,
+    AUDIT_PULSAR,
+    AUDIT_REDIS,
+];
 
 // STS identity and mapping filenames contain the temporary access key.
 fn config_trace_file(file: &str) -> &str {
@@ -1278,7 +1226,7 @@ fn apply_external_notify_map(cfg: &mut Config, root: &Map<String, Value>) -> boo
         return false;
     };
 
-    apply_external_target_descriptors(cfg, notify_obj, &notify_target_descriptors())
+    apply_external_target_descriptors(cfg, notify_obj, NOTIFY_TARGETS)
 }
 
 fn apply_external_audit_map(cfg: &mut Config, root: &Map<String, Value>) -> bool {
@@ -1287,7 +1235,7 @@ fn apply_external_audit_map(cfg: &mut Config, root: &Map<String, Value>) -> bool
         return false;
     };
 
-    apply_external_target_descriptors(cfg, audit_obj, &audit_target_descriptors())
+    apply_external_target_descriptors(cfg, audit_obj, AUDIT_TARGETS)
 }
 
 fn apply_external_storage_class_map(cfg: &mut Config, root: &Map<String, Value>) -> Result<bool> {
@@ -1906,11 +1854,11 @@ fn build_target_object(cfg: &Config, descriptors: &[TargetConfigDescriptor]) -> 
 }
 
 fn build_notify_object(cfg: &Config) -> Map<String, Value> {
-    build_target_object(cfg, &notify_target_descriptors())
+    build_target_object(cfg, NOTIFY_TARGETS)
 }
 
 fn build_audit_object(cfg: &Config) -> Map<String, Value> {
-    build_target_object(cfg, &audit_target_descriptors())
+    build_target_object(cfg, AUDIT_TARGETS)
 }
 
 fn sync_rendered_target_instance(
@@ -2171,7 +2119,7 @@ fn encode_server_config_blob(cfg: &Config, seed: Option<&[u8]>) -> Result<Vec<u8
         _ => Map::new(),
     };
     let rendered_notify = build_notify_object(cfg);
-    sync_rendered_target_object(&mut notify_obj, &rendered_notify, &notify_target_descriptors(), cfg);
+    sync_rendered_target_object(&mut notify_obj, &rendered_notify, NOTIFY_TARGETS, cfg);
     if notify_obj.is_empty() {
         root.remove("notify");
     } else {
@@ -2192,7 +2140,7 @@ fn encode_server_config_blob(cfg: &Config, seed: Option<&[u8]>) -> Result<Vec<u8
             }
             _ => Map::new(),
         };
-        sync_rendered_target_object(&mut logger_obj, &rendered_audit, &audit_target_descriptors(), cfg);
+        sync_rendered_target_object(&mut logger_obj, &rendered_audit, AUDIT_TARGETS, cfg);
         if !logger_obj.is_empty() {
             root.insert(key.to_string(), Value::Object(logger_obj));
         }
@@ -2231,10 +2179,7 @@ fn has_nested_config_aliases(root: &Map<String, Value>) -> bool {
     {
         return true;
     }
-    for (name, descriptors) in [
-        ("notify", notify_target_descriptors()),
-        ("logger", audit_target_descriptors()),
-    ] {
+    for (name, descriptors) in [("notify", NOTIFY_TARGETS), ("logger", AUDIT_TARGETS)] {
         if let Some(section) = root.get(name).and_then(Value::as_object) {
             for descriptor in descriptors {
                 if section.contains_key(descriptor.subsystem_key)
