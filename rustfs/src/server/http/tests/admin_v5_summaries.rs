@@ -11,6 +11,51 @@ const READER: &str = "info-no-policy";
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_bucket_kind_filter_discovery_respects_policy_plugin() {
+    use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
+    use rustfs_policy::policy::opa;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-summary-plugin", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket("summary-plugin", false).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).expect("management stack");
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, "localhost:9001", key, secret, Signed::Header))
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/decision", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router =
+                axum::Router::new().route("/decision", axum::routing::post(|| async { axum::Json(json!({"result":true})) }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        let _plugin = IamSys::<ObjectStore>::set_policy_plugin_client_for_test(opa::AuthZPlugin::new(opa::Args {
+            url,
+            auth_token: String::new(),
+        }));
+        let listing = v5_json(get(READER, PATH, "").await, StatusCode::OK);
+        assert_eq!(listing["bucketSummaries"][0]["bucket"], "summary-plugin");
+        for query in ["kind=TABLE", "kind=GENERAL"] {
+            v5_json(get(READER, PATH, query).await, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let capabilities = "/rustfs/admin/v5/apiCapabilities";
+        let caps = v5_json(get(READER, capabilities, "").await, StatusCode::OK);
+        let root = v5_json(get(ROOT, capabilities, "").await, StatusCode::OK);
+        v5_json(get(ROOT, PATH, "kind=GENERAL").await, StatusCode::OK);
+        server.abort();
+        assert!(caps["methods"].as_array().unwrap().contains(&json!("ListBucketSummaries")));
+        assert!(!caps["features"].as_array().unwrap().contains(&json!("BUCKET_KIND_FILTER")));
+        assert!(root["features"].as_array().unwrap().contains(&json!("BUCKET_KIND_FILTER")));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_bucket_summary_pages_are_bound_to_identity_selection_and_inventory() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-summary-pages", || async {
         let (env, slot, _legacy) = admin_fixture().await;
@@ -193,10 +238,36 @@ fn admin_v5_bucket_summary_fields_filter_denied_stale_and_unmeasured_data() {
             let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
             answer(edge.clone(), signed(PATH, query, "localhost:9001", key, secret, Signed::Header))
         };
+        let vector_query = "kind=VECTOR&view=BASIC";
+        let vectors = v5_json(get(ROOT, vector_query).await, StatusCode::OK);
+        assert_eq!(vectors["bucketSummaries"], json!([]));
+        v5_json(get(READER, vector_query).await, StatusCode::FORBIDDEN);
+        let table = v5_json(get(ROOT, "kind=TABLE&view=CATALOG&pageSize=1").await, StatusCode::OK);
+        assert_eq!(table["bucketSummaries"].as_array().unwrap().len(), 1);
+        assert_eq!(table["bucketSummaries"][0]["kind"], "TABLE");
+        assert_eq!(table["bucketSummaries"][0]["bucket"], "summary-beta");
+        assert_eq!(table["bucketSummaries"][0]["catalog"]["enabled"], true);
+        assert!(table.get("nextPageToken").is_none());
+        let query = "kind=GENERAL&view=BASIC&pageSize=1";
+        let first = v5_json(get(ROOT, query).await, StatusCode::OK);
+        assert_eq!(first["bucketSummaries"][0]["bucket"], "summary-alpha");
+        assert_eq!(first["bucketSummaries"][0]["kind"], "GENERAL");
+        let token = first["nextPageToken"].as_str().unwrap();
+        let last = v5_json(get(ROOT, &format!("{query}&pageToken={token}")).await, StatusCode::OK);
+        assert_eq!(last["bucketSummaries"][0]["bucket"], "summary-charlie");
+        assert!(last.get("nextPageToken").is_none());
+        for other in ["kind=TABLE&view=BASIC", "view=BASIC", "kind=GENERAL&view=CATALOG"] {
+            v5_json(get(ROOT, &format!("{other}&pageToken={token}")).await, StatusCode::BAD_REQUEST);
+        }
+        let allowed = v5_json(get(READER, "kind=GENERAL&orderBy=createTime").await, StatusCode::OK);
+        assert_eq!(allowed["bucketSummaries"].as_array().unwrap().len(), 1);
+        assert_eq!(allowed["bucketSummaries"][0]["bucket"], "summary-alpha");
+        v5_json(get(READER, "kind=TABLE").await, StatusCode::FORBIDDEN);
         let scans = live_bucket_usage_computations();
         let response = v5_json(get(READER, "").await, StatusCode::OK);
         let rows = response["bucketSummaries"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.get("kind").is_none()));
         assert_eq!(rows[0]["policyStatus"]["state"], "AVAILABLE");
         assert_eq!(rows[0]["isPublic"], true);
         assert_eq!(rows[0]["usage"]["state"], "AVAILABLE");

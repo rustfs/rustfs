@@ -2668,10 +2668,16 @@ async fn deployment_offer(req: &AdminRequest, store: &ECStore, objects: Option<&
 
 #[cfg(test)]
 fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool) -> Value {
-    render_deployment_capabilities(enabled, single_node, strict_paths, true)
+    render_deployment_capabilities(enabled, single_node, strict_paths, true, true)
 }
 
-fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool, inactive_site: bool) -> Value {
+fn render_deployment_capabilities(
+    enabled: Vec<&str>,
+    single_node: bool,
+    strict_paths: bool,
+    inactive_site: bool,
+    local_bucket_auth: bool,
+) -> Value {
     let mut views = Vec::new();
     if enabled.contains(&"GetBucketQuota") {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
@@ -2786,6 +2792,9 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
     }
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
+    }
+    if local_bucket_auth && enabled.contains(&"ListBucketSummaries") {
+        features.push("BUCKET_KIND_FILTER");
     }
     if ["GetBucketQuota", "UpdateBucketQuota", "ClearBucketQuota"]
         .iter()
@@ -2904,7 +2913,7 @@ impl Operation for GetApiCapabilitiesHandler {
         let credentials = req
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-        authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
         if req.uri().query().is_some_and(|query| !query.is_empty()) {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
@@ -2940,7 +2949,12 @@ impl Operation for GetApiCapabilitiesHandler {
         if req.management_listener() && local_upload_history(req.disabled_v5_methods.as_deref().unwrap_or_default(), &methods) {
             objects.push("OBJECT_UPLOAD_HISTORY".to_owned());
         }
-        let mut offer = render_deployment_capabilities(methods, single_node, strict_paths, inactive_site);
+        // Kind filtering needs per-bucket checks. Direct root uses the local
+        // owner path even when other callers rely on an external evaluator.
+        let direct_root = owner && cred.session_token.is_empty() && !cred.is_service_account();
+        let local_bucket_auth =
+            direct_root || !rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::is_policy_plugin_ready();
+        let mut offer = render_deployment_capabilities(methods, single_node, strict_paths, inactive_site, local_bucket_auth);
         if !objects.is_empty() {
             let features = offer
                 .as_object_mut()
@@ -3870,6 +3884,7 @@ mod tests {
     fn optional_features_follow_the_final_method_intersection() {
         for (method, feature) in [
             ("CreateUser", "CREATE_USER_INITIAL_ACCESS"),
+            ("ListBucketSummaries", "BUCKET_KIND_FILTER"),
             ("ListObjectEntries", "OBJECT_DELETED_VIEW"),
             ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
             ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
@@ -3923,6 +3938,7 @@ mod tests {
             assert_eq!(
                 advertised["features"],
                 json!([
+                    "BUCKET_KIND_FILTER",
                     "BUCKET_QUOTA_REQUEST_ID",
                     "BUCKET_SETTINGS_NAVIGATION",
                     "BUCKET_SETTINGS_CORS_WRITE",
@@ -3944,6 +3960,7 @@ mod tests {
             capabilities(true, &["GetCluster".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "BUCKET_SETTINGS_CORS_WRITE",
@@ -3968,6 +3985,7 @@ mod tests {
             capabilities(true, &["GetBucketSettings".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "CANDIDATE_PAGING",
                 "OBJECT_DELETED_VIEW",
@@ -3982,6 +4000,7 @@ mod tests {
             capabilities(true, &["UpdateBucketSettings".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "CANDIDATE_PAGING",
@@ -3997,6 +4016,7 @@ mod tests {
             capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_KIND_FILTER",
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
@@ -4077,7 +4097,7 @@ mod tests {
             "RevokeAccessKeySessions",
         ];
         methods.retain(|method| !requires_inactive_site_replication(method));
-        let doc = render_deployment_capabilities(methods, true, false, false);
+        let doc = render_deployment_capabilities(methods, true, false, false, true);
         assert_eq!(
             doc["methods"],
             json!(["CreateUser", "DeleteUser", "SetUserAccess", "RevokeAccessKeySessions"])
