@@ -4263,7 +4263,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_test"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -10633,7 +10633,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10816,7 +10816,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-audit"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "futures",
@@ -10837,7 +10837,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-bucket-engine"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -10850,7 +10850,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-build-info"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "shadow-rs",
@@ -10858,7 +10858,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cgroup-resources"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustix",
  "sysinfo",
@@ -10867,7 +10867,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-checksums"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -10882,7 +10882,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-common"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "metrics 0.25.1",
@@ -10896,7 +10896,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-concurrency"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "insta",
  "rustfs-io-core",
@@ -10908,7 +10908,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-config"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "serde",
@@ -10917,7 +10917,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-connect"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -10973,7 +10973,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-connect-symbol-catalog"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "hex-simd",
  "object 0.41.1",
@@ -10985,14 +10985,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-console-assets"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rust-embed",
 ]
 
 [[package]]
 name = "rustfs-credentials"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "hmac 0.13.0",
@@ -11006,7 +11006,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-crypto"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -11026,7 +11026,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cuobject"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "parking_lot 0.13.0",
@@ -11037,7 +11037,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cuobject-sys"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -11046,7 +11046,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-data-usage"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "hotpath",
  "rmp-serde",
@@ -11083,7 +11083,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-ecstore"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -11225,7 +11225,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-extension-schema"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -11234,7 +11234,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-filemeta"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "base64-simd",
@@ -11293,7 +11293,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-adapter"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "http",
@@ -11457,7 +11457,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-heal"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -11501,7 +11501,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-heal-contracts"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -11511,7 +11511,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-iam"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -11562,7 +11562,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-io-core"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "metrics 0.25.1",
@@ -11574,7 +11574,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-io-metrics"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "criterion",
  "metrics 0.25.1",
@@ -11639,7 +11639,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-keystone"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -11665,7 +11665,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kms"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -11716,7 +11716,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kvcache"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "crc-fast",
  "libc",
@@ -11729,14 +11729,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-license"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "rustfs-lifecycle"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "metrics 0.25.1",
@@ -11759,7 +11759,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-lock"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "compact_str",
@@ -11785,7 +11785,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-log-analyzer"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "flate2",
  "jiff 1.1.1",
@@ -11803,7 +11803,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-madmin"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "http",
  "hyper",
@@ -11841,7 +11841,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-nixl"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -11862,7 +11862,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-notify"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -11897,7 +11897,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-object-capacity"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "criterion",
  "futures",
@@ -11916,7 +11916,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-object-data-cache"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -11933,7 +11933,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-obs"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-deque",
@@ -11995,7 +11995,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-on-demand-migration"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -12043,7 +12043,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-policy"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12074,7 +12074,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-protocols"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -12145,7 +12145,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-protos"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "flatbuffers 26.12.11",
  "hyper",
@@ -12175,7 +12175,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-replication"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "byteorder",
  "bytes",
@@ -12192,7 +12192,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-rio"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -12240,7 +12240,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-rio-v2"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -12262,7 +12262,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3-client"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12307,14 +12307,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3-ops"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustfs-s3-types",
 ]
 
 [[package]]
 name = "rustfs-s3-types"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -12333,7 +12333,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3express"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "base64-simd",
@@ -12359,7 +12359,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3select-api"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -12401,7 +12401,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3select-query"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12420,7 +12420,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3tables-protocol"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12443,7 +12443,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3vectors-protocol"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12470,7 +12470,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-scanner"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12527,7 +12527,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-scanner-metrics"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "jiff 1.1.1",
  "metrics 0.25.1",
@@ -12541,14 +12541,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-security-governance"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "rustfs-signer"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12567,7 +12567,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-site-replication"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12608,7 +12608,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-sse"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -12637,7 +12637,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-storage-api"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "insta",
@@ -12651,7 +12651,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-table-catalog"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12698,7 +12698,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-table-iceberg"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "apache-avro",
  "async-trait",
@@ -12738,7 +12738,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-targets"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -12791,7 +12791,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-test-utils"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustfs-data-usage",
  "rustfs-ecstore",
@@ -12806,7 +12806,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-tls-runtime"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "metrics 0.25.1",
@@ -12844,7 +12844,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-trusted-proxies"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -12882,7 +12882,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-utils"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "aws-smithy-runtime-api",
@@ -12929,7 +12929,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-vector-lance"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -12970,7 +12970,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-zip"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-compression",
  "futures",
