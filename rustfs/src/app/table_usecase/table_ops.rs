@@ -2584,11 +2584,7 @@ where
                         (result, metadata, external_table_uuid, existing_commit.is_some() && !will_publish)
                     };
                 let head_moved_past_commit = result.table.version_token != result.commit_log.new_version_token;
-                let committed_table_updated_at = result
-                    .commit_log
-                    .updated_at
-                    .clone()
-                    .or_else(|| result.table.updated_at.clone());
+                let committed_table_updated_at = result.commit_log.updated_at.clone();
                 (
                     EXTERNAL_CATALOG_ACTION_COMMITTED.to_string(),
                     load_table_response_from_entry(result.table, metadata),

@@ -2157,6 +2157,340 @@ async fn concurrent_retry_replays_after_base_deletion_despite_stale_pre_read_cur
 }
 
 #[tokio::test]
+async fn staged_retry_losing_cas_keeps_matching_receipts_and_allows_backup() {
+    use crate::table_catalog::{CommitLogStatus, TableCommitIdempotencyIndexStatus, TableCommitRecoveryState};
+
+    let table = TestTable::new().await;
+    let (entry, mut request) = seed_named_explicit_commit_target(&table, "staged-loser.metadata.json").await;
+    let commit_id = "staged-loser";
+    let idempotency_key = "staged-loser-key";
+    request["commit-id"] = json!(commit_id);
+    request["idempotency-key"] = json!(idempotency_key);
+    let table_path =
+        table
+            .store
+            .paths
+            .table_entry_path(BUCKET, &table.namespace, &IdentifierSegment::parse("events").expect("table name"));
+    let idempotency_path = table
+        .store
+        .paths
+        .commit_idempotency_entry_path(BUCKET, &entry.table_id, idempotency_key);
+    table
+        .backend
+        .fail_next_put(table.store.catalog_bucket(), &idempotency_path)
+        .await;
+    assert_eq!(
+        retry_result(&table, request.clone())
+            .await
+            .expect_err("index staging must fail")
+            .status_code(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    let staged = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read initially staged log")
+        .expect("initial staging must persist the commit log");
+    assert_eq!(staged.status, CommitLogStatus::Staged);
+    assert!(
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read index")
+            .is_none()
+    );
+    let manual_bridge = put_manual_bridge_after_staging(&table, &entry, &staged).await;
+
+    let pause = table.backend.pause_next_put(table.store.catalog_bucket(), &table_path).await;
+    // Simulate a competing publisher sharing durable objects but using an independent lock domain.
+    let winner_backend = TestTableCatalogObjectBackend {
+        locks: Default::default(),
+        ..table.backend.clone()
+    };
+    let winner = TestTable {
+        store: ObjectTableCatalogStore::new(winner_backend.clone()),
+        backend: winner_backend,
+        namespace: table.namespace.clone(),
+        initial: table.initial.clone(),
+    };
+    let (retried, winning_commit) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        tokio::join!(retry_result(&table, request), async {
+            pause.wait_started().await;
+            let committed = winner
+                .commit(update_properties("cas-winner", json!({"owner": "winner"})))
+                .await;
+            pause.release();
+            committed
+        })
+    })
+    .await
+    .expect("the competing commit must win while the staged retry is paused at CAS");
+    assert_eq!(retried.expect_err("staged retry must lose CAS").status_code(), Some(StatusCode::CONFLICT));
+
+    let log = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read losing log")
+        .expect("losing log");
+    let indexed = table
+        .store
+        .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+        .await
+        .expect("read losing index")
+        .expect("losing index");
+    assert_eq!(log.status, CommitLogStatus::Staged);
+    assert_eq!(log, indexed);
+    assert!(
+        crate::table_catalog::parse_table_catalog_update_time(log.updated_at.as_deref()).expect("retry timestamp")
+            > crate::table_catalog::parse_table_catalog_update_time(manual_bridge.updated_at.as_deref())
+                .expect("manual PUT timestamp")
+    );
+    let report = table
+        .store
+        .plan_table_commit_recovery(BUCKET, "analytics", "events")
+        .await
+        .expect("recovery report");
+    assert_eq!(report.current_version_token, winning_commit.version_token);
+    let loser = report
+        .commits
+        .iter()
+        .find(|commit| commit.commit_id == commit_id)
+        .expect("loser recovery entry");
+    assert_eq!(loser.recovery_state, TableCommitRecoveryState::Superseded);
+    assert_eq!(loser.idempotency_index_status, TableCommitIdempotencyIndexStatus::Matches);
+    assert_eq!(report.manual_review_count, 0);
+    table
+        .store
+        .create_object_catalog_backup(BUCKET, None)
+        .await
+        .expect("matching superseded receipts must allow backup");
+}
+
+async fn put_manual_bridge_after_staging(
+    table: &TestTable,
+    entry: &crate::table_catalog::TableEntry,
+    staged: &crate::table_catalog::CommitLogEntry,
+) -> crate::table_catalog::ExternalCatalogBridgeEntry {
+    let request = ExternalCatalogBridgeRequest {
+        catalog: "glue".to_string(),
+        external_catalog_id: Some("glue-prod".to_string()),
+        external_namespace: "analytics".to_string(),
+        external_table: "events".to_string(),
+        external_table_uuid: Some(entry.table_uuid.clone()),
+        metadata_location: None,
+        external_version_token: Some("manual-before-retry".to_string()),
+        policy_mode: Some("rustfs-authoritative".to_string()),
+        credential_mode: Some("rustfs-table-credentials".to_string()),
+        sync_mode: Some("manual".to_string()),
+        properties: BTreeMap::new(),
+    };
+    let bridge_path = table.store.paths.external_catalog_bridge_path(
+        BUCKET,
+        &table.namespace,
+        &IdentifierSegment::parse("events").expect("table name"),
+    );
+    // Seed a prior bridge at the staged timestamp so PUT advances causally even with clock skew.
+    let mut prior = external_catalog_bridge_entry_from_request(BUCKET, &table.namespace, "events", request.clone())
+        .expect("valid manual bridge");
+    prior.updated_at.clone_from(&staged.updated_at);
+    prior.external_version_token = None;
+    table
+        .backend
+        .put_json(
+            table.store.catalog_bucket(),
+            &bridge_path,
+            serde_json::to_value(prior).expect("serialize prior bridge"),
+        )
+        .await;
+    put_external_catalog_bridge_response(&table.store, BUCKET, &table.namespace, "events", request)
+        .await
+        .expect("manual PUT must succeed");
+    let bridge = table
+        .store
+        .get_external_catalog_bridge(BUCKET, "analytics", "events")
+        .await
+        .expect("read manual bridge")
+        .expect("manual bridge");
+    assert!(bridge.last_synced_metadata_location.is_none());
+    assert!(
+        crate::table_catalog::parse_table_catalog_update_time(bridge.updated_at.as_deref()).expect("manual PUT timestamp")
+            > crate::table_catalog::parse_table_catalog_update_time(staged.updated_at.as_deref())
+                .expect("initial staging timestamp")
+    );
+    bridge
+}
+
+#[tokio::test]
+async fn staged_sync_retry_preserves_advanced_timestamp_through_recovery_and_bridge_replay() {
+    use crate::table_catalog::CommitLogStatus;
+
+    let table = TestTable::new().await;
+    let (entry, request) = seed_named_explicit_commit_target(&table, "staged-sync.metadata.json").await;
+    let target = request["new-metadata-location"]
+        .as_str()
+        .expect("target metadata path")
+        .to_string();
+    let commit_id = "staged-sync";
+    let idempotency_key = "staged-sync-key";
+    let sync = ExternalCatalogBridgeSyncRequest {
+        catalog: "glue".to_string(),
+        external_catalog_id: Some("glue-prod".to_string()),
+        external_namespace: "analytics".to_string(),
+        external_table: "events".to_string(),
+        external_table_uuid: Some(entry.table_uuid.clone()),
+        metadata_location: target.clone(),
+        external_version_token: Some("glue-synced".to_string()),
+        expected_version_token: Some(entry.version_token.clone()),
+        expected_metadata_location: Some(entry.metadata_location.clone()),
+        commit_id: Some(commit_id.to_string()),
+        idempotency_key: Some(idempotency_key.to_string()),
+        policy_mode: Some("rustfs-authoritative".to_string()),
+        credential_mode: Some("rustfs-table-credentials".to_string()),
+        rollback_strategy: Some("retain-current-pointer".to_string()),
+        properties: BTreeMap::new(),
+    };
+    let run_sync = |request: ExternalCatalogBridgeSyncRequest| {
+        let table = &table;
+        async move {
+            let backend = trusted_table_commit_backend(&table.backend);
+            let result =
+                sync_external_catalog_bridge_response(&table.store, &backend, BUCKET, &table.namespace, "events", request, true)
+                    .await;
+            backend.finish(result).await
+        }
+    };
+    let name = IdentifierSegment::parse("events").expect("table name");
+    let table_path = table.store.paths.table_entry_path(BUCKET, &table.namespace, &name);
+    let commit_path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, commit_id);
+    let bridge_path = table
+        .store
+        .paths
+        .external_catalog_bridge_path(BUCKET, &table.namespace, &name);
+    let catalog_bucket = table.store.catalog_bucket();
+    table.backend.fail_next_put(catalog_bucket, &table_path).await;
+    assert_eq!(
+        run_sync(sync.clone())
+            .await
+            .expect_err("initial table CAS must fail")
+            .status_code(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    let staged = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read initial log")
+        .expect("initial staged log");
+    assert_eq!(staged.status, CommitLogStatus::Staged);
+    assert_eq!(
+        staged,
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read initial index")
+            .expect("initial index")
+    );
+    let manual_bridge = put_manual_bridge_after_staging(&table, &entry, &staged).await;
+
+    let pause = table.backend.pause_next_put(catalog_bucket, &table_path).await;
+    let (retried, ()) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        tokio::join!(run_sync(sync.clone()), async {
+            pause.wait_started().await;
+            // Staging has finished. Fail only post-CAS finalization and the subsequent bridge PUT.
+            table.backend.fail_next_put(catalog_bucket, &commit_path).await;
+            table.backend.fail_next_put(catalog_bucket, &bridge_path).await;
+            pause.release();
+        })
+    })
+    .await
+    .expect("the staged sync retry must reach the table CAS");
+    assert_eq!(
+        retried.expect_err("post-CAS bridge PUT must fail").status_code(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+
+    let live = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("read published table")
+        .expect("table exists");
+    assert_eq!(live.metadata_location, target);
+    assert_eq!(live.version_token, staged.new_version_token);
+    let advanced = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read staged log after CAS")
+        .expect("staged log");
+    assert_eq!(advanced.status, CommitLogStatus::Staged);
+    assert_eq!(advanced.updated_at, live.updated_at);
+    assert!(
+        crate::table_catalog::parse_table_catalog_update_time(advanced.updated_at.as_deref())
+            .expect("advanced staging timestamp")
+            > crate::table_catalog::parse_table_catalog_update_time(manual_bridge.updated_at.as_deref())
+                .expect("manual PUT timestamp")
+    );
+    assert_eq!(
+        advanced,
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read advanced index")
+            .expect("advanced index")
+    );
+    assert_eq!(
+        table
+            .store
+            .get_external_catalog_bridge(BUCKET, "analytics", "events")
+            .await
+            .expect("read unchanged bridge"),
+        Some(manual_bridge)
+    );
+
+    let report = table
+        .store
+        .recover_table_commits(BUCKET, "analytics", "events")
+        .await
+        .expect("recover winning staged commit");
+    assert_eq!(report.finalized_count, 1);
+    let mut committed = advanced;
+    committed.status = CommitLogStatus::Committed;
+    assert_eq!(
+        table
+            .store
+            .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+            .await
+            .expect("read recovered log"),
+        Some(committed.clone())
+    );
+    assert_eq!(
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read recovered index"),
+        Some(committed)
+    );
+    let replay = run_sync(sync).await.expect("replay must persist the synced bridge");
+    let bridge = replay.bridge.bridge.expect("synced bridge");
+    assert_eq!(bridge.external_version_token.as_deref(), Some("glue-synced"));
+    assert_eq!(bridge.last_synced_metadata_location.as_deref(), Some(target.as_str()));
+    let persisted = table
+        .store
+        .get_external_catalog_bridge(BUCKET, "analytics", "events")
+        .await
+        .expect("read persisted synced bridge")
+        .expect("persisted bridge");
+    assert_eq!(external_catalog_bridge_state_response(persisted), bridge);
+}
+
+#[tokio::test]
 async fn external_catalog_sync_retry_persists_new_bridge_after_transient_bridge_put_failure() {
     let table = TestTable::new().await;
     let (entry0, req0) = seed_named_explicit_commit_target(&table, "sync-v1.metadata.json").await;

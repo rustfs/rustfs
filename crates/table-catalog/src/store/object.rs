@@ -7571,6 +7571,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
                 next.version_token = staged_commit_log.new_version_token.clone();
                 next.generation = prepared.expected_head().generation().checked_next()?.get();
+                let mut staged_commit_log_changed = false;
                 if self.paths.scope == CatalogScope::Table {
                     let table_segment = parse_table_for_store(&current.table)?;
                     let bridge_path = self
@@ -7580,11 +7581,25 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
                         .await?
                         .and_then(|(bridge, _)| bridge.updated_at);
-                    next.updated_at = Some(next_table_catalog_update_time_after([
-                        current.updated_at.as_deref(),
-                        bridge_updated_at.as_deref(),
-                    ]));
-                    staged_commit_log.updated_at.clone_from(&next.updated_at);
+                    let prior_updated_at = [current.updated_at.as_deref(), bridge_updated_at.as_deref()]
+                        .into_iter()
+                        .filter_map(parse_table_catalog_update_time)
+                        .max();
+                    let reuse_staged_updated_at = has_existing_commit
+                        && parse_table_catalog_update_time(staged_commit_log.updated_at.as_deref())
+                            .is_some_and(|staged| prior_updated_at.is_none_or(|prior| staged > prior));
+                    if reuse_staged_updated_at {
+                        next.updated_at.clone_from(&staged_commit_log.updated_at);
+                    } else {
+                        let next_updated_at = Some(next_table_catalog_update_time_after([
+                            current.updated_at.as_deref(),
+                            bridge_updated_at.as_deref(),
+                            staged_commit_log.updated_at.as_deref(),
+                        ]));
+                        next.updated_at.clone_from(&next_updated_at);
+                        staged_commit_log.updated_at = next_updated_at;
+                        staged_commit_log_changed = has_existing_commit;
+                    }
                 }
                 if let Some(mutation) = prepared.vector_resource_mutation() {
                     next.vector_index_definition = Some(mutation.next_definition().clone());
@@ -7617,17 +7632,35 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             vector_mutation_fence,
                         )
                         .await?;
-                    }
-                    if let Some(idempotency_path) = idempotency_path.as_deref()
-                        && existing_idempotency_commit.is_none()
-                    {
+                    } else if staged_commit_log_changed {
                         self.write_commit_record_with_fence(
-                            idempotency_path,
+                            &commit_path,
                             &staged_commit_log,
-                            TableCatalogPutPrecondition::IfAbsent,
+                            TableCatalogPutPrecondition::Any,
                             vector_mutation_fence,
                         )
                         .await?;
+                    }
+                    if let Some(idempotency_path) = idempotency_path.as_deref() {
+                        if existing_idempotency_commit.is_none() {
+                            self.write_commit_record_with_fence(
+                                idempotency_path,
+                                &staged_commit_log,
+                                TableCatalogPutPrecondition::IfAbsent,
+                                vector_mutation_fence,
+                            )
+                            .await?;
+                        } else if self.paths.scope == CatalogScope::Table
+                            && existing_idempotency_commit.as_ref() != Some(&staged_commit_log)
+                        {
+                            self.write_commit_record_with_fence(
+                                idempotency_path,
+                                &staged_commit_log,
+                                TableCatalogPutPrecondition::Any,
+                                vector_mutation_fence,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(())
                 }
