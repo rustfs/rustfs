@@ -694,54 +694,6 @@ impl From<DiskError> for rustfs_protos::proto_gen::node_service::Error {
     }
 }
 
-impl From<serde_json::Error> for DiskError {
-    fn from(e: serde_json::Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp_serde::encode::Error> for DiskError {
-    fn from(e: rmp_serde::encode::Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp_serde::decode::Error> for DiskError {
-    fn from(e: rmp_serde::decode::Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::encode::ValueWriteError> for DiskError {
-    fn from(e: rmp::encode::ValueWriteError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::decode::ValueReadError> for DiskError {
-    fn from(e: rmp::decode::ValueReadError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<std::string::FromUtf8Error> for DiskError {
-    fn from(e: std::string::FromUtf8Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::decode::NumValueReadError> for DiskError {
-    fn from(e: rmp::decode::NumValueReadError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<tokio::task::JoinError> for DiskError {
-    fn from(e: tokio::task::JoinError) -> Self {
-        DiskError::other(e)
-    }
-}
-
 // Payloads need explicit reconstruction. All unit variants have a one-to-one
 // mapping regardless of declaration order.
 const IO_ERROR_CODE: u32 = 0x24;
