@@ -193,40 +193,16 @@ pub struct ObjectPerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    duration_millis: u64,
-    provenance: ObjectProvenance,
-    coverage: ObjectCoverage,
-    data: Option<ObjectPerformanceData>,
-}
-
-impl ObjectDiagnosticResult {
-    pub fn outcome(&self) -> ObjectOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> ObjectReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&ObjectPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    ObjectDiagnosticResult(request: &ObjectPerformanceRequest) {
+        schema_version: OBJECT_SCHEMA_VERSION,
+        tool_id: OBJECT_TOOL_ID,
+        capability: OBJECT_CAPABILITY,
+        outcome: ObjectOutcome,
+        reason_code: ObjectReasonCode,
+        provenance: ObjectProvenance,
+        coverage: ObjectCoverage { requested_units: 1, unit: "WINDOW" },
+        data: ObjectPerformanceData,
     }
 }
 
@@ -1085,32 +1061,6 @@ fn target_units() -> ObjectTargetUnits {
         duration: "MILLISECOND",
         latency: "MICROSECOND",
         operation_count: "OPERATION",
-    }
-}
-
-fn result(
-    request: &ObjectPerformanceRequest,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<ObjectPerformanceData>,
-) -> ObjectDiagnosticResult {
-    ObjectDiagnosticResult {
-        schema_version: OBJECT_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: OBJECT_TOOL_ID,
-        capability: OBJECT_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: ObjectCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
     }
 }
 

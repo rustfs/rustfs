@@ -163,40 +163,16 @@ pub struct SiteReplicationPerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Coverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiteReplicationDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: SiteReplicationOutcome,
-    reason_code: SiteReplicationReasonCode,
-    duration_millis: u64,
-    provenance: SiteReplicationProvenance,
-    coverage: Coverage,
-    data: Option<SiteReplicationPerformanceData>,
-}
-
-impl SiteReplicationDiagnosticResult {
-    pub fn outcome(&self) -> SiteReplicationOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> SiteReplicationReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&SiteReplicationPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    SiteReplicationDiagnosticResult(request: &SiteReplicationPerformanceRequest) {
+        schema_version: SITE_REPLICATION_SCHEMA_VERSION,
+        tool_id: SITE_REPLICATION_TOOL_ID,
+        capability: SITE_REPLICATION_CAPABILITY,
+        outcome: SiteReplicationOutcome,
+        reason_code: SiteReplicationReasonCode,
+        provenance: SiteReplicationProvenance,
+        coverage: Coverage { requested_units: 1, unit: "WINDOW" },
+        data: SiteReplicationPerformanceData,
     }
 }
 
@@ -1065,32 +1041,6 @@ fn terminal_measurement(
     SiteReplicationMeasurement {
         result: result(request, outcome, reason, duration_millis, 0, None),
         target: target_result(request, outcome, target_reason, 0, 0, duration_millis, None),
-    }
-}
-
-fn result(
-    request: &SiteReplicationPerformanceRequest,
-    outcome: SiteReplicationOutcome,
-    reason_code: SiteReplicationReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<SiteReplicationPerformanceData>,
-) -> SiteReplicationDiagnosticResult {
-    SiteReplicationDiagnosticResult {
-        schema_version: SITE_REPLICATION_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: SITE_REPLICATION_TOOL_ID,
-        capability: SITE_REPLICATION_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: Coverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
     }
 }
 
