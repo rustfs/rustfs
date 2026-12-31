@@ -46,7 +46,7 @@ use rustfs_s3_client::{
     admin_handler_utils::AdminError,
     api_error_response::{ErrorResponse, to_error_response},
     api_put_object::{AdvancedPutOptions, PutObjectOptions},
-    transition_api::{ReadCloser, ReaderImpl},
+    transition_api::{ReadCloser, ReaderImpl, UploadInfo},
 };
 use rustfs_scanner_metrics::metrics::{TierRequestOperation, TierRequestOutcome, global_metrics};
 use rustfs_utils::egress::OutboundPolicy;
@@ -68,13 +68,26 @@ pub(crate) const MAX_MULTIPART_PUT_OBJECT_SIZE: i64 = 1024 * 1024 * 1024 * 1024 
 /// Part-count ceiling S3-compatible services impose on a multipart upload.
 pub(crate) const MAX_PARTS_COUNT: i64 = 10000;
 pub(crate) const WARM_BACKEND_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const WARM_BACKEND_PROBE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
-const WARM_BACKEND_PROBE_FINAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const WARM_BACKEND_PROBE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const EVENT_TIER_PROBE_CLEANUP: &str = "tier_probe_cleanup";
 
 #[derive(Default)]
 pub struct WarmBackendGetOpts {
     pub start_offset: i64,
     pub length: i64,
+}
+
+/// Evidence held only for one validation request. A normal transition never uses this path.
+pub struct ValidationProbe {
+    pub(super) version_id: String,
+    pub(super) payload: Bytes,
+    pub(super) guard: ProbeDeleteGuard,
+}
+
+pub(super) enum ProbeDeleteGuard {
+    SingleAttempt,
+    ExactVersion,
+    IfMatch(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,6 +150,43 @@ pub trait WarmBackend {
 
     fn validate_remote_version_id(&self, _remote_version_id: &str) -> Result<(), std::io::Error> {
         Ok(())
+    }
+
+    /// Only providers that verify ownership after a lost PUT may extend mutation cleanup.
+    fn has_guarded_validation_probe(&self) -> bool {
+        false
+    }
+
+    /// Recover the version selector for a mutable PUT with a missing version header.
+    async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
+        self.probe_transition_candidate(object).await
+    }
+
+    /// Write a validation object and retain the provider's cleanup evidence until verification.
+    async fn put_validation_probe(&self, object: &str, _nonce: uuid::Uuid) -> std::io::Result<ValidationProbe> {
+        let payload = Bytes::from_static(b"RustFS");
+        let version_id = self.put(object, ReaderImpl::Body(payload.clone()), 6).await?;
+        Ok(ValidationProbe {
+            version_id,
+            payload,
+            guard: ProbeDeleteGuard::SingleAttempt,
+        })
+    }
+
+    /// Reconcile a PUT whose response was lost. Providers with a per-write nonce
+    /// must verify it before acting on the discovered version.
+    async fn remove_discovered_probe(&self, object: &str, version: &str, _nonce: uuid::Uuid) -> std::io::Result<()> {
+        if version.is_empty() {
+            self.remove(object, "").await
+        } else {
+            self.remove_exact(object, version).await
+        }
+    }
+
+    /// Remove a validation probe by immutable version or under its original ETag.
+    /// The backend must reject delete markers and never drop an ETag precondition.
+    async fn remove_guarded_probe(&self, _object: &str, _version: &str, _etag: Option<&str>) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Return `Ok` only after the backend has consumed the complete declared
@@ -537,19 +587,18 @@ pub(super) async fn put_s3_compatible_with_meta(
     r: ReaderImpl,
     length: i64,
     meta: HashMap<String, String>,
-) -> Result<String, std::io::Error> {
+) -> Result<UploadInfo, std::io::Error> {
     const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
     let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
     let client = s3.client.clone();
-    let res = client
+    client
         .put_object(&s3.bucket, &s3.get_dest(object), r, length, &{
             let mut opts = build_transition_put_options(s3.storage_class.clone(), meta);
             opts.part_size = part_size.cast_unsigned();
             opts.disable_content_sha256 = true;
             opts
         })
-        .await?;
-    Ok(res.version_id)
+        .await
 }
 
 /// Opt in only when both the upload policy and the standard S3 candidate probe match.
@@ -585,9 +634,11 @@ macro_rules! impl_s3_compatible_warm_backend {
 
         impl_s3_compatible_warm_backend!($ty);
     };
-    ($ty:ty) => {
+    ($ty:ty $(, { $($probe:item)* })?) => {
         #[async_trait::async_trait]
         impl $crate::services::tier::warm_backend::WarmBackend for $ty {
+            $($($probe)*)?
+
             async fn put_with_meta(
                 &self,
                 object: &str,
@@ -595,7 +646,9 @@ macro_rules! impl_s3_compatible_warm_backend {
                 length: i64,
                 meta: std::collections::HashMap<String, String>,
             ) -> Result<String, std::io::Error> {
-                $crate::services::tier::warm_backend::put_s3_compatible_with_meta(&self.0, object, r, length, meta).await
+                $crate::services::tier::warm_backend::put_s3_compatible_with_meta(&self.0, object, r, length, meta)
+                    .await
+                    .map(|upload| upload.version_id)
             }
 
             async fn put(
@@ -612,6 +665,7 @@ macro_rules! impl_s3_compatible_warm_backend {
                     std::collections::HashMap::new(),
                 )
                 .await
+                .map(|upload| upload.version_id)
             }
 
             async fn get(
@@ -695,6 +749,33 @@ impl WarmBackend for MeteredWarmBackend {
     /// remote request, so it is delegated without a counter.
     fn validate_remote_version_id(&self, remote_version_id: &str) -> Result<(), std::io::Error> {
         self.inner.validate_remote_version_id(remote_version_id)
+    }
+
+    fn has_guarded_validation_probe(&self) -> bool {
+        self.inner.has_guarded_validation_probe()
+    }
+
+    async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
+        let result = self.inner.recover_probe_target(object).await;
+        if matches!(result, Ok(TransitionCandidateProbe::Unsupported)) {
+            return result;
+        }
+        Self::record(TierRequestOperation::Probe, result)
+    }
+
+    async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> std::io::Result<ValidationProbe> {
+        Self::record(TierRequestOperation::Put, self.inner.put_validation_probe(object, nonce).await)
+    }
+
+    async fn remove_discovered_probe(&self, object: &str, version: &str, nonce: uuid::Uuid) -> std::io::Result<()> {
+        Self::record(
+            TierRequestOperation::Remove,
+            self.inner.remove_discovered_probe(object, version, nonce).await,
+        )
+    }
+
+    async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> std::io::Result<()> {
+        Self::record(TierRequestOperation::Remove, self.inner.remove_guarded_probe(object, version, etag).await)
     }
 
     async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
@@ -785,21 +866,12 @@ impl TransitionCandidateReconciler for MeteredTransitionCandidateReconciler {
     }
 }
 
-async fn remove_discovered_probe_candidate(
-    w: &WarmBackendImpl,
-    probe_object: &str,
-    candidate: TransitionCandidateProbe,
-) -> Result<bool, std::io::Error> {
+fn discovered_probe_version(candidate: &TransitionCandidateProbe) -> std::io::Result<Option<&str>> {
     match candidate {
-        TransitionCandidateProbe::Missing => Ok(false),
-        TransitionCandidateProbe::VersionedPresent(remote_version_id) => {
-            w.remove_exact(probe_object, &remote_version_id).await?;
-            Ok(true)
-        }
-        TransitionCandidateProbe::UnversionedPresent => {
-            w.remove(probe_object, "").await?;
-            Ok(true)
-        }
+        TransitionCandidateProbe::Missing => Ok(None),
+        TransitionCandidateProbe::VersionedPresent(version) if version.is_empty() => Err(std::io::ErrorKind::InvalidData.into()),
+        TransitionCandidateProbe::VersionedPresent(version) => Ok(Some(version)),
+        TransitionCandidateProbe::UnversionedPresent => Ok(Some("")),
         TransitionCandidateProbe::Ambiguous => {
             Err(std::io::Error::other("remote tier probe PUT produced multiple possible versions"))
         }
@@ -810,59 +882,214 @@ async fn remove_discovered_probe_candidate(
     }
 }
 
-async fn compensate_uncertain_probe_put(
+// A newer head can hide an exact version or remain present after we remove it.
+// Only the RustFS probe protocol guarantees version-specific reads, including "null".
+async fn probe_cleanup_target(
     w: &WarmBackendImpl,
-    probe_object: &str,
-    settle_deadline: tokio::time::Instant,
-) -> Result<(), std::io::Error> {
-    let final_deadline = settle_deadline + WARM_BACKEND_PROBE_FINAL_RECONCILE_TIMEOUT;
-    let mut removed_any = false;
-    while tokio::time::Instant::now() < settle_deadline {
-        let candidate = match tokio::time::timeout_at(settle_deadline, w.probe_transition_candidate(probe_object)).await {
-            Ok(candidate) => candidate?,
-            Err(_) => break,
-        };
-        if matches!(candidate, TransitionCandidateProbe::Missing) && removed_any {
-            break;
-        }
-        removed_any |= tokio::time::timeout_at(settle_deadline, remove_discovered_probe_candidate(w, probe_object, candidate))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out reconciling a remote tier probe PUT"))??;
-
-        let now = tokio::time::Instant::now();
-        if now >= settle_deadline {
-            break;
-        }
-        tokio::time::sleep_until(std::cmp::min(settle_deadline, now + WARM_BACKEND_PROBE_RECONCILE_INTERVAL)).await;
-    }
-
-    let candidate = tokio::time::timeout_at(final_deadline, w.probe_transition_candidate(probe_object))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out confirming the final remote tier probe state")
-        })??;
-    if !tokio::time::timeout_at(final_deadline, remove_discovered_probe_candidate(w, probe_object, candidate))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out removing the final remote tier probe candidate")
-        })??
-    {
-        return Ok(());
-    }
-
-    let final_candidate = tokio::time::timeout_at(final_deadline, w.probe_transition_candidate(probe_object))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out confirming remote tier probe cleanup"))??;
-    match final_candidate {
-        TransitionCandidateProbe::Missing => Ok(()),
-        _ => Err(std::io::Error::other("remote tier probe cleanup could not be confirmed")),
+    object: &str,
+    version: &str,
+    guarded: bool,
+) -> std::io::Result<TransitionCandidateProbe> {
+    if guarded && !version.is_empty() {
+        w.probe_transition_version(object, version).await
+    } else {
+        w.probe_transition_candidate(object).await
     }
 }
 
-fn probe_cleanup_incomplete_error() -> AdminError {
+pub(super) fn retryable_probe_delete_error(err: &std::io::Error) -> bool {
+    if is_remote_tier_auth_rejection(err) {
+        return false;
+    }
+    if let Some(response) = err.get_ref().and_then(|e| e.downcast_ref::<ErrorResponse>()) {
+        let code = response.code.as_str();
+        return response.status_code != StatusCode::PRECONDITION_FAILED
+            && !matches!(code, "ExpiredToken" | "ExpiredTokenException" | "PreconditionFailed")
+            && (rustfs_utils::retry::is_http_status_retryable(&response.status_code)
+                || rustfs_utils::retry::is_s3code_retryable(code));
+    }
+    rustfs_s3_client::transition_api::is_retryable_transport_error(err)
+}
+
+async fn compensate_uncertain_probe_put(
+    w: &WarmBackendImpl,
+    probe_object: &str,
+    nonce: uuid::Uuid,
+    cleanup_deadline: tokio::time::Instant,
+) -> std::io::Result<()> {
+    // A missing key immediately after a timeout does not rule out a late commit.
+    // Once a candidate is removed, a subsequent observation is never a second
+    // authorization to delete. The new value could belong to a different writer.
+    let guarded = w.has_guarded_validation_probe();
+    let final_deadline = if guarded {
+        cleanup_deadline
+    } else {
+        // Keep the original final lookup allowance for providers with a short settle window.
+        cleanup_deadline + WARM_BACKEND_PROBE_RECONCILE_INTERVAL
+    };
+    tokio::time::timeout_at(final_deadline, async {
+        loop {
+            let candidate = w.probe_transition_candidate(probe_object).await?;
+            if let Some(version) = discovered_probe_version(&candidate)? {
+                w.remove_discovered_probe(probe_object, version, nonce).await?;
+                // Keep the two absence checks for a write whose acknowledgement
+                // was lost. Give a delayed commit time to appear between reads.
+                for observation in 0..2 {
+                    if observation != 0 {
+                        if !guarded && tokio::time::Instant::now() >= cleanup_deadline {
+                            // The legacy final lookup has only one confirmation round trip.
+                            break;
+                        }
+                        let next = tokio::time::Instant::now() + WARM_BACKEND_PROBE_RECONCILE_INTERVAL;
+                        tokio::time::sleep_until(next.min(cleanup_deadline)).await;
+                    }
+                    if !matches!(
+                        probe_cleanup_target(w, probe_object, version, guarded).await?,
+                        TransitionCandidateProbe::Missing
+                    ) {
+                        return Err(std::io::Error::other("remote tier probe cleanup could not be confirmed"));
+                    }
+                }
+                return Ok(());
+            }
+            let now = tokio::time::Instant::now();
+            let next = now + WARM_BACKEND_PROBE_RECONCILE_INTERVAL;
+            if now >= cleanup_deadline || (guarded && next >= cleanup_deadline) {
+                return Ok(());
+            }
+            tokio::time::sleep_until(next.min(cleanup_deadline)).await;
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out reconciling a remote tier probe PUT"))?
+}
+
+fn probe_cleanup_error(stage: &'static str, cause: &std::io::Error) -> AdminError {
+    let status = cause
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ErrorResponse>())
+        .map(|r| r.status_code.as_u16());
+    warn!(
+        event = EVENT_TIER_PROBE_CLEANUP,
+        component = super::tier::LOG_COMPONENT_ECSTORE,
+        subsystem = super::tier::LOG_SUBSYSTEM_TIER,
+        result = "incomplete",
+        stage,
+        status,
+        error_kind = ?cause.kind(),
+        "remote tier validation cleanup failed"
+    );
     let mut err = ERR_TIER_PERM_ERR.clone();
-    err.message = "Remote tier probe outcome is uncertain; cleanup is incomplete".to_string();
+    let reason = match status {
+        Some(code) => format!("HTTP {code}"),
+        None => format!("{:?}", cause.kind()),
+    };
+    err.message = format!("Remote tier probe outcome is uncertain; cleanup is incomplete ({stage}: {reason})");
     err
+}
+
+impl ValidationProbe {
+    fn matches(&self, candidate: &TransitionCandidateProbe) -> bool {
+        match candidate {
+            TransitionCandidateProbe::UnversionedPresent => self.version_id.is_empty(),
+            TransitionCandidateProbe::VersionedPresent(version) => version == &self.version_id,
+            _ => false,
+        }
+    }
+
+    // A failed read cannot validate the tier. Re-establish the selector for cleanup only.
+    // Never replace a known immutable version with the version discovered on a later GET.
+    async fn reconcile_selector(
+        &mut self,
+        w: &WarmBackendImpl,
+        object: &str,
+        observed: Option<TransitionCandidateProbe>,
+    ) -> std::io::Result<()> {
+        if !self.version_id.is_empty() {
+            // Head drift still fails admission, but cannot invalidate the original
+            // cleanup selector. The mutable null slot retains its If-Match guard.
+            return Ok(());
+        }
+        let current = match observed {
+            None | Some(TransitionCandidateProbe::Missing) => w.recover_probe_target(object).await?,
+            Some(candidate) => candidate,
+        };
+        if self.matches(&current) {
+            return Ok(());
+        }
+        if let TransitionCandidateProbe::VersionedPresent(version) = current
+            && version == "null"
+        {
+            self.version_id = version;
+            return Ok(());
+        }
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+
+    async fn verify_body(&self, w: &WarmBackendImpl, object: &str) -> Result<(), AdminError> {
+        let limit = i64::try_from(self.payload.len() + 1).map_err(|_| ERR_TIER_INVALID_CONFIG.clone())?;
+        let mut reader = w
+            .get(
+                object,
+                &self.version_id,
+                WarmBackendGetOpts {
+                    start_offset: 0,
+                    length: limit,
+                },
+            )
+            .await
+            .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
+        let mut body = Vec::new();
+        reader
+            .take(limit.unsigned_abs())
+            .read_to_end(&mut body)
+            .await
+            .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
+        if body != self.payload {
+            return Err(ERR_TIER_PERM_ERR.clone());
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, w: &WarmBackendImpl, object: &str) -> std::io::Result<()> {
+        match &self.guard {
+            ProbeDeleteGuard::IfMatch(etag) => w.remove_guarded_probe(object, &self.version_id, Some(etag)).await,
+            ProbeDeleteGuard::ExactVersion => w.remove_guarded_probe(object, &self.version_id, None).await,
+            ProbeDeleteGuard::SingleAttempt if self.version_id.is_empty() => w.remove(object, "").await,
+            ProbeDeleteGuard::SingleAttempt => w.remove_exact(object, &self.version_id).await,
+        }
+    }
+
+    async fn cleanup(&self, w: &WarmBackendImpl, object: &str) -> Result<(), AdminError> {
+        let guarded = !matches!(self.guard, ProbeDeleteGuard::SingleAttempt);
+        if let Err(err) = self.remove(w, object).await {
+            if !guarded || !retryable_probe_delete_error(&err) {
+                return Err(probe_cleanup_error("DELETE", &err));
+            }
+            // A response can be lost after commit. Never replay a plain DELETE, or infer
+            // permission from a missing current key (which could hide a prior version).
+            tokio::time::sleep(WARM_BACKEND_PROBE_RECONCILE_INTERVAL).await;
+            let current = probe_cleanup_target(w, object, &self.version_id, guarded)
+                .await
+                .map_err(|e| probe_cleanup_error("GET after DELETE error", &e))?;
+            if !self.matches(&current) {
+                return Err(probe_cleanup_error("DELETE", &err));
+            }
+            self.remove(w, object)
+                .await
+                .map_err(|e| probe_cleanup_error("guarded DELETE", &e))?;
+        }
+        match probe_cleanup_target(w, object, &self.version_id, guarded)
+            .await
+            .map_err(|e| probe_cleanup_error("GET after DELETE", &e))?
+        {
+            TransitionCandidateProbe::Missing => Ok(()),
+            _ => Err(probe_cleanup_error(
+                "object still visible after DELETE",
+                &std::io::ErrorKind::AlreadyExists.into(),
+            )),
+        }
+    }
 }
 
 fn is_remote_tier_auth_rejection(err: &std::io::Error) -> bool {
@@ -879,13 +1106,30 @@ fn is_remote_tier_auth_rejection(err: &std::io::Error) -> bool {
         )
 }
 
-async fn check_warm_backend_with_deadlines(
+/// Validate a backend using a caller-owned deadline while retaining a bounded
+/// reconciliation window for an uncertain probe PUT. The validation future is
+/// kept alive through cleanup so an outer timeout cannot abandon the remote
+/// probe object.
+pub(crate) async fn check_warm_backend_until(
     w: Option<&WarmBackendImpl>,
+    deadline: tokio::time::Instant,
+) -> Result<(), AdminError> {
+    let w = w.ok_or_else(|| ERR_TIER_NOT_FOUND.clone())?;
+    // Preserve the previous mutation window for backends without a write-specific nonce.
+    let extra = if w.has_guarded_validation_probe() {
+        WARM_BACKEND_PROBE_TIMEOUT
+    } else {
+        WARM_BACKEND_PROBE_RECONCILE_INTERVAL
+    };
+    check_warm_backend_with_deadlines(w, deadline, deadline + extra).await
+}
+
+async fn check_warm_backend_with_deadlines(
+    w: &WarmBackendImpl,
     deadline: tokio::time::Instant,
     cleanup_deadline: tokio::time::Instant,
 ) -> Result<(), AdminError> {
     async move {
-        let w = w.ok_or_else(|| ERR_TIER_NOT_FOUND.clone())?;
         let probe_object = format!("rustfs-tier-probe-{}", uuid::Uuid::new_v4());
         let timeout_error = || {
             let mut err = ERR_TIER_BACKEND_IN_USE.clone();
@@ -896,10 +1140,10 @@ async fn check_warm_backend_with_deadlines(
             .await
             .map_err(|_| timeout_error())?
             .map_err(|_| ERR_TIER_INVALID_CONFIG.clone())?;
-        let put_result =
-            tokio::time::timeout_at(deadline, w.put(&probe_object, ReaderImpl::Body(Bytes::from_static(b"RustFS")), 6)).await;
-        let remote_version_id = match put_result {
-            Ok(Ok(remote_version_id)) => remote_version_id,
+        let nonce = uuid::Uuid::new_v4();
+        let put_result = tokio::time::timeout_at(deadline, w.put_validation_probe(&probe_object, nonce)).await;
+        let mut upload = match put_result {
+            Ok(Ok(upload)) => upload,
             Ok(Err(err)) if is_remote_tier_auth_rejection(&err) => {
                 return Err(ERR_TIER_INVALID_CREDENTIALS.clone());
             }
@@ -909,7 +1153,7 @@ async fn check_warm_backend_with_deadlines(
                     admin_err.message = rejection.to_string();
                     return Err(admin_err);
                 }
-                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
+                return Err(match compensate_uncertain_probe_put(w, &probe_object, nonce, cleanup_deadline).await {
                     Ok(()) => {
                         let mut admin_err = ERR_TIER_PERM_ERR.clone();
                         if let Some(original) = AzureBlobError::from_io(&err) {
@@ -917,8 +1161,8 @@ async fn check_warm_backend_with_deadlines(
                         }
                         admin_err
                     }
-                    Err(_) => {
-                        let mut admin_err = probe_cleanup_incomplete_error();
+                    Err(cause) => {
+                        let mut admin_err = probe_cleanup_error("PUT reconciliation", &cause);
                         if let Some(original) = AzureBlobError::from_io(&err) {
                             admin_err.message.push_str(&format!(": {original}"));
                         }
@@ -928,9 +1172,9 @@ async fn check_warm_backend_with_deadlines(
             }
             Err(_) => {
                 let err = timeout_error();
-                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
+                return Err(match compensate_uncertain_probe_put(w, &probe_object, nonce, cleanup_deadline).await {
                     Ok(()) => err,
-                    Err(_) => probe_cleanup_incomplete_error(),
+                    Err(cause) => probe_cleanup_error("PUT reconciliation", &cause),
                 });
             }
         };
@@ -939,88 +1183,51 @@ async fn check_warm_backend_with_deadlines(
         // while GCS discovers every matching generation. The authoritative probe
         // below therefore closes the acknowledged-PUT path; only an error or
         // timeout needs the longer visibility reconciliation above.
-        let authoritative_candidate = match tokio::time::timeout_at(deadline, w.probe_transition_candidate(&probe_object)).await {
-            Ok(Ok(candidate)) => candidate,
-            Ok(Err(_)) | Err(_) => {
-                return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
-                    Ok(()) => ERR_TIER_INVALID_CONFIG.clone(),
-                    Err(_) => probe_cleanup_incomplete_error(),
-                });
+        let candidate = tokio::time::timeout_at(deadline, w.probe_transition_candidate(&probe_object)).await;
+        let read_result = match candidate {
+            Ok(Ok(ref current)) if upload.matches(current) && w.validate_remote_version_id(&upload.version_id).is_ok() => {
+                tokio::time::timeout_at(deadline, upload.verify_body(w, &probe_object))
+                    .await
+                    .unwrap_or_else(|_| Err(timeout_error()))
             }
-        };
-        let response_version_is_valid = w.validate_remote_version_id(&remote_version_id).is_ok();
-        let response_matches_candidate = match &authoritative_candidate {
-            TransitionCandidateProbe::UnversionedPresent => remote_version_id.is_empty(),
-            TransitionCandidateProbe::VersionedPresent(candidate_version) => candidate_version == &remote_version_id,
-            TransitionCandidateProbe::Missing | TransitionCandidateProbe::Ambiguous | TransitionCandidateProbe::Unsupported => {
-                false
-            }
-        };
-        if !response_version_is_valid || !response_matches_candidate {
-            return Err(match compensate_uncertain_probe_put(w, &probe_object, cleanup_deadline).await {
-                Ok(()) => ERR_TIER_INVALID_CONFIG.clone(),
-                Err(_) => probe_cleanup_incomplete_error(),
-            });
-        }
-
-        let read_result = tokio::time::timeout_at(deadline, async {
-            let mut reader = w
-                .get(
-                    &probe_object,
-                    &remote_version_id,
-                    WarmBackendGetOpts {
-                        start_offset: 0,
-                        length: 7,
-                    },
+            _ => {
+                let original = if candidate.is_err() {
+                    timeout_error()
+                } else {
+                    ERR_TIER_INVALID_CONFIG.clone()
+                };
+                if matches!(upload.guard, ProbeDeleteGuard::SingleAttempt) {
+                    return Err(match compensate_uncertain_probe_put(w, &probe_object, nonce, cleanup_deadline).await {
+                        Ok(()) => original,
+                        Err(cause) => probe_cleanup_error("probe GET reconciliation", &cause),
+                    });
+                }
+                tokio::time::timeout_at(
+                    cleanup_deadline,
+                    upload.reconcile_selector(w, &probe_object, candidate.ok().and_then(Result::ok)),
                 )
                 .await
-                .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
-            let mut body = Vec::new();
-            reader
-                .take(7)
-                .read_to_end(&mut body)
-                .await
-                .map_err(|_| ERR_TIER_PERM_ERR.clone())?;
-            if body != b"RustFS" {
-                return Err(ERR_TIER_PERM_ERR.clone());
+                .map_err(|_| probe_cleanup_error("probe discovery", &std::io::ErrorKind::TimedOut.into()))?
+                .map_err(|cause| probe_cleanup_error("probe identity changed", &cause))?;
+                Err(original)
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| timeout_error())
-        .and_then(|result| result);
-        let cleanup_result = tokio::time::timeout_at(cleanup_deadline, async {
-            if !remove_discovered_probe_candidate(w, &probe_object, authoritative_candidate).await? {
-                return Err(std::io::Error::other("remote tier probe disappeared before cleanup"));
-            }
-            match w.probe_transition_candidate(&probe_object).await? {
-                TransitionCandidateProbe::Missing => Ok(()),
-                _ => Err(std::io::Error::other("remote tier probe remained after cleanup")),
-            }
-        })
-        .await;
-        if !matches!(cleanup_result, Ok(Ok(()))) {
-            return Err(probe_cleanup_incomplete_error());
-        }
+        };
+        tokio::time::timeout_at(cleanup_deadline, upload.cleanup(w, &probe_object))
+            .await
+            .map_err(|_| probe_cleanup_error("cleanup", &std::io::ErrorKind::TimedOut.into()))??;
         read_result?;
+        // The cleanup allowance must never extend admission, including force Add and Edit.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_error());
+        }
         Ok(())
     }
     .boxed()
     .await
 }
 
-/// Validate a backend using a caller-owned deadline while retaining a bounded
-/// reconciliation window for an uncertain probe PUT. The validation future is
-/// kept alive through cleanup so an outer timeout cannot abandon the remote
-/// probe object.
-pub(crate) async fn check_warm_backend_until(
-    w: Option<&WarmBackendImpl>,
-    deadline: tokio::time::Instant,
-) -> Result<(), AdminError> {
-    check_warm_backend_with_deadlines(w, deadline, deadline + WARM_BACKEND_PROBE_FINAL_RECONCILE_TIMEOUT).await
-}
-
 pub async fn check_warm_backend(w: Option<&WarmBackendImpl>) -> Result<(), AdminError> {
+    let w = w.ok_or_else(|| ERR_TIER_NOT_FOUND.clone())?;
     let deadline = tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT;
     check_warm_backend_with_deadlines(w, deadline, deadline + WARM_BACKEND_PROBE_TIMEOUT).await
 }
@@ -1325,6 +1532,7 @@ mod tests {
     use super::*;
     use crate::services::tier::test_util::{MockWarmBackend, MockWarmOp};
     use crate::services::tier::tier_config::TierWasabi;
+    use crate::services::tier::warm_backend_rustfs::tests::{scripted_rustfs_probe, version_listing};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1521,11 +1729,13 @@ mod tests {
         present: Arc<std::sync::atomic::AtomicBool>,
         removed_versions: Arc<tokio::sync::Mutex<Vec<String>>>,
         remove_clears_candidate: bool,
+        first_delete_error: Option<StatusCode>,
         fail_get: bool,
         body: ProbeBody,
     }
 
     struct HangingProbePutBackend {
+        round_trip: Duration,
         put_started: Arc<tokio::sync::Notify>,
         present: Arc<std::sync::atomic::AtomicBool>,
         probes: Arc<AtomicUsize>,
@@ -1533,6 +1743,7 @@ mod tests {
     }
 
     struct LateVisibleProbeBackend {
+        guarded: bool,
         visible_at: tokio::time::Instant,
         removed: Arc<std::sync::atomic::AtomicBool>,
         probes: Arc<AtomicUsize>,
@@ -1550,6 +1761,7 @@ mod tests {
     enum ProbeBody {
         Exact,
         Mismatch,
+        SlowCleanup,
     }
 
     #[async_trait::async_trait]
@@ -1662,18 +1874,44 @@ mod tests {
                 Err(std::io::Error::other("probe GET failed"))
             } else {
                 match self.body {
-                    ProbeBody::Exact => Ok(ReadCloser::new(std::io::Cursor::new(b"RustFS".to_vec()))),
+                    ProbeBody::Exact | ProbeBody::SlowCleanup => Ok(ReadCloser::new(std::io::Cursor::new(b"RustFS".to_vec()))),
                     ProbeBody::Mismatch => Ok(ReadCloser::new(std::io::Cursor::new(b"RustFT".to_vec()))),
                 }
             }
         }
 
         async fn remove(&self, _object: &str, rv: &str) -> Result<(), std::io::Error> {
+            if matches!(self.body, ProbeBody::SlowCleanup) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let mut removed = self.removed_versions.lock().await;
+            removed.push(rv.to_string());
+            if removed.len() == 1
+                && let Some(status_code) = self.first_delete_error
+            {
+                return Err(std::io::Error::other(ErrorResponse {
+                    status_code,
+                    message: "sensitive remote details".into(),
+                    ..Default::default()
+                }));
+            }
             if self.remove_clears_candidate {
                 self.present.store(false, Ordering::SeqCst);
             }
-            self.removed_versions.lock().await.push(rv.to_string());
             Ok(())
+        }
+
+        async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> std::io::Result<()> {
+            assert!(etag.is_none());
+            self.remove_exact(object, version).await
+        }
+
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            if version == PROBE_VERSION {
+                self.probe_transition_candidate(object).await
+            } else {
+                Ok(TransitionCandidateProbe::Missing)
+            }
         }
 
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
@@ -1691,6 +1929,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl WarmBackend for HangingProbePutBackend {
+        fn has_guarded_validation_probe(&self) -> bool {
+            true
+        }
+
         async fn put(&self, _object: &str, _r: ReaderImpl, _length: i64) -> Result<String, std::io::Error> {
             self.put_started.notify_one();
             std::future::pending().await
@@ -1715,12 +1957,19 @@ mod tests {
         }
 
         async fn remove_exact(&self, _object: &str, rv: &str) -> Result<(), std::io::Error> {
+            tokio::time::sleep(self.round_trip).await;
             self.present.store(false, Ordering::SeqCst);
             self.removed_versions.lock().await.push(rv.to_string());
             Ok(())
         }
 
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            assert_eq!(version, PROBE_VERSION);
+            self.probe_transition_candidate(object).await
+        }
+
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
+            tokio::time::sleep(self.round_trip).await;
             self.probes.fetch_add(1, Ordering::SeqCst);
             if self.present.load(Ordering::SeqCst) {
                 Ok(TransitionCandidateProbe::VersionedPresent(PROBE_VERSION.to_string()))
@@ -1736,6 +1985,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl WarmBackend for LateVisibleProbeBackend {
+        fn has_guarded_validation_probe(&self) -> bool {
+            self.guarded
+        }
+
         async fn put(&self, _object: &str, _r: ReaderImpl, _length: i64) -> Result<String, std::io::Error> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
@@ -1765,6 +2018,11 @@ mod tests {
             self.removed.store(true, Ordering::SeqCst);
             self.removed_versions.lock().await.push(rv.to_string());
             Ok(())
+        }
+
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            assert_eq!(version, PROBE_VERSION);
+            self.probe_transition_candidate(object).await
         }
 
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
@@ -1925,6 +2183,7 @@ mod tests {
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             removed_versions: removed_versions.clone(),
             remove_clears_candidate: true,
+            first_delete_error: None,
             fail_get: false,
             body: ProbeBody::Exact,
         });
@@ -1946,6 +2205,7 @@ mod tests {
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             removed_versions: removed_versions.clone(),
             remove_clears_candidate: true,
+            first_delete_error: None,
             fail_get: true,
             body: ProbeBody::Exact,
         });
@@ -1968,6 +2228,7 @@ mod tests {
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             removed_versions: removed_versions.clone(),
             remove_clears_candidate: true,
+            first_delete_error: None,
             fail_get: false,
             body: ProbeBody::Mismatch,
         });
@@ -1988,6 +2249,7 @@ mod tests {
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             removed_versions: removed_versions.clone(),
             remove_clears_candidate: false,
+            first_delete_error: None,
             fail_get: false,
             body: ProbeBody::Exact,
         });
@@ -1999,6 +2261,241 @@ mod tests {
         assert_eq!(err.code, ERR_TIER_PERM_ERR.code);
         assert!(err.message.contains("cleanup is incomplete"));
         assert_eq!(removed_versions.lock().await.as_slice(), [PROBE_VERSION]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_after_the_validation_deadline_never_admits_a_tier() {
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let backend: WarmBackendImpl = Box::new(RecordingProbeBackend {
+            get_versions: Arc::default(),
+            present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            removed_versions: removed.clone(),
+            remove_clears_candidate: true,
+            first_delete_error: None,
+            fail_get: false,
+            body: ProbeBody::SlowCleanup,
+        });
+        let now = tokio::time::Instant::now();
+        let err = check_warm_backend_with_deadlines(&backend, now + Duration::from_secs(1), now + Duration::from_secs(3))
+            .await
+            .expect_err("cleanup must not extend admission");
+        assert_eq!(removed.lock().await.as_slice(), [PROBE_VERSION]);
+        assert_eq!(err.code, ERR_TIER_BACKEND_IN_USE.code);
+    }
+
+    const PROBE_MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const PROBE_DELETED: &str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+    const PROBE_V1: &str =
+        "HTTP/1.1 206 Partial Content\r\nx-amz-version-id: v1\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunique-probe-123";
+
+    #[tokio::test]
+    async fn guarded_probe_rejects_a_delete_marker_instead_of_an_exact_delete() {
+        let marker = "HTTP/1.1 204 No Content\r\nx-amz-delete-marker: true\r\nConnection: close\r\n\r\n";
+        let (backend, requests) = scripted_rustfs_probe(vec![marker.to_owned(), PROBE_MISSING.to_owned()]).await;
+        let upload = ValidationProbe {
+            version_id: "v1".into(),
+            payload: Bytes::from_static(b"unique-probe-123"),
+            guard: ProbeDeleteGuard::ExactVersion,
+        };
+        let err = upload
+            .cleanup(&backend, "probe")
+            .await
+            .expect_err("a marker could hide a live version");
+        assert!(err.message.contains("DELETE"));
+        backend
+            .probe_transition_candidate("probe")
+            .await
+            .expect("read the hidden head");
+        let requests = requests.await.expect("capture marker response");
+        assert!(requests[0].starts_with("DELETE /bucket/probe?versionId=v1 "));
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_cleans_only_the_acknowledged_slot_on_head_drift() {
+        for version in ["v1", "null"] {
+            let put = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"original\"\r\nx-amz-version-id: {version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            for head in [PROBE_V1.replace("v1", "v2"), PROBE_MISSING.to_owned()] {
+                let (backend, requests) =
+                    scripted_rustfs_probe(vec![put.clone(), head, PROBE_DELETED.into(), PROBE_MISSING.into()]).await;
+                let err = check_warm_backend(Some(&backend))
+                    .await
+                    .expect_err("changed head cannot validate a tier");
+                assert_eq!(err.code, ERR_TIER_INVALID_CONFIG.code);
+                let requests = tokio::time::timeout(Duration::from_secs(5), requests)
+                    .await
+                    .expect("cleanup must still run")
+                    .expect("capture drifted probe requests");
+                assert!(requests[0].starts_with("PUT "));
+                assert!(!requests[1].contains("versionId="));
+                for (req, method) in requests[2..].iter().zip(["DELETE ", "GET "]) {
+                    assert!(req.starts_with(method));
+                    assert!(req.contains(&format!("?versionId={version} ")));
+                }
+                assert_eq!(requests[2].to_ascii_lowercase().contains("if-match: \"original\""), version == "null");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_retries_and_confirms_the_exact_version_on_transient_s3_codes() {
+        for (extra, code) in [
+            ("", "RequestTimeout"),
+            ("", "Throttling"),
+            ("x-minio-error-code: SlowDown\r\n", "BadRequest"),
+        ] {
+            let body = format!("<Error><Code>{code}</Code><Message>retry</Message></Error>");
+            let timeout = format!(
+                "HTTP/1.1 400 Bad Request\r\n{extra}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (backend, requests) =
+                scripted_rustfs_probe(vec![timeout, PROBE_V1.into(), PROBE_DELETED.into(), PROBE_MISSING.into()]).await;
+            let upload = ValidationProbe {
+                version_id: "v1".into(),
+                payload: Bytes::from_static(b"unique-probe-123"),
+                guard: ProbeDeleteGuard::ExactVersion,
+            };
+            upload.cleanup(&backend, "probe").await.expect("retry a transient S3 code");
+            let requests = requests.await.expect("capture retry requests");
+            assert_eq!(requests.len(), 4);
+            for (req, method) in requests.iter().zip(["DELETE", "GET", "DELETE", "GET"]) {
+                assert!(req.starts_with(&format!("{method} /bucket/probe?versionId=v1 ")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_rechecks_lost_put_ownership_after_a_transient_delete() {
+        let transient = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (backend, requests) = scripted_rustfs_probe(vec![
+            PROBE_V1.into(),
+            PROBE_V1.into(),
+            version_listing("v1", ""),
+            transient.into(),
+            PROBE_V1.into(),
+            version_listing("v1", ""),
+            PROBE_DELETED.into(),
+            PROBE_MISSING.into(),
+            PROBE_MISSING.into(),
+        ])
+        .await;
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        compensate_uncertain_probe_put(&backend, "probe", nonce, tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT)
+            .await
+            .expect("recover a guarded DELETE after the PUT response was lost");
+        let requests = requests.await.expect("capture reconciliation requests");
+        for triplet in requests[1..7].as_chunks::<3>().0 {
+            assert!(triplet[0].starts_with("GET /bucket/probe?versionId=v1 "));
+            assert!(triplet[1].contains("versions="));
+            assert!(triplet[2].starts_with("DELETE /bucket/probe?versionId=v1 "));
+        }
+        assert!(
+            requests[7..]
+                .iter()
+                .all(|req| req.starts_with("GET /bucket/probe?versionId=v1 "))
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_never_retargets_a_lost_put_retry_to_another_value() {
+        let read = "HTTP/1.1 206 Partial Content\r\nETag: \"original\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunique-probe-123";
+        let transient = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        for changed in [
+            read.replace("original", "replaced"),
+            read.replace("unique-probe-123", "replaced-content"),
+            PROBE_V1.to_owned(),
+        ] {
+            let (backend, requests) =
+                scripted_rustfs_probe(vec![read.into(), transient.into(), changed, PROBE_MISSING.into()]).await;
+            let err = backend
+                .remove_discovered_probe("probe", "", nonce)
+                .await
+                .expect_err("changed probe must survive");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            backend
+                .probe_transition_candidate("probe")
+                .await
+                .expect("read after rejection");
+            let requests = requests.await.expect("capture original condition");
+            assert!(requests[1].starts_with("DELETE /bucket/probe "));
+            assert!(requests[1].to_ascii_lowercase().contains("if-match: \"original\""));
+            assert!(requests[2..].iter().all(|req| req.starts_with("GET /bucket/probe ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_recovery_counts_the_remote_probe_once() {
+        let (inner, requests) = scripted_rustfs_probe(vec![PROBE_V1.into()]).await;
+        let backend = MeteredWarmBackend { inner };
+        let before = tier_probe_total();
+        backend.recover_probe_target("probe").await.expect("recover probe version");
+        assert_eq!(tier_probe_total(), before + 1);
+        assert_eq!(requests.await.expect("capture probe").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_first_read_cannot_bind_an_unknown_selector_to_an_immutable_head() {
+        let backend: WarmBackendImpl = Box::new(RecordingProbeBackend {
+            get_versions: Arc::default(),
+            present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            removed_versions: Arc::default(),
+            remove_clears_candidate: true,
+            first_delete_error: None,
+            fail_get: false,
+            body: ProbeBody::Exact,
+        });
+        let mut upload = ValidationProbe {
+            version_id: String::new(),
+            payload: Bytes::from_static(b"unique-probe-123"),
+            guard: ProbeDeleteGuard::IfMatch("original".to_owned()),
+        };
+        let err = upload
+            .reconcile_selector(&backend, "key", Some(TransitionCandidateProbe::Missing))
+            .await
+            .expect_err("a different immutable version cannot authorize a delete");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(upload.version_id.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_delete_retries_only_transient_errors_for_the_original_version() {
+        for (status, guard, original, success) in [
+            (StatusCode::SERVICE_UNAVAILABLE, ProbeDeleteGuard::ExactVersion, PROBE_VERSION, true),
+            (StatusCode::FORBIDDEN, ProbeDeleteGuard::ExactVersion, PROBE_VERSION, false),
+            (StatusCode::SERVICE_UNAVAILABLE, ProbeDeleteGuard::ExactVersion, "previous-version", false),
+            (StatusCode::SERVICE_UNAVAILABLE, ProbeDeleteGuard::SingleAttempt, PROBE_VERSION, false),
+        ] {
+            let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let backend: WarmBackendImpl = Box::new(RecordingProbeBackend {
+                get_versions: Arc::default(),
+                present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                removed_versions: removed.clone(),
+                remove_clears_candidate: true,
+                first_delete_error: Some(status),
+                fail_get: false,
+                body: ProbeBody::Exact,
+            });
+            let upload = ValidationProbe {
+                version_id: original.to_owned(),
+                payload: Bytes::from_static(b"RustFS"),
+                guard,
+            };
+            let result = upload.cleanup(&backend, "probe").await;
+            let attempts = removed.lock().await;
+            if success {
+                result.expect("transient failure on the same exact version should recover");
+                assert_eq!(attempts.as_slice(), [PROBE_VERSION, PROBE_VERSION]);
+            } else {
+                let err = result.expect_err("a denied, changed or unguarded delete must not be repeated");
+                assert_eq!(attempts.as_slice(), [original]);
+                assert!(err.message.contains("DELETE"));
+                assert!(err.message.contains(&status.as_u16().to_string()));
+                assert!(!err.message.contains("sensitive remote details"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2035,9 +2532,14 @@ mod tests {
         backend.lose_next_put_response();
         let driver: WarmBackendImpl = Box::new(backend.clone());
 
+        let start = tokio::time::Instant::now();
         let err = check_warm_backend(Some(&driver))
             .await
             .expect_err("a lost probe PUT response must fail after compensation");
+        assert!(
+            start.elapsed() >= WARM_BACKEND_PROBE_RECONCILE_INTERVAL,
+            "unguarded absence checks must be separated"
+        );
 
         assert_eq!(err.code, ERR_TIER_PERM_ERR.code);
         assert_eq!(backend.object_count().await, 0);
@@ -2067,6 +2569,7 @@ mod tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let removed_versions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let driver: WarmBackendImpl = Box::new(LateVisibleProbeBackend {
+            guarded: false,
             visible_at: tokio::time::Instant::now() + Duration::from_secs(5),
             removed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             probes: probes.clone(),
@@ -2127,6 +2630,7 @@ mod tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let removed_versions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let driver: WarmBackendImpl = Box::new(HangingProbePutBackend {
+            round_trip: Duration::ZERO,
             put_started: put_started.clone(),
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             probes: probes.clone(),
@@ -2148,6 +2652,81 @@ mod tests {
             "timed-out PUT reconciliation must keep checking through the visibility window"
         );
         assert_eq!(removed_versions.lock().await.as_slice(), [PROBE_VERSION]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier_mutation_reconciles_a_write_committed_after_the_validation_deadline() {
+        let deadline = tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT;
+        let removed_versions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let driver: WarmBackendImpl = Box::new(LateVisibleProbeBackend {
+            guarded: true,
+            visible_at: deadline + Duration::from_secs(2),
+            removed: Arc::default(),
+            probes: Arc::default(),
+            removed_versions: removed_versions.clone(),
+        });
+        check_warm_backend_until(Some(&driver), deadline)
+            .await
+            .expect_err("a lost PUT response still rejects validation");
+        assert_eq!(removed_versions.lock().await.as_slice(), [PROBE_VERSION]);
+        assert!(tokio::time::Instant::now() <= deadline + WARM_BACKEND_PROBE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unguarded_final_lookup_can_confirm_a_late_cleanup() {
+        let deadline = tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT;
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver: WarmBackendImpl = Box::new(LateVisibleProbeBackend {
+            guarded: false,
+            visible_at: deadline + Duration::from_millis(500),
+            removed: removed.clone(),
+            probes: Arc::default(),
+            removed_versions: Arc::default(),
+        });
+        let err = check_warm_backend_until(Some(&driver), deadline)
+            .await
+            .expect_err("cleanup cannot validate a lost PUT");
+        assert!(removed.load(Ordering::SeqCst));
+        assert!(!err.message.contains("cleanup is incomplete"));
+        assert!(tokio::time::Instant::now() < deadline + Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mutation_does_not_expand_discovery_for_unguarded_providers() {
+        let deadline = tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT;
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver: WarmBackendImpl = Box::new(LateVisibleProbeBackend {
+            guarded: false,
+            visible_at: deadline + Duration::from_secs(5),
+            removed: removed.clone(),
+            probes: Arc::default(),
+            removed_versions: Arc::default(),
+        });
+        check_warm_backend_until(Some(&driver), deadline)
+            .await
+            .expect_err("an uncertain PUT must reject validation");
+        assert!(!removed.load(Ordering::SeqCst));
+        assert!(tokio::time::Instant::now() <= deadline + Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tier_mutation_timeout_still_allows_remote_cleanup_round_trips() {
+        let removed_versions = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let driver: WarmBackendImpl = Box::new(HangingProbePutBackend {
+            round_trip: Duration::from_millis(1250),
+            put_started: Arc::new(tokio::sync::Notify::new()),
+            present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            probes: Arc::new(AtomicUsize::new(0)),
+            removed_versions: removed_versions.clone(),
+        });
+        let deadline = tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT;
+        let err = check_warm_backend_until(Some(&driver), deadline)
+            .await
+            .expect_err("cleaning up a timed-out write must not admit the tier");
+
+        assert_eq!(removed_versions.lock().await.as_slice(), [PROBE_VERSION]);
+        assert_eq!(err.code, ERR_TIER_BACKEND_IN_USE.code);
+        assert!(tokio::time::Instant::now() <= deadline + WARM_BACKEND_PROBE_TIMEOUT);
     }
 
     #[tokio::test]

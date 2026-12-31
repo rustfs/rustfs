@@ -12258,6 +12258,7 @@ dependencies = [
  "hyper-util",
  "lazy_static",
  "md-5",
+ "proptest",
  "quick-xml 0.43.0",
  "rand 0.10.5",
  "rustfs-checksums",
