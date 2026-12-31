@@ -25,7 +25,8 @@
 //! Key order is part of the contract: it drives the order admin config output lists the keys in,
 //! so every constructor reproduces the existing order exactly.
 
-use rustfs_config::server_config::{KV, KVS};
+use super::kv;
+use rustfs_config::server_config::KVS;
 use rustfs_config::{
     AMQP_EXCHANGE, AMQP_MANDATORY, AMQP_PASSWORD, AMQP_PERSISTENT, AMQP_QUEUE_DIR, AMQP_QUEUE_LIMIT, AMQP_ROUTING_KEY,
     AMQP_TLS_CA, AMQP_TLS_CLIENT_CERT, AMQP_TLS_CLIENT_KEY, AMQP_URL, AMQP_USERNAME, COMMENT_KEY, DEFAULT_LIMIT, ENABLE_KEY,
@@ -44,15 +45,6 @@ use rustfs_config::{
     REDIS_RESPONSE_TIMEOUT, REDIS_TLS_ALLOW_INSECURE, REDIS_TLS_CA, REDIS_TLS_CLIENT_CERT, REDIS_TLS_CLIENT_KEY,
     REDIS_TLS_POLICY, REDIS_URL, REDIS_USERNAME,
 };
-
-/// Builds one default entry. `hidden_if_empty` marks values the admin API elides when unset.
-fn kv(key: &str, value: impl Into<String>, hidden_if_empty: bool) -> KV {
-    KV {
-        key: key.to_owned(),
-        value: value.into(),
-        hidden_if_empty,
-    }
-}
 
 /// Default KVS for the amqp delivery target.
 // Unused until the audit/notify tables are migrated onto these constructors.

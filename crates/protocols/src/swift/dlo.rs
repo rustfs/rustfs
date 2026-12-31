@@ -18,7 +18,7 @@
 //! Segments are discovered at download time using lexicographic ordering
 //! based on a container metadata manifest pointer.
 
-use super::storage_api::large_object::HTTPRangeSpec;
+use super::large_object::{Segment, generate_trans_id, segment_body};
 use super::{SwiftError, container, object};
 use axum::http::{HeaderMap, Response, StatusCode};
 use rustfs_credentials::Credentials;
@@ -121,11 +121,6 @@ pub(super) async fn authorize_dlo_manifest(
     Ok((container, prefix))
 }
 
-/// Generate transaction ID for response headers
-fn generate_trans_id() -> String {
-    format!("tx{}", uuid::Uuid::new_v4().as_simple())
-}
-
 #[cfg(test)]
 fn parse_range_header(range_str: &str, total_size: u64) -> Result<(u64, u64), SwiftError> {
     match object::parse_range_request(range_str, total_size) {
@@ -219,7 +214,26 @@ pub async fn handle_dlo_get(
     };
 
     // 5. Create streaming body for segments
-    let segment_stream = create_dlo_stream(account, &segment_container, &segments, credentials, range).await?;
+    let segments_to_fetch = if let Some((start, end)) = range {
+        calculate_dlo_segments_for_range(&segments, start, end)?
+    } else {
+        segments
+            .iter()
+            .enumerate()
+            // Skip empty segments so `seg_size - 1` cannot underflow; they carry no bytes.
+            .filter_map(|(i, s)| {
+                let seg_size = segment_size_u64(s);
+                (seg_size > 0).then(|| (i, 0, seg_size - 1, s.clone()))
+            })
+            .collect()
+    };
+    let body = segment_body(account, creds, segments_to_fetch, move |segment| {
+        Ok(Segment {
+            container: segment_container.clone(),
+            size: segment_size_u64(&segment),
+            name: segment.name,
+        })
+    });
 
     // 6. Build response
     let trans_id = generate_trans_id();
@@ -247,84 +261,9 @@ pub async fn handle_dlo_get(
         response = response.header("content-type", ct);
     }
 
-    // The segment fetches hold storage futures that are Send but not Sync.
-    let body = Body::from_stream(sync_wrapper::SyncStream::new(segment_stream));
-
     response
         .body(body)
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
-}
-
-/// Create streaming body that chains segment readers without buffering
-async fn create_dlo_stream(
-    account: &str,
-    container: &str,
-    segments: &[ObjectInfo],
-    credentials: &Option<Credentials>,
-    range: Option<(u64, u64)>,
-) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>, SwiftError> {
-    use futures::stream::{self, StreamExt, TryStreamExt};
-
-    // Require credentials
-    let creds = credentials
-        .as_ref()
-        .ok_or_else(|| SwiftError::Unauthorized("Credentials required".to_string()))?
-        .clone();
-
-    // Determine which segments to fetch based on range
-    let segments_to_fetch = if let Some((start, end)) = range {
-        calculate_dlo_segments_for_range(segments, start, end)?
-    } else {
-        segments
-            .iter()
-            .enumerate()
-            // Skip empty segments so `seg_size - 1` cannot underflow; they carry no bytes.
-            .filter_map(|(i, s)| {
-                let seg_size = segment_size_u64(s);
-                (seg_size > 0).then(|| (i, 0, seg_size - 1, s.clone()))
-            })
-            .collect()
-    };
-
-    let account = account.to_string();
-    let container = container.to_string();
-    let kms_facts = super::sse::current_request_facts();
-
-    // Create stream that fetches and streams segments on-demand while retaining
-    // the originating request's KMS policy facts after the outer handler returns.
-    let stream = stream::iter(segments_to_fetch)
-        .then(move |(_seg_idx, byte_start, byte_end, segment)| {
-            let account = account.clone();
-            let container = container.clone();
-            let creds = creds.clone();
-            let kms_facts = std::sync::Arc::clone(&kms_facts);
-
-            async move {
-                let seg_size = segment_size_u64(&segment);
-                let range_spec = if byte_start > 0 || byte_end < seg_size.saturating_sub(1) {
-                    Some(HTTPRangeSpec {
-                        is_suffix_length: false,
-                        start: byte_start as i64,
-                        end: byte_end as i64,
-                    })
-                } else {
-                    None
-                };
-
-                let reader = super::sse::scope_request_facts(
-                    kms_facts,
-                    object::get_object(&account, &container, &segment.name, &creds, range_spec),
-                )
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-                // Convert AsyncRead to Stream using ReaderStream
-                Ok::<_, std::io::Error>(tokio_util::io::ReaderStream::new(reader.stream))
-            }
-        })
-        .try_flatten();
-
-    Ok(Box::pin(stream))
 }
 
 /// Register DLO by setting object metadata with manifest pointer

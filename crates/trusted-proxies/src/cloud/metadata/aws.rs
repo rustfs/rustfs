@@ -66,25 +66,7 @@ impl CloudMetadataFetcher for AwsMetadataFetcher {
             "192.168.0.0/16", // Small VPCs
         ];
 
-        let networks: Result<Vec<_>, _> = default_ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "aws_metadata",
-                    provider = "aws",
-                    operation = "network_cidrs",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default AWS ranges: {}", e))),
-        }
+        parse_default_ranges!(default_ranges, provider = "aws", operation = "network_cidrs", label = "AWS")
     }
 
     async fn fetch_public_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {

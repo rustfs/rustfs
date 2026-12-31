@@ -823,12 +823,51 @@ fn object_maintenance_heartbeat_and_finish_replay_preserve_latest_update() {
     });
 }
 
+async fn assert_published_progress<B: TableCatalogObjectBackend>(
+    store: &ObjectTableCatalogStore<B>,
+    entry: &VectorCatalogEntry,
+    authorization: &CatalogMetadataRef,
+) {
+    // Discovery only reads the progress record. A dispatch read can create it on demand.
+    let budget = VectorMaintenanceDiscoveryBudget::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        NonZeroUsize::new(8).unwrap(),
+    );
+    let head = entry.head();
+    let (items, _) = store
+        .list_vector_retirement_authorities(
+            head.resource_identity(),
+            head.namespace(),
+            head.name(),
+            None,
+            NonZeroU16::MIN,
+            &budget,
+        )
+        .await
+        .expect("read published retirement and initial progress")
+        .into_parts();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].authorization_ref(), authorization);
+    assert_eq!(items[0].state(), &Some(VectorRetirementProgressState::Authorized));
+}
+
 #[test]
 #[serial_test::serial]
 fn object_maintenance_retirement_publishes_exact_chain_and_rejects_reintroduction() {
-    use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
-    run_native_vector_delete_test("maintenance-retirement", || async {
-        let (store, original, _fixture) = native_vector_index_fixture().await;
+    check_active_retirement(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn object_maintenance_distributed_active_retirement_keeps_gc_lock() {
+    check_active_retirement(true);
+}
+
+fn check_active_retirement(distributed_locks: bool) {
+    use crate::tests::prepared_commit::{build_native_vector_index_fixture, run_native_vector_delete_test};
+    run_native_vector_delete_test("maintenance-retirement", move || async move {
+        let (store, original, _fixture) = build_native_vector_index_fixture(None, distributed_locks).await;
         let entry = VectorCatalogEntry::from_entry(original).unwrap();
         let resource = entry.head().resource_identity().clone();
         let entry = store
@@ -914,6 +953,7 @@ fn object_maintenance_retirement_publishes_exact_chain_and_rejects_reintroductio
             )
             .await
             .unwrap();
+        assert_published_progress(&store, &entry, &authorization).await;
         let current = store
             .read_vector_maintenance_resource(&resource, entry.head().namespace(), entry.head().name())
             .await
@@ -2001,10 +2041,20 @@ async fn object_maintenance_history_rejects_excess_discovery_without_partial_pro
 #[test]
 #[serial_test::serial]
 fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
-    use crate::tests::prepared_commit::{native_vector_index_fixture_at, run_native_vector_delete_test};
-    run_native_vector_delete_test("maintenance-deleted-evidence", || async {
+    check_deleted_retirement(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn object_maintenance_distributed_deleted_retirement_keeps_intent_lock() {
+    check_deleted_retirement(true);
+}
+
+fn check_deleted_retirement(distributed_locks: bool) {
+    use crate::tests::prepared_commit::{build_native_vector_index_fixture, run_native_vector_delete_test};
+    run_native_vector_delete_test("maintenance-deleted-evidence", move || async move {
         let old_time = OffsetDateTime::now_utc() - Duration::seconds(1800);
-        let (store, original, _fixture) = native_vector_index_fixture_at(old_time).await;
+        let (store, original, _fixture) = build_native_vector_index_fixture(Some(old_time), distributed_locks).await;
         let entry = VectorCatalogEntry::from_entry(original).unwrap();
         let resource = entry.head().resource_identity().clone();
         let entry = store
@@ -2139,6 +2189,7 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
                 )
                 .await
                 .unwrap();
+            assert_published_progress(&store, &entry, &auth).await;
             assert!(
                 store
                     .read_vector_retirement_authorization_with_guard(&dispatch)
@@ -2512,7 +2563,7 @@ async fn object_maintenance_query_sessions_have_exact_scope_and_expiry_window() 
     assert!(vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::All, now).unwrap());
 }
 
-async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
+pub(super) async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
     store: &ObjectTableCatalogStore<B>,
     bucket: &BucketHandle,
 ) -> String {
@@ -2554,6 +2605,86 @@ async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
         .await
         .unwrap();
     authority_path
+}
+
+impl crate::test_support::TestCatalogObjectBackend {
+    pub(crate) async fn with_retiring_vector_job() -> (ObjectTableCatalogStore<Self>, VectorMaintenanceJobSpec) {
+        let (fixture, spec) = maintenance_fixture().await;
+        fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+        seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+        (fixture.store, spec)
+    }
+}
+
+#[tokio::test]
+async fn retired_vector_job_disappearing_during_recovery_listing_requires_authority() {
+    for retired in [false, true] {
+        let (fixture, spec) = maintenance_fixture().await;
+        fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+        let resource = spec.resource.identity().unwrap();
+        let key = fixture
+            .store
+            .paths
+            .vector_maintenance_job_path(&resource, spec.job_id)
+            .unwrap();
+        let pause = fixture.backend.pause_before_next_read(RUSTFS_META_BUCKET, &key).await;
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            NonZeroUsize::new(3).unwrap(),
+        );
+        let listing = fixture
+            .store
+            .list_vector_maintenance_jobs(&resource, None, NonZeroU16::MIN, &budget);
+        let remove = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+                .await
+                .unwrap();
+            if retired {
+                seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+            }
+            fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+            pause.release();
+        };
+        let (result, ()) = tokio::join!(listing, remove);
+        let error = result.expect_err("missing job");
+        if retired {
+            assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
+        } else {
+            assert!(matches!(error, TableCatalogStoreError::Unavailable(message) if message == DISCOVERED_JOB_DISAPPEARED));
+        }
+        assert_eq!(budget.remaining_calls(), 0);
+    }
+}
+
+#[tokio::test]
+async fn retired_vector_inspection_rechecks_admission_after_reading_the_job() {
+    let (fixture, spec) = maintenance_fixture().await;
+    let original = fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+    let resource = spec.resource.identity().unwrap();
+    let key = fixture
+        .store
+        .paths
+        .vector_maintenance_job_path(&resource, spec.job_id)
+        .unwrap();
+    let pause = fixture.backend.pause_next_read(RUSTFS_META_BUCKET, &key).await;
+    let inspection = fixture.store.inspect_vector_retirement_job_recovery(
+        &resource,
+        spec.job_id,
+        *original.job().revision(),
+        &spec.execution_identity,
+    );
+    let retire = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+            .await
+            .unwrap();
+        seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+        fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+        pause.release();
+    };
+    let (result, ()) = tokio::join!(inspection, retire);
+    let error = fixture.store.scheduled_input_error(result.err().expect("reject inspection"));
+    assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
 }
 
 #[tokio::test]
@@ -2610,6 +2741,10 @@ async fn object_maintenance_retirement_admission_rejects_create_claim_and_source
             assert!(matches!(created, Err(TableCatalogStoreError::Conflict(_))));
             assert!(matches!(claimed, Err(TableCatalogStoreError::Conflict(_))));
             assert!(matches!(copied, Err(TableCatalogStoreError::Conflict(_))));
+            for error in [created.err(), claimed.err(), copied.err()] {
+                let error = fixture.store.scheduled_input_error(error.unwrap());
+                assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
+            }
         }
         let state = fixture.backend.state.lock().await;
         assert_eq!(state.objects, before.0);

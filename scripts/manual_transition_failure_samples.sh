@@ -269,7 +269,7 @@ collect_logs() {
     log_paths=("$LOG_GLOB")
   fi
 
-  if ! rg --no-filename --color=never -- "${job_id}|lifecycle_tier_operation_failed|lifecycle_worker_state" "${log_paths[@]}" >"$raw_file" 2>"$err_file"; then
+  if ! rg --no-filename --no-line-number --color=never -- "${job_id}|lifecycle_tier_operation_failed|lifecycle_worker_state" "${log_paths[@]}" >"$raw_file" 2>"$err_file"; then
     :
   fi
 

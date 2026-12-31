@@ -1678,6 +1678,17 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         }
     }
 
+    fn spawn_queue_worker(&self, rx: Receiver<ReplicationOperation>, active_counter: Arc<AtomicI32>) -> JoinHandle<()> {
+        let worker = self.worker_context();
+        tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(operation) = rx.recv().await {
+                let _active = ActiveWorkerGuard::new(active_counter.clone());
+                worker.run(operation).await;
+            }
+        })
+    }
+
     /// Resizes the large workers pool
     pub fn resize_lrg_workers(&self, n: usize, check_old: usize) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -1692,17 +1703,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 let (tx, rx) = mpsc::channel(100000);
                 lrg_workers.push(tx);
 
-                let active_counter = self.active_lrg_workers.clone();
-                let worker = self.worker_context();
-
-                let handle = tokio::spawn(async move {
-                    let mut rx = rx;
-                    while let Some(operation) = rx.recv().await {
-                        let _active = ActiveWorkerGuard::new(active_counter.clone());
-                        worker.run(operation).await;
-                    }
-                });
-
+                let handle = self.spawn_queue_worker(rx, self.active_lrg_workers.clone());
                 self.task_handles.lock().await.push(handle);
             }
 
@@ -1752,17 +1753,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 let (tx, rx) = mpsc::channel(10000);
                 workers.push(tx);
 
-                let active_counter = self.active_workers.clone();
-                let worker = self.worker_context();
-
-                let handle = tokio::spawn(async move {
-                    let mut rx = rx;
-                    while let Some(operation) = rx.recv().await {
-                        let _active = ActiveWorkerGuard::new(active_counter.clone());
-                        worker.run(operation).await;
-                    }
-                });
-
+                let handle = self.spawn_queue_worker(rx, self.active_workers.clone());
                 self.task_handles.lock().await.push(handle);
             }
 
@@ -2193,14 +2184,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         })
     }
 
-    /// Queues an MRF save operation
-    #[allow(dead_code, reason = "MRF queue wrapper for worker-originated entries (backlog#1823)")]
-    fn queue_mrf_save(&self, entry: MrfReplicateEntry) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let _ = self.queue_mrf_save_admission(entry, "mrf_worker").await;
-        })
-    }
-
     fn queue_mrf_save_admission<'a>(
         &'a self,
         entry: MrfReplicateEntry,
@@ -2430,82 +2413,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 }
             });
             self.task_handles.lock().await.push(handle);
-        })
-    }
-
-    /// Worker function for handling regular replication operations
-    #[allow(dead_code, reason = "single replication worker startup (backlog#1823)")]
-    fn add_worker(
-        &self,
-        rx: Receiver<ReplicationOperation>,
-        active_counter: Arc<AtomicI32>,
-        stats: Arc<ReplicationStats>,
-    ) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let mut rx = rx;
-
-            while let Some(operation) = rx.recv().await {
-                let _active = ActiveWorkerGuard::new(active_counter.clone());
-                process_replication_operation(
-                    operation,
-                    stats.clone(),
-                    self.storage.clone(),
-                    self.in_flight.clone(),
-                    &self.mrf_save_tx,
-                )
-                .await;
-            }
-        })
-    }
-
-    /// Worker function for handling large object replication operations
-    #[allow(dead_code, reason = "large-object replication worker startup (backlog#1823)")]
-    fn add_large_worker(
-        &self,
-        rx: Receiver<ReplicationOperation>,
-        active_counter: Arc<AtomicI32>,
-        stats: Arc<ReplicationStats>,
-        storage: Arc<S>,
-    ) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let mut rx = rx;
-
-            while let Some(operation) = rx.recv().await {
-                let _active = ActiveWorkerGuard::new(active_counter.clone());
-                process_replication_operation(
-                    operation,
-                    stats.clone(),
-                    storage.clone(),
-                    self.in_flight.clone(),
-                    &self.mrf_save_tx,
-                )
-                .await;
-            }
-        })
-    }
-
-    /// Worker function for handling MRF (Most Recent Failures) operations
-    #[allow(dead_code, reason = "MRF worker startup (backlog#1823)")]
-    fn add_mrf_worker(
-        &self,
-        rx: Receiver<ReplicationOperation>,
-        active_counter: Arc<AtomicI32>,
-        stats: Arc<ReplicationStats>,
-    ) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let mut rx = rx;
-
-            while let Some(operation) = rx.recv().await {
-                let _active = ActiveWorkerGuard::new(active_counter.clone());
-                process_replication_operation(
-                    operation,
-                    stats.clone(),
-                    self.storage.clone(),
-                    self.in_flight.clone(),
-                    &self.mrf_save_tx,
-                )
-                .await;
-            }
         })
     }
 
@@ -3482,6 +3389,7 @@ impl LaneOperation for ReplicationOperation {
     }
 }
 
+#[cfg(test)]
 fn process_replication_operation<S: ReplicationStorage>(
     operation: ReplicationOperation,
     stats: Arc<ReplicationStats>,

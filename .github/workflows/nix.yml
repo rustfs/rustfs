@@ -115,11 +115,11 @@ jobs:
 
       - name: Verify development shell
         run: |
-          nix develop --no-update-lock-file --command bash -eu -c '
+          nix develop --no-update-lock-file --command bash -eu <<'CHECK_ENV'
             test "$AWS_LC_SYS_USE_SYSTEM" = 1
             test "$ZSTD_SYS_USE_PKG_CONFIG" = 1
             rustc -Vv
-          '
+          CHECK_ENV
           cargo_tmp="$(mktemp -d)"
           trap 'rm -rf -- "$cargo_tmp"' EXIT
           export CARGO_HOME="$cargo_tmp/home" CARGO_TARGET_DIR="$cargo_tmp/target"

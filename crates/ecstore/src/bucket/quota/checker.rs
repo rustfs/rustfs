@@ -647,13 +647,11 @@ impl QuotaChecker {
             return Ok(reservation_protocol_migration_noop(&quota));
         }
         let capability_unavailable = || {
-            QuotaError::StorageError(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_sharded_capability",
-                bucket: bucket.to_string(),
-                object: QUOTA_CONFIG_FILE.to_string(),
-                required: 1,
-                achieved: 0,
-            })
+            QuotaError::StorageError(StorageError::namespace_lock_unavailable(
+                "quota_sharded_capability",
+                bucket,
+                QUOTA_CONFIG_FILE,
+            ))
         };
         crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof()
             .await

@@ -1,17 +1,16 @@
 use super::worker::{rebalance_max_attempts, retry_rebalance_metadata_access};
 use super::{
-    EVENT_REBALANCE_BUCKET, EVENT_REBALANCE_STATE, Error, GetObjectReader, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE,
-    ObjectInfo, ObjectOptions, PutObjReader, REBAL_META_FMT, REBAL_META_NAME, REBAL_META_VER,
-    REBALANCE_CLEANUP_WARNING_ENTRY_LIMIT, REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX, REBALANCE_STOP_PROPAGATION_ERROR_PREFIX,
-    RebalSaveOpt, RebalStatus, RebalanceCleanupWarningEntry, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats,
-    RebalanceStopPropagationRecord, Result,
+    EVENT_REBALANCE_BUCKET, EVENT_REBALANCE_STATE, Error, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE, ObjectOptions,
+    REBAL_META_FMT, REBAL_META_NAME, REBAL_META_VER, REBALANCE_CLEANUP_WARNING_ENTRY_LIMIT,
+    REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX, REBALANCE_STOP_PROPAGATION_ERROR_PREFIX, RebalSaveOpt, RebalStatus,
+    RebalanceCleanupWarningEntry, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord,
+    Result,
 };
 use crate::config::com::{
     read_config_limited_preserve_empty_with_metadata_opts, read_config_with_metadata, save_config_with_opts,
 };
 use crate::error::is_err_operation_canceled;
-use crate::storage_api_contracts::{object::ObjectIO, range::HTTPRangeSpec};
-use http::HeaderMap;
+use crate::storage_api_contracts::object::EcstoreObjectIO;
 use rustfs_filemeta::FileInfo;
 use std::{collections::HashSet, fmt, sync::Arc};
 use time::OffsetDateTime;
@@ -103,30 +102,14 @@ impl RebalanceMeta {
     }
     pub async fn load<S>(&mut self, store: Arc<S>) -> Result<()>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.load_with_opts(store, ObjectOptions::default()).await
     }
 
     pub async fn load_with_opts<S>(&mut self, store: Arc<S>, opts: ObjectOptions) -> Result<()>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         let (data, _) = retry_rebalance_metadata_access(None, rebalance_max_attempts(), || {
             read_config_with_metadata(Arc::clone(&store), REBAL_META_NAME, &opts)
@@ -243,30 +226,14 @@ impl RebalanceMeta {
 
     pub async fn save<S>(&self, store: Arc<S>) -> Result<()>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_with_opts(store, ObjectOptions::default()).await
     }
 
     pub async fn save_with_opts<S>(&self, store: Arc<S>, mut opts: ObjectOptions) -> Result<()>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         if self.pool_stats.is_empty() {
             debug!(

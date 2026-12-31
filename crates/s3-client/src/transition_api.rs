@@ -153,7 +153,8 @@ pub type TierConnector = HttpsConnector<HttpConnector<OutboundHyperDnsResolver>>
 pub trait TransitionConnector: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static {}
 impl<C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static> TransitionConnector for C {}
 
-fn is_retryable_transport_error(error: &std::io::Error) -> bool {
+/// Classify transport failures. The caller must establish that replay is safe for the operation.
+pub fn is_retryable_transport_error(error: &std::io::Error) -> bool {
     // Hyper wraps connection and body errors; the outer io::Error is often Other.
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(error) = current {
@@ -776,9 +777,13 @@ impl<C: TransitionConnector> TransitionClient<C> {
             };
             let parsed_error =
                 http_resp_to_error_response(resp_status, &h, body_vec, &metadata.bucket_name, &metadata.object_name);
-            let retryable_response = is_http_status_retryable(&resp_status) || is_s3code_retryable(parsed_error.code.as_str());
+            let retryable_code = is_s3code_retryable(parsed_error.code.as_str());
+            let retryable_response = is_http_status_retryable(&resp_status) || retryable_code;
             let routing_region = parsed_error.region;
+            // DELETE is never replayed here. Its caller needs the retry classification
+            // after checking object ownership. Only pass through exact allowlist matches.
             let code = match parsed_error.code {
+                code if method == http::Method::DELETE && retryable_code => code,
                 code if code.is_custom() => RemoteErrorCode::RESPONSE_INTERRUPTED,
                 code => code,
             };
@@ -1191,18 +1196,9 @@ impl<C: TransitionConnector> TransitionCore<C> {
     ) -> Result<CompletePart, std::io::Error> {
         //self.0.copy_object_part_do(src_bucket, src_object, dest_bucket, dest_object, upload_id,
         //    part_id, start_offset, length, metadata)
-        Err(std::io::Error::new(
+        Err(crate::credentials::not_implemented_error(
             std::io::ErrorKind::Unsupported,
-            crate::credentials::ErrorResponse {
-                sts_error: crate::credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!(
-                        "copy_object_part is not implemented for {src_bucket}/{src_object} -> {dest_bucket}/{dest_object}"
-                    ),
-                },
-                request_id: "".to_string(),
-            },
+            format!("copy_object_part is not implemented for {src_bucket}/{src_object} -> {dest_bucket}/{dest_object}"),
         ))
     }
 

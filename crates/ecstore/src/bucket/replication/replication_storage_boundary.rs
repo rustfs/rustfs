@@ -21,7 +21,7 @@ pub(crate) type ReplicationObjectStore = crate::store::ECStore;
 pub(crate) use crate::object_api::{
     GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, ReplicationStamp, ReplicationStatusWritebackCondition,
     ReplicationStatusWritebackMode, ReplicationTargetValue, ReplicationWritebackStateExpectation, WriteCommitGuard,
-    WriteCompletion, merge_replication_target_statuses, replication_result_superseded,
+    merge_replication_target_statuses, replication_result_superseded,
 };
 #[cfg(test)]
 pub(crate) use crate::object_api::{NamespaceLockFence, NamespaceLockSignalTestFence};

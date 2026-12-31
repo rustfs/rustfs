@@ -54,6 +54,13 @@ require_in_block() {
     || fail "${label} is missing: ${expected}"
 }
 
+# A tier-test-only rerun must download the artifact from the successful CLI build.
+cli_download="$(step_block "Download this run's V5 client")" \
+  || fail "CLI download step was not found"
+require_in_block "${cli_download}" \
+  "          name: \${{ needs.cli.outputs.artifact_name }}" \
+  "CLI artifact from the build attempt"
+
 verify_block="$(step_block 'Verify required tier evidence')" \
   || fail "required-evidence step was not found"
 require_in_block "${verify_block}" \

@@ -234,6 +234,9 @@ pub(crate) mod server {
             RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
             RpcReplayCacheAdmissionError,
         };
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::{
+            TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client,
+        };
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
@@ -514,6 +517,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        pub(crate) use crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
         #[cfg(test)]

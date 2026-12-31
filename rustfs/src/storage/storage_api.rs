@@ -85,8 +85,10 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod bucket {
+        #[cfg(test)]
+        pub(crate) use super::super::storage_contracts::BucketInfo;
         pub(crate) use super::super::storage_contracts::{
-            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketInfo, BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
+            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
         };
     }
 
@@ -587,6 +589,58 @@ pub(crate) mod ecstore_bucket {
     pub(crate) use rustfs_ecstore::api::bucket::{config_parse_mode, quota, versioning, versioning_sys};
 }
 
+pub(crate) mod bucket_metadata_reads {
+    use super::ecstore_bucket::{
+        durability::BucketDurabilityConfig, etag::BucketEtagConfig, metadata_sys, quota::BucketQuota, target::BucketTargets,
+    };
+    use super::{BoxFuture, BucketMetadata, Result};
+    use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionConfiguration, PersistedLifecycleConfiguration, PersistedNotificationConfiguration,
+        PersistedObjectLockConfiguration, PersistedPublicAccessBlockConfiguration, PersistedReplicationConfiguration,
+        PersistedVersioningConfiguration,
+    };
+    use rustfs_policy::policy::BucketPolicy;
+    use std::sync::Arc;
+    use time::OffsetDateTime;
+
+    // Keep the storage future off the caller's stack and box it only once.
+    macro_rules! boxed_reads {
+        ($($name:ident -> $value:ty),+ $(,)?) => {
+            $(
+                pub(crate) fn $name(bucket: &str) -> BoxFuture<'_, Result<$value>> {
+                    Box::pin(metadata_sys::$name(bucket))
+                }
+            )+
+        };
+    }
+
+    boxed_reads! {
+        get -> Arc<BucketMetadata>,
+        get_bucket_policy -> (BucketPolicy, OffsetDateTime),
+        get_bucket_policy_raw -> (String, OffsetDateTime),
+        get_bucket_targets_config -> BucketTargets,
+        get_cors_config -> (PersistedCorsConfiguration, OffsetDateTime),
+        get_durability_config -> (Option<BucketDurabilityConfig>, OffsetDateTime),
+        get_etag_config -> (Option<BucketEtagConfig>, OffsetDateTime),
+        get_lifecycle_config -> (PersistedLifecycleConfiguration, OffsetDateTime),
+        get_notification_config -> Option<PersistedNotificationConfiguration>,
+        get_object_lock_config -> (PersistedObjectLockConfiguration, OffsetDateTime),
+        get_public_access_block_config -> (PersistedPublicAccessBlockConfiguration, OffsetDateTime),
+        get_quota_config -> (BucketQuota, OffsetDateTime),
+        get_replication_config -> (PersistedReplicationConfiguration, OffsetDateTime),
+        get_s3_tagging_config -> (PersistedTagging, OffsetDateTime),
+        get_sse_config -> (PersistedBucketEncryptionConfiguration, OffsetDateTime),
+        get_versioning_config -> (PersistedVersioningConfiguration, OffsetDateTime),
+        list_bucket_targets -> BucketTargets,
+    }
+}
+
+pub(crate) use bucket_metadata_reads::{
+    get as get_bucket_metadata, get_cors_config as get_bucket_cors_config,
+    get_notification_config as get_bucket_notification_config, get_sse_config as get_bucket_sse_config,
+};
+
 pub(crate) mod ecstore_capacity {
     pub(crate) use rustfs_ecstore::api::capacity::{
         DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolDecommissionInfo, PoolMeta, PoolStatus, get_total_usable_capacity,
@@ -647,11 +701,9 @@ pub(crate) mod ecstore_data_usage {
 #[allow(unused_imports)]
 pub(crate) mod ecstore_disk {
     pub(crate) use rustfs_ecstore::api::disk::{
-        BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoveryDiscovery,
-        BoundedDeleteRecoveryInspection, BoundedDeleteRecoverySettlement, BoundedDeleteRecoverySettlementReply, CheckPartsResp,
-        ConditionalFileUpdate, DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES,
-        DELETE_RECOVERY_PROTOCOL_VERSION, DeleteOptions, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest,
-        DeleteRecoveryInspection, DeleteRecoveryPage, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply, DiskAPI, DiskInfo,
+        BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoverySettlement, ConditionalFileUpdate,
+        DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, DELETE_RECOVERY_PROTOCOL_VERSION,
+        DeleteOptions, DeleteRecoveryAction, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply, DiskAPI, DiskInfo,
         DiskInfoOptions, DiskStore, FileInfoVersions, FileReader, FileWriter, GuardedDeleteVersionsPayload,
         GuardedFileInfoVersions, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION,
         MultipartSourceOperation, MultipartSourceRequest, MultipartSourceResponse, MultipartSourceV2Operation,
@@ -659,8 +711,8 @@ pub(crate) mod ecstore_disk {
         PartTransactionAction, PoolMetaNativeRecoveryRequest, PoolMetaNativeRecoveryResponse,
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
-        UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
-        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
+        UpdateMetadataOpts, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path, require_source_condition,
+        validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
         with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
@@ -777,6 +829,18 @@ pub(crate) mod ecstore_internode {
     pub type NsScannerCapabilityResponse = super::storage_contracts::NsScannerCapabilityResponse;
 }
 
+pub(crate) use rustfs_ecstore::api::rpc::{
+    KMS_SIGNAL_SUBSYSTEM, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, SERVICE_SIGNAL_REFRESH_CONFIG,
+    SERVICE_SIGNAL_RELOAD_DYNAMIC, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer, hash_canonical_body,
+    normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
+    sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
+    sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
+    tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
+    tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
+    verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+    verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+};
+
 pub(crate) mod ecstore_rpc {
     #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
     pub(crate) use rustfs_ecstore::api::rpc::check_and_record_signed_rpc_nonce;
@@ -791,23 +855,14 @@ pub(crate) mod ecstore_rpc {
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
-        CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
-        NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
-        PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
-        PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthVersion, StreamResponseAuthDomain,
-        StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
-        decode_heal_bucket_rpc_options, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
-        rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
-        sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
-        sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
-        tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
-        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rename_stream_frame, verify_rpc_signature,
-        verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
-        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof,
-        verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient, NetworkPeerProbeError,
+        PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP,
+        PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS,
+        POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client,
+        SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, StreamAuthVersion, StreamResponseAuthDomain, StreamResponseAuthSealer,
+        StreamResponseAuthVersion, decode_heal_bucket_rpc_options, verify_rename_stream_frame,
     };
+    pub(crate) use rustfs_ecstore::api::rpc::{TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client};
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
         verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_tier_registry_preflight_capability,
@@ -895,19 +950,8 @@ pub(crate) const BUCKET_LOGGING_CONFIG: &str = ecstore_bucket::metadata::BUCKET_
 pub(crate) const BUCKET_REQUEST_PAYMENT_CONFIG: &str = ecstore_bucket::metadata::BUCKET_REQUEST_PAYMENT_CONFIG;
 pub(crate) const BUCKET_WEBSITE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_WEBSITE_CONFIG;
 pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = ecstore_set_disk::DEFAULT_READ_BUFFER_SIZE;
-pub(crate) const PEER_RESTDRY_RUN: &str = ecstore_rpc::PEER_RESTDRY_RUN;
-pub(crate) const PEER_RESTSIGNAL: &str = ecstore_rpc::PEER_RESTSIGNAL;
-pub(crate) const PEER_RESTSUB_SYS: &str = ecstore_rpc::PEER_RESTSUB_SYS;
-pub(crate) const KMS_SIGNAL_SUBSYSTEM: &str = ecstore_rpc::KMS_SIGNAL_SUBSYSTEM;
-pub(crate) const SERVICE_SIGNAL_REFRESH_CONFIG: u64 = ecstore_rpc::SERVICE_SIGNAL_REFRESH_CONFIG;
-pub(crate) const SERVICE_SIGNAL_RELOAD_DYNAMIC: u64 = ecstore_rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC;
 pub(crate) const RUSTFS_META_BUCKET: &str = ecstore_disk::RUSTFS_META_BUCKET;
 pub(crate) const SCANNER_PUBLICATION_LEASE_TTL_MS: u64 = ecstore_storage::SCANNER_PUBLICATION_LEASE_TTL_MS;
-pub(crate) const TONIC_RPC_PREFIX: &str = ecstore_rpc::TONIC_RPC_PREFIX;
-
-pub(crate) fn normalize_tonic_rpc_audience(value: &str) -> std::io::Result<String> {
-    ecstore_rpc::normalize_tonic_rpc_audience(value)
-}
 
 pub(crate) fn try_current_local_node_name() -> Option<String> {
     crate::storage::runtime_sources::try_current_local_node_name()
@@ -916,9 +960,6 @@ pub(crate) fn try_current_local_node_name() -> Option<String> {
 pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
 #[cfg(test)]
 pub(crate) use ecstore_rpc::gen_signature_headers;
-pub(crate) use ecstore_rpc::rpc_background_admission;
-pub(crate) use ecstore_rpc::sign_tonic_rpc_response_proof;
-pub(crate) use ecstore_rpc::verify_tonic_rpc_response_proof;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};
 
@@ -929,15 +970,16 @@ pub(crate) type BucketMetadata = ecstore_bucket::metadata::BucketMetadata;
 pub(crate) type BucketMetadataSys = ecstore_bucket::metadata_sys::BucketMetadataSys;
 pub(crate) type BucketVersioningSys = ecstore_bucket::versioning_sys::BucketVersioningSys;
 pub(crate) type BucketBandwidthMonitor = ecstore_bucket::bandwidth::monitor::Monitor;
-pub(crate) type CheckPartsResp = ecstore_disk::CheckPartsResp;
 pub(crate) type CollectMetricsOpts = ecstore_metrics::CollectMetricsOpts;
 pub(crate) type DailyAllTierStats = ecstore_bucket::lifecycle::tier_last_day_stats::DailyAllTierStats;
 pub(crate) type TierDailyStatsWire = ecstore_bucket::lifecycle::tier_last_day_stats::TierDailyStatsWire;
 pub(crate) type DeleteOptions = ecstore_disk::DeleteOptions;
+pub(crate) use ecstore_disk::DiskAPI as StorageDiskRpcExt;
+#[cfg(test)]
+pub(crate) use ecstore_disk::{BoundedDeleteRecoverySettlement, DeleteRecoveryAction, DiskInfo};
+pub(crate) use ecstore_rpc::PeerS3Client as StoragePeerS3ClientExt;
 pub(crate) type DiskError = ecstore_disk::error::DiskError;
-pub(crate) type DiskInfo = ecstore_disk::DiskInfo;
 pub(crate) type DiskInfoOptions = ecstore_disk::DiskInfoOptions;
-pub(crate) type DiskResult<T> = ecstore_disk::error::Result<T>;
 pub(crate) type DiskStore = ecstore_disk::DiskStore;
 #[cfg(test)]
 pub(crate) type DisksLayout = ecstore_layout::DisksLayout;
@@ -956,7 +998,6 @@ pub(crate) type EndpointServerPools = ecstore_layout::EndpointServerPools;
 pub(crate) type EventArgs = ecstore_event::EventArgs;
 pub(crate) type ExpiryState = ecstore_bucket::lifecycle::bucket_lifecycle_ops::ExpiryState;
 pub(crate) type FileInfoVersions = ecstore_disk::FileInfoVersions;
-pub(crate) type GuardedFileInfoVersions = ecstore_disk::GuardedFileInfoVersions;
 pub(crate) type GuardedDeleteVersionsPayload = ecstore_disk::GuardedDeleteVersionsPayload;
 pub(crate) type FileReader = ecstore_disk::FileReader;
 pub(crate) type FileWriter = ecstore_disk::FileWriter;
@@ -970,15 +1011,12 @@ pub(crate) type PeerRestClient = ecstore_rpc::PeerRestClient;
 #[cfg(test)]
 pub(crate) type ScannerScopedDirtyUsageAckEntry = ecstore_rpc::ScannerScopedDirtyUsageAckEntry;
 pub(crate) type MetricType = ecstore_metrics::MetricType;
-pub(crate) type ObjectPartInfo = rustfs_filemeta::ObjectPartInfo;
 pub(crate) type ObjectLockBlockReason = ecstore_bucket::object_lock::objectlock_sys::ObjectLockBlockReason;
-pub(crate) type ObjectStoreResolver = dyn Fn() -> Option<Arc<ECStore>> + Send + Sync + 'static;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
 pub(crate) type PolicySys = ecstore_bucket::policy_sys::PolicySys;
 pub(crate) type WorkloadAdmissionSnapshotProviderRef = rustfs_ecstore::WorkloadAdmissionSnapshotProviderRef;
 pub(crate) type QuotaError = ecstore_bucket::quota::QuotaError;
-pub(crate) type RawFileInfo = rustfs_filemeta::RawFileInfo;
 pub(crate) type BatchReadVersionReq = ecstore_disk::BatchReadVersionReq;
 pub(crate) type BatchReadVersionResp = ecstore_disk::BatchReadVersionResp;
 pub(crate) type ConditionalFileUpdate = ecstore_disk::ConditionalFileUpdate;
@@ -986,15 +1024,6 @@ pub(crate) type ReadMultipleReq = ecstore_disk::ReadMultipleReq;
 pub(crate) type ReadMultipleResp = ecstore_disk::ReadMultipleResp;
 pub(crate) type ReadOptions = ecstore_disk::ReadOptions;
 pub(crate) type OldCurrentSize = ecstore_disk::OldCurrentSize;
-pub(crate) type BoundedDeleteRecoveryDiscovery = ecstore_disk::BoundedDeleteRecoveryDiscovery;
-pub(crate) type BoundedDeleteRecoveryInspection = ecstore_disk::BoundedDeleteRecoveryInspection;
-pub(crate) type BoundedDeleteRecoverySettlement = ecstore_disk::BoundedDeleteRecoverySettlement;
-pub(crate) type BoundedDeleteRecoverySettlementReply = ecstore_disk::BoundedDeleteRecoverySettlementReply;
-pub(crate) type DeleteRecoveryCursor = ecstore_disk::DeleteRecoveryCursor;
-pub(crate) type DeleteRecoveryPage = ecstore_disk::DeleteRecoveryPage;
-pub(crate) type DeleteRecoveryInspection = ecstore_disk::DeleteRecoveryInspection;
-pub(crate) type DeleteRecoveryDigest = ecstore_disk::DeleteRecoveryDigest;
-pub(crate) type DeleteRecoveryAction = ecstore_disk::DeleteRecoveryAction;
 pub(crate) type DeleteRecoveryRpcOperation = ecstore_disk::DeleteRecoveryRpcOperation;
 pub(crate) type DeleteRecoveryRpcReply = ecstore_disk::DeleteRecoveryRpcReply;
 pub(crate) use rustfs_ecstore::api::disk::BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION;
@@ -1011,7 +1040,6 @@ pub(crate) type TransitionState = ecstore_bucket::lifecycle::bucket_lifecycle_op
 pub(crate) type Error = ecstore_error::Error;
 pub(crate) type Result<T> = ecstore_error::Result<T>;
 pub(crate) type UpdateMetadataOpts = ecstore_disk::UpdateMetadataOpts;
-pub(crate) type VolumeInfo = ecstore_disk::VolumeInfo;
 pub(crate) type WalkDirOptions = ecstore_disk::WalkDirOptions;
 pub(crate) type WriteEncryption = ecstore_rio::WriteEncryption;
 pub(crate) type WritePlan = ecstore_rio::WritePlan;
@@ -1499,18 +1527,6 @@ pub(crate) fn all_local_disk() -> BoxFuture<'static, Vec<DiskStore>> {
     Box::pin(async move { ecstore_storage::all_local_disk().await })
 }
 
-pub(crate) fn get_bucket_notification_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<Option<rustfs_gateway_types::persistence::PersistedNotificationConfiguration>>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_notification_config(bucket).await })
-}
-
-pub(crate) fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) -> BoxFuture<'static, ()> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::init_bucket_metadata_sys(api, buckets).await;
-    })
-}
-
 pub(crate) fn bucket_metadata_runtime_initialized() -> bool {
     ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys().is_some()
 }
@@ -1523,24 +1539,27 @@ pub(crate) fn disk_endpoint(disk: &DiskStore) -> String {
     ecstore_disk::DiskAPI::endpoint(disk.as_ref()).to_string()
 }
 
+pub(crate) use ecstore_bucket::lifecycle::bucket_lifecycle_ops::{get_global_expiry_state, get_global_transition_state};
+pub(crate) use ecstore_bucket::metadata_sys::{
+    acquire_bucket_metadata_transaction_lock, acquire_scanner_bucket_incarnation_fence,
+    acquire_scanner_bucket_incarnation_read_fence, init_bucket_metadata_sys, reload_bucket_metadata,
+    remove_bucket_metadata_if_absent, update_bucket_targets_under_transaction_lock,
+};
+pub(crate) use ecstore_global::set_object_store_resolver;
+pub(crate) use ecstore_notification::get_global_notification_sys;
+pub(crate) use ecstore_runtime::{
+    boot_time as get_global_boot_time, bucket_monitor as get_global_bucket_monitor, deployment_id as get_global_deployment_id,
+    endpoint_pools as get_global_endpoints_opt, global_lock_client as get_global_lock_client,
+    global_lock_clients as get_global_lock_clients, global_tier_config_mgr as get_global_tier_config_mgr,
+    region as get_global_region, rustfs_port as global_rustfs_port,
+};
+
 pub(crate) fn get_global_replication_pool() -> Option<Arc<DynReplicationPool>> {
     ecstore_bucket::replication::get_global_replication_pool().map(StorageReplicationPoolHandle::new)
 }
 
 pub(crate) fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
     ecstore_bucket::replication::get_global_replication_stats().map(StorageReplicationStatsHandle::from_ecstore)
-}
-
-pub(crate) fn get_global_boot_time() -> Option<std::time::SystemTime> {
-    ecstore_runtime::boot_time()
-}
-
-pub(crate) fn get_global_expiry_state() -> Arc<tokio::sync::RwLock<ExpiryState>> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_expiry_state()
-}
-
-pub(crate) fn get_global_transition_state() -> Arc<TransitionState> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_transition_state()
 }
 
 pub(crate) fn try_migrate_bucket_metadata<'a>(store: Arc<ECStore>, buckets: &'a [String]) -> BoxFuture<'a, std::io::Result<()>> {
@@ -1781,518 +1800,6 @@ pub(crate) fn try_migrate_server_config(store: Arc<ECStore>) -> BoxFuture<'stati
     })
 }
 
-pub(crate) trait StorageDiskRpcExt {
-    async fn list_multipart_index_roots(
-        &self,
-        bucket: &str,
-        marker: Option<&str>,
-    ) -> DiskResult<ecstore_disk::MultipartIndexPage>;
-
-    async fn supports_guarded_delete_versions(&self) -> DiskResult<()>;
-    async fn delete_versions_guarded_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<GuardedFileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>>;
-    async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo>;
-    async fn delete_volume(&self, volume: &str, force_delete: bool) -> DiskResult<()>;
-    async fn read_multiple(&self, req: ReadMultipleReq) -> DiskResult<Vec<ReadMultipleResp>>;
-    async fn batch_read_version(&self, req: BatchReadVersionReq) -> DiskResult<Vec<BatchReadVersionResp>>;
-    async fn delete_versions(&self, volume: &str, versions: Vec<FileInfoVersions>, opts: DeleteOptions)
-    -> Vec<Option<DiskError>>;
-    async fn delete_version(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()>;
-    async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> DiskResult<RawFileInfo>;
-    async fn read_version(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        version_id: &str,
-        opts: &ReadOptions,
-    ) -> DiskResult<rustfs_filemeta::FileInfo>;
-    async fn write_metadata(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-    ) -> DiskResult<()>;
-    async fn update_metadata(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        opts: &UpdateMetadataOpts,
-    ) -> DiskResult<()>;
-    async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes>;
-    async fn delete_paths(&self, volume: &str, paths: &[String]) -> DiskResult<()>;
-    async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> DiskResult<SnapshotLeaseToken>;
-    async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<()>;
-    async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<SnapshotLeaseToken>;
-    async fn stat_volume(&self, volume: &str) -> DiskResult<VolumeInfo>;
-    async fn list_volumes(&self) -> DiskResult<Vec<VolumeInfo>>;
-    async fn make_volume(&self, volume: &str) -> DiskResult<()>;
-    async fn make_volumes(&self, volume: Vec<&str>) -> DiskResult<()>;
-    async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
-    async fn read_file(&self, volume: &str, path: &str) -> DiskResult<FileReader>;
-    async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader>;
-    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes>;
-    async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()>;
-    async fn rename_file_durable(
-        &self,
-        _src_volume: &str,
-        _src_path: &str,
-        _dst_volume: &str,
-        _dst_path: &str,
-    ) -> DiskResult<()> {
-        Err(DiskError::MethodNotAllowed)
-    }
-    async fn rename_part(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()>;
-    async fn prepare_part_transaction(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()>;
-    async fn delete_version_recoverable(
-        &self,
-        volume: &str,
-        object: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()>;
-    async fn delete_versions_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>>;
-    async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> DiskResult<bool>;
-    async fn discover_delete_transactions_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryDiscovery>;
-    async fn inspect_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryInspection>;
-    async fn settle_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        request: BoundedDeleteRecoverySettlement,
-    ) -> DiskResult<BoundedDeleteRecoverySettlementReply>;
-    async fn discover_delete_transactions(
-        &self,
-        volume: &str,
-        object: Option<&str>,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage>;
-    async fn inspect_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-    ) -> DiskResult<DeleteRecoveryInspection>;
-    async fn settle_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        expected_fingerprint: DeleteRecoveryDigest,
-        action: DeleteRecoveryAction,
-    ) -> DiskResult<DeleteRecoveryInspection>;
-    async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> DiskResult<()>;
-    async fn delete(&self, volume: &str, path: &str, options: DeleteOptions) -> DiskResult<()>;
-    async fn verify_file(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp>;
-    async fn check_parts(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp>;
-    async fn read_parts(&self, bucket: &str, paths: &[String]) -> DiskResult<Vec<ObjectPartInfo>>;
-    async fn walk_dir<W: tokio::io::AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> DiskResult<()>;
-    async fn write_all(&self, volume: &str, path: &str, data: bytes::Bytes) -> DiskResult<()>;
-    async fn compare_and_update_file(
-        &self,
-        volume: &str,
-        path: &str,
-        expected: Option<bytes::Bytes>,
-        replacement: Option<bytes::Bytes>,
-    ) -> DiskResult<ConditionalFileUpdate>;
-    async fn read_all(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes>;
-    async fn append_file(&self, volume: &str, path: &str) -> DiskResult<FileWriter>;
-    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> DiskResult<FileWriter>;
-}
-
-impl<T> StorageDiskRpcExt for T
-where
-    T: ecstore_disk::DiskAPI,
-{
-    async fn list_multipart_index_roots(
-        &self,
-        bucket: &str,
-        marker: Option<&str>,
-    ) -> DiskResult<ecstore_disk::MultipartIndexPage> {
-        ecstore_disk::DiskAPI::list_multipart_index_roots(self, bucket, marker).await
-    }
-    async fn supports_guarded_delete_versions(&self) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::supports_guarded_delete_versions(self).await
-    }
-    async fn delete_versions_guarded_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<GuardedFileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions_guarded_recoverable(self, volume, versions, opts).await
-    }
-    async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo> {
-        ecstore_disk::DiskAPI::disk_info(self, opts).await
-    }
-
-    async fn delete_volume(&self, volume: &str, force_delete: bool) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_volume(self, volume, force_delete).await
-    }
-
-    async fn read_multiple(&self, req: ReadMultipleReq) -> DiskResult<Vec<ReadMultipleResp>> {
-        ecstore_disk::DiskAPI::read_multiple(self, req).await
-    }
-
-    async fn batch_read_version(&self, req: BatchReadVersionReq) -> DiskResult<Vec<BatchReadVersionResp>> {
-        ecstore_disk::DiskAPI::batch_read_version(self, req).await
-    }
-
-    async fn delete_versions(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions(self, volume, versions, opts).await
-    }
-
-    async fn delete_version(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_version(self, volume, path, file_info, force_del_marker, opts).await
-    }
-
-    async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> DiskResult<RawFileInfo> {
-        ecstore_disk::DiskAPI::read_xl(self, volume, path, read_data).await
-    }
-
-    async fn read_version(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        version_id: &str,
-        opts: &ReadOptions,
-    ) -> DiskResult<rustfs_filemeta::FileInfo> {
-        ecstore_disk::DiskAPI::read_version(self, org_volume, volume, path, version_id, opts).await
-    }
-
-    async fn write_metadata(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::write_metadata(self, org_volume, volume, path, file_info).await
-    }
-
-    async fn update_metadata(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        opts: &UpdateMetadataOpts,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::update_metadata(self, volume, path, file_info, opts).await
-    }
-
-    async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_metadata(self, volume, path).await
-    }
-
-    async fn delete_paths(&self, volume: &str, paths: &[String]) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_paths(self, volume, paths).await
-    }
-
-    async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> DiskResult<SnapshotLeaseToken> {
-        ecstore_disk::DiskAPI::acquire_snapshot_lease(self, volume, path).await
-    }
-
-    async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::release_snapshot_lease(self, volume, path, token).await
-    }
-
-    async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<SnapshotLeaseToken> {
-        ecstore_disk::DiskAPI::renew_snapshot_lease(self, volume, path, token).await
-    }
-
-    async fn stat_volume(&self, volume: &str) -> DiskResult<VolumeInfo> {
-        ecstore_disk::DiskAPI::stat_volume(self, volume).await
-    }
-
-    async fn list_volumes(&self) -> DiskResult<Vec<VolumeInfo>> {
-        ecstore_disk::DiskAPI::list_volumes(self).await
-    }
-
-    async fn make_volume(&self, volume: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::make_volume(self, volume).await
-    }
-
-    async fn make_volumes(&self, volume: Vec<&str>) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::make_volumes(self, volume).await
-    }
-
-    async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>> {
-        ecstore_disk::DiskAPI::list_dir(self, origvolume, volume, dir_path, count).await
-    }
-
-    async fn read_file(&self, volume: &str, path: &str) -> DiskResult<FileReader> {
-        ecstore_disk::DiskAPI::read_file(self, volume, path).await
-    }
-
-    async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader> {
-        ecstore_disk::DiskAPI::read_file_stream(self, volume, path, offset, length).await
-    }
-
-    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_file_mmap_copy(self, volume, path, offset, length).await
-    }
-
-    async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_file(self, src_volume, src_path, dst_volume, dst_path).await
-    }
-
-    async fn rename_file_durable(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_file_durable(self, src_volume, src_path, dst_volume, dst_path).await
-    }
-
-    async fn rename_part(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_part(self, src_volume, src_path, dst_volume, dst_path, meta).await
-    }
-
-    async fn prepare_part_transaction(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::prepare_part_transaction(self, src_volume, src_path, dst_volume, dst_path, meta).await
-    }
-
-    async fn delete_version_recoverable(
-        &self,
-        volume: &str,
-        object: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_version_recoverable(self, volume, object, file_info, force_del_marker, opts).await
-    }
-    async fn delete_versions_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions_recoverable(self, volume, versions, opts).await
-    }
-
-    async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> DiskResult<bool> {
-        ecstore_disk::DiskAPI::has_delete_transaction_evidence(self, volume, object).await
-    }
-
-    async fn discover_delete_transactions_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryDiscovery> {
-        ecstore_disk::DiskAPI::discover_delete_transactions_bounded(self, volume, object, max_entries).await
-    }
-    async fn inspect_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::inspect_delete_transaction_bounded(self, volume, object, transaction, max_entries).await
-    }
-    async fn settle_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        request: BoundedDeleteRecoverySettlement,
-    ) -> DiskResult<BoundedDeleteRecoverySettlementReply> {
-        ecstore_disk::DiskAPI::settle_delete_transaction_bounded(self, volume, request, None).await
-    }
-    async fn discover_delete_transactions(
-        &self,
-        volume: &str,
-        object: Option<&str>,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage> {
-        ecstore_disk::DiskAPI::discover_delete_transactions(self, volume, object, cursor, limit).await
-    }
-    async fn inspect_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-    ) -> DiskResult<DeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::inspect_delete_transaction(self, volume, object, transaction).await
-    }
-    async fn settle_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        expected_fingerprint: DeleteRecoveryDigest,
-        action: DeleteRecoveryAction,
-    ) -> DiskResult<DeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::settle_delete_transaction(self, volume, object, transaction, expected_fingerprint, action).await
-    }
-
-    async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::settle_part_transaction(self, volume, path, action).await
-    }
-
-    async fn delete(&self, volume: &str, path: &str, options: DeleteOptions) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete(self, volume, path, options).await
-    }
-
-    async fn verify_file(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp> {
-        ecstore_disk::DiskAPI::verify_file(self, volume, path, file_info).await
-    }
-
-    async fn check_parts(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp> {
-        ecstore_disk::DiskAPI::check_parts(self, volume, path, file_info).await
-    }
-
-    async fn read_parts(&self, bucket: &str, paths: &[String]) -> DiskResult<Vec<ObjectPartInfo>> {
-        ecstore_disk::DiskAPI::read_parts(self, bucket, paths).await
-    }
-
-    async fn walk_dir<W: tokio::io::AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::walk_dir(self, opts, wr).await
-    }
-
-    async fn write_all(&self, volume: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::write_all(self, volume, path, data).await
-    }
-
-    async fn compare_and_update_file(
-        &self,
-        volume: &str,
-        path: &str,
-        expected: Option<bytes::Bytes>,
-        replacement: Option<bytes::Bytes>,
-    ) -> DiskResult<ConditionalFileUpdate> {
-        ecstore_disk::DiskAPI::compare_and_update_file(self, volume, path, expected, replacement).await
-    }
-
-    async fn read_all(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_all(self, volume, path).await
-    }
-
-    async fn append_file(&self, volume: &str, path: &str) -> DiskResult<FileWriter> {
-        ecstore_disk::DiskAPI::append_file(self, volume, path).await
-    }
-
-    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> DiskResult<FileWriter> {
-        ecstore_disk::DiskAPI::create_file(self, origvolume, volume, path, file_size).await
-    }
-}
-
-pub(crate) trait StoragePeerS3ClientExt {
-    async fn heal_bucket_with_fence(
-        &self,
-        bucket: &str,
-        opts: &rustfs_heal_contracts::heal_channel::HealOpts,
-        fenced_pools: &[usize],
-    ) -> DiskResult<rustfs_madmin::heal_commands::HealResultItem>;
-    async fn make_bucket(&self, bucket: &str, opts: &contract::bucket::MakeBucketOptions) -> DiskResult<()>;
-    async fn list_bucket(&self, opts: &contract::bucket::BucketOptions) -> DiskResult<Vec<contract::bucket::BucketInfo>>;
-    async fn delete_bucket(&self, bucket: &str, opts: &contract::bucket::DeleteBucketOptions) -> DiskResult<()>;
-    async fn get_bucket_info(
-        &self,
-        bucket: &str,
-        opts: &contract::bucket::BucketOptions,
-    ) -> DiskResult<contract::bucket::BucketInfo>;
-}
-
-impl StoragePeerS3ClientExt for LocalPeerS3Client {
-    async fn heal_bucket_with_fence(
-        &self,
-        bucket: &str,
-        opts: &rustfs_heal_contracts::heal_channel::HealOpts,
-        fenced_pools: &[usize],
-    ) -> DiskResult<rustfs_madmin::heal_commands::HealResultItem> {
-        ecstore_rpc::PeerS3Client::heal_bucket_with_fence(self, bucket, opts, fenced_pools).await
-    }
-
-    async fn make_bucket(&self, bucket: &str, opts: &contract::bucket::MakeBucketOptions) -> DiskResult<()> {
-        ecstore_rpc::PeerS3Client::make_bucket(self, bucket, opts).await
-    }
-
-    async fn list_bucket(&self, opts: &contract::bucket::BucketOptions) -> DiskResult<Vec<contract::bucket::BucketInfo>> {
-        ecstore_rpc::PeerS3Client::list_bucket(self, opts).await
-    }
-
-    async fn delete_bucket(&self, bucket: &str, opts: &contract::bucket::DeleteBucketOptions) -> DiskResult<()> {
-        ecstore_rpc::PeerS3Client::delete_bucket(self, bucket, opts).await
-    }
-
-    async fn get_bucket_info(
-        &self,
-        bucket: &str,
-        opts: &contract::bucket::BucketOptions,
-    ) -> DiskResult<contract::bucket::BucketInfo> {
-        ecstore_rpc::PeerS3Client::get_bucket_info(self, bucket, opts).await
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn bucket_metadata_sys_initialized() -> bool {
     ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys().is_some()
@@ -2325,10 +1832,6 @@ pub(crate) fn delete_bucket_metadata_config_if_incarnation<'a>(
         record_scanner_maintenance_config_change(bucket, config_file);
         Ok(updated_at)
     })
-}
-
-pub(crate) fn get_bucket_metadata<'a>(bucket: &'a str) -> BoxFuture<'a, Result<Arc<BucketMetadata>>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get(bucket).await })
 }
 
 pub(crate) mod managed {
@@ -2478,12 +1981,6 @@ pub(crate) mod managed {
     }
 }
 
-pub(crate) fn get_bucket_cors_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<(rustfs_gateway_types::cors_tagging::PersistedCorsConfiguration, time::OffsetDateTime)>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_cors_config(bucket).await })
-}
-
 pub(crate) fn persist_force_delete_intent(
     api: Arc<ECStore>,
     entry: ecstore_bucket::replication::MrfReplicateEntry,
@@ -2497,18 +1994,6 @@ pub(crate) fn commit_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::
 
 pub(crate) fn complete_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::Uuid) -> BoxFuture<'static, Result<()>> {
     Box::pin(async move { ecstore_bucket::replication::complete_force_delete_intent(api, operation_id).await })
-}
-
-pub(crate) fn get_bucket_sse_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<
-    'a,
-    Result<(
-        rustfs_gateway_types::persistence::PersistedBucketEncryptionConfiguration,
-        time::OffsetDateTime,
-    )>,
-> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_sse_config(bucket).await })
 }
 
 pub(crate) fn get_bucket_website_config_for_store<'a>(
@@ -2634,14 +2119,6 @@ pub(crate) fn set_bucket_metadata(bucket: String, bm: BucketMetadata) -> BoxFutu
     Box::pin(async move { ecstore_bucket::metadata_sys::set_bucket_metadata(bucket, bm).await })
 }
 
-pub(crate) fn reload_bucket_metadata<'a>(api: Arc<ECStore>, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::reload_bucket_metadata(api, bucket).await })
-}
-
-pub(crate) fn remove_bucket_metadata_if_absent<'a>(api: Arc<ECStore>, bucket: &'a str) -> BoxFuture<'a, Result<bool>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::remove_bucket_metadata_if_absent(api, bucket).await })
-}
-
 pub(crate) fn update_bucket_metadata_config<'a>(
     bucket: &'a str,
     config_file: &'a str,
@@ -2676,40 +2153,6 @@ pub(crate) async fn update_versioned_bucket_replication(
     let updated = ecstore_bucket::metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation).await?;
     record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_REPLICATION_CONFIG);
     Ok(updated)
-}
-
-pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await })
-}
-
-pub(crate) fn acquire_scanner_bucket_incarnation_fence<'a>(
-    bucket: &'a str,
-    incarnation: uuid::Uuid,
-    owner_id: uuid::Uuid,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::acquire_scanner_bucket_incarnation_fence(bucket, incarnation, owner_id).await
-    })
-}
-
-pub(crate) fn acquire_scanner_bucket_incarnation_read_fence<'a>(
-    bucket: &'a str,
-    incarnation: uuid::Uuid,
-    owner_id: uuid::Uuid,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::ScannerBucketIncarnationReadGuard>> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::acquire_scanner_bucket_incarnation_read_fence(bucket, incarnation, owner_id).await
-    })
-}
-
-pub(crate) fn update_bucket_targets_under_transaction_lock<'a>(
-    guard: &'a ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
-    bucket: &'a str,
-    data: Vec<u8>,
-) -> BoxFuture<'a, Result<time::OffsetDateTime>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(guard, bucket, data).await })
 }
 
 fn record_scanner_maintenance_config_change(bucket: &str, config_file: &str) {
@@ -2773,51 +2216,10 @@ pub(crate) fn is_err_version_not_found(err: &Error) -> bool {
     ecstore_error::is_err_version_not_found(err)
 }
 
-pub(crate) fn get_global_lock_client() -> Option<Arc<dyn rustfs_lock::client::LockClient>> {
-    ecstore_runtime::global_lock_client()
-}
-
-pub(crate) fn get_global_lock_clients() -> Option<Arc<std::collections::HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>>
-{
-    ecstore_runtime::global_lock_clients()
-}
-
-pub(crate) fn get_global_bucket_monitor() -> Option<Arc<BucketBandwidthMonitor>> {
-    ecstore_runtime::bucket_monitor()
-}
-
-pub(crate) fn get_global_endpoints_opt() -> Option<EndpointServerPools> {
-    ecstore_runtime::endpoint_pools()
-}
-
-pub(crate) fn get_global_deployment_id() -> Option<String> {
-    ecstore_runtime::deployment_id()
-}
-
-pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
-    ecstore_runtime::region()
-}
-
-pub(crate) fn global_rustfs_port() -> u16 {
-    ecstore_runtime::rustfs_port()
-}
-
-pub(crate) fn get_global_tier_config_mgr() -> Arc<tokio::sync::RwLock<TierConfigMgr>> {
-    ecstore_runtime::global_tier_config_mgr()
-}
-
-pub(crate) fn set_object_store_resolver(resolver: Arc<ObjectStoreResolver>) -> bool {
-    ecstore_global::set_object_store_resolver(resolver)
-}
-
 pub(crate) fn set_workload_admission_snapshot_provider(
     provider: WorkloadAdmissionSnapshotProviderRef,
 ) -> std::result::Result<(), WorkloadAdmissionSnapshotProviderRef> {
     rustfs_ecstore::set_workload_admission_snapshot_provider(provider)
-}
-
-pub(crate) fn get_global_notification_sys() -> Option<Arc<NotificationSys>> {
-    ecstore_notification::get_global_notification_sys()
 }
 
 pub(crate) fn is_dist_erasure() -> BoxFuture<'static, bool> {
@@ -2831,10 +2233,6 @@ pub(crate) fn collect_local_metrics<'a>(
     Box::pin(async move { ecstore_metrics::collect_local_metrics(types, opts).await })
 }
 
-pub(crate) fn verify_rpc_signature(url: &str, method: &http::Method, headers: &http::HeaderMap) -> std::io::Result<()> {
-    ecstore_rpc::verify_rpc_signature(url, method, headers)
-}
-
 #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
 pub(crate) fn check_and_record_signed_rpc_nonce(
     headers: &http::HeaderMap,
@@ -2846,99 +2244,9 @@ pub(crate) fn check_and_record_signed_rpc_nonce(
     ecstore_rpc::check_and_record_signed_rpc_nonce(headers, nonce, rpc_path, operation, backend)
 }
 
-pub(crate) fn check_and_record_signed_rpc_nonce_for_peer(
-    headers: &http::HeaderMap,
-    nonce: uuid::Uuid,
-    rpc_path: &str,
-    operation: &'static str,
-    backend: &'static str,
-    peer: Option<std::net::IpAddr>,
-) -> std::io::Result<()> {
-    ecstore_rpc::check_and_record_signed_rpc_nonce_for_peer(headers, nonce, rpc_path, operation, backend, peer)
-}
-
-pub(crate) fn verify_put_file_auth_trailer(
-    url: &str,
-    method: &http::Method,
-    nonce: uuid::Uuid,
-    trailer: &[u8],
-) -> std::io::Result<String> {
-    ecstore_rpc::verify_put_file_auth_trailer(url, method, nonce, trailer)
-}
-
-pub(crate) fn sign_ns_scanner_tier_registry_preflight_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_tier_registry_preflight_capability(challenge, server_epoch)
-}
-
-pub(crate) fn sign_ns_scanner_usage_watch_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_usage_watch_capability(challenge, server_epoch)
-}
-
-pub(crate) fn sign_ns_scanner_capability_with_usage_capabilities(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-    supports_tier_registry_generation: bool,
-    supports_checkpoint_coverage: bool,
-    supports_durable_progress: bool,
-    supports_complete_observation: bool,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_capability_with_usage_capabilities(
-        challenge,
-        server_epoch,
-        supports_tier_registry_generation,
-        supports_checkpoint_coverage,
-        supports_durable_progress,
-        supports_complete_observation,
-    )
-}
-
-pub(crate) fn sign_put_file_capability(
-    challenge: uuid::Uuid,
-    server_epoch: uuid::Uuid,
-    version: u16,
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_put_file_capability(challenge, server_epoch, version)
-}
-
-pub(crate) fn verify_tonic_rpc_signature_with_bootstrap_and_peer(
-    audience: &str,
-    path: &str,
-    headers: &http::HeaderMap,
-    allow_replay_scope_bootstrap: bool,
-    peer: Option<std::net::IpAddr>,
-) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_rpc_signature_with_bootstrap_and_peer(audience, path, headers, allow_replay_scope_bootstrap, peer)
-}
-
-pub(crate) fn rpc_auth_is_resource_exhausted(error: &std::io::Error) -> bool {
-    ecstore_rpc::rpc_auth_is_resource_exhausted(error)
-}
-
-pub(crate) fn tonic_rpc_auth_failure_reason(error: &std::io::Error) -> &'static str {
-    ecstore_rpc::tonic_rpc_auth_failure_reason(error)
-}
-
-pub(crate) fn tonic_boot_epoch_challenge(headers: &http::HeaderMap) -> std::io::Result<Option<uuid::Uuid>> {
-    ecstore_rpc::tonic_boot_epoch_challenge(headers)
-}
-
 #[cfg(test)]
 pub(crate) fn tonic_boot_epoch_response_headers(audience: &str, challenge: uuid::Uuid) -> std::io::Result<http::HeaderMap> {
     ecstore_rpc::tonic_boot_epoch_response_headers(audience, challenge)
-}
-
-pub(crate) fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
-    audience: &str,
-    challenge: uuid::Uuid,
-    include_msgpack_manifest: bool,
-) -> std::io::Result<http::HeaderMap> {
-    ecstore_rpc::tonic_boot_epoch_response_headers_with_local_fleet_capabilities(audience, challenge, include_msgpack_manifest)
 }
 
 #[cfg(test)]
@@ -2964,40 +2272,6 @@ pub(crate) fn verify_tonic_peer_capability_bitset_response(
     headers: &http::HeaderMap,
 ) -> std::io::Result<ecstore_rpc::PeerCapabilityBitsetObservation> {
     ecstore_rpc::verify_tonic_peer_capability_bitset_response(audience, challenge, expected_topology_fingerprint, headers)
-}
-
-pub(crate) fn tonic_msgpack_manifest_capability_requested(headers: &http::HeaderMap) -> bool {
-    ecstore_rpc::tonic_msgpack_manifest_capability_requested(headers)
-}
-
-pub(crate) fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_canonical_body_digest(request, canonical_body)
-}
-
-pub(crate) fn verify_tonic_canonical_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_canonical_body_sha256(request, sha256)
-}
-
-pub(crate) fn verify_tonic_mutation_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_digest(request, canonical_body)
-}
-
-pub(crate) fn verify_tonic_mutation_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_sha256(request, sha256)
-}
-
-pub(crate) fn hash_canonical_body<F>(write: F) -> std::result::Result<[u8; 32], std::num::TryFromIntError>
-where
-    F: FnOnce(&mut ecstore_rpc::CanonicalSha256Sink) -> std::result::Result<(), std::num::TryFromIntError>,
-{
-    ecstore_rpc::hash_canonical_body(write)
-}
-
-pub(crate) fn verify_tonic_mutation_body_digest_reject_unsigned<T>(
-    request: &tonic::Request<T>,
-    canonical_body: &[u8],
-) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_mutation_body_digest_reject_unsigned(request, canonical_body)
 }
 
 #[cfg(test)]

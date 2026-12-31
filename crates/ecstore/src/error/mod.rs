@@ -449,6 +449,18 @@ impl StorageError {
         None
     }
 
+    /// A required lock or fence is unavailable. Keep measured quorum counts
+    /// explicit at acquisition sites.
+    pub(crate) fn namespace_lock_unavailable(mode: &'static str, bucket: &str, object: impl Into<String>) -> Self {
+        Self::NamespaceLockQuorumUnavailable {
+            mode,
+            bucket: bucket.to_owned(),
+            object: object.into(),
+            required: 1,
+            achieved: 0,
+        }
+    }
+
     pub fn other<E>(error: E) -> Self
     where
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -516,57 +528,95 @@ impl From<HTTPRangeError> for StorageError {
     }
 }
 
+// These unit variants have the same identity across layers. Keep payloads,
+// lossy mappings and the decision to reject a conversion at each call site.
+macro_rules! map_unit_errors {
+    (storage, $($conversion:tt)+) => {
+        map_unit_errors!(@shared [
+            NotImplemented,
+            StorageFull,
+            SlowDown,
+            DeleteRecoveryLegacyAmbiguous,
+            DecommissionNotStarted,
+            DoneForNow,
+            DecommissionAlreadyRunning,
+            RebalanceAlreadyRunning,
+            OperationCanceled,
+            NotFirstDisk,
+            FirstDiskWait,
+            ConfigNotFound,
+            PreconditionFailed,
+            NotModified,
+            RemoteNotInitialized,
+        ] $($conversion)+)
+    };
+    (disk, $($conversion:tt)+) => {
+        map_unit_errors!(@shared [] $($conversion)+)
+    };
+    (@shared [$($extra:ident,)*] $($conversion:tt)+) => {
+        map_unit_errors!(@match [
+            FaultyDisk,
+            DiskFull,
+            VolumeNotFound,
+            VolumeExists,
+            FileNotFound,
+            FileVersionNotFound,
+            FileNameTooLong,
+            FileAccessDenied,
+            FileCorrupt,
+            MetadataGenerationSplit,
+            IsNotRegular,
+            VolumeNotEmpty,
+            VolumeAccessDenied,
+            CorruptedFormat,
+            CorruptedBackend,
+            UnformattedDisk,
+            DiskNotFound,
+            MaxVersionsExceeded,
+            InconsistentDisk,
+            UnsupportedDisk,
+            DiskNotDir,
+            DiskOngoingReq,
+            PathNotFound,
+            BitrotHashAlgoInvalid,
+            CrossDeviceLink,
+            LessData,
+            MoreData,
+            OutdatedXLMeta,
+            PartMissingOrCorrupt,
+            ShortWrite,
+            SourceStalled,
+            Timeout,
+            InvalidPath,
+            DriveIsRoot,
+            FaultyRemoteDisk,
+            DiskAccessDenied,
+            Unexpected,
+            MethodNotAllowed,
+            DeleteRecoveryWorkLimit,
+            ErasureReadQuorum,
+            ErasureWriteQuorum,
+            TooManyOpenFiles,
+            NoHealRequired,
+            ConditionalDeleteConflict,
+            GuardedDeleteUnsupported,
+            $($extra,)*
+        ] $($conversion)+)
+    };
+    (@match [$($unit:ident,)+] $value:expr, $from:ident => $to:ident, { $($other:tt)* }) => {
+        match $value {
+            $($from::$unit => $to::$unit,)+
+            $($other)*
+        }
+    };
+}
+
 impl From<DiskError> for StorageError {
     fn from(e: DiskError) -> Self {
-        match e {
+        map_unit_errors!(disk, e, DiskError => StorageError, {
             DiskError::Io(io_error) => StorageError::Io(io_error),
-            DiskError::MaxVersionsExceeded => StorageError::MaxVersionsExceeded,
-            DiskError::Unexpected => StorageError::Unexpected,
-            DiskError::CorruptedFormat => StorageError::CorruptedFormat,
-            DiskError::CorruptedBackend => StorageError::CorruptedBackend,
-            DiskError::UnformattedDisk => StorageError::UnformattedDisk,
-            DiskError::InconsistentDisk => StorageError::InconsistentDisk,
-            DiskError::UnsupportedDisk => StorageError::UnsupportedDisk,
-            DiskError::DiskFull => StorageError::DiskFull,
-            DiskError::DiskNotDir => StorageError::DiskNotDir,
-            DiskError::DiskNotFound => StorageError::DiskNotFound,
-            DiskError::DiskOngoingReq => StorageError::DiskOngoingReq,
-            DiskError::DriveIsRoot => StorageError::DriveIsRoot,
-            DiskError::FaultyRemoteDisk => StorageError::FaultyRemoteDisk,
-            DiskError::FaultyDisk => StorageError::FaultyDisk,
-            DiskError::DiskAccessDenied => StorageError::DiskAccessDenied,
-            DiskError::FileNotFound => StorageError::FileNotFound,
-            DiskError::FileVersionNotFound => StorageError::FileVersionNotFound,
-            DiskError::TooManyOpenFiles => StorageError::TooManyOpenFiles,
-            DiskError::FileNameTooLong => StorageError::FileNameTooLong,
-            DiskError::VolumeExists => StorageError::VolumeExists,
-            DiskError::IsNotRegular => StorageError::IsNotRegular,
-            DiskError::PathNotFound => StorageError::PathNotFound,
-            DiskError::VolumeNotFound => StorageError::VolumeNotFound,
-            DiskError::VolumeNotEmpty => StorageError::VolumeNotEmpty,
-            DiskError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
-            DiskError::FileAccessDenied => StorageError::FileAccessDenied,
-            DiskError::FileCorrupt => StorageError::FileCorrupt,
-            DiskError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
-            DiskError::BitrotHashAlgoInvalid => StorageError::BitrotHashAlgoInvalid,
-            DiskError::CrossDeviceLink => StorageError::CrossDeviceLink,
-            DiskError::LessData => StorageError::LessData,
-            DiskError::MoreData => StorageError::MoreData,
-            DiskError::OutdatedXLMeta => StorageError::OutdatedXLMeta,
-            DiskError::PartMissingOrCorrupt => StorageError::PartMissingOrCorrupt,
-            DiskError::NoHealRequired => StorageError::NoHealRequired,
-            DiskError::MethodNotAllowed => StorageError::MethodNotAllowed,
-            DiskError::ErasureReadQuorum => StorageError::ErasureReadQuorum,
-            DiskError::ErasureWriteQuorum => StorageError::ErasureWriteQuorum,
-            DiskError::ShortWrite => StorageError::ShortWrite,
-            DiskError::SourceStalled => StorageError::SourceStalled,
-            DiskError::Timeout => StorageError::Timeout,
-            DiskError::InvalidPath => StorageError::InvalidPath,
-            DiskError::ConditionalDeleteConflict => StorageError::ConditionalDeleteConflict,
-            DiskError::GuardedDeleteUnsupported => StorageError::GuardedDeleteUnsupported,
-            DiskError::DeleteRecoveryWorkLimit => StorageError::DeleteRecoveryWorkLimit,
             DiskError::RemoteClientUnavailable(detail) => StorageError::RemoteClientUnavailable(detail),
-        }
+        })
     }
 }
 
@@ -583,58 +633,13 @@ impl StorageError {
     /// everything else comes back as `Err(self)` so the caller decides what
     /// crossing the boundary means for it.
     pub fn narrow_to_disk(self) -> core::result::Result<DiskError, StorageError> {
-        Ok(match self {
+        Ok(map_unit_errors!(disk, self, StorageError => DiskError, {
             StorageError::Io(io_error) => io_error.into(),
-            StorageError::Unexpected => DiskError::Unexpected,
-            StorageError::FileNotFound => DiskError::FileNotFound,
-            StorageError::FileVersionNotFound => DiskError::FileVersionNotFound,
-            StorageError::FileCorrupt => DiskError::FileCorrupt,
-            StorageError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
-            StorageError::MethodNotAllowed => DiskError::MethodNotAllowed,
             StorageError::StorageFull => DiskError::DiskFull,
             StorageError::SlowDown => DiskError::TooManyOpenFiles,
-            StorageError::DeleteRecoveryWorkLimit => DiskError::DeleteRecoveryWorkLimit,
-            StorageError::MaxVersionsExceeded => DiskError::MaxVersionsExceeded,
-            StorageError::InconsistentDisk => DiskError::InconsistentDisk,
-            StorageError::UnsupportedDisk => DiskError::UnsupportedDisk,
-            StorageError::DiskNotDir => DiskError::DiskNotDir,
-            StorageError::DiskOngoingReq => DiskError::DiskOngoingReq,
-            StorageError::PathNotFound => DiskError::PathNotFound,
-            StorageError::BitrotHashAlgoInvalid => DiskError::BitrotHashAlgoInvalid,
-            StorageError::CrossDeviceLink => DiskError::CrossDeviceLink,
-            StorageError::LessData => DiskError::LessData,
-            StorageError::MoreData => DiskError::MoreData,
-            StorageError::OutdatedXLMeta => DiskError::OutdatedXLMeta,
-            StorageError::PartMissingOrCorrupt => DiskError::PartMissingOrCorrupt,
-            StorageError::ShortWrite => DiskError::ShortWrite,
-            StorageError::SourceStalled => DiskError::SourceStalled,
-            StorageError::Timeout => DiskError::Timeout,
-            StorageError::InvalidPath => DiskError::InvalidPath,
-            StorageError::ConditionalDeleteConflict => DiskError::ConditionalDeleteConflict,
-            StorageError::GuardedDeleteUnsupported => DiskError::GuardedDeleteUnsupported,
-            StorageError::ErasureReadQuorum => DiskError::ErasureReadQuorum,
-            StorageError::ErasureWriteQuorum => DiskError::ErasureWriteQuorum,
-            StorageError::TooManyOpenFiles => DiskError::TooManyOpenFiles,
-            StorageError::NoHealRequired => DiskError::NoHealRequired,
-            StorageError::CorruptedFormat => DiskError::CorruptedFormat,
-            StorageError::CorruptedBackend => DiskError::CorruptedBackend,
-            StorageError::UnformattedDisk => DiskError::UnformattedDisk,
-            StorageError::DiskNotFound => DiskError::DiskNotFound,
-            StorageError::FaultyDisk => DiskError::FaultyDisk,
-            StorageError::DiskFull => DiskError::DiskFull,
-            StorageError::VolumeNotFound => DiskError::VolumeNotFound,
-            StorageError::VolumeExists => DiskError::VolumeExists,
-            StorageError::FileNameTooLong => DiskError::FileNameTooLong,
-            StorageError::FaultyRemoteDisk => DiskError::FaultyRemoteDisk,
-            StorageError::DiskAccessDenied => DiskError::DiskAccessDenied,
-            StorageError::DriveIsRoot => DiskError::DriveIsRoot,
-            StorageError::IsNotRegular => DiskError::IsNotRegular,
-            StorageError::VolumeNotEmpty => DiskError::VolumeNotEmpty,
-            StorageError::VolumeAccessDenied => DiskError::VolumeAccessDenied,
-            StorageError::FileAccessDenied => DiskError::FileAccessDenied,
             StorageError::RemoteClientUnavailable(detail) => DiskError::RemoteClientUnavailable(detail),
             val => return Err(val),
-        })
+        }))
     }
 
     /// Same contract as [`StorageError::narrow_to_disk`], for the
@@ -721,7 +726,7 @@ impl PartialEq for StorageError {
 
 impl Clone for StorageError {
     fn clone(&self) -> Self {
-        match self {
+        map_unit_errors!(storage, self, StorageError => StorageError, {
             StorageError::Io(e) => {
                 if let Some(header) = self.multipart_part_required_checksum_header() {
                     return Self::other(MultipartPartChecksumRequired { header });
@@ -751,47 +756,7 @@ impl Clone for StorageError {
                     StorageError::Io(std::io::Error::new(e.kind(), e.to_string()))
                 }
             }
-            StorageError::FaultyDisk => StorageError::FaultyDisk,
-            StorageError::DiskFull => StorageError::DiskFull,
-            StorageError::VolumeNotFound => StorageError::VolumeNotFound,
-            StorageError::VolumeExists => StorageError::VolumeExists,
-            StorageError::FileNotFound => StorageError::FileNotFound,
-            StorageError::FileVersionNotFound => StorageError::FileVersionNotFound,
-            StorageError::FileNameTooLong => StorageError::FileNameTooLong,
-            StorageError::FileAccessDenied => StorageError::FileAccessDenied,
-            StorageError::FileCorrupt => StorageError::FileCorrupt,
-            StorageError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
-            StorageError::IsNotRegular => StorageError::IsNotRegular,
-            StorageError::VolumeNotEmpty => StorageError::VolumeNotEmpty,
-            StorageError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
-            StorageError::CorruptedFormat => StorageError::CorruptedFormat,
-            StorageError::CorruptedBackend => StorageError::CorruptedBackend,
-            StorageError::UnformattedDisk => StorageError::UnformattedDisk,
-            StorageError::DiskNotFound => StorageError::DiskNotFound,
-            StorageError::MaxVersionsExceeded => StorageError::MaxVersionsExceeded,
-            StorageError::InconsistentDisk => StorageError::InconsistentDisk,
-            StorageError::UnsupportedDisk => StorageError::UnsupportedDisk,
-            StorageError::DiskNotDir => StorageError::DiskNotDir,
-            StorageError::DiskOngoingReq => StorageError::DiskOngoingReq,
-            StorageError::PathNotFound => StorageError::PathNotFound,
-            StorageError::BitrotHashAlgoInvalid => StorageError::BitrotHashAlgoInvalid,
-            StorageError::CrossDeviceLink => StorageError::CrossDeviceLink,
-            StorageError::LessData => StorageError::LessData,
-            StorageError::MoreData => StorageError::MoreData,
-            StorageError::OutdatedXLMeta => StorageError::OutdatedXLMeta,
-            StorageError::PartMissingOrCorrupt => StorageError::PartMissingOrCorrupt,
-            StorageError::ShortWrite => StorageError::ShortWrite,
-            StorageError::SourceStalled => StorageError::SourceStalled,
-            StorageError::Timeout => StorageError::Timeout,
-            StorageError::InvalidPath => StorageError::InvalidPath,
-            StorageError::DriveIsRoot => StorageError::DriveIsRoot,
-            StorageError::FaultyRemoteDisk => StorageError::FaultyRemoteDisk,
-            StorageError::DiskAccessDenied => StorageError::DiskAccessDenied,
-            StorageError::Unexpected => StorageError::Unexpected,
-            StorageError::ConfigNotFound => StorageError::ConfigNotFound,
-            StorageError::NotImplemented => StorageError::NotImplemented,
             StorageError::InvalidArgument(a, b, c) => StorageError::InvalidArgument(a.clone(), b.clone(), c.clone()),
-            StorageError::MethodNotAllowed => StorageError::MethodNotAllowed,
             StorageError::BucketNotFound(a) => StorageError::BucketNotFound(a.clone()),
             StorageError::BucketNotEmpty(a) => StorageError::BucketNotEmpty(a.clone()),
             StorageError::BucketNotEmptyWithDetails { bucket, details } => StorageError::BucketNotEmptyWithDetails {
@@ -801,9 +766,6 @@ impl Clone for StorageError {
             StorageError::BucketNameInvalid(a) => StorageError::BucketNameInvalid(a.clone()),
             StorageError::ObjectNameInvalid(a, b) => StorageError::ObjectNameInvalid(a.clone(), b.clone()),
             StorageError::BucketExists(a) => StorageError::BucketExists(a.clone()),
-            StorageError::StorageFull => StorageError::StorageFull,
-            StorageError::SlowDown => StorageError::SlowDown,
-            StorageError::DeleteRecoveryLegacyAmbiguous => StorageError::DeleteRecoveryLegacyAmbiguous,
             StorageError::DeleteRecoveryGenerationConflict {
                 bucket,
                 object,
@@ -813,7 +775,6 @@ impl Clone for StorageError {
                 object: object.clone(),
                 transaction: *transaction,
             },
-            StorageError::DeleteRecoveryWorkLimit => StorageError::DeleteRecoveryWorkLimit,
             StorageError::PrefixAccessDenied(a, b) => StorageError::PrefixAccessDenied(a.clone(), b.clone()),
             StorageError::InvalidUploadIDKeyCombination(a, b) => {
                 StorageError::InvalidUploadIDKeyCombination(a.clone(), b.clone())
@@ -832,15 +793,10 @@ impl Clone for StorageError {
                 StorageError::DataMovementOverwriteErr(a.clone(), b.clone(), c.clone())
             }
             StorageError::ObjectExistsAsDirectory(a, b) => StorageError::ObjectExistsAsDirectory(a.clone(), b.clone()),
-            // StorageError::InsufficientReadQuorum => StorageError::InsufficientReadQuorum,
-            // StorageError::InsufficientWriteQuorum => StorageError::InsufficientWriteQuorum,
-            StorageError::DecommissionNotStarted => StorageError::DecommissionNotStarted,
             StorageError::InvalidPart(a, b, c) => StorageError::InvalidPart(*a, b.clone(), c.clone()),
             StorageError::EntityTooSmall(a, b, c) => StorageError::EntityTooSmall(*a, *b, *c),
             StorageError::EntityTooLarge(a, b) => StorageError::EntityTooLarge(*a, *b),
             StorageError::MultipartCompletionMismatch(field) => StorageError::MultipartCompletionMismatch(field),
-            StorageError::DoneForNow => StorageError::DoneForNow,
-            StorageError::DecommissionAlreadyRunning => StorageError::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(message) => StorageError::DecommissionCapacity(message.clone()),
             StorageError::DecommissionCapacityBlocked { message } => StorageError::DecommissionCapacityBlocked {
                 message: message.clone(),
@@ -848,7 +804,6 @@ impl Clone for StorageError {
             StorageError::DecommissionCapacityGateBusy { target_pool_index } => StorageError::DecommissionCapacityGateBusy {
                 target_pool_index: *target_pool_index,
             },
-            StorageError::RebalanceAlreadyRunning => StorageError::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate {
                 operation,
                 pool_index,
@@ -858,11 +813,6 @@ impl Clone for StorageError {
                 pool_index: *pool_index,
                 reason,
             },
-            StorageError::OperationCanceled => StorageError::OperationCanceled,
-            StorageError::ErasureReadQuorum => StorageError::ErasureReadQuorum,
-            StorageError::ErasureWriteQuorum => StorageError::ErasureWriteQuorum,
-            StorageError::NotFirstDisk => StorageError::NotFirstDisk,
-            StorageError::FirstDiskWait => StorageError::FirstDiskWait,
             StorageError::UnsupportedSnsdExpansion { configured_drives } => StorageError::UnsupportedSnsdExpansion {
                 configured_drives: *configured_drives,
             },
@@ -877,15 +827,9 @@ impl Clone for StorageError {
                 configured_drives: *configured_drives,
                 configured_set_drive_count: *configured_set_drive_count,
             },
-            StorageError::TooManyOpenFiles => StorageError::TooManyOpenFiles,
-            StorageError::NoHealRequired => StorageError::NoHealRequired,
             StorageError::Lock(e) => StorageError::Lock(e.clone()),
             StorageError::InsufficientReadQuorum(a, b) => StorageError::InsufficientReadQuorum(a.clone(), b.clone()),
             StorageError::InsufficientWriteQuorum(a, b) => StorageError::InsufficientWriteQuorum(a.clone(), b.clone()),
-            StorageError::PreconditionFailed => StorageError::PreconditionFailed,
-            StorageError::ConditionalDeleteConflict => StorageError::ConditionalDeleteConflict,
-            StorageError::GuardedDeleteUnsupported => StorageError::GuardedDeleteUnsupported,
-            StorageError::NotModified => StorageError::NotModified,
             StorageError::InvalidPartNumber(a) => StorageError::InvalidPartNumber(*a),
             StorageError::InvalidRangeSpec(a) => StorageError::InvalidRangeSpec(a.clone()),
             StorageError::NamespaceLockQuorumUnavailable {
@@ -906,69 +850,25 @@ impl Clone for StorageError {
                 limit: *limit,
             },
             StorageError::RemoteClientUnavailable(detail) => StorageError::RemoteClientUnavailable(detail.clone()),
-            StorageError::RemoteNotInitialized => StorageError::RemoteNotInitialized,
-        }
+        })
     }
 }
 
 impl StorageError {
     /// Stable classification without error payloads or storage paths.
     pub fn code(&self) -> StorageErrorCode {
-        match self {
+        map_unit_errors!(storage, self, StorageError => StorageErrorCode, {
             StorageError::Io(_) => StorageErrorCode::Io,
-            StorageError::FaultyDisk => StorageErrorCode::FaultyDisk,
-            StorageError::DiskFull => StorageErrorCode::DiskFull,
-            StorageError::VolumeNotFound => StorageErrorCode::VolumeNotFound,
-            StorageError::VolumeExists => StorageErrorCode::VolumeExists,
-            StorageError::FileNotFound => StorageErrorCode::FileNotFound,
-            StorageError::FileVersionNotFound => StorageErrorCode::FileVersionNotFound,
-            StorageError::FileNameTooLong => StorageErrorCode::FileNameTooLong,
-            StorageError::FileAccessDenied => StorageErrorCode::FileAccessDenied,
-            StorageError::FileCorrupt => StorageErrorCode::FileCorrupt,
-            StorageError::MetadataGenerationSplit => StorageErrorCode::MetadataGenerationSplit,
-            StorageError::IsNotRegular => StorageErrorCode::IsNotRegular,
-            StorageError::VolumeNotEmpty => StorageErrorCode::VolumeNotEmpty,
-            StorageError::VolumeAccessDenied => StorageErrorCode::VolumeAccessDenied,
-            StorageError::CorruptedFormat => StorageErrorCode::CorruptedFormat,
-            StorageError::CorruptedBackend => StorageErrorCode::CorruptedBackend,
-            StorageError::UnformattedDisk => StorageErrorCode::UnformattedDisk,
-            StorageError::DiskNotFound => StorageErrorCode::DiskNotFound,
-            StorageError::MaxVersionsExceeded => StorageErrorCode::MaxVersionsExceeded,
-            StorageError::InconsistentDisk => StorageErrorCode::InconsistentDisk,
-            StorageError::UnsupportedDisk => StorageErrorCode::UnsupportedDisk,
-            StorageError::DiskNotDir => StorageErrorCode::DiskNotDir,
-            StorageError::DiskOngoingReq => StorageErrorCode::DiskOngoingReq,
-            StorageError::PathNotFound => StorageErrorCode::PathNotFound,
-            StorageError::BitrotHashAlgoInvalid => StorageErrorCode::BitrotHashAlgoInvalid,
-            StorageError::CrossDeviceLink => StorageErrorCode::CrossDeviceLink,
-            StorageError::LessData => StorageErrorCode::LessData,
-            StorageError::MoreData => StorageErrorCode::MoreData,
-            StorageError::OutdatedXLMeta => StorageErrorCode::OutdatedXLMeta,
-            StorageError::PartMissingOrCorrupt => StorageErrorCode::PartMissingOrCorrupt,
-            StorageError::ShortWrite => StorageErrorCode::ShortWrite,
-            StorageError::SourceStalled => StorageErrorCode::SourceStalled,
-            StorageError::Timeout => StorageErrorCode::Timeout,
-            StorageError::InvalidPath => StorageErrorCode::InvalidPath,
-            StorageError::DriveIsRoot => StorageErrorCode::DriveIsRoot,
-            StorageError::FaultyRemoteDisk => StorageErrorCode::FaultyRemoteDisk,
-            StorageError::DiskAccessDenied => StorageErrorCode::DiskAccessDenied,
-            StorageError::Unexpected => StorageErrorCode::Unexpected,
-            StorageError::NotImplemented => StorageErrorCode::NotImplemented,
             StorageError::InvalidArgument(_, _, _) | StorageError::MultipartCompletionMismatch(_) => {
                 StorageErrorCode::InvalidArgument
             }
-            StorageError::MethodNotAllowed => StorageErrorCode::MethodNotAllowed,
             StorageError::BucketNotFound(_) => StorageErrorCode::BucketNotFound,
             StorageError::BucketNotEmpty(_) | StorageError::BucketNotEmptyWithDetails { .. } => StorageErrorCode::BucketNotEmpty,
             StorageError::BucketNameInvalid(_) => StorageErrorCode::BucketNameInvalid,
             StorageError::ObjectNameInvalid(_, _) => StorageErrorCode::ObjectNameInvalid,
             StorageError::BucketExists(_) => StorageErrorCode::BucketExists,
-            StorageError::StorageFull => StorageErrorCode::StorageFull,
-            StorageError::SlowDown => StorageErrorCode::SlowDown,
-            StorageError::DeleteRecoveryLegacyAmbiguous => StorageErrorCode::DeleteRecoveryLegacyAmbiguous,
             // Only the inspecting coordinator has the evidence to park a specific responsibility.
             StorageError::DeleteRecoveryGenerationConflict { .. } => StorageErrorCode::OutdatedXLMeta,
-            StorageError::DeleteRecoveryWorkLimit => StorageErrorCode::DeleteRecoveryWorkLimit,
             StorageError::PrefixAccessDenied(_, _) => StorageErrorCode::PrefixAccessDenied,
             StorageError::InvalidUploadIDKeyCombination(_, _) => StorageErrorCode::InvalidUploadIDKeyCombination,
             StorageError::MalformedUploadID(_) => StorageErrorCode::MalformedUploadID,
@@ -982,44 +882,27 @@ impl StorageError {
             StorageError::InvalidVersionID(_, _, _) => StorageErrorCode::InvalidVersionID,
             StorageError::DataMovementOverwriteErr(_, _, _) => StorageErrorCode::DataMovementOverwriteErr,
             StorageError::ObjectExistsAsDirectory(_, _) => StorageErrorCode::ObjectExistsAsDirectory,
-            StorageError::DecommissionNotStarted => StorageErrorCode::DecommissionNotStarted,
             StorageError::InvalidPart(_, _, _) => StorageErrorCode::InvalidPart,
-            StorageError::DoneForNow => StorageErrorCode::DoneForNow,
-            StorageError::DecommissionAlreadyRunning => StorageErrorCode::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(_) => StorageErrorCode::InvalidArgument,
             StorageError::DecommissionCapacityBlocked { .. } => StorageErrorCode::StorageFull,
             StorageError::DecommissionCapacityGateBusy { .. } => StorageErrorCode::StorageFull,
-            StorageError::RebalanceAlreadyRunning => StorageErrorCode::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate { .. } => StorageErrorCode::InvalidArgument,
-            StorageError::OperationCanceled => StorageErrorCode::OperationCanceled,
-            StorageError::ErasureReadQuorum => StorageErrorCode::ErasureReadQuorum,
-            StorageError::ErasureWriteQuorum => StorageErrorCode::ErasureWriteQuorum,
-            StorageError::NotFirstDisk => StorageErrorCode::NotFirstDisk,
-            StorageError::FirstDiskWait => StorageErrorCode::FirstDiskWait,
             // Topology diagnostics reuse the existing wire code; they are
             // not disk errors and must retain their local identity for retry classification.
             StorageError::UnsupportedSnsdExpansion { .. } | StorageError::PoolTopologyMismatch { .. } => {
                 StorageErrorCode::InvalidArgument
             }
-            StorageError::ConfigNotFound => StorageErrorCode::ConfigNotFound,
-            StorageError::TooManyOpenFiles => StorageErrorCode::TooManyOpenFiles,
-            StorageError::NoHealRequired => StorageErrorCode::NoHealRequired,
             StorageError::Lock(_) => StorageErrorCode::Lock,
             StorageError::InsufficientReadQuorum(_, _) => StorageErrorCode::InsufficientReadQuorum,
             StorageError::InsufficientWriteQuorum(_, _) => StorageErrorCode::InsufficientWriteQuorum,
-            StorageError::PreconditionFailed => StorageErrorCode::PreconditionFailed,
-            StorageError::ConditionalDeleteConflict => StorageErrorCode::ConditionalDeleteConflict,
-            StorageError::GuardedDeleteUnsupported => StorageErrorCode::GuardedDeleteUnsupported,
             StorageError::EntityTooSmall(_, _, _) => StorageErrorCode::EntityTooSmall,
             StorageError::EntityTooLarge(_, _) => StorageErrorCode::EntityTooLarge,
             StorageError::InvalidRangeSpec(_) => StorageErrorCode::InvalidRangeSpec,
-            StorageError::NotModified => StorageErrorCode::NotModified,
             StorageError::InvalidPartNumber(_) => StorageErrorCode::InvalidPartNumber,
             StorageError::NamespaceLockQuorumUnavailable { .. } => StorageErrorCode::NamespaceLockQuorumUnavailable,
             StorageError::QuotaExceeded { .. } => StorageErrorCode::QuotaExceeded,
             StorageError::RemoteClientUnavailable(_) => StorageErrorCode::RemoteClientUnavailable,
-            StorageError::RemoteNotInitialized => StorageErrorCode::RemoteNotInitialized,
-        }
+        })
     }
 
     pub fn to_u32(&self) -> u32 {
@@ -1027,136 +910,71 @@ impl StorageError {
     }
 
     pub fn from_u32(error: u32) -> Option<Self> {
-        match StorageErrorCode::from_u32(error)? {
-            StorageErrorCode::Io => Some(StorageError::Io(std::io::Error::other("Io error"))),
-            StorageErrorCode::FaultyDisk => Some(StorageError::FaultyDisk),
-            StorageErrorCode::DiskFull => Some(StorageError::DiskFull),
-            StorageErrorCode::VolumeNotFound => Some(StorageError::VolumeNotFound),
-            StorageErrorCode::VolumeExists => Some(StorageError::VolumeExists),
-            StorageErrorCode::FileNotFound => Some(StorageError::FileNotFound),
-            StorageErrorCode::FileVersionNotFound => Some(StorageError::FileVersionNotFound),
-            StorageErrorCode::FileNameTooLong => Some(StorageError::FileNameTooLong),
-            StorageErrorCode::FileAccessDenied => Some(StorageError::FileAccessDenied),
-            StorageErrorCode::FileCorrupt => Some(StorageError::FileCorrupt),
-            StorageErrorCode::MetadataGenerationSplit => Some(StorageError::MetadataGenerationSplit),
-            StorageErrorCode::IsNotRegular => Some(StorageError::IsNotRegular),
-            StorageErrorCode::VolumeNotEmpty => Some(StorageError::VolumeNotEmpty),
-            StorageErrorCode::VolumeAccessDenied => Some(StorageError::VolumeAccessDenied),
-            StorageErrorCode::CorruptedFormat => Some(StorageError::CorruptedFormat),
-            StorageErrorCode::CorruptedBackend => Some(StorageError::CorruptedBackend),
-            StorageErrorCode::UnformattedDisk => Some(StorageError::UnformattedDisk),
-            StorageErrorCode::DiskNotFound => Some(StorageError::DiskNotFound),
-            StorageErrorCode::MaxVersionsExceeded => Some(StorageError::MaxVersionsExceeded),
-            StorageErrorCode::InconsistentDisk => Some(StorageError::InconsistentDisk),
-            StorageErrorCode::UnsupportedDisk => Some(StorageError::UnsupportedDisk),
-            StorageErrorCode::DiskNotDir => Some(StorageError::DiskNotDir),
-            StorageErrorCode::DiskOngoingReq => Some(StorageError::DiskOngoingReq),
-            StorageErrorCode::PathNotFound => Some(StorageError::PathNotFound),
-            StorageErrorCode::BitrotHashAlgoInvalid => Some(StorageError::BitrotHashAlgoInvalid),
-            StorageErrorCode::CrossDeviceLink => Some(StorageError::CrossDeviceLink),
-            StorageErrorCode::LessData => Some(StorageError::LessData),
-            StorageErrorCode::MoreData => Some(StorageError::MoreData),
-            StorageErrorCode::OutdatedXLMeta => Some(StorageError::OutdatedXLMeta),
-            StorageErrorCode::PartMissingOrCorrupt => Some(StorageError::PartMissingOrCorrupt),
-            StorageErrorCode::ShortWrite => Some(StorageError::ShortWrite),
-            StorageErrorCode::SourceStalled => Some(StorageError::SourceStalled),
-            StorageErrorCode::Timeout => Some(StorageError::Timeout),
-            StorageErrorCode::InvalidPath => Some(StorageError::InvalidPath),
-            StorageErrorCode::DriveIsRoot => Some(StorageError::DriveIsRoot),
-            StorageErrorCode::FaultyRemoteDisk => Some(StorageError::FaultyRemoteDisk),
-            StorageErrorCode::DiskAccessDenied => Some(StorageError::DiskAccessDenied),
-            StorageErrorCode::Unexpected => Some(StorageError::Unexpected),
-            StorageErrorCode::NotImplemented => Some(StorageError::NotImplemented),
+        let code = StorageErrorCode::from_u32(error)?;
+        Some(map_unit_errors!(storage, code, StorageErrorCode => StorageError, {
+            StorageErrorCode::Io => StorageError::Io(std::io::Error::other("Io error")),
             StorageErrorCode::InvalidArgument => {
-                Some(StorageError::InvalidArgument(Default::default(), Default::default(), Default::default()))
+                StorageError::InvalidArgument(Default::default(), Default::default(), Default::default())
             }
-            StorageErrorCode::MethodNotAllowed => Some(StorageError::MethodNotAllowed),
-            StorageErrorCode::BucketNotFound => Some(StorageError::BucketNotFound(Default::default())),
-            StorageErrorCode::BucketNotEmpty => Some(StorageError::BucketNotEmpty(Default::default())),
-            StorageErrorCode::BucketNameInvalid => Some(StorageError::BucketNameInvalid(Default::default())),
-            StorageErrorCode::ObjectNameInvalid => Some(StorageError::ObjectNameInvalid(Default::default(), Default::default())),
-            StorageErrorCode::BucketExists => Some(StorageError::BucketExists(Default::default())),
-            StorageErrorCode::StorageFull => Some(StorageError::StorageFull),
-            StorageErrorCode::SlowDown => Some(StorageError::SlowDown),
-            StorageErrorCode::DeleteRecoveryLegacyAmbiguous => Some(StorageError::DeleteRecoveryLegacyAmbiguous),
-            StorageErrorCode::DeleteRecoveryWorkLimit => Some(StorageError::DeleteRecoveryWorkLimit),
-            StorageErrorCode::PrefixAccessDenied => {
-                Some(StorageError::PrefixAccessDenied(Default::default(), Default::default()))
-            }
+            StorageErrorCode::BucketNotFound => StorageError::BucketNotFound(Default::default()),
+            StorageErrorCode::BucketNotEmpty => StorageError::BucketNotEmpty(Default::default()),
+            StorageErrorCode::BucketNameInvalid => StorageError::BucketNameInvalid(Default::default()),
+            StorageErrorCode::ObjectNameInvalid => StorageError::ObjectNameInvalid(Default::default(), Default::default()),
+            StorageErrorCode::BucketExists => StorageError::BucketExists(Default::default()),
+            StorageErrorCode::PrefixAccessDenied => StorageError::PrefixAccessDenied(Default::default(), Default::default()),
             StorageErrorCode::InvalidUploadIDKeyCombination => {
-                Some(StorageError::InvalidUploadIDKeyCombination(Default::default(), Default::default()))
+                StorageError::InvalidUploadIDKeyCombination(Default::default(), Default::default())
             }
-            StorageErrorCode::MalformedUploadID => Some(StorageError::MalformedUploadID(Default::default())),
-            StorageErrorCode::ObjectNameTooLong => Some(StorageError::ObjectNameTooLong(Default::default(), Default::default())),
+            StorageErrorCode::MalformedUploadID => StorageError::MalformedUploadID(Default::default()),
+            StorageErrorCode::ObjectNameTooLong => StorageError::ObjectNameTooLong(Default::default(), Default::default()),
             StorageErrorCode::ObjectNamePrefixAsSlash => {
-                Some(StorageError::ObjectNamePrefixAsSlash(Default::default(), Default::default()))
+                StorageError::ObjectNamePrefixAsSlash(Default::default(), Default::default())
             }
-            StorageErrorCode::ObjectNotFound => Some(StorageError::ObjectNotFound(Default::default(), Default::default())),
+            StorageErrorCode::ObjectNotFound => StorageError::ObjectNotFound(Default::default(), Default::default()),
             StorageErrorCode::VersionNotFound => {
-                Some(StorageError::VersionNotFound(Default::default(), Default::default(), Default::default()))
+                StorageError::VersionNotFound(Default::default(), Default::default(), Default::default())
             }
             StorageErrorCode::InvalidUploadID => {
-                Some(StorageError::InvalidUploadID(Default::default(), Default::default(), Default::default()))
+                StorageError::InvalidUploadID(Default::default(), Default::default(), Default::default())
             }
             StorageErrorCode::InvalidVersionID => {
-                Some(StorageError::InvalidVersionID(Default::default(), Default::default(), Default::default()))
+                StorageError::InvalidVersionID(Default::default(), Default::default(), Default::default())
             }
-            StorageErrorCode::DataMovementOverwriteErr => Some(StorageError::DataMovementOverwriteErr(
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            )),
+            StorageErrorCode::DataMovementOverwriteErr => {
+                StorageError::DataMovementOverwriteErr(Default::default(), Default::default(), Default::default())
+            }
             StorageErrorCode::ObjectExistsAsDirectory => {
-                Some(StorageError::ObjectExistsAsDirectory(Default::default(), Default::default()))
+                StorageError::ObjectExistsAsDirectory(Default::default(), Default::default())
             }
-            StorageErrorCode::DecommissionNotStarted => Some(StorageError::DecommissionNotStarted),
             StorageErrorCode::InvalidPart => {
-                Some(StorageError::InvalidPart(Default::default(), Default::default(), Default::default()))
+                StorageError::InvalidPart(Default::default(), Default::default(), Default::default())
             }
-            StorageErrorCode::DoneForNow => Some(StorageError::DoneForNow),
-            StorageErrorCode::DecommissionAlreadyRunning => Some(StorageError::DecommissionAlreadyRunning),
-            StorageErrorCode::RebalanceAlreadyRunning => Some(StorageError::RebalanceAlreadyRunning),
-            StorageErrorCode::OperationCanceled => Some(StorageError::OperationCanceled),
-            StorageErrorCode::ErasureReadQuorum => Some(StorageError::ErasureReadQuorum),
-            StorageErrorCode::ErasureWriteQuorum => Some(StorageError::ErasureWriteQuorum),
-            StorageErrorCode::NotFirstDisk => Some(StorageError::NotFirstDisk),
-            StorageErrorCode::FirstDiskWait => Some(StorageError::FirstDiskWait),
-            StorageErrorCode::ConfigNotFound => Some(StorageError::ConfigNotFound),
-            StorageErrorCode::TooManyOpenFiles => Some(StorageError::TooManyOpenFiles),
-            StorageErrorCode::NoHealRequired => Some(StorageError::NoHealRequired),
-            StorageErrorCode::Lock => {
-                Some(StorageError::Lock(rustfs_lock::LockError::internal("Generic lock error".to_string())))
-            }
+            StorageErrorCode::Lock => StorageError::Lock(rustfs_lock::LockError::internal("Generic lock error".to_string())),
             StorageErrorCode::InsufficientReadQuorum => {
-                Some(StorageError::InsufficientReadQuorum(Default::default(), Default::default()))
+                StorageError::InsufficientReadQuorum(Default::default(), Default::default())
             }
             StorageErrorCode::InsufficientWriteQuorum => {
-                Some(StorageError::InsufficientWriteQuorum(Default::default(), Default::default()))
+                StorageError::InsufficientWriteQuorum(Default::default(), Default::default())
             }
-            StorageErrorCode::PreconditionFailed => Some(StorageError::PreconditionFailed),
-            StorageErrorCode::ConditionalDeleteConflict => Some(StorageError::ConditionalDeleteConflict),
-            StorageErrorCode::GuardedDeleteUnsupported => Some(StorageError::GuardedDeleteUnsupported),
             StorageErrorCode::EntityTooSmall => {
-                Some(StorageError::EntityTooSmall(Default::default(), Default::default(), Default::default()))
+                StorageError::EntityTooSmall(Default::default(), Default::default(), Default::default())
             }
-            StorageErrorCode::EntityTooLarge => Some(StorageError::EntityTooLarge(Default::default(), Default::default())),
-            StorageErrorCode::InvalidRangeSpec => Some(StorageError::InvalidRangeSpec(Default::default())),
-            StorageErrorCode::NotModified => Some(StorageError::NotModified),
-            StorageErrorCode::InvalidPartNumber => Some(StorageError::InvalidPartNumber(Default::default())),
-            StorageErrorCode::NamespaceLockQuorumUnavailable => Some(StorageError::NamespaceLockQuorumUnavailable {
+            StorageErrorCode::EntityTooLarge => StorageError::EntityTooLarge(Default::default(), Default::default()),
+            StorageErrorCode::InvalidRangeSpec => StorageError::InvalidRangeSpec(Default::default()),
+            StorageErrorCode::InvalidPartNumber => StorageError::InvalidPartNumber(Default::default()),
+            StorageErrorCode::NamespaceLockQuorumUnavailable => StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: Default::default(),
                 object: Default::default(),
                 required: Default::default(),
                 achieved: Default::default(),
-            }),
-            StorageErrorCode::QuotaExceeded => Some(StorageError::QuotaExceeded {
+            },
+            StorageErrorCode::QuotaExceeded => StorageError::QuotaExceeded {
                 current: Default::default(),
                 limit: Default::default(),
-            }),
-            StorageErrorCode::RemoteClientUnavailable => Some(StorageError::RemoteClientUnavailable(Default::default())),
-            StorageErrorCode::RemoteNotInitialized => Some(StorageError::RemoteNotInitialized),
-        }
+            },
+            StorageErrorCode::RemoteClientUnavailable => StorageError::RemoteClientUnavailable(Default::default()),
+        }))
     }
 }
 

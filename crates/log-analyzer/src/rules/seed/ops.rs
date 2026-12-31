@@ -15,18 +15,18 @@
 //! Decommission / rebalance operational rules.
 
 use super::super::model::{Matcher, Rule, Severity::*};
-use super::{all, any, base, contains, prefix, strings};
+use super::{Category, all, any, contains, prefix, strings};
 use crate::model::LogLevel;
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("ops");
     vec![
         Rule {
             anchors: strings(["Decommission object migration failed"]),
             min_count: 3,
-            ..base(
+            ..category.rule(
                 "decom-object-failed",
                 P2Degraded,
-                "ops",
                 "下线迁移部分对象失败",
                 any([
                     contains("Decommission object migration failed"),
@@ -40,34 +40,28 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["Rebalance worker"]),
-            ..base(
+            ..category.rule(
                 "rebalance-worker-error",
                 P2Degraded,
-                "ops",
                 "再平衡 worker 失败",
                 all([prefix("Rebalance worker"), Matcher::MinLevel(LogLevel::Error)]),
                 "再平衡 worker 失败。",
                 "看 samples 内层错误;结合盘/网络 finding。",
             )
         },
-        Rule {
-            anchors: strings(["source and destination pool are the same"]),
-            ..base(
-                "datamove-same-pool",
-                P1Unavailable,
-                "ops",
-                "数据迁移源目标同 pool",
-                contains("source and destination pool are the same"),
-                "数据迁移源目标同 pool(配置错误)。",
-                "核对 decommission/rebalance 目标参数。",
-            )
-        },
+        category.rule(
+            "datamove-same-pool",
+            P1Unavailable,
+            "数据迁移源目标同 pool",
+            contains("source and destination pool are the same"),
+            "数据迁移源目标同 pool(配置错误)。",
+            "核对 decommission/rebalance 目标参数。",
+        ),
         Rule {
             anchors: strings(["Decommission already running"]),
-            ..base(
+            ..category.rule(
                 "ops-state-conflict",
                 P4Info,
-                "ops",
                 "运维操作状态机冲突",
                 any([
                     contains("Decommission already running"),

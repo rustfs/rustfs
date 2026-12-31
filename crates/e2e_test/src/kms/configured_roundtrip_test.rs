@@ -16,9 +16,10 @@
 //! contract tracked by rustfs/backlog#1378.
 
 use super::common::{
-    LocalKMSTestEnvironment, VAULT_KEY_NAME, VaultTestEnvironment, configure_kms, get_kms_status, kms_admin_request, start_kms,
+    LocalKMSTestEnvironment, VAULT_KEY_NAME, VaultTestEnvironment, configure_kms, get_kms_status, start_kms,
     test_sse_kms_encryption,
 };
+use crate::common::{RustFSTestEnvironment, admin_ok};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketVersioningStatus, ServerSideEncryption, VersioningConfiguration};
 use std::error::Error;
@@ -33,215 +34,79 @@ async fn assert_configured_status(
 ) -> TestResult {
     let body = get_kms_status(env).await?;
     let status: serde_json::Value = serde_json::from_str(&body)?;
-    assert_eq!(status["backend_type"], expected_backend);
-    assert_eq!(status["backend_status"], "healthy");
-    assert_eq!(status["default_key_id"], expected_default_key);
+    assert_eq!(status["provider"], expected_backend);
+    assert_eq!(status["backendStatus"], "healthy");
+    let service = crate::common::admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms", None).await?;
+    let service: serde_json::Value = serde_json::from_str(&service)?;
+    assert_eq!(service["state"], "RUNNING");
+    assert_eq!(service["defaultKey"], expected_default_key);
     Ok(())
 }
 
-async fn create_and_verify_key(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
-    let create_body = serde_json::json!({
-        "key_usage": "EncryptDecrypt",
-        "description": "configured KMS round-trip e2e key",
-        "tags": {
-            "test": "backlog-1378"
-        }
-    })
-    .to_string();
-    let created = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/keys",
-        Some(&create_body),
-        access_key,
-        secret_key,
+async fn create_and_verify_key(env: &RustFSTestEnvironment) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let key_id = super::common::create_key(
+        env,
+        "configured KMS round-trip e2e key",
+        Some(serde_json::json!([{"key":"test","value":"backlog-1378"}])),
     )
     .await?;
-    let created: serde_json::Value = serde_json::from_str(&created)?;
-    assert_eq!(created["success"], true);
-    let key_id = created["key_id"]
-        .as_str()
-        .ok_or("create KMS key response omitted key_id")?
-        .to_string();
-
-    let described = kms_admin_request(
-        base_url,
-        http::Method::GET,
-        &format!("/rustfs/admin/v3/kms/keys/{key_id}"),
-        None,
-        access_key,
-        secret_key,
-    )
-    .await?;
+    let name = format!("kmsKeys/{key_id}");
+    let described = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v5/{name}"), None).await?;
     let described: serde_json::Value = serde_json::from_str(&described)?;
-    assert_eq!(described["success"], true);
-    assert_eq!(described["key_metadata"]["key_id"], key_id);
-    assert_eq!(described["key_metadata"]["key_state"], "Enabled");
-
-    let listed =
-        kms_admin_request(base_url, http::Method::GET, "/rustfs/admin/v3/kms/keys", None, access_key, secret_key).await?;
+    assert_eq!(described["name"], name);
+    assert_eq!(described["state"], "ENABLED");
+    let listed = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?;
     let listed: serde_json::Value = serde_json::from_str(&listed)?;
-    let keys = listed["keys"].as_array().ok_or("list KMS keys response omitted keys")?;
-    assert!(keys.iter().any(|key| key["key_id"] == key_id), "created KMS key must appear in list");
+    let keys = listed["kmsKeys"].as_array().ok_or("list KMS keys response omitted keys")?;
+    assert!(keys.iter().any(|key| key["name"] == name), "created KMS key must appear in list");
     Ok(key_id)
 }
 
-async fn assert_key_deletion_lifecycle(base_url: &str, access_key: &str, secret_key: &str, key_id: &str) -> TestResult {
-    let scheduled = kms_admin_request(
-        base_url,
-        http::Method::DELETE,
-        "/rustfs/admin/v3/kms/keys/delete",
-        Some(
-            &serde_json::json!({
-                "key_id": key_id,
-                "pending_window_in_days": 7,
-                "force_immediate": false
-            })
-            .to_string(),
-        ),
-        access_key,
-        secret_key,
-    )
-    .await?;
-    let scheduled: serde_json::Value = serde_json::from_str(&scheduled)?;
-    assert_eq!(scheduled["success"], true);
-    assert!(scheduled["deletion_date"].is_string());
-
-    let cancelled = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/cancel-deletion",
-        Some(&serde_json::json!({ "key_id": key_id }).to_string()),
-        access_key,
-        secret_key,
-    )
-    .await?;
-    let cancelled: serde_json::Value = serde_json::from_str(&cancelled)?;
-    assert_eq!(cancelled["success"], true);
-    assert_eq!(cancelled["key_metadata"]["key_state"], "Enabled");
-
-    // A window outside 7-30 days is refused at the endpoint, whatever the
-    // backend: the bound is enforced once in the service, so no backend can
-    // stretch or skip it (rustfs/backlog#1585).
-    for days in [6, 31] {
-        let refused = kms_admin_request(
-            base_url,
-            http::Method::DELETE,
-            "/rustfs/admin/v3/kms/keys/delete",
-            Some(
-                &serde_json::json!({
-                    "key_id": key_id,
-                    "pending_window_in_days": days
-                })
-                .to_string(),
-            ),
-            access_key,
-            secret_key,
-        )
-        .await
-        .err()
-        .ok_or_else(|| format!("a {days}-day deletion window must be refused"))?;
-        assert!(
-            refused.to_string().contains("400 Bad Request"),
-            "a {days}-day deletion window must report a client error: {refused}"
-        );
+async fn assert_key_deletion_lifecycle(env: &RustFSTestEnvironment, key_id: &str) -> TestResult {
+    let path = format!("/rustfs/admin/v5/kmsKeys/{key_id}");
+    let describe = || async {
+        let response = admin_ok(env, http::Method::GET, &path, None).await?;
+        Ok::<serde_json::Value, Box<dyn Error + Send + Sync>>(serde_json::from_str(&response)?)
+    };
+    let change = async |action: &str, mut input: serde_json::Value| {
+        let current = describe().await?;
+        input["etag"] = current["etag"].clone();
+        input["requestId"] = serde_json::json!(Uuid::new_v4().to_string());
+        let response = admin_ok(env, http::Method::POST, &format!("{path}:{action}"), Some(input.to_string())).await?;
+        Ok::<serde_json::Value, Box<dyn Error + Send + Sync>>(serde_json::from_str(&response)?)
+    };
+    let schedule = serde_json::json!({"pendingWindowInDays":7});
+    let scheduled = change("scheduleDeletion", schedule.clone()).await?;
+    assert_eq!(scheduled["state"], "PENDING_DELETION");
+    assert!(scheduled["deleteTime"].is_string());
+    let cancelled = change("cancelDeletion", serde_json::json!({})).await?;
+    assert_eq!(cancelled["state"], "ENABLED");
+    for invalid in [
+        serde_json::json!({"pendingWindowInDays":6}),
+        serde_json::json!({"pendingWindowInDays":31}),
+        serde_json::json!({"pendingWindowInDays":7,"forceImmediate":true}),
+    ] {
+        let refused = change("scheduleDeletion", invalid)
+            .await
+            .expect_err("invalid deletion request must be refused");
+        assert!(refused.to_string().contains("400 Bad Request"), "expected a client error: {refused}");
     }
-
-    // Immediate deletion is no longer reachable through the query string, so it
-    // fails before the service gate is even consulted.
-    let refused = kms_admin_request(
-        base_url,
-        http::Method::DELETE,
-        &format!("/rustfs/admin/v3/kms/keys/delete?keyId={key_id}&force_immediate=true"),
-        None,
-        access_key,
-        secret_key,
-    )
-    .await
-    .err()
-    .ok_or("immediate KMS key deletion must not be reachable through the query string")?;
-    assert!(
-        refused.to_string().contains("400 Bad Request"),
-        "a query-string immediate deletion must report a client error: {refused}"
-    );
-
-    // A default server refuses to skip the waiting window (rustfs/backlog#1585):
-    // immediate deletion is unrecoverable and takes every object encrypted under
-    // the key with it, so the endpoint must reject it rather than honour it.
-    let refused = kms_admin_request(
-        base_url,
-        http::Method::DELETE,
-        "/rustfs/admin/v3/kms/keys/delete",
-        Some(
-            &serde_json::json!({
-                "key_id": key_id,
-                "force_immediate": true
-            })
-            .to_string(),
-        ),
-        access_key,
-        secret_key,
-    )
-    .await
-    .err()
-    .ok_or("immediate KMS key deletion must be refused on a default server")?;
-    assert!(
-        refused.to_string().contains("400 Bad Request"),
-        "refused immediate deletion must report a client error: {refused}"
-    );
-
-    // The refused requests left the key alone, so the window-bounded path still
-    // has something to schedule.
-    let described = kms_admin_request(
-        base_url,
-        http::Method::GET,
-        &format!("/rustfs/admin/v3/kms/keys/{key_id}"),
-        None,
-        access_key,
-        secret_key,
-    )
-    .await?;
-    let described: serde_json::Value = serde_json::from_str(&described)?;
-    assert_eq!(
-        described["key_metadata"]["key_state"], "Enabled",
-        "a refused immediate deletion must leave the key usable"
-    );
-
-    let rescheduled = kms_admin_request(
-        base_url,
-        http::Method::DELETE,
-        "/rustfs/admin/v3/kms/keys/delete",
-        Some(
-            &serde_json::json!({
-                "key_id": key_id,
-                "pending_window_in_days": 7
-            })
-            .to_string(),
-        ),
-        access_key,
-        secret_key,
-    )
-    .await?;
-    let rescheduled: serde_json::Value = serde_json::from_str(&rescheduled)?;
-    assert_eq!(rescheduled["success"], true);
-    assert!(rescheduled["deletion_date"].is_string());
-
-    let listed =
-        kms_admin_request(base_url, http::Method::GET, "/rustfs/admin/v3/kms/keys", None, access_key, secret_key).await?;
+    let refused = change("scheduleDeletion?force_immediate=true", schedule.clone())
+        .await
+        .expect_err("immediate deletion query must be refused");
+    assert!(refused.to_string().contains("400 Bad Request"), "expected a client error: {refused}");
+    assert_eq!(describe().await?["state"], "ENABLED", "invalid requests must not alter the key");
+    let rescheduled = change("scheduleDeletion", schedule).await?;
+    assert_eq!(rescheduled["state"], "PENDING_DELETION");
+    assert!(rescheduled["deleteTime"].is_string());
+    let listed = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?;
     let listed: serde_json::Value = serde_json::from_str(&listed)?;
-    assert_eq!(listed["success"], true);
-    let keys = listed["keys"]
-        .as_array()
-        .ok_or("final list KMS keys response omitted keys after deletion")?;
+    let keys = listed["kmsKeys"].as_array().ok_or("missing KMS keys")?;
     let key = keys
         .iter()
-        .find(|key| key["key_id"] == key_id)
-        .ok_or("a key awaiting its deletion window must still be listed")?;
-    assert_eq!(key["status"], "PendingDeletion", "a scheduled key must be pending deletion");
+        .find(|key| key["name"] == format!("kmsKeys/{key_id}"))
+        .ok_or("scheduled key missing")?;
+    assert_eq!(key["state"], "PENDING_DELETION");
     Ok(())
 }
 
@@ -393,7 +258,7 @@ async fn test_configured_local_kms_admin_and_versioned_cleanup() -> TestResult {
         Err(error) => error,
     };
     assert!(
-        start_error.to_string().contains("no configuration provided"),
+        start_error.to_string().contains("FAILED_PRECONDITION"),
         "unconfigured KMS start returned the wrong business error: {start_error}"
     );
 
@@ -409,17 +274,16 @@ async fn test_configured_local_kms_admin_and_versioned_cleanup() -> TestResult {
         Err(error) => error,
     };
     assert!(
-        configure_error.to_string().contains("requires a master key"),
+        configure_error.to_string().contains("INVALID_ARGUMENT"),
         "invalid Local KMS configuration returned the wrong business error: {configure_error}"
     );
 
     let default_key_id = env.configure_local_kms().await?;
     start_kms(&env.base_env).await?;
     assert_configured_status(&env.base_env, "local", &default_key_id).await?;
-    let management_url = env.base_env.management_url()?;
-    let key_id = create_and_verify_key(&management_url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    let key_id = create_and_verify_key(&env.base_env).await?;
     assert_versioned_sse_kms_roundtrip_and_cleanup(&env.base_env, &key_id, "kms-local-configured").await?;
-    assert_key_deletion_lifecycle(&management_url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
+    assert_key_deletion_lifecycle(&env.base_env, &key_id).await?;
     Ok(())
 }
 
@@ -458,10 +322,9 @@ async fn test_configured_vault_kms_admin_and_versioned_cleanup() -> TestResult {
     start_kms(&env.base_env).await?;
     assert_configured_status(&env.base_env, "vault-transit", VAULT_KEY_NAME).await?;
 
-    let management_url = env.base_env.management_url()?;
-    let key_id = create_and_verify_key(&management_url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    let key_id = create_and_verify_key(&env.base_env).await?;
     assert_ne!(key_id, VAULT_KEY_NAME, "key lifecycle test must create a distinct Vault key");
     assert_versioned_sse_kms_roundtrip_and_cleanup(&env.base_env, &key_id, "kms-vault-configured").await?;
-    assert_key_deletion_lifecycle(&management_url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
+    assert_key_deletion_lifecycle(&env.base_env, &key_id).await?;
     Ok(())
 }

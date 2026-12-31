@@ -6,13 +6,13 @@
 //! current read permissions to any replayed projection.
 
 use super::artifact_v5::root_key;
-use super::operation_claims_v5::{TERMINAL_RETENTION, caller_digest, write_bounded_operation_record};
+use super::operation_claims_v5::{
+    TERMINAL_RETENTION, caller_digest, read_bounded_operation_record, write_bounded_operation_record,
+};
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::app_context_from_envelope;
-use crate::storage::storage_api::{
-    ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
-};
+use crate::storage::storage_api::{ECStore, contract::object::HTTPPreconditions};
 use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
@@ -247,24 +247,13 @@ impl Key {
 }
 
 async fn read(store: &Arc<ECStore>, path: &str) -> S3Result<Option<(Record, String)>> {
-    let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-        store.clone(),
-        path,
-        &StorageObjectOptions::default(),
-        MAX_BYTES,
-    )
+    read_bounded_operation_record(store, path, MAX_BYTES, unavailable, |row: &Record| {
+        if row.version != 1 || row.attempt.is_nil() || (row.result.is_some() && row.awaiting_publication.is_some()) {
+            return Err(unavailable());
+        }
+        Ok(())
+    })
     .await
-    {
-        Ok(record) => record,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(_) => return Err(unavailable()),
-    };
-    let row: Record = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if row.version != 1 || row.attempt.is_nil() || (row.result.is_some() && row.awaiting_publication.is_some()) {
-        return Err(unavailable());
-    }
-    let revision = info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?;
-    Ok(Some((row, revision)))
 }
 
 impl Permit {

@@ -96,26 +96,20 @@ impl Served for dto::HeadObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_head_object(context.as_deref(), &target, request.into_input()).await;
-            }
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::head_object(&bound, &envelope, request.into_input()).await;
-            }
-            let preserve_headers = preserve_read_headers!(request.input(), HeadObjectOutputFacts);
-            let result = DefaultObjectUsecase::with_context(context)
-                .execute_head_object(envelope, request.into_input())
-                .await
-                .map(preserve_headers);
-            head_result(result)
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_head_object(context.as_deref(), &target, request.into_input()).await;
+        }
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::head_object(&bound, &envelope, request.into_input()).await;
+        }
+        let preserve_headers = preserve_read_headers!(request.input(), HeadObjectOutputFacts);
+        let result = DefaultObjectUsecase::with_context(context)
+            .execute_head_object(envelope, request.into_input())
+            .await
+            .map(preserve_headers);
+        head_result(result)
+    });
 }
 
 impl Served for dto::GetObject {
@@ -146,35 +140,29 @@ impl Served for dto::GetObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return Box::pin(super::s3_express::execute_get_object(
-                    context.as_deref(),
-                    envelope,
-                    &target,
-                    request.into_input(),
-                ))
-                .await;
-            }
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;
-            }
-            let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
-            let preserve_headers = preserve_read_headers!(request.input(), GetObjectOutputFacts);
-            let result = get_result(
-                DefaultObjectUsecase::with_context(context)
-                    .execute_gateway_get_object(envelope, request.into_input())
-                    .await
-                    .map(preserve_headers),
-            );
-            result.inspect_err(log_error)
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return Box::pin(super::s3_express::execute_get_object(
+                context.as_deref(),
+                envelope,
+                &target,
+                request.into_input(),
+            ))
+            .await;
+        }
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;
+        }
+        let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
+        let preserve_headers = preserve_read_headers!(request.input(), GetObjectOutputFacts);
+        let result = get_result(
+            DefaultObjectUsecase::with_context(context)
+                .execute_gateway_get_object(envelope, request.into_input())
+                .await
+                .map(preserve_headers),
+        );
+        result.inspect_err(log_error)
+    });
 }
 
 impl Served for dto::GetObjectAttributes {
@@ -188,40 +176,34 @@ impl Served for dto::GetObjectAttributes {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_get_object_attributes(context.as_deref(), &target, input).await;
-            }
-            let fields = GetObjectAttributesFields {
-                bucket: input.bucket.as_str().to_owned(),
-                key: input.key.as_str().to_owned(),
-                version_id: input.version_id,
-                object_attributes: input
-                    .object_attributes
-                    .into_iter()
-                    .map(|name| name.as_str().to_owned())
-                    .collect(),
-                max_parts: input.max_parts,
-                part_number_marker: input.part_number_marker,
-                sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
-                sse_customer_key_md5: input.sse_customer_key_md5,
-            };
-            let Answered { output, status, headers } = DefaultObjectUsecase::with_context(context)
-                .execute_get_object_attributes(envelope, fields)
-                .await?;
-            Ok(resp::<Self>(Answered {
-                output: attributes_output(output)?,
-                status,
-                headers,
-            }))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_get_object_attributes(context.as_deref(), &target, input).await;
+        }
+        let fields = GetObjectAttributesFields {
+            bucket: input.bucket.as_str().to_owned(),
+            key: input.key.as_str().to_owned(),
+            version_id: input.version_id,
+            object_attributes: input
+                .object_attributes
+                .into_iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+            max_parts: input.max_parts,
+            part_number_marker: input.part_number_marker,
+            sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
+            sse_customer_key_md5: input.sse_customer_key_md5,
+        };
+        let Answered { output, status, headers } = DefaultObjectUsecase::with_context(context)
+            .execute_get_object_attributes(envelope, fields)
+            .await?;
+        Ok(resp::<Self>(Answered {
+            output: attributes_output(output)?,
+            status,
+            headers,
+        }))
+    });
 }
 
 fn attributes_output(output: GetObjectAttributesOutputFacts) -> S3Result<dto::GetObjectAttributesOutput> {

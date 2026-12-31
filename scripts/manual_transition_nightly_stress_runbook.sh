@@ -319,6 +319,7 @@ run_entry() {
   local size="$8"
   local expected_ops="$9"
   local budget_status="${10}"
+  local run_id="${11}"
 
   local prefix
   local request_id body
@@ -336,7 +337,7 @@ run_entry() {
   fi
 
   prefix="${JOB_PREFIX}/${tag}/${size}/${read_pct}r${write_pct}w"
-  result_tag="${tag}-${size}-${read_pct}r${write_pct}w"
+  result_tag="${tag}-${size}-${read_pct}r${write_pct}w-${concurrency}c-${ops_per_min}rpm-${run_id}"
   body="$(transition_job_body "$JOB_BUCKET" "$prefix" "$TIER" 100000 "$((duration_min * 60))")" || return
   request_id="$(transition_request_id "$RESULT_DIR/request-id-$result_tag.txt")" || return
   url="${ENDPOINT%/}/rustfs/admin/v5/transitionJobs?requestId=$request_id"
@@ -462,7 +463,7 @@ main() {
     if [[ -z "$window" || "$window" == "window" ]]; then
       continue
     fi
-    if ! run_entry "${window}" "${duration_min}" "${concurrency}" "${ops_per_min}" "${mix_name}" "${read_pct}" "${write_pct}" "${size}" "${expected_ops}" "${budget_status}"; then
+    if ! run_entry "${window}" "${duration_min}" "${concurrency}" "${ops_per_min}" "${mix_name}" "${read_pct}" "${write_pct}" "${size}" "${expected_ops}" "${budget_status}" "${run_id}"; then
       failures=$((failures + 1))
     fi
   done < <(tail -n +2 "$SOAK_MATRIX_CSV")

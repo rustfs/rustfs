@@ -214,6 +214,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_site_replication::NAME
             | ops::patch_v5_storage_units::NAME
             | ops::patch_v5_tiers_by_tier::NAME
+            | ops::post_v5_access_keys_revoke_sessions::NAME
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_change_password::NAME
@@ -892,6 +893,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::patch_v5_storage_units::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::patch_v5_tiers_by_tier::NAME => Some((ops::patch_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
+        ops::post_v5_access_keys_revoke_sessions::NAME => Some((
+            ops::post_v5_access_keys_revoke_sessions::AUTH,
+            Some(AdminAction::RemoveServiceAccountAdminAction),
+        )),
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -2478,6 +2483,11 @@ mod tests {
                 ops::post_v5_identity_providers_validate::NAME,
                 ops::post_v5_identity_providers_validate::AUTH,
                 Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::post_v5_access_keys_revoke_sessions::NAME,
+                ops::post_v5_access_keys_revoke_sessions::AUTH,
+                Some(AdminAction::RemoveServiceAccountAdminAction),
             ),
             (
                 ops::post_v5_identity_providers_by_provider_revoke_tokens::NAME,

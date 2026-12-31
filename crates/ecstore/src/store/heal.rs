@@ -54,13 +54,7 @@ fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -
 
 /// The retryable refusal of a bucket heal whose lifecycle writer lost its quorum.
 fn bucket_heal_lifecycle_writer_lost_error(bucket: &str) -> Error {
-    StorageError::NamespaceLockQuorumUnavailable {
-        mode: "bucket_heal_lifecycle_write",
-        bucket: bucket.to_string(),
-        object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
-        required: 1,
-        achieved: 0,
-    }
+    StorageError::namespace_lock_unavailable("bucket_heal_lifecycle_write", bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
 }
 
 /// Convert a peer's bucket heal error. A lost lifecycle writer crosses the
@@ -3499,6 +3493,84 @@ mod tests {
             )
             .await
             .expect("fresh target path cleanup");
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_repair_receipt_only_certifies_a_committed_protected_version() {
+        use crate::object_api::{ShardIntegrityWriteMode, WriteCompletion};
+
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("read-repair-receipt-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let set = store.pools[0].get_disks(0);
+        let opts = HealOpts {
+            read_repair: true,
+            pool: Some(0),
+            set: Some(0),
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        for (object, mode, expected) in [
+            ("protected.bin", ShardIntegrityWriteMode::Protected, true),
+            ("legacy.bin", ShardIntegrityWriteMode::Legacy, false),
+        ] {
+            let version = Uuid::new_v4().to_string();
+            set.put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(vec![0x19; 1024 * 1024]),
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version.clone()),
+                    shard_integrity_write_mode: Some(mode),
+                    write_completion: WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put exact version");
+            let target = set.disks.read().await[0].clone().expect("target");
+            let meta = target
+                .read_version("", &bucket, object, &version, &Default::default())
+                .await
+                .expect("metadata");
+            let part = format!("{object}/{}/part.1", meta.data_dir.expect("external data"));
+            let baseline = target.read_all(&bucket, &part).await.expect("original shard");
+            target
+                .delete(
+                    &bucket,
+                    &part,
+                    DeleteOptions {
+                        immediate: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("remove one shard");
+            let repair = store
+                .heal_object_at_incarnation(&bucket, object, &version, incarnation, &opts)
+                .await
+                .expect("repair");
+            assert!(repair.error.is_none(), "{:?}", repair.error);
+            assert_eq!(repair.item.repair_verified, expected, "{object}");
+            assert!(!repair.item.integrity_verified && !repair.item.metadata_verified && repair.absence.is_none());
+            assert_eq!(target.read_all(&bucket, &part).await.expect("repaired shard"), baseline);
+            let repeat = store
+                .heal_object_at_incarnation(&bucket, object, &version, incarnation, &opts)
+                .await
+                .expect("repeat");
+            assert!(repeat.error.is_none(), "{:?}", repeat.error);
+            assert!(!repeat.item.repair_verified && !repeat.item.integrity_verified && repeat.absence.is_none());
+        }
         shutdown.cancel();
     }
 

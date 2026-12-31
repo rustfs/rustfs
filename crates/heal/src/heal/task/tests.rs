@@ -3822,6 +3822,22 @@ async fn result_items_are_bounded_and_report_truncation() {
 
 // HS-06 (backlog#1870): incremental result windows.
 #[tokio::test]
+async fn result_items_do_not_publish_or_consume_a_sequence_before_append() {
+    let task = HealTask::from_request(HealRequest::bucket("bucket-a".to_string()), Arc::new(MockStorage::default()));
+    let read = task.result_items.read().await;
+    {
+        let pending = task.record_result_item(HealResultItem::default());
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(task.result_seq_cursors(), (1, 1));
+    }
+    drop(read);
+    task.record_result_item(HealResultItem::default()).await;
+    let observed = task.get_result_items_since(Some(0)).await;
+    assert_eq!((observed.items.len(), observed.next_seq, observed.min_seq), (1, 2, 1));
+}
+
+#[tokio::test]
 async fn result_items_seq_is_monotonic_and_incremental_slices_work() {
     let storage = Arc::new(MockStorage::default());
     let task = HealTask::from_request(HealRequest::bucket("bucket-a".to_string()), storage);

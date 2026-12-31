@@ -107,6 +107,17 @@ impl fmt::Display for TableCatalogStoreError {
 }
 
 impl TableCatalogStoreError {
+    const VERSION_TOKEN_CONFLICT: &'static str = "current table version token does not match expected token";
+
+    pub(crate) fn version_token_conflict() -> Self {
+        Self::Conflict(Self::VERSION_TOKEN_CONFLICT.into())
+    }
+
+    /// Whether the catalog rejected publication because the expected version token changed.
+    pub fn is_version_token_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(reason) if reason == Self::VERSION_TOKEN_CONFLICT)
+    }
+
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
@@ -131,3 +142,14 @@ impl std::error::Error for TableCatalogStoreError {
 }
 
 pub type TableCatalogStoreResult<T> = Result<T, TableCatalogStoreError>;
+
+#[test]
+fn version_token_conflict_requires_the_exact_catalog_rejection() {
+    use TableCatalogStoreError as Error;
+
+    assert!(Error::version_token_conflict().is_version_token_conflict());
+    assert!(
+        !Error::Conflict("current table metadata location does not match expected location".into()).is_version_token_conflict()
+    );
+    assert!(!Error::Unavailable(Error::VERSION_TOKEN_CONFLICT.into()).is_version_token_conflict());
+}

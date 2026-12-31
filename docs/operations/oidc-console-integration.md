@@ -7,7 +7,7 @@ The RustFS side is vendor-neutral and is described once; what RustFS requires fr
 
 ## Moving an existing deployment to V5
 
-Stop the old servers and Console together. For each provider, register the public management URL ending in `/rustfs/admin/auth/v5/oidc/callback/<provider_id>` at the identity provider and update the matching `redirect_uri` or `RUSTFS_IDENTITY_OPENID_REDIRECT_URI` override. RustFS sends an explicit redirect URI unchanged. Include `RUSTFS_CONSOLE_API_PREFIX` before `/rustfs` if the proxy exposes the API under that prefix. Update the proxy routes and any login bookmarks before starting the new deployment. Start a fresh login to verify the callback on the same node that issued the state. If you roll back, restore the previous callback registration and settings with the previous binaries.
+Stop the old servers and Console together. For each provider, register the public management URL ending in `/rustfs/admin/auth/v5/oidc/callback/<provider_id>` at the identity provider and update the matching `redirect_uri` or `RUSTFS_IDENTITY_OPENID_REDIRECT_URI` override. RustFS sends an explicit redirect URI unchanged. Include `RUSTFS_CONSOLE_API_PREFIX` before `/rustfs` if the proxy exposes the API under that prefix. Move the provider's back-channel logout URL to the same management origin at `/rustfs/admin/auth/v5/oidc/backchannel-logout/<provider_id>`. Forward the provider's POST body unchanged. Update the proxy routes and any login bookmarks before starting the new deployment. Start a fresh login to verify the callback on the same node that issued the state. If you roll back, restore the previous callback and back-channel logout registrations and settings with the previous binaries.
 
 ## Integration model
 

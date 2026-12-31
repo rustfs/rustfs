@@ -30,7 +30,9 @@ use rustfs_madmin::metrics::{
     ScannerSourceCycleSnapshot as MadminScannerSourceCycleSnapshot, ScannerSourceWorkSnapshot as MadminScannerSourceWorkSnapshot,
     ScannerUsageFreshnessSnapshot as MadminScannerUsageFreshnessSnapshot, TimedAction as MadminTimedAction,
 };
-use rustfs_scanner_metrics::metrics::{ScannerNodeObservation, global_metrics};
+use rustfs_scanner_metrics::metrics::{
+    ScannerNodeObservation, ScannerReplicationRepairSnapshot, ScannerSourceWorkSnapshot, ScannerTimedAction, global_metrics,
+};
 use rustfs_utils::os::get_drive_stats;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +87,55 @@ fn unix_millis_to_jiff_timestamp(millis: u64, fallback: Timestamp) -> Timestamp 
     }
 }
 
+fn to_madmin_timed_actions(actions: HashMap<String, ScannerTimedAction>) -> HashMap<String, MadminTimedAction> {
+    actions
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                MadminTimedAction {
+                    count: value.count,
+                    acc_time: value.acc_time,
+                    bytes: value.bytes,
+                },
+            )
+        })
+        .collect()
+}
+
+fn to_madmin_source_work(snapshots: Vec<ScannerSourceWorkSnapshot>) -> Vec<MadminScannerSourceWorkSnapshot> {
+    snapshots
+        .into_iter()
+        .map(|work| MadminScannerSourceWorkSnapshot {
+            source: work.source,
+            checked: work.checked,
+            queued: work.queued,
+            executed: work.executed,
+            failed: work.failed,
+            skipped: work.skipped,
+            missed: work.missed,
+        })
+        .collect()
+}
+
+fn to_madmin_replication_repair(snapshots: Vec<ScannerReplicationRepairSnapshot>) -> Vec<MadminScannerReplicationRepairSnapshot> {
+    snapshots
+        .into_iter()
+        .map(|repair| MadminScannerReplicationRepairSnapshot {
+            source: repair.source,
+            kind: repair.kind,
+            scanner_role: repair.scanner_role,
+            execution_owner: repair.execution_owner,
+            checked: repair.checked,
+            queued: repair.queued,
+            executed: repair.executed,
+            failed: repair.failed,
+            skipped: repair.skipped,
+            missed: repair.missed,
+        })
+        .collect()
+}
+
 fn to_madmin_scanner_metrics(metrics: rustfs_scanner_metrics::metrics::ScannerMetricsReport) -> MadminScannerMetrics {
     MadminScannerMetrics {
         collected_at: metrics.collected_at,
@@ -98,36 +149,8 @@ fn to_madmin_scanner_metrics(metrics: rustfs_scanner_metrics::metrics::ScannerMe
         life_time_ops: metrics.life_time_ops,
         life_time_ilm: metrics.life_time_ilm,
         last_minute: MadminLastMinute {
-            actions: metrics
-                .last_minute
-                .actions
-                .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key,
-                        MadminTimedAction {
-                            count: value.count,
-                            acc_time: value.acc_time,
-                            bytes: value.bytes,
-                        },
-                    )
-                })
-                .collect(),
-            ilm: metrics
-                .last_minute
-                .ilm
-                .into_iter()
-                .map(|(key, value)| {
-                    (
-                        key,
-                        MadminTimedAction {
-                            count: value.count,
-                            acc_time: value.acc_time,
-                            bytes: value.bytes,
-                        },
-                    )
-                })
-                .collect(),
+            actions: to_madmin_timed_actions(metrics.last_minute.actions),
+            ilm: to_madmin_timed_actions(metrics.last_minute.ilm),
         },
         active_paths: metrics.active_paths,
         current_scan_mode: metrics.current_scan_mode,
@@ -303,93 +326,12 @@ fn to_madmin_scanner_metrics(metrics: rustfs_scanner_metrics::metrics::ScannerMe
         scan_checkpoint_cleared: metrics.scan_checkpoint_cleared,
         scan_checkpoint_ignored: metrics.scan_checkpoint_ignored,
         scan_checkpoint_stale: metrics.scan_checkpoint_stale,
-        source_work: metrics
-            .source_work
-            .into_iter()
-            .map(|work| MadminScannerSourceWorkSnapshot {
-                source: work.source,
-                checked: work.checked,
-                queued: work.queued,
-                executed: work.executed,
-                failed: work.failed,
-                skipped: work.skipped,
-                missed: work.missed,
-            })
-            .collect(),
-        current_cycle_source_work: metrics
-            .current_cycle_source_work
-            .into_iter()
-            .map(|work| MadminScannerSourceWorkSnapshot {
-                source: work.source,
-                checked: work.checked,
-                queued: work.queued,
-                executed: work.executed,
-                failed: work.failed,
-                skipped: work.skipped,
-                missed: work.missed,
-            })
-            .collect(),
-        last_cycle_source_work: metrics
-            .last_cycle_source_work
-            .into_iter()
-            .map(|work| MadminScannerSourceWorkSnapshot {
-                source: work.source,
-                checked: work.checked,
-                queued: work.queued,
-                executed: work.executed,
-                failed: work.failed,
-                skipped: work.skipped,
-                missed: work.missed,
-            })
-            .collect(),
-        replication_repair: metrics
-            .replication_repair
-            .into_iter()
-            .map(|repair| MadminScannerReplicationRepairSnapshot {
-                source: repair.source,
-                kind: repair.kind,
-                scanner_role: repair.scanner_role,
-                execution_owner: repair.execution_owner,
-                checked: repair.checked,
-                queued: repair.queued,
-                executed: repair.executed,
-                failed: repair.failed,
-                skipped: repair.skipped,
-                missed: repair.missed,
-            })
-            .collect(),
-        current_cycle_replication_repair: metrics
-            .current_cycle_replication_repair
-            .into_iter()
-            .map(|repair| MadminScannerReplicationRepairSnapshot {
-                source: repair.source,
-                kind: repair.kind,
-                scanner_role: repair.scanner_role,
-                execution_owner: repair.execution_owner,
-                checked: repair.checked,
-                queued: repair.queued,
-                executed: repair.executed,
-                failed: repair.failed,
-                skipped: repair.skipped,
-                missed: repair.missed,
-            })
-            .collect(),
-        last_cycle_replication_repair: metrics
-            .last_cycle_replication_repair
-            .into_iter()
-            .map(|repair| MadminScannerReplicationRepairSnapshot {
-                source: repair.source,
-                kind: repair.kind,
-                scanner_role: repair.scanner_role,
-                execution_owner: repair.execution_owner,
-                checked: repair.checked,
-                queued: repair.queued,
-                executed: repair.executed,
-                failed: repair.failed,
-                skipped: repair.skipped,
-                missed: repair.missed,
-            })
-            .collect(),
+        source_work: to_madmin_source_work(metrics.source_work),
+        current_cycle_source_work: to_madmin_source_work(metrics.current_cycle_source_work),
+        last_cycle_source_work: to_madmin_source_work(metrics.last_cycle_source_work),
+        replication_repair: to_madmin_replication_repair(metrics.replication_repair),
+        current_cycle_replication_repair: to_madmin_replication_repair(metrics.current_cycle_replication_repair),
+        last_cycle_replication_repair: to_madmin_replication_repair(metrics.last_cycle_replication_repair),
         partial_cycles: metrics.partial_cycles,
     }
 }

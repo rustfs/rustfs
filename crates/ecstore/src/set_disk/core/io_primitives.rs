@@ -1080,53 +1080,6 @@ fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
-    reader_tasks: &mut FuturesUnordered<BitrotReaderTask<'a>>,
-    setup: &mut BitrotReaderSetup,
-    idx: usize,
-    files: &'a [FileInfo],
-    disks: &'a [Option<DiskStore>],
-    bucket: &'a str,
-    object: &'a str,
-    part_number: usize,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    frame_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
-    stage_metrics: Option<BitrotReaderStageMetrics>,
-) {
-    if idx >= disks.len() || !setup.mark_scheduled(idx) {
-        return;
-    }
-
-    let inline_data = files[idx].data.clone();
-    let disk = disks[idx].as_ref();
-    let path = disk_shard_path(object, &files[idx], part_number);
-
-    reader_tasks.push(Box::pin(async move {
-        let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-            inline_data,
-            disk,
-            bucket,
-            path.as_deref().unwrap_or(object),
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo,
-            skip_verify_bitrot,
-            use_mmap_read,
-            stage_metrics,
-        )
-        .await;
-        (idx, result)
-    }));
-}
-
 pub(in crate::set_disk) fn next_unscheduled_reader_index(
     setup: &BitrotReaderSetup,
     total_shards: usize,
@@ -1175,44 +1128,13 @@ fn next_unscheduled_reader_index_prioritized(
         })
 }
 
-/// Build a cloneable opener for an unopened deferred shard. The returned
-/// reader is aligned to the requested stripe before its first poll, while the
-/// source reader created during setup remains untouched as a reserve.
-#[allow(dead_code, reason = "compatibility wrapper for the legacy shard geometry")]
-#[allow(clippy::too_many_arguments)]
-fn deferred_reader_reopener(
-    inline_data: Option<Bytes>,
-    disk: Option<DiskStore>,
-    bucket: &str,
-    path: &str,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
-) -> DeferredReaderReopener {
-    deferred_reader_reopener_with_frame_size(
-        inline_data,
-        disk,
-        bucket,
-        path,
-        read_offset,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn deferred_reader_reopener_with_frame_size(
-    inline_data: Option<Bytes>,
-    disk: Option<DiskStore>,
-    bucket: &str,
-    path: &str,
+// All strategies open the same shard range. Keep the physical frame size distinct from the logical shard size.
+struct BitrotReadPlan<'a> {
+    files: &'a [FileInfo],
+    disks: &'a [Option<DiskStore>],
+    bucket: &'a str,
+    object: &'a str,
+    part_number: usize,
     read_offset: usize,
     read_length: usize,
     shard_size: usize,
@@ -1220,164 +1142,77 @@ fn deferred_reader_reopener_with_frame_size(
     checksum_algo: HashAlgorithm,
     skip_verify_bitrot: bool,
     use_mmap_read: bool,
-) -> DeferredReaderReopener {
-    let (bucket, path) = if inline_data.is_some() {
-        (String::new(), String::new())
-    } else {
-        (bucket.to_owned(), path.to_owned())
-    };
-    Arc::new(move |stripe_index| {
-        let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
-            inline_data.clone(),
-            disk.clone(),
-            &bucket,
-            &path,
+}
+
+impl BitrotReadPlan<'_> {
+    fn schedule<'a>(
+        &'a self,
+        reader_tasks: &mut FuturesUnordered<BitrotReaderTask<'a>>,
+        setup: &mut BitrotReaderSetup,
+        idx: usize,
+        stage_metrics: Option<BitrotReaderStageMetrics>,
+    ) {
+        if idx >= self.disks.len() || !setup.mark_scheduled(idx) {
+            return;
+        }
+
+        let inline_data = self.files[idx].data.clone();
+        let disk = self.disks[idx].as_ref();
+        let path = disk_shard_path(self.object, &self.files[idx], self.part_number);
+
+        let checksum_algo = self.checksum_algo.clone();
+        reader_tasks.push(Box::pin(async move {
+            let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
+                inline_data,
+                disk,
+                self.bucket,
+                path.as_deref().unwrap_or(self.object),
+                self.read_offset,
+                self.read_length,
+                self.shard_size,
+                self.frame_size,
+                checksum_algo,
+                self.skip_verify_bitrot,
+                self.use_mmap_read,
+                stage_metrics,
+            )
+            .await;
+            (idx, result)
+        }));
+    }
+
+    /// Build a cloneable opener for an unopened deferred shard. The returned
+    /// reader is aligned to the requested stripe before its first poll, while the
+    /// source reader created during setup remains untouched as a reserve.
+    fn deferred_reader_reopener(
+        &self,
+        inline_data: Option<Bytes>,
+        disk: Option<DiskStore>,
+        path: &str,
+    ) -> DeferredReaderReopener {
+        let Self {
+            bucket,
             read_offset,
             read_length,
             shard_size,
             frame_size,
-            checksum_algo.clone(),
+            ref checksum_algo,
             skip_verify_bitrot,
             use_mmap_read,
-        );
-        handle.advance_stripes(stripe_index).then_some(reader)
-    })
-}
-
-#[allow(dead_code, reason = "compatibility wrapper for the legacy shard geometry")]
-#[allow(clippy::too_many_arguments)]
-pub(in crate::set_disk) fn fill_deferred_bitrot_readers(
-    setup: &mut BitrotReaderSetup,
-    files: &[FileInfo],
-    disks: &[Option<DiskStore>],
-    bucket: &str,
-    object: &str,
-    part_number: usize,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
-    data_shards: usize,
-    parity_shards: usize,
-    mode: BitrotReaderSetupMode,
-) {
-    fill_deferred_bitrot_readers_with_frame_size(
-        setup,
-        files,
-        disks,
-        bucket,
-        object,
-        part_number,
-        read_offset,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
-        data_shards,
-        parity_shards,
-        mode,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
-    setup: &mut BitrotReaderSetup,
-    files: &[FileInfo],
-    disks: &[Option<DiskStore>],
-    bucket: &str,
-    object: &str,
-    part_number: usize,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    frame_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
-    data_shards: usize,
-    parity_shards: usize,
-    mode: BitrotReaderSetupMode,
-) {
-    fill_deferred_bitrot_readers_with_frame_size_and_skip(
-        setup,
-        files,
-        disks,
-        bucket,
-        object,
-        part_number,
-        read_offset,
-        read_length,
-        shard_size,
-        frame_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
-        data_shards,
-        parity_shards,
-        mode,
-        &[],
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
-    setup: &mut BitrotReaderSetup,
-    files: &[FileInfo],
-    disks: &[Option<DiskStore>],
-    bucket: &str,
-    object: &str,
-    part_number: usize,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    frame_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
-    data_shards: usize,
-    parity_shards: usize,
-    mode: BitrotReaderSetupMode,
-    skip_eager_deferred: &[bool],
-) {
-    let has_quorum = if skip_eager_deferred.iter().any(|flag| *flag) {
-        setup.available_shards() >= data_shards
-    } else {
-        setup.has_setup_quorum(data_shards, parity_shards, mode)
-    };
-    if !has_quorum {
-        return;
-    }
-
-    // Every demand-bound lockstep reader needs a disposable, stripe-aligned
-    // reopener. Otherwise a recovered slow data read can cancel and consume
-    // the only parity reserve needed by a later degraded stripe.
-    let demand_bound_lockstep = crate::erasure::coding::decode::get_lockstep_data_shards_only_enabled();
-    let preserve_hedged_readers = !demand_bound_lockstep && read_length > shard_size;
-
-    for idx in 0..disks.len() {
-        if setup.attempted[idx] && (!preserve_hedged_readers || setup.readers[idx].is_none()) {
-            continue;
-        }
-
-        if files[idx].data.is_none() && disks[idx].is_none() {
-            continue;
-        }
-
-        let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
-        let inline_data = files[idx].data.clone();
-        let disk = disks[idx].clone();
-        let disk_path = disk_shard_path(object, &files[idx], part_number);
-        let path = disk_path.as_deref().unwrap_or(object);
-        let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager).then(|| {
-            deferred_reader_reopener_with_frame_size(
+            ..
+        } = *self;
+        let checksum_algo = checksum_algo.clone();
+        let (bucket, path) = if inline_data.is_some() {
+            (String::new(), String::new())
+        } else {
+            (bucket.to_owned(), path.to_owned())
+        };
+        Arc::new(move |stripe_index| {
+            let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
                 inline_data.clone(),
                 disk.clone(),
-                bucket,
-                path,
+                &bucket,
+                &path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1385,91 +1220,119 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
                 checksum_algo.clone(),
                 skip_verify_bitrot,
                 use_mmap_read,
-            )
-        });
-        setup.deferred_reopeners[idx] = reopener;
-        if setup.attempted[idx] {
-            continue;
-        }
-        if skip_eager {
-            // Keep deprioritized/hedged slow shards out of `setup.readers` so
-            // `ParallelReader::read_lockstep` does not eagerly reopen them on
-            // Stripe 0 while `data_shards` healthy readers are already ready.
-            // `deferred_reopeners[idx]` remains available if a healthy shard
-            // fails mid-stream and decode quorum drops below `data_shards`.
-            setup.errors[idx] = None;
-            continue;
-        }
-        let (reader, stripe_handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
-            inline_data,
-            disk,
-            bucket,
-            path,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo.clone(),
-            skip_verify_bitrot,
-            use_mmap_read,
-        );
-        setup.retain_deferred_reader(idx, reader, stripe_handle);
+            );
+            handle.advance_stripes(stripe_index).then_some(reader)
+        })
     }
 
-    // With the data-shards-only lockstep gate on (backlog#923), the GET decode
-    // reads only the data shards while the object is healthy; a parity reader
-    // is engaged on demand and must therefore stay unopened so its start
-    // offset can be advanced to the failing stripe. A parity reader that was
-    // opened eagerly during setup is pinned at the stripe-0 stream position
-    // and could never be engaged mid-object, so swap it for an unopened
-    // deferred reader carrying a stripe handle. The eager setup already proved
-    // the shard is reachable; the ready/error bookkeeping that quorum decisions
-    // rely on is left untouched.
-    // Gate off (default): keep the eagerly opened parity readers exactly as
-    // before — the lockstep path reads them on every stripe.
-    if !demand_bound_lockstep {
-        return;
-    }
-    for idx in data_shards..disks.len() {
-        if setup.readers[idx].is_none() || setup.deferred_stripe_handles[idx].is_some() {
-            continue;
-        }
-
-        let inline_data = files[idx].data.clone();
-        let disk = disks[idx].clone();
-        let disk_path = disk_shard_path(object, &files[idx], part_number);
-        let path = disk_path.as_deref().unwrap_or(object);
-        let reopener = demand_bound_lockstep.then(|| {
-            deferred_reader_reopener_with_frame_size(
-                inline_data.clone(),
-                disk.clone(),
-                bucket,
-                path,
-                read_offset,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo.clone(),
-                skip_verify_bitrot,
-                use_mmap_read,
-            )
-        });
-        let (reader, stripe_handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
+    fn deferred_reader(
+        &self,
+        inline_data: Option<Bytes>,
+        disk: Option<DiskStore>,
+        path: &str,
+    ) -> (ObjectBitrotReader, DeferredReaderStripeHandle) {
+        create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
             inline_data,
             disk,
-            bucket,
+            self.bucket,
             path,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo.clone(),
-            skip_verify_bitrot,
-            use_mmap_read,
-        );
-        setup.readers[idx] = Some(reader);
-        setup.deferred_stripe_handles[idx] = Some(stripe_handle);
-        setup.deferred_reopeners[idx] = reopener;
+            self.read_offset,
+            self.read_length,
+            self.shard_size,
+            self.frame_size,
+            self.checksum_algo.clone(),
+            self.skip_verify_bitrot,
+            self.use_mmap_read,
+        )
+    }
+
+    fn fill_deferred_bitrot_readers(
+        &self,
+        setup: &mut BitrotReaderSetup,
+        data_shards: usize,
+        parity_shards: usize,
+        mode: BitrotReaderSetupMode,
+        skip_eager_deferred: &[bool],
+    ) {
+        let files = self.files;
+        let disks = self.disks;
+        let has_quorum = if skip_eager_deferred.iter().any(|flag| *flag) {
+            setup.available_shards() >= data_shards
+        } else {
+            setup.has_setup_quorum(data_shards, parity_shards, mode)
+        };
+        if !has_quorum {
+            return;
+        }
+
+        // Every demand-bound lockstep reader needs a disposable, stripe-aligned
+        // reopener. Otherwise a recovered slow data read can cancel and consume
+        // the only parity reserve needed by a later degraded stripe.
+        let demand_bound_lockstep = crate::erasure::coding::decode::get_lockstep_data_shards_only_enabled();
+        let preserve_hedged_readers = !demand_bound_lockstep && self.read_length > self.shard_size;
+
+        for idx in 0..disks.len() {
+            if setup.attempted[idx] && (!preserve_hedged_readers || setup.readers[idx].is_none()) {
+                continue;
+            }
+
+            if files[idx].data.is_none() && disks[idx].is_none() {
+                continue;
+            }
+
+            let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
+            let inline_data = files[idx].data.clone();
+            let disk = disks[idx].clone();
+            let disk_path = disk_shard_path(self.object, &files[idx], self.part_number);
+            let path = disk_path.as_deref().unwrap_or(self.object);
+            let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager)
+                .then(|| self.deferred_reader_reopener(inline_data.clone(), disk.clone(), path));
+            setup.deferred_reopeners[idx] = reopener;
+            if setup.attempted[idx] {
+                continue;
+            }
+            if skip_eager {
+                // Keep deprioritized/hedged slow shards out of `setup.readers` so
+                // `ParallelReader::read_lockstep` does not eagerly reopen them on
+                // Stripe 0 while `data_shards` healthy readers are already ready.
+                // `deferred_reopeners[idx]` remains available if a healthy shard
+                // fails mid-stream and decode quorum drops below `data_shards`.
+                setup.errors[idx] = None;
+                continue;
+            }
+            let (reader, stripe_handle) = self.deferred_reader(inline_data, disk, path);
+            setup.retain_deferred_reader(idx, reader, stripe_handle);
+        }
+
+        // With the data-shards-only lockstep gate on (backlog#923), the GET decode
+        // reads only the data shards while the object is healthy; a parity reader
+        // is engaged on demand and must therefore stay unopened so its start
+        // offset can be advanced to the failing stripe. A parity reader that was
+        // opened eagerly during setup is pinned at the stripe-0 stream position
+        // and could never be engaged mid-object, so swap it for an unopened
+        // deferred reader carrying a stripe handle. The eager setup already proved
+        // the shard is reachable; the ready/error bookkeeping that quorum decisions
+        // rely on is left untouched.
+        // Gate off (default): keep the eagerly opened parity readers exactly as
+        // before — the lockstep path reads them on every stripe.
+        if !demand_bound_lockstep {
+            return;
+        }
+        for idx in data_shards..disks.len() {
+            if setup.readers[idx].is_none() || setup.deferred_stripe_handles[idx].is_some() {
+                continue;
+            }
+
+            let inline_data = files[idx].data.clone();
+            let disk = disks[idx].clone();
+            let disk_path = disk_shard_path(self.object, &files[idx], self.part_number);
+            let path = disk_path.as_deref().unwrap_or(self.object);
+            let reopener = self.deferred_reader_reopener(inline_data.clone(), disk.clone(), path);
+            let (reader, stripe_handle) = self.deferred_reader(inline_data, disk, path);
+            setup.readers[idx] = Some(reader);
+            setup.deferred_stripe_handles[idx] = Some(stripe_handle);
+            setup.deferred_reopeners[idx] = Some(reopener);
+        }
     }
 }
 
@@ -1785,19 +1648,21 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards(
     stage_metrics: Option<BitrotReaderStageMetrics>,
     attribution: Option<BitrotReaderSetupAttribution>,
 ) -> BitrotReaderSetup {
-    create_bitrot_readers_until_quorum_all_shards_with_frame_size(
-        files,
-        disks,
-        bucket,
-        object,
-        part_number,
-        read_offset,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
+    open_all_shards(
+        BitrotReadPlan {
+            files,
+            disks,
+            bucket,
+            object,
+            part_number,
+            read_offset,
+            read_length,
+            shard_size,
+            frame_size: shard_size,
+            checksum_algo,
+            skip_verify_bitrot,
+            use_mmap_read,
+        },
         data_shards,
         parity_shards,
         mode,
@@ -1807,26 +1672,16 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_with_frame_size(
-    files: &[FileInfo],
-    disks: &[Option<DiskStore>],
-    bucket: &str,
-    object: &str,
-    part_number: usize,
-    read_offset: usize,
-    read_length: usize,
-    shard_size: usize,
-    frame_size: usize,
-    checksum_algo: HashAlgorithm,
-    skip_verify_bitrot: bool,
-    use_mmap_read: bool,
+async fn open_all_shards(
+    plan: BitrotReadPlan<'_>,
     data_shards: usize,
     parity_shards: usize,
     mode: BitrotReaderSetupMode,
     stage_metrics: Option<BitrotReaderStageMetrics>,
     attribution: Option<BitrotReaderSetupAttribution>,
 ) -> BitrotReaderSetup {
+    let files = plan.files;
+    let disks = plan.disks;
     let strategy = BitrotReaderSetupStrategy::AllShards;
     let mut setup = BitrotReaderSetup::new(disks.len());
     let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
@@ -1853,24 +1708,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
         if defer_deprioritized && is_deprioritized {
             continue;
         }
-        schedule_bitrot_reader_task_with_frame_size(
-            &mut reader_tasks,
-            &mut setup,
-            idx,
-            files,
-            disks,
-            bucket,
-            object,
-            part_number,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo.clone(),
-            skip_verify_bitrot,
-            use_mmap_read,
-            stage_metrics,
-        );
+        plan.schedule(&mut reader_tasks, &mut setup, idx, stage_metrics);
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
@@ -1907,24 +1745,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
         if defer_deprioritized && setup.available_shards().saturating_add(setup.pending_scheduled_shards()) < data_shards {
             for dep_idx in 0..disks.len() {
                 if !setup.scheduled[dep_idx] {
-                    schedule_bitrot_reader_task_with_frame_size(
-                        &mut reader_tasks,
-                        &mut setup,
-                        dep_idx,
-                        files,
-                        disks,
-                        bucket,
-                        object,
-                        part_number,
-                        read_offset,
-                        read_length,
-                        shard_size,
-                        frame_size,
-                        checksum_algo.clone(),
-                        skip_verify_bitrot,
-                        use_mmap_read,
-                        stage_metrics,
-                    );
+                    plan.schedule(&mut reader_tasks, &mut setup, dep_idx, stage_metrics);
                 }
             }
         }
@@ -1949,25 +1770,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
             }
         }
     }
-    fill_deferred_bitrot_readers_with_frame_size_and_skip(
-        &mut setup,
-        files,
-        disks,
-        bucket,
-        object,
-        part_number,
-        read_offset,
-        read_length,
-        shard_size,
-        frame_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
-        data_shards,
-        parity_shards,
-        mode,
-        &skip_eager_deferred,
-    );
+    plan.fill_deferred_bitrot_readers(&mut setup, data_shards, parity_shards, mode, &skip_eager_deferred);
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
     if let Some(stage_metrics) = stage_metrics {
@@ -2088,6 +1891,20 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
 ) -> BitrotReaderSetup {
     let strategy = get_bitrot_reader_setup_strategy(mode, prefer_data_blocks_first);
 
+    let mut plan = BitrotReadPlan {
+        files,
+        disks,
+        bucket,
+        object,
+        part_number,
+        read_offset,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+        use_mmap_read,
+    };
     let batch_read_enabled = if !use_mmap_read {
         rustfs_io_metrics::record_local_batch_read_decision(rustfs_io_metrics::LocalBatchReadDecision::MmapDisabled, None);
         false
@@ -2113,7 +1930,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
                 read_length,
                 shard_size,
                 frame_size,
-                checksum_algo.clone(),
+                plan.checksum_algo.clone(),
                 skip_verify_bitrot,
                 data_shards,
                 parity_shards,
@@ -2124,24 +1941,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
             {
                 BatchPreadOutcome::Selected(mut setup) => {
                     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
-                    fill_deferred_bitrot_readers_with_frame_size(
-                        &mut setup,
-                        files,
-                        disks,
-                        bucket,
-                        object,
-                        part_number,
-                        read_offset,
-                        read_length,
-                        shard_size,
-                        frame_size,
-                        checksum_algo,
-                        skip_verify_bitrot,
-                        use_mmap_read,
-                        data_shards,
-                        parity_shards,
-                        mode,
-                    );
+                    plan.fill_deferred_bitrot_readers(&mut setup, data_shards, parity_shards, mode, &[]);
                     record_bitrot_reader_setup_fanout(strategy, mode, &setup, attribution);
                     return *setup;
                 }
@@ -2162,27 +1962,9 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         use_mmap_read
     };
 
+    plan.use_mmap_read = use_mmap_read;
     if strategy == BitrotReaderSetupStrategy::AllShards {
-        return create_bitrot_readers_until_quorum_all_shards_with_frame_size(
-            files,
-            disks,
-            bucket,
-            object,
-            part_number,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo,
-            skip_verify_bitrot,
-            use_mmap_read,
-            data_shards,
-            parity_shards,
-            mode,
-            stage_metrics,
-            attribution,
-        )
-        .await;
+        return open_all_shards(plan, data_shards, parity_shards, mode, stage_metrics, attribution).await;
     }
 
     let mut setup = BitrotReaderSetup::new(disks.len());
@@ -2214,24 +1996,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         (0..initial_target.min(data_end)).collect()
     };
     for idx in initial_indices {
-        schedule_bitrot_reader_task_with_frame_size(
-            &mut reader_tasks,
-            &mut setup,
-            idx,
-            files,
-            disks,
-            bucket,
-            object,
-            part_number,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo.clone(),
-            skip_verify_bitrot,
-            use_mmap_read,
-            stage_metrics,
-        );
+        plan.schedule(&mut reader_tasks, &mut setup, idx, stage_metrics);
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
@@ -2273,24 +2038,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
                         &deprioritized,
                         allow_deprioritized_hedge,
                     ) {
-                        schedule_bitrot_reader_task_with_frame_size(
-                            &mut reader_tasks,
-                            &mut setup,
-                            next_idx,
-                            files,
-                            disks,
-                            bucket,
-                            object,
-                            part_number,
-                            read_offset,
-                            read_length,
-                            shard_size,
-                            frame_size,
-                            checksum_algo.clone(),
-                            skip_verify_bitrot,
-                            use_mmap_read,
-                            stage_metrics,
-                        );
+                        plan.schedule(&mut reader_tasks, &mut setup, next_idx, stage_metrics);
                     }
                     if verification_grace_deadline.is_none()
                         && mode == BitrotReaderSetupMode::VerifyReconstruction
@@ -2342,24 +2090,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
             ) else {
                 break;
             };
-            schedule_bitrot_reader_task_with_frame_size(
-                &mut reader_tasks,
-                &mut setup,
-                next_idx,
-                files,
-                disks,
-                bucket,
-                object,
-                part_number,
-                read_offset,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo.clone(),
-                skip_verify_bitrot,
-                use_mmap_read,
-                stage_metrics,
-            );
+            plan.schedule(&mut reader_tasks, &mut setup, next_idx, stage_metrics);
         }
     }
     if let Some(stage_metrics) = stage_metrics {
@@ -2375,25 +2106,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
             }
         }
     }
-    fill_deferred_bitrot_readers_with_frame_size_and_skip(
-        &mut setup,
-        files,
-        disks,
-        bucket,
-        object,
-        part_number,
-        read_offset,
-        read_length,
-        shard_size,
-        frame_size,
-        checksum_algo,
-        skip_verify_bitrot,
-        use_mmap_read,
-        data_shards,
-        parity_shards,
-        mode,
-        &skip_eager_deferred,
-    );
+    plan.fill_deferred_bitrot_readers(&mut setup, data_shards, parity_shards, mode, &skip_eager_deferred);
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
     if let Some(stage_metrics) = stage_metrics {
@@ -2467,6 +2180,20 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
         return setup;
     }
 
+    let plan = BitrotReadPlan {
+        files,
+        disks,
+        bucket,
+        object,
+        part_number,
+        read_offset,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+        use_mmap_read,
+    };
     let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
     let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
     let reader_stage_metrics = stage_metrics_enabled.then_some(DIRECT_MEMORY_BITROT_READER_STAGE_METRICS);
@@ -2478,24 +2205,7 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
 
     let schedule_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     for idx in 0..data_end {
-        schedule_bitrot_reader_task_with_frame_size(
-            &mut reader_tasks,
-            &mut setup,
-            idx,
-            files,
-            disks,
-            bucket,
-            object,
-            part_number,
-            read_offset,
-            read_length,
-            shard_size,
-            frame_size,
-            checksum_algo.clone(),
-            skip_verify_bitrot,
-            use_mmap_read,
-            reader_stage_metrics,
-        );
+        plan.schedule(&mut reader_tasks, &mut setup, idx, reader_stage_metrics);
     }
     record_get_stage_duration_if_enabled(GET_OBJECT_PATH_DIRECT_MEMORY, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
 
@@ -3951,6 +3661,7 @@ struct RenameSlotPaths {
     src_object: String,
     dst_bucket: String,
     dst_object: String,
+    metadata_loss: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
     slow_unary_trace: Option<Box<SlowUnaryRenameTrace>>,
 }
 
@@ -3961,8 +3672,18 @@ impl RenameSlotPaths {
             src_object: src_object.to_owned(),
             dst_bucket: dst_bucket.to_owned(),
             dst_object: dst_object.to_owned(),
+            metadata_loss: None,
             slow_unary_trace: None,
         }
+    }
+
+    fn with_metadata_fence(mut self, owner: Option<&crate::store::BucketIncarnationFenceGuard>) -> Self {
+        if crate::bucket::utils::is_meta_bucketname(&self.dst_bucket) {
+            self.metadata_loss = owner
+                .and_then(|owner| owner.namespace_lock_guard())
+                .and_then(crate::core::pools::decommission_lock_lost_signal);
+        }
+        self
     }
 
     fn spawn_rollback_backup_reclaim(
@@ -4708,7 +4429,7 @@ pub(in crate::set_disk) struct RenameDataFenceOptions<'a> {
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
     /// A fence the caller lends to every drive's rename. Each drive keeps it until
     /// its own rename ends, even if the coordinator stops waiting for that drive.
-    lent_fence: Option<Arc<dyn Send + Sync>>,
+    lent_fence: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
     rollback_receipt: Option<RenameRollbackReceipt>,
     multipart_proof_authority: Option<crate::disk::multipart_source::ProofVerificationContext>,
     multipart_commit_owner: Option<Arc<MultipartLogicalGuards>>,
@@ -4786,7 +4507,10 @@ impl<'a> RenameDataFenceOptions<'a> {
         self
     }
 
-    pub(in crate::set_disk) fn with_lent_fence(mut self, lent_fence: Option<Arc<dyn Send + Sync>>) -> Self {
+    pub(in crate::set_disk) fn with_lent_fence(
+        mut self,
+        lent_fence: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
+    ) -> Self {
         self.lent_fence = lent_fence;
         self
     }
@@ -4795,11 +4519,11 @@ impl<'a> RenameDataFenceOptions<'a> {
 /// Everything one drive's rename must keep alive until it has ended.
 fn rename_slot_owner(
     owner: Option<Arc<dyn Send + Sync>>,
-    lent_fence: Option<Arc<dyn Send + Sync>>,
+    lent_fence: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
 ) -> Option<Arc<dyn Send + Sync>> {
     match (owner, lent_fence) {
         (Some(owner), Some(lent_fence)) => Some(Arc::new((owner, lent_fence))),
-        (owner, lent_fence) => owner.or(lent_fence),
+        (owner, lent_fence) => owner.or_else(|| lent_fence.map(|owner| owner as Arc<dyn Send + Sync>)),
     }
 }
 
@@ -5381,6 +5105,11 @@ impl SetDisks {
     ) -> disk::error::Result<disk::RenameDataResp> {
         let prepared = &admitted.prepared;
         let context = &prepared.context;
+        // A queued disk may start after explicit revocation. Retaining the
+        // reader alone only excludes a writer while the grant is still live.
+        if context.paths.metadata_loss.as_ref().is_some_and(|signal| signal.is_lost()) {
+            return Err(DiskError::other("metadata lock lost before rename dispatch"));
+        }
         if let Some(scope) = context.publication_scope.as_ref()
             && !scope.can_commit()
         {
@@ -5870,7 +5599,9 @@ impl SetDisks {
             dst_object,
         );
         let coordinator_disks = fanout_disks.clone();
-        let paths = Arc::new(RenameSlotPaths::new(src_bucket, src_object, dst_bucket, dst_object));
+        let paths = Arc::new(
+            RenameSlotPaths::new(src_bucket, src_object, dst_bucket, dst_object).with_metadata_fence(lent_fence.as_deref()),
+        );
         let (commit_tx, commit_rx) = oneshot::channel();
 
         let coordinator_failure_receipt = rollback_receipt.clone();
@@ -5878,7 +5609,7 @@ impl SetDisks {
         let tail_drain = tokio::spawn(crate::disk::with_detached_disk_io_context({
             let paths = paths.clone();
             async move {
-                let allow_batch = scanner_publication_commit_scope.is_none();
+                let allow_batch = scanner_publication_commit_scope.is_none() && paths.metadata_loss.is_none();
                 let producers = RenameOutcomeProducerArgs {
                     disks: fanout_disks,
                     file_infos: file_infos.clone(),
@@ -6329,7 +6060,7 @@ impl SetDisks {
 
         let paths = Arc::new(RenameSlotPaths {
             slow_unary_trace: SlowUnaryRenameTrace::start(slow_trace_id),
-            ..RenameSlotPaths::new(src_bucket, src_object, dst_bucket, dst_object)
+            ..RenameSlotPaths::new(src_bucket, src_object, dst_bucket, dst_object).with_metadata_fence(lent_fence.as_deref())
         });
 
         let disk_count = disks.len();
@@ -6371,7 +6102,8 @@ impl SetDisks {
             // fan-out owner, even if the caller future is cancelled.
             let _fanout_publication_scope = fanout_publication_scope;
             let _namespace_commit_guard = fanout_namespace_commit_guard.clone();
-            let allow_batch = !protected_multipart && scanner_publication_commit_scope.is_none();
+            let allow_batch =
+                !protected_multipart && scanner_publication_commit_scope.is_none() && fanout_paths.metadata_loss.is_none();
             let has_straggler_margin =
                 (!require_tail_drain || bound_dispatch_after_quorum) && fanout_disks.iter().flatten().nth(write_quorum).is_some();
             let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum && has_straggler_margin {
@@ -8246,8 +7978,16 @@ impl SetDisks {
 
     #[cfg(test)]
     pub(in crate::set_disk) async fn delete_prefix(&self, bucket: &str, prefix: &str) -> disk::error::Result<()> {
-        Self::delete_prefix_with_scanner_publication_lease(&self.get_disks_internal().await, bucket, prefix, None, None, false)
-            .await
+        Self::delete_prefix_with_scanner_publication_lease(
+            &self.get_disks_internal().await,
+            bucket,
+            prefix,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Delete a prefix with an optional per-remote-disk scanner publication
@@ -8259,6 +7999,7 @@ impl SetDisks {
         prefix: &str,
         scanner_publication_lease_tokens: Option<&HashMap<String, Uuid>>,
         scanner_publication_commit_scope: Option<crate::object_api::ScannerPublicationCommitScope>,
+        metadata_owner: Option<Arc<dyn Send + Sync>>,
         require_all_disks: bool,
     ) -> disk::error::Result<()> {
         let write_quorum = if require_all_disks { disks.len() } else { disks.len() / 2 + 1 };
@@ -8272,6 +8013,7 @@ impl SetDisks {
             let bucket = bucket.to_string();
             let prefix = prefix.to_string();
             let scanner_publication_commit_scope = scanner_publication_commit_scope.clone();
+            let metadata_owner = metadata_owner.clone();
             futures.push(async move {
                 if let Some(disk) = disk_op {
                     if let Some(scope) = scanner_publication_commit_scope.as_ref()
@@ -8279,17 +8021,27 @@ impl SetDisks {
                     {
                         return Err(DiskError::other("scanner publication delete scope cannot commit"));
                     }
-                    let external_guard = scanner_publication_commit_scope
-                        .as_ref()
-                        .map(|scope| Arc::new(scope.clone()) as Arc<dyn Send + Sync>);
+                    let options = DeleteOptions {
+                        recursive: true,
+                        immediate: true,
+                        ..Default::default()
+                    };
+                    // The physical unlink keeps the namespace owner even if
+                    // the drive deadline expires. Only scanner publication
+                    // needs the coordinator to await the full mutation.
+                    let external_guard = match scanner_publication_commit_scope {
+                        Some(scope) => Some(Arc::new((scope, metadata_owner)) as Arc<dyn Send + Sync>),
+                        None if metadata_owner.is_some() && disk.is_local() => {
+                            return disk
+                                .delete_with_namespace_owner(&bucket, &prefix, options, metadata_owner)
+                                .await;
+                        }
+                        None => metadata_owner,
+                    };
                     disk.delete_with_scanner_publication_lease_and_guard(
                         &bucket,
                         &prefix,
-                        DeleteOptions {
-                            recursive: true,
-                            immediate: true,
-                            ..Default::default()
-                        },
+                        options,
                         scanner_publication_lease_token,
                         external_guard,
                     )

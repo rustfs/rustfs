@@ -5,9 +5,8 @@
 //! admission with no matching cutover is unknown, never a new application.
 
 use super::*;
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
-};
+use crate::admin::handlers::operation_claims_v5::read_bounded_operation_record;
+use crate::storage::storage_api::contract::object::HTTPPreconditions;
 use restore::Target;
 use rustfs_s3_types::s3_error;
 
@@ -70,28 +69,18 @@ impl Receipt {
     }
 
     pub(super) async fn load(store: &Arc<ECStore>, owner: [u8; 32], id: Uuid) -> S3Result<Option<(Self, String)>> {
-        let (data, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &path(store.id, owner, id),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &path(store.id, owner, id), MAX_RECORD_BYTES, unavailable, |saved: &Self| {
+            if saved.deployment != store.id || saved.owner != owner || saved.id != id || saved.attempt.is_nil() {
+                return Err(unavailable());
+            }
+            if matches!(saved.state, Outcome::Completed | Outcome::Failed | Outcome::Canceled)
+                && OffsetDateTime::now_utc() - saved.updated >= TERMINAL_RETENTION
+            {
+                return Err(not_found());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(value) => value,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let saved: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-        if saved.deployment != store.id || saved.owner != owner || saved.id != id || saved.attempt.is_nil() {
-            return Err(unavailable());
-        }
-        if matches!(saved.state, Outcome::Completed | Outcome::Failed | Outcome::Canceled)
-            && OffsetDateTime::now_utc() - saved.updated >= TERMINAL_RETENTION
-        {
-            return Err(not_found());
-        }
-        Ok(Some((saved, info.etag.filter(|etag| !etag.is_empty()).ok_or_else(unavailable)?)))
     }
 
     pub(super) fn matches(&self, binding: [u8; 32]) -> S3Result<()> {
