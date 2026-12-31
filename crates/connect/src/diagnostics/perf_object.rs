@@ -193,7 +193,7 @@ impl S3ObjectProbe {
         session_token: Zeroizing<String>,
         timeout: Duration,
     ) -> Result<Self, ObjectPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(ObjectPerformanceError::InvalidEndpoint)?;
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(ObjectPerformanceError::InvalidCredential);
         }
@@ -207,7 +207,7 @@ impl S3ObjectProbe {
             builder = builder.add_root_certificate(certificate);
         }
         if let Some(proxy) = proxy {
-            let proxy_url = proxy_url(proxy)?;
+            let proxy_url = super::performance::http_url(proxy).ok_or(ObjectPerformanceError::InvalidProxy)?;
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|_| ObjectPerformanceError::InvalidProxy)?);
         }
         let client = builder.build().map_err(|_| ObjectPerformanceError::TransportConfiguration)?;
@@ -747,44 +747,6 @@ fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
         ObjectProbeError::CleanupFailed => ObjectTargetReasonCode::CleanupFailed,
         ObjectProbeError::ProtocolFailure => ObjectTargetReasonCode::ProtocolFailure,
     }
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidEndpoint);
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn proxy_url(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidProxy)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidProxy);
-    }
-    Ok(url)
 }
 
 fn unix_now() -> Result<i64, ObjectPerformanceError> {
