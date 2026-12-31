@@ -7147,6 +7147,9 @@ fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
         // mark fails the item, and the sender retries the (idempotent) deletion
         // rather than leaving a revoke that a stale grant could still undo.
         with_site_replication_state_transaction(move |mut state| async move {
+            // A peer may deliver an old snapshot before the recovery worker runs.
+            // Resolve a committed local removal before judging that grant.
+            let recovered = crate::site_replication::resolve_inbound_iam_removal(&mut state).await?;
             let incoming_updated_at = item.updated_at;
             let deletion_mark_entities = iam_item_deletion_mark_entities(&item);
             let verdict = match item.r#type.as_str() {
@@ -7165,7 +7168,7 @@ fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
                 && incoming_updated_at
                     .filter(|_| !deletion_mark_entities.is_empty())
                     .is_some_and(|deleted_at| record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at));
-            Ok(((), changed.then_some(state)))
+            Ok(((), (changed || recovered).then_some(state)))
         })
         .await
     })

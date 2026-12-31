@@ -1274,15 +1274,40 @@ pub(crate) async fn prepare_site_iam_snapshot(
 /// A pending intent is never itself a tombstone. A failed write leaves the
 /// original generation intact. A newer live owner or policy always wins.
 pub(crate) async fn resolve_site_iam_removal(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<()> {
-    use rustfs_iam::error::Error as IamError;
     let Some(mut state) = read_iam_site_state(store.clone(), true).await? else {
         return Ok(());
     };
-    let Some(intent) = state.pending_iam_removal.take() else {
+    if guard.is_lock_lost() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    if !resolve_pending_iam_removal(&mut state, &store).await? {
         return Ok(());
+    }
+    let tx = RustfsConfigWriteTx {
+        store,
+        guard: guard.clone(),
     };
-    let local = rustfs_site_replication::current_local_runtime_peer(&HOST, &state);
-    if !state.enabled() || local.deployment_id != store.id.to_string() || guard.is_lock_lost() {
+    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))
+}
+
+/// Must run inside the same site state transaction as the staleness check.
+pub(crate) async fn resolve_inbound_iam_removal(state: &mut SiteReplicationState) -> S3Result<bool> {
+    if state.pending_iam_removal.is_none() {
+        return Ok(false);
+    }
+    let store = current_object_store_handle().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    resolve_pending_iam_removal(state, &store).await
+}
+
+async fn resolve_pending_iam_removal(state: &mut SiteReplicationState, store: &ECStore) -> S3Result<bool> {
+    use rustfs_iam::error::Error as IamError;
+    let Some(intent) = state.pending_iam_removal.take() else {
+        return Ok(false);
+    };
+    let local = rustfs_site_replication::current_local_runtime_peer(&HOST, state);
+    if !state.enabled() || local.deployment_id != store.id.to_string() {
         return Err(s3_error!(ServiceUnavailable));
     }
     let iam = current_iam_handle().ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -1302,15 +1327,9 @@ pub(crate) async fn resolve_site_iam_removal(store: Arc<ECStore>, guard: &WriteC
         }
     };
     if committed {
-        queue_iam_removal(&mut state, &local, &intent)?;
+        queue_iam_removal(state, &local, &intent)?;
     }
-    let tx = RustfsConfigWriteTx {
-        store,
-        guard: guard.clone(),
-    };
-    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
-        .await
-        .map_err(|_| s3_error!(ServiceUnavailable))
+    Ok(true)
 }
 
 fn queue_iam_removal(
