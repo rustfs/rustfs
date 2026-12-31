@@ -2039,14 +2039,7 @@ fn reserve_decommission_start_target_capacity(
                     "failed to start decommission: capacity snapshot is missing source pool {source_index}"
                 ))
             })?;
-        let pool = meta
-            .pools
-            .get(source_index)
-            .ok_or_else(|| invalid_decommission_pool_index_error(meta.pools.len(), source_index))?;
-        let info = pool
-            .decommission
-            .as_ref()
-            .ok_or_else(|| decommission_metadata_not_initialized_error("reserve decommission capacity"))?;
+        let (info, _) = meta.decommission_state(source_index, "reserve decommission capacity")?;
         let new_reservation = requested.contains(&source_index);
         let mut reservation = if new_reservation {
             build_decommission_capacity_reservation_with_model(
@@ -2712,6 +2705,17 @@ fn ensure_decommission_target_owner_admission(
     )))
 }
 
+fn decommission_target_mut<'a>(
+    targets: &'a mut [DecommissionCapacityTarget],
+    pool_index: usize,
+    phase: &str,
+) -> Result<&'a mut DecommissionCapacityTarget> {
+    targets
+        .iter_mut()
+        .find(|target| target.pool_index == pool_index)
+        .ok_or_else(|| decommission_capacity_blocked_error(format_args!("target allocation disappeared {phase}")))
+}
+
 fn reserve_decommission_target_pending(
     meta: &mut PoolMeta,
     source_pool_index: usize,
@@ -2723,25 +2727,10 @@ fn reserve_decommission_target_pending(
     if requested_physical_bytes == 0 {
         return Ok(0);
     }
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("reserve target capacity mutation"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared before target write"))?;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared before target write"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "reserve target capacity mutation")?;
+    let phase = "before target write";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     if target.pending_physical_bytes == 0 {
         target.pending_mutation_id = None;
     }
@@ -2761,7 +2750,7 @@ fn reserve_decommission_target_pending(
                 target.pending_physical_bytes = requested_physical_bytes;
                 reservation.pending_target_physical_bytes = reservation.pending_target_physical_bytes.saturating_add(additional);
                 renew_decommission_capacity_reservation(reservation, now, true);
-                pool.last_update = pool.last_update.max(now);
+                *updated_at = (*updated_at).max(now);
                 return Ok(additional);
             }
             pending_mutation_id => {
@@ -2782,7 +2771,7 @@ fn reserve_decommission_target_pending(
     target.pending_physical_bytes = target.pending_physical_bytes.saturating_add(additional);
     reservation.pending_target_physical_bytes = reservation.pending_target_physical_bytes.saturating_add(additional);
     renew_decommission_capacity_reservation(reservation, now, true);
-    pool.last_update = pool.last_update.max(now);
+    *updated_at = (*updated_at).max(now);
     Ok(additional)
 }
 
@@ -3314,30 +3303,15 @@ fn settle_decommission_target_non_growing_replacement(
     mutation_id: uuid::Uuid,
     now: OffsetDateTime,
 ) -> Result<bool> {
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("settle non-growing target replacement"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared during target replacement"))?;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared during target replacement"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "settle non-growing target replacement")?;
+    let phase = "during target replacement";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     let (released, changed) = release_decommission_target_mutation_markers(target, mutation_id);
     reservation.inflight_target_physical_bytes = reservation.inflight_target_physical_bytes.saturating_sub(released);
     if changed {
         renew_decommission_capacity_reservation(reservation, now, true);
-        pool.last_update = pool.last_update.max(now);
+        *updated_at = (*updated_at).max(now);
     }
     Ok(changed)
 }
@@ -3361,25 +3335,10 @@ fn record_decommission_target_consumption(
         target_physical_bytes,
         observed_physical_bytes,
     } = consumption;
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("record target capacity consumption"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared during target write"))?;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared during target write"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "record target capacity consumption")?;
+    let phase = "during target write";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     let remaining_target_bytes = target.temporary_copy_budget(reservation.temporary_copies);
     let remaining_total_bytes = reservation
         .predicted_physical_bytes
@@ -3411,7 +3370,7 @@ fn record_decommission_target_consumption(
         signed_capacity_difference(reservation.observed_target_physical_bytes, reservation.consumed_target_physical_bytes);
     renew_decommission_capacity_reservation(reservation, now, true);
     info.capacity_blocked_reason = None;
-    pool.last_update = pool.last_update.max(now);
+    *updated_at = (*updated_at).max(now);
     Ok(())
 }
 
@@ -3423,25 +3382,10 @@ fn record_decommission_target_inflight(
     mutation_id: uuid::Uuid,
     now: OffsetDateTime,
 ) -> Result<bool> {
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("record target capacity inflight bytes"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared during target write"))?;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared during target write"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "record target capacity inflight bytes")?;
+    let phase = "during target write";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     let ledger_changed = if let Some(mutation) = target
         .temporary_mutations
         .iter_mut()
@@ -3472,7 +3416,7 @@ fn record_decommission_target_inflight(
     reservation.prediction_error_bytes =
         signed_capacity_difference(reservation.observed_target_physical_bytes, reservation.consumed_target_physical_bytes);
     renew_decommission_capacity_reservation(reservation, now, true);
-    pool.last_update = pool.last_update.max(now);
+    *updated_at = (*updated_at).max(now);
     Ok(ledger_changed)
 }
 
@@ -3483,25 +3427,10 @@ fn record_decommission_target_observation(
     observed_physical_bytes: usize,
     now: OffsetDateTime,
 ) -> Result<()> {
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("record target capacity observation"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared during target write"))?;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared during target write"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "record target capacity observation")?;
+    let phase = "during target write";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     target.observed_physical_bytes = target.observed_physical_bytes.saturating_add(observed_physical_bytes);
     reservation.observed_target_physical_bytes = reservation
         .observed_target_physical_bytes
@@ -3509,7 +3438,7 @@ fn record_decommission_target_observation(
     reservation.prediction_error_bytes =
         signed_capacity_difference(reservation.observed_target_physical_bytes, reservation.consumed_target_physical_bytes);
     renew_decommission_capacity_reservation(reservation, now, true);
-    pool.last_update = pool.last_update.max(now);
+    *updated_at = (*updated_at).max(now);
     Ok(())
 }
 
@@ -3526,26 +3455,11 @@ fn release_decommission_target_inflight(
         confirmed_absent,
         clear_pending,
     } = proof;
-    let pool_count = meta.pools.len();
-    let pool = meta
-        .pools
-        .get_mut(source_pool_index)
-        .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, source_pool_index))?;
-    let info = pool
-        .decommission
-        .as_mut()
-        .ok_or_else(|| decommission_metadata_not_initialized_error("release target capacity inflight bytes"))?;
-    let reservation = info
-        .capacity_reservation
-        .as_mut()
-        .filter(|reservation| reservation.active())
-        .ok_or_else(|| decommission_capacity_blocked_error("active reservation disappeared during target cleanup"))?;
+    let (info, updated_at) = meta.decommission_state_mut(source_pool_index, "release target capacity inflight bytes")?;
+    let phase = "during target cleanup";
+    let reservation = info.active_capacity_reservation_mut(phase)?;
     let model_version = reservation.model_version;
-    let target = reservation
-        .targets
-        .iter_mut()
-        .find(|target| target.pool_index == target_pool_index)
-        .ok_or_else(|| decommission_capacity_blocked_error("target allocation disappeared during target cleanup"))?;
+    let target = decommission_target_mut(&mut reservation.targets, target_pool_index, phase)?;
     let has_temporary_mutations = !target.temporary_mutations.is_empty();
     let pending_belongs_to_mutation = target.pending_mutation_id == Some(mutation_id);
     // An adopted completion is the mutation's published intent moved out of
@@ -3621,7 +3535,7 @@ fn release_decommission_target_inflight(
     let changed = released > 0 || released_adopted > 0 || temporary_mutation_changed || cleared_pending > 0;
     if changed {
         renew_decommission_capacity_reservation(reservation, now, true);
-        pool.last_update = pool.last_update.max(now);
+        *updated_at = (*updated_at).max(now);
     }
     Ok(changed)
 }
@@ -3648,43 +3562,19 @@ fn decommission_metadata_not_initialized_error(operation: &str) -> Error {
 }
 
 fn resolve_decommission_bucket_state(meta: &PoolMeta, idx: usize, bucket: &DecomBucketInfo) -> Result<bool> {
-    let pool_count = meta.pools.len();
-    ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-    let Some(pool) = meta.pools.get(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_ref() else {
-        return Err(decommission_metadata_not_initialized_error("resolve decommission bucket state"));
-    };
+    let (info, _) = meta.decommission_state(idx, "resolve decommission bucket state")?;
 
     Ok(info.is_bucket_decommissioned(&bucket.to_string()))
 }
 
 fn mark_decommission_bucket_done(meta: &mut PoolMeta, idx: usize, bucket: &DecomBucketInfo) -> Result<bool> {
-    let pool_count = meta.pools.len();
-    ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-    let Some(pool) = meta.pools.get_mut(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_mut() else {
-        return Err(decommission_metadata_not_initialized_error("mark decommission bucket done"));
-    };
+    let (info, _) = meta.decommission_state_mut(idx, "mark decommission bucket done")?;
 
     Ok(info.bucket_pop(&bucket.to_string()))
 }
 
 fn count_decommission_item(meta: &mut PoolMeta, idx: usize, size: usize, failed: bool) -> Result<()> {
-    let pool_count = meta.pools.len();
-    ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-    let Some(pool) = meta.pools.get_mut(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_mut() else {
-        return Err(decommission_metadata_not_initialized_error("count decommission item"));
-    };
+    let (info, _) = meta.decommission_state_mut(idx, "count decommission item")?;
 
     if failed {
         info.items_decommission_failed += 1;
@@ -3718,12 +3608,7 @@ fn count_decommission_item(meta: &mut PoolMeta, idx: usize, size: usize, failed:
 }
 
 fn ensure_decommission_generation(meta: &PoolMeta, idx: usize, generation: OffsetDateTime) -> Result<()> {
-    let Some(pool) = meta.pools.get(idx) else {
-        return Err(invalid_decommission_pool_index_error(meta.pools.len(), idx));
-    };
-    let Some(info) = pool.decommission.as_ref() else {
-        return Err(decommission_metadata_not_initialized_error("check decommission generation"));
-    };
+    let (info, _) = meta.decommission_state(idx, "check decommission generation")?;
 
     if info.start_time == Some(generation) && !info.queued && is_decommission_active(info.complete, info.failed, info.canceled) {
         Ok(())
@@ -3745,13 +3630,7 @@ fn record_decommission_unresolved_entry(
         return Err(Error::other("decommission unresolved entry does not match the active pool generation"));
     }
 
-    let pool_count = meta.pools.len();
-    let Some(pool) = meta.pools.get(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_ref() else {
-        return Err(decommission_metadata_not_initialized_error("record decommission unresolved entry"));
-    };
+    let (info, _) = meta.decommission_state(idx, "record decommission unresolved entry")?;
     let existing_index = info.unresolved_entries.iter().position(|existing| {
         existing.bucket == entry.bucket
             && existing.object == entry.object
@@ -3764,18 +3643,13 @@ fn record_decommission_unresolved_entry(
     }
 
     let last_update = meta.next_scanner_data_movement_update(now, rebalance_meta);
-    let Some(pool) = meta.pools.get_mut(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_mut() else {
-        return Err(decommission_metadata_not_initialized_error("record decommission unresolved entry"));
-    };
+    let (info, updated_at) = meta.decommission_state_mut(idx, "record decommission unresolved entry")?;
     if let Some(index) = existing_index {
         info.unresolved_entries[index] = entry;
     } else {
         info.unresolved_entries.push(entry);
     }
-    pool.last_update = last_update;
+    *updated_at = last_update;
     Ok(true)
 }
 
@@ -3791,13 +3665,7 @@ fn reconcile_decommission_unresolved_entries_for_completion(
     verified_generation: Option<OffsetDateTime>,
     verified_entries: Option<&[DecommissionUnresolvedEntry]>,
 ) -> Result<()> {
-    let pool_count = meta.pools.len();
-    let Some(pool) = meta.pools.get(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_ref() else {
-        return Err(decommission_metadata_not_initialized_error("reconcile decommission unresolved entries"));
-    };
+    let (info, _) = meta.decommission_state(idx, "reconcile decommission unresolved entries")?;
     if info.unresolved_entries.is_empty() {
         return Ok(());
     }
@@ -3873,15 +3741,7 @@ fn track_decommission_current_object_stage(
     object: &str,
     stage: &str,
 ) -> Result<()> {
-    let pool_count = meta.pools.len();
-    ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-    let Some(pool) = meta.pools.get_mut(idx) else {
-        return Err(invalid_decommission_pool_index_error(pool_count, idx));
-    };
-    let Some(info) = pool.decommission.as_mut() else {
-        return Err(decommission_metadata_not_initialized_error("track decommission current object"));
-    };
+    let (info, _) = meta.decommission_state_mut(idx, "track decommission current object")?;
 
     info.object = object.to_string();
     info.bucket = bucket.to_string();
@@ -10681,6 +10541,35 @@ impl PoolMetaSaveOutcome {
 }
 
 impl PoolMeta {
+    fn decommission_state(&self, idx: usize, operation: &str) -> Result<(&PoolDecommissionInfo, &OffsetDateTime)> {
+        let pool = self
+            .pools
+            .get(idx)
+            .ok_or_else(|| invalid_decommission_pool_index_error(self.pools.len(), idx))?;
+        let info = pool
+            .decommission
+            .as_ref()
+            .ok_or_else(|| decommission_metadata_not_initialized_error(operation))?;
+        Ok((info, &pool.last_update))
+    }
+
+    fn decommission_state_mut(
+        &mut self,
+        idx: usize,
+        operation: &str,
+    ) -> Result<(&mut PoolDecommissionInfo, &mut OffsetDateTime)> {
+        let pool_count = self.pools.len();
+        let pool = self
+            .pools
+            .get_mut(idx)
+            .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, idx))?;
+        let info = pool
+            .decommission
+            .as_mut()
+            .ok_or_else(|| decommission_metadata_not_initialized_error(operation))?;
+        Ok((info, &mut pool.last_update))
+    }
+
     fn current_decommission_movement_update(&self) -> Option<OffsetDateTime> {
         self.pools
             .iter()
@@ -10928,21 +10817,13 @@ impl PoolMeta {
         now: OffsetDateTime,
         rebalance_meta: Option<&RebalanceMeta>,
     ) -> Result<Option<DecommissionProgressCheckpoint>> {
-        let pool_count = self.pools.len();
-        ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-        let Some(pool) = self.pools.get(idx) else {
-            return Err(invalid_decommission_pool_index_error(pool_count, idx));
-        };
-        let Some(info) = pool.decommission.as_ref() else {
-            return Err(decommission_metadata_not_initialized_error("update decommission metadata timestamp"));
-        };
+        let (info, updated_at) = self.decommission_state(idx, "update decommission metadata timestamp")?;
 
         if info.progress_save_retry_after.is_some_and(|retry_after| now < retry_after) {
             return Ok(None);
         }
 
-        let last_progress_save = info.progress_save_last_at.unwrap_or(pool.last_update);
+        let last_progress_save = info.progress_save_last_at.unwrap_or(*updated_at);
         let time_threshold_reached = now.unix_timestamp() - last_progress_save.unix_timestamp() >= duration.whole_seconds();
         let item_threshold_reached = info.items_since_last_progress_save() >= DECOMMISSION_PROGRESS_SAVE_ITEM_THRESHOLD;
         if !time_threshold_reached && !item_threshold_reached {
@@ -12057,15 +11938,7 @@ impl PoolMeta {
         now: OffsetDateTime,
         rebalance_meta: Option<&RebalanceMeta>,
     ) -> Result<bool> {
-        let pool_count = self.pools.len();
-        ensure_valid_decommission_pool_index(pool_count, idx)?;
-
-        let Some(pool) = self.pools.get(idx) else {
-            return Err(invalid_decommission_pool_index_error(pool_count, idx));
-        };
-        let Some(info) = pool.decommission.as_ref() else {
-            return Err(decommission_metadata_not_initialized_error("record decommission terminal reload failure"));
-        };
+        let (info, _) = self.decommission_state(idx, "record decommission terminal reload failure")?;
 
         let failure = format!("{stage}: {message}");
         if info.terminal_reload_failures.last().is_some_and(|last| last == &failure) {
@@ -12073,28 +11946,15 @@ impl PoolMeta {
         }
 
         let last_update = self.next_scanner_data_movement_update(now, rebalance_meta);
-        let Some(pool) = self.pools.get_mut(idx) else {
-            return Err(invalid_decommission_pool_index_error(pool_count, idx));
-        };
-        let Some(info) = pool.decommission.as_mut() else {
-            return Err(decommission_metadata_not_initialized_error("record decommission terminal reload failure"));
-        };
-        pool.last_update = last_update;
+        let (info, updated_at) = self.decommission_state_mut(idx, "record decommission terminal reload failure")?;
+        *updated_at = last_update;
         info.terminal_reload_attempt_at = Some(last_update);
         info.terminal_reload_failures.push(failure);
         Ok(true)
     }
 
     fn mark_decommission_capacity_blocked(&mut self, idx: usize, reason: String, now: OffsetDateTime) -> Result<bool> {
-        let pool_count = self.pools.len();
-        let pool = self
-            .pools
-            .get_mut(idx)
-            .ok_or_else(|| invalid_decommission_pool_index_error(pool_count, idx))?;
-        let info = pool
-            .decommission
-            .as_mut()
-            .ok_or_else(|| decommission_metadata_not_initialized_error("pause decommission for target capacity"))?;
+        let (info, updated_at) = self.decommission_state_mut(idx, "pause decommission for target capacity")?;
         if !is_decommission_active(info.complete, info.failed, info.canceled) {
             return Ok(false);
         }
@@ -12103,7 +11963,7 @@ impl PoolMeta {
         }
         let changed = info.capacity_blocked_reason.as_deref() != Some(reason.as_str());
         info.capacity_blocked_reason = Some(reason);
-        pool.last_update = now;
+        *updated_at = now;
         Ok(changed)
     }
 
@@ -13399,6 +13259,13 @@ struct DecommissionProgressCheckpoint {
 }
 
 impl PoolDecommissionInfo {
+    fn active_capacity_reservation_mut(&mut self, phase: &str) -> Result<&mut DecommissionCapacityReservation> {
+        self.capacity_reservation
+            .as_mut()
+            .filter(|reservation| reservation.active())
+            .ok_or_else(|| decommission_capacity_blocked_error(format_args!("active reservation disappeared {phase}")))
+    }
+
     /// Whether the durable pause was caused by a source cleanup that kept
     /// failing rather than by target capacity.
     pub fn is_source_cleanup_blocked(&self) -> bool {
@@ -19349,12 +19216,7 @@ impl ECStore {
 
     async fn active_decommission_generation(&self, idx: usize) -> Result<OffsetDateTime> {
         let pool_meta = self.pool_meta.read().await;
-        let Some(pool) = pool_meta.pools.get(idx) else {
-            return Err(invalid_decommission_pool_index_error(pool_meta.pools.len(), idx));
-        };
-        let Some(info) = pool.decommission.as_ref() else {
-            return Err(decommission_metadata_not_initialized_error("load decommission generation"));
-        };
+        let (info, _) = pool_meta.decommission_state(idx, "load decommission generation")?;
         let Some(generation) = info.start_time else {
             return Err(Error::OperationCanceled);
         };
