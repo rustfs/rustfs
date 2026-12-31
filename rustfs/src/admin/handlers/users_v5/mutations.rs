@@ -158,11 +158,22 @@ impl Operation for UserMutationV5Handler {
         // the client disconnects after the durable claim was written.
         tokio::spawn(async move {
             let change = operation.status().map_or(UserChange::Delete, UserChange::Status);
+            let mut removal = None;
             let edit = iam
-                .prepare_user_change(&id, change, |revision| user_etag(store.id, &id, revision) == etag)
+                .prepare_user_change(&id, change, |revision| {
+                    if matches!(operation, Self::Delete) {
+                        removal = Some(rustfs_site_replication::PendingIamRemoval {
+                            user: id.clone(),
+                            principal: revision,
+                            mapping: None,
+                            started: time::OffsetDateTime::now_utc(),
+                        });
+                    }
+                    user_etag(store.id, &id, revision) == etag
+                })
                 .await
                 .map_err(write_error)?;
-            guards.prepare_replication().await?;
+            guards.prepare_replication(removal).await?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return operation.reply(&id, &value),
                 Admission::Fresh(permit) => permit,
@@ -184,7 +195,7 @@ impl Operation for UserMutationV5Handler {
                 None => json!({}),
             };
             guards
-                .finish(permit, &context, &id, IamCacheRevision::User(next), &receipt, changed)
+                .finish(permit, &context, &id, IamCacheRevision::User(next), &receipt)
                 .await?;
             operation.reply(&id, &receipt)
         })

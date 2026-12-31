@@ -37,6 +37,7 @@ pub(in crate::admin::handlers) struct IamWrite {
     fleet: Option<Fleet>,
     local_site: Option<WriteCommitGuard>,
     replicate: bool,
+    removal: bool,
     _topology: tokio::sync::OwnedRwLockReadGuard<()>,
     _lifecycle: SiteReplicationLifecycleGuard,
     store: Arc<ECStore>,
@@ -70,6 +71,7 @@ impl IamWrite {
                 fleet: None,
                 local_site,
                 replicate: false,
+                removal: false,
                 _topology: topology,
                 _lifecycle: lifecycle,
                 store: store.clone(),
@@ -92,6 +94,7 @@ impl IamWrite {
         let guard = Self {
             local_site: None,
             replicate: false,
+            removal: false,
             fleet: Some(Fleet {
                 endpoints,
                 fingerprint,
@@ -117,9 +120,13 @@ impl IamWrite {
 
     // Hold the site state lock until the new generation and all cache
     // publications are confirmed. An aborted edit leaves a redundant snapshot.
-    pub(in crate::admin::handlers) async fn prepare_replication(&mut self) -> S3Result<()> {
+    pub(in crate::admin::handlers) async fn prepare_replication(
+        &mut self,
+        removal: Option<rustfs_site_replication::PendingIamRemoval>,
+    ) -> S3Result<()> {
+        self.removal = removal.is_some();
         if let Some(site) = self.publication_lock() {
-            self.replicate = crate::site_replication::prepare_site_iam_snapshot(self.store.clone(), site).await?;
+            self.replicate = crate::site_replication::prepare_site_iam_snapshot(self.store.clone(), site, removal).await?;
         }
         Ok(())
     }
@@ -184,22 +191,10 @@ impl IamWrite {
         id: &str,
         revision: IamCacheRevision,
         value: &Value,
-        changed: bool,
     ) -> S3Result<()> {
-        let deletion = if self.replicate && changed {
-            match revision {
-                IamCacheRevision::User(None) | IamCacheRevision::UserAccess { mapping: None, .. } => {
-                    let site = self.publication_lock().ok_or_else(unavailable)?;
-                    crate::site_replication::record_site_iam_removal(
-                        self.store.clone(),
-                        site,
-                        id,
-                        matches!(revision, IamCacheRevision::User(None)),
-                    )
-                    .await
-                }
-                _ => Ok(()),
-            }
+        let deletion = if self.replicate && self.removal {
+            let site = self.publication_lock().ok_or_else(unavailable)?;
+            crate::site_replication::resolve_site_iam_removal(self.store.clone(), site).await
         } else {
             Ok(())
         };

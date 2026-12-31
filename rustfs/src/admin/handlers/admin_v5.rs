@@ -3846,7 +3846,7 @@ mod tests {
         assert!(doc.to_string().contains("USER_ACCESS_POLICIES_ONLY"));
         for method in ["EnableUser", "DisableUser"] {
             assert!(!cluster_methods(&["GetUser".into()]).contains(&method));
-            let peer = cluster_methods(&[method.into()]);
+            let peer = peer_capabilities(&cluster_methods(&[method.to_owned()]));
             assert!(!intersect_peer_methods(cluster_methods(&[]), &[peer]).contains(&method));
         }
         assert!(!doc.to_string().contains("CREATE_USER_INITIAL_ACCESS"));

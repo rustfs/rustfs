@@ -222,7 +222,7 @@ async fn mutate(
             })
             .await
             .map_err(write_error)?;
-        guards.prepare_replication().await?;
+        guards.prepare_replication(None).await?;
         let permit = match replay.begin(&store).await? {
             Admission::Replay(value) => return reply(&id, deleting, &value),
             Admission::Fresh(permit) => permit,
@@ -245,7 +245,7 @@ async fn mutate(
         };
         if let Some(revision) = committed {
             guards
-                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt, changed)
+                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt)
                 .await?;
         } else {
             permit.finish(&receipt).await?;

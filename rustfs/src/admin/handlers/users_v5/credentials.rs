@@ -307,7 +307,7 @@ impl Operation for UserCredentialV5Handler {
                     receipt["etag"] = json!(user_etag(store.id, &id, revision));
                 }
                 guards
-                    .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt, changed)
+                    .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
                     .await?;
                 owned_json_response(StatusCode::OK, &receipt)
             })
@@ -342,7 +342,7 @@ impl Operation for UserCredentialV5Handler {
                     .await
             }
             .map_err(write_error)?;
-            guards.prepare_replication().await?;
+            guards.prepare_replication(None).await?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,
@@ -354,7 +354,7 @@ impl Operation for UserCredentialV5Handler {
             .map_err(write_error)?;
             let receipt = json!({"etag":user_etag(store.id, &id, revision)});
             guards
-                .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt, true)
+                .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
                 .await?;
             created(&id, &receipt)
         })

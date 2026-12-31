@@ -718,7 +718,11 @@ pub fn record_failed_iam_delivery(
     error: &str,
 ) -> S3Result<()> {
     upsert_site_replication_retry_event(&mut state.retry_queue, peer, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, error, None)?;
+    record_iam_deletion_replay(state, peer, item)
+}
 
+/// Stage the removal for a scheduled snapshot without counting a failed delivery.
+pub fn record_iam_deletion_replay(state: &mut SiteReplicationState, peer: &PeerInfo, item: &SRIAMItem) -> S3Result<()> {
     let Some(entity) = iam_item_deletion_entity(item) else {
         return Ok(());
     };
@@ -1998,6 +2002,22 @@ fn drain_under_repair_lock(host: &'static dyn SiteReplicationHost, iam_only: boo
                 {
                     return Ok(Box::new(()) as BoxedAny);
                 }
+                let runtime = if runtime.state.pending_iam_removal.is_some() {
+                    host.recover_iam_removal().await?;
+                    let Some(fresh) = runtime_site_replication_targets(host).await? else {
+                        return Ok(Box::new(()) as BoxedAny);
+                    };
+                    if fresh.state.pending_iam_removal.is_some()
+                        || fresh.state.pending_endpoint_refresh.is_some()
+                        || fresh.state.removal_pending()
+                        || fresh.state.pending_rotation.is_some()
+                    {
+                        return Ok(Box::new(()) as BoxedAny);
+                    }
+                    fresh
+                } else {
+                    runtime
+                };
                 let actionable =
                     repair_drain_events(&runtime.state, OffsetDateTime::now_utc(), host.reconcile_interval(), iam_only);
                 if actionable.is_empty() {

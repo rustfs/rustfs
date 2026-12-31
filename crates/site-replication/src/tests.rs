@@ -877,6 +877,48 @@ fn deletion_replay_state(peer: &PeerInfo) -> SiteReplicationState {
     state
 }
 
+#[test]
+fn pending_iam_removal_survives_restart_and_only_accepts_a_cleared_successor() {
+    let state = SiteReplicationState {
+        pending_iam_removal: Some(PendingIamRemoval {
+            user: "alice".to_owned(),
+            principal: [1; 16],
+            mapping: Some([2; 16]),
+            started: OffsetDateTime::now_utc(),
+        }),
+        ..Default::default()
+    };
+    let recovered: SiteReplicationState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let intent = recovered.pending_iam_removal.unwrap();
+    assert!(!intent.cleared_binding([1; 16], Some([2; 16]), true));
+    assert!(!intent.cleared_binding([1; 16], Some([3; 16]), false));
+    assert!(!intent.cleared_binding([4; 16], Some([3; 16]), true));
+    assert!(!intent.cleared_binding([1; 16], None, true));
+    assert!(intent.cleared_binding([1; 16], Some([3; 16]), true));
+}
+
+#[test]
+fn pending_iam_removal_is_immediately_deliverable_without_backoff() {
+    let local = drain_peer("local");
+    let remote = drain_peer("remote");
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        ..Default::default()
+    };
+    for user in ["alice", "bob", "alice"] {
+        assert_eq!(record_iam_snapshot_retries(&mut state, &local, "IAM change").unwrap(), 0);
+        record_iam_deletion_replay(&mut state, &remote, &user_delete_item(user)).unwrap();
+    }
+    assert_eq!(state.iam_deletion_replays.len(), 2);
+    assert_eq!(state.retry_queue.len(), 1);
+    assert_eq!(state.retry_queue[0].retry_count, 1);
+    assert!(!state.retry_queue[0].failed);
+    assert_eq!(actionable_site_replication_retry_events(&state, OffsetDateTime::now_utc()).len(), 1);
+}
+
 /// Deletion-shaped IAM items get an entity key (and hence a replay record);
 /// creations and updates are covered by the snapshot resend and get none.
 #[test]

@@ -482,6 +482,14 @@ impl SiteReplicationHost for RustfsSiteReplicationHost {
             .map_err(Into::into)
     }
 
+    async fn recover_iam_removal(&self) -> S3Result<()> {
+        let store = current_object_store_handle().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        state_lock::with_site_replication_state_lock_on(store.clone(), move |guard| async move {
+            resolve_site_iam_removal(store, &guard).await
+        })
+        .await
+    }
+
     async fn load_raw_iam_credentials(&self) -> S3Result<RawIamCredentials> {
         let mut raw = RawIamCredentials::default();
         let Some(iam_sys) = current_iam_handle() else {
@@ -1185,7 +1193,7 @@ pub(crate) async fn lock_site_replication_for_iam(
         if distributed && guard.lock_lost_signal().is_none() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        if let Some(state) = read_iam_site_state(store, true).await?
+        if let Some(state) = read_iam_site_state(store.clone(), true).await?
             && (state.removal_pending()
                 || state.pending_endpoint_refresh.is_some()
                 || state.pending_rotation.is_some()
@@ -1196,6 +1204,7 @@ pub(crate) async fn lock_site_replication_for_iam(
         if guard.is_lock_lost() {
             return Err(s3_error!(ServiceUnavailable));
         }
+        resolve_site_iam_removal(store, &guard).await?;
         Ok(guard)
     })
     .await
@@ -1205,7 +1214,11 @@ pub(crate) async fn lock_site_replication_for_iam(
 /// through the IAM commit and cache publication, so a worker cannot observe
 /// the request early. A failed commit only causes a redundant snapshot.
 /// Deletes must still use explicit tombstones and cannot use this path.
-pub(crate) async fn prepare_site_iam_snapshot(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<bool> {
+pub(crate) async fn prepare_site_iam_snapshot(
+    store: Arc<ECStore>,
+    guard: &WriteCommitGuard,
+    removal: Option<rustfs_site_replication::PendingIamRemoval>,
+) -> S3Result<bool> {
     use rustfs_site_replication::{SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, record_iam_snapshot_retries};
     let Some(mut state) = read_iam_site_state(store.clone(), true)
         .await?
@@ -1230,8 +1243,23 @@ pub(crate) async fn prepare_site_iam_snapshot(store: Arc<ECStore>, guard: &Write
             event.id = uuid::Uuid::new_v4().to_string();
         }
     }
-    if record_iam_snapshot_retries(&mut state, &local, "IAM change")? != 0 {
+    if state.pending_iam_removal.is_some() || record_iam_snapshot_retries(&mut state, &local, "IAM change")? != 0 {
         return Err(s3_error!(ServiceUnavailable));
+    }
+    if removal.is_some() {
+        use rustfs_site_replication::{SITE_REPLICATION_IAM_DELETION_REPLAY_LIMIT_PER_PEER, iam_deletion_replay_matches};
+        for peer in state.peers.values() {
+            if state
+                .iam_deletion_replays
+                .iter()
+                .filter(|entry| iam_deletion_replay_matches(entry, peer))
+                .count()
+                >= SITE_REPLICATION_IAM_DELETION_REPLAY_LIMIT_PER_PEER
+            {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+        }
+        state.pending_iam_removal = removal;
     }
     let tx = RustfsConfigWriteTx {
         store,
@@ -1243,24 +1271,57 @@ pub(crate) async fn prepare_site_iam_snapshot(store: Arc<ECStore>, guard: &Write
     Ok(true)
 }
 
-/// A snapshot cannot carry an absent record. Keep the deletion mark and
-/// the per-peer tombstone under the same fence as the committed IAM edit.
-pub(crate) async fn record_site_iam_removal(
-    store: Arc<ECStore>,
-    guard: &WriteCommitGuard,
-    id: &str,
-    delete_user: bool,
-) -> S3Result<()> {
-    use rustfs_site_replication::{iam_item_deletion_mark_entities, record_failed_iam_delivery};
-    let mut state = read_iam_site_state(store.clone(), true)
-        .await?
-        .filter(SiteReplicationState::enabled)
-        .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+/// A pending intent is never itself a tombstone. A failed write leaves the
+/// original generation intact. A newer live owner or policy always wins.
+pub(crate) async fn resolve_site_iam_removal(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<()> {
+    use rustfs_iam::error::Error as IamError;
+    let Some(mut state) = read_iam_site_state(store.clone(), true).await? else {
+        return Ok(());
+    };
+    let Some(intent) = state.pending_iam_removal.take() else {
+        return Ok(());
+    };
     let local = rustfs_site_replication::current_local_runtime_peer(&HOST, &state);
-    if local.deployment_id != store.id.to_string() || guard.is_lock_lost() {
+    if !state.enabled() || local.deployment_id != store.id.to_string() || guard.is_lock_lost() {
         return Err(s3_error!(ServiceUnavailable));
     }
-    let now = time::OffsetDateTime::now_utc();
+    let iam = current_iam_handle().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let committed = if intent.mapping.is_some() {
+        match iam.policy_binding_record(&intent.user, false).await {
+            Ok(binding) => {
+                intent.cleared_binding(binding.principal_revision, binding.mapping_revision, binding.policies.is_empty())
+            }
+            Err(IamError::NoSuchUser(_)) => false,
+            Err(_) => return Err(s3_error!(ServiceUnavailable)),
+        }
+    } else {
+        match iam.user_status_with_revision(&intent.user).await {
+            Err(IamError::NoSuchUser(_)) => true,
+            Ok(_) => false,
+            Err(_) => return Err(s3_error!(ServiceUnavailable)),
+        }
+    };
+    if committed {
+        queue_iam_removal(&mut state, &local, &intent)?;
+    }
+    let tx = RustfsConfigWriteTx {
+        store,
+        guard: guard.clone(),
+    };
+    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))
+}
+
+fn queue_iam_removal(
+    state: &mut SiteReplicationState,
+    local: &PeerInfo,
+    intent: &rustfs_site_replication::PendingIamRemoval,
+) -> S3Result<()> {
+    use rustfs_site_replication::{iam_item_deletion_mark_entities, record_iam_deletion_replay};
+    let id = &intent.user;
+    let delete_user = intent.mapping.is_none();
+    let now = intent.started;
     let version = Some(SITE_REPL_API_VERSION.to_owned());
     let item = SRIAMItem {
         r#type: if delete_user { "iam-user" } else { "policy-mapping" }.to_owned(),
@@ -1289,17 +1350,11 @@ pub(crate) async fn record_site_iam_removal(
         .filter(|peer| peer.deployment_id != local.deployment_id)
         .cloned()
         .collect::<Vec<_>>();
-    record_iam_deletion_marks(&mut state, &iam_item_deletion_mark_entities(&item), now);
+    record_iam_deletion_marks(state, &iam_item_deletion_mark_entities(&item), now);
     for peer in peers {
-        record_failed_iam_delivery(&mut state, &peer, &item, "Pending IAM removal")?;
+        record_iam_deletion_replay(state, &peer, &item)?;
     }
-    let tx = RustfsConfigWriteTx {
-        store,
-        guard: guard.clone(),
-    };
-    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
-        .await
-        .map_err(|_| s3_error!(ServiceUnavailable))
+    Ok(())
 }
 
 // The scheduled snapshot survives an offline peer or interrupted request.
