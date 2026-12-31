@@ -2823,44 +2823,42 @@ pub(crate) enum AdminTransport {
     Awscurl,
 }
 
-/// Execute an admin-API request against `base_url` with admin credentials over
-/// the chosen transport, failing on any non-success response.
-pub(crate) async fn admin_execute_at(
+/// Both transports must exercise the same V5 contract, including the binding read.
+async fn iam_request(
     transport: AdminTransport,
-    method: http::Method,
     base_url: &str,
-    admin_access_key: &str,
-    admin_secret_key: &str,
-    path_and_query: &str,
-    body: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{base_url}{path_and_query}");
-    match transport {
+    access: &str,
+    secret: &str,
+    method: http::Method,
+    resource: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("/rustfs/admin/v5/{resource}");
+    let body = body.map(|b| b.to_string());
+    let response = match transport {
         AdminTransport::Signed => {
-            let content_type = match body {
-                Some(body) if !body.is_empty() => Some("application/json"),
-                _ => None,
-            };
-            let response = signed_request(
-                method.clone(),
-                &url,
-                admin_access_key,
-                admin_secret_key,
-                body.map(|body| body.as_bytes().to_vec()),
-                content_type,
-            )
-            .await?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = response.text().await.unwrap_or_default();
-                return Err(format!("{method} {path_and_query} failed: {status} {text}").into());
+            let (status, response) = admin_request(base_url, method.clone(), &path, body, access, secret).await?;
+            if !status.is_success() {
+                return Err(format!("{method} {} failed with {status}", path.split('?').next().unwrap_or_default()).into());
             }
+            response
         }
         AdminTransport::Awscurl => {
-            execute_awscurl(&url, method.as_str(), body, admin_access_key, admin_secret_key).await?;
+            execute_awscurl(&format!("{base_url}{path}"), method.as_str(), body.as_deref(), access, secret).await?
         }
+    };
+    Ok(serde_json::from_str(&response)?)
+}
+
+fn binding_revision<'a>(page: &'a serde_json::Value, principal: &str) -> std::io::Result<&'a str> {
+    let invalid = || std::io::Error::other("expected one current binding for the requested principal");
+    let [binding] = page["policyBindings"].as_array().ok_or_else(invalid)?.as_slice() else {
+        return Err(invalid());
+    };
+    if binding["principal"] != principal || page.get("nextPageToken").is_some() {
+        return Err(invalid());
     }
-    Ok(())
+    binding["etag"].as_str().filter(|etag| !etag.is_empty()).ok_or_else(invalid)
 }
 
 /// Create a new IAM user via the admin API over the chosen transport.
@@ -2872,18 +2870,20 @@ pub(crate) async fn admin_create_user_via(
     username: &str,
     secret_key: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = format!("/rustfs/admin/v3/add-user?accessKey={username}");
-    let body = serde_json::json!({"secretKey": secret_key, "status": "enabled"}).to_string();
-    admin_execute_at(
+    let user = iam_request(
         transport,
-        http::Method::PUT,
         base_url,
         admin_access_key,
         admin_secret_key,
-        &path,
-        Some(&body),
+        http::Method::POST,
+        &format!("users?userId={}", urlencoding::encode(username)),
+        Some(serde_json::json!({"secretKey": secret_key})),
     )
-    .await
+    .await?;
+    if user["name"] != format!("users/{username}") || user["accessKey"] != username || user["status"] != "ENABLED" {
+        return Err("unexpected V5 user receipt".into());
+    }
+    Ok(())
 }
 
 /// Install a canned policy via the admin API over the chosen transport.
@@ -2895,17 +2895,63 @@ pub(crate) async fn admin_add_canned_policy_via(
     policy_name: &str,
     policy_json: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = format!("/rustfs/admin/v3/add-canned-policy?name={policy_name}");
-    admin_execute_at(
+    let document: serde_json::Value = serde_json::from_str(policy_json)?;
+    let policy = iam_request(
         transport,
-        http::Method::PUT,
         base_url,
         admin_access_key,
         admin_secret_key,
-        &path,
-        Some(policy_json),
+        http::Method::POST,
+        &format!("policies?policyId={}", urlencoding::encode(policy_name)),
+        Some(serde_json::json!({"document":document})),
     )
-    .await
+    .await?;
+    if policy["name"] != format!("policies/{policy_name}") || policy["builtIn"] != false {
+        return Err("unexpected V5 policy receipt".into());
+    }
+    Ok(())
+}
+
+/// Replace a fixture policy explicitly. Creating an existing policy is a conflict in V5.
+pub(crate) async fn update_iam_policy(
+    env: &RustFSTestEnvironment,
+    policy: &str,
+    document: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("policies/{}", urlencoding::encode(policy));
+    let admin = env.management_url()?;
+    let current = iam_request(
+        AdminTransport::Signed,
+        &admin,
+        &env.access_key,
+        &env.secret_key,
+        http::Method::GET,
+        &path,
+        None,
+    )
+    .await?;
+    let name = format!("policies/{policy}");
+    if current["name"] != name || current["builtIn"] != false {
+        return Err("unexpected policy before update".into());
+    }
+    let etag = current["etag"]
+        .as_str()
+        .filter(|etag| !etag.is_empty())
+        .ok_or("missing policy revision")?;
+    let updated = iam_request(
+        AdminTransport::Signed,
+        &admin,
+        &env.access_key,
+        &env.secret_key,
+        http::Method::PATCH,
+        &format!("{path}?updateMask=document"),
+        Some(serde_json::json!({"name":name, "document":document,"etag":etag})),
+    )
+    .await?;
+    if updated["name"] != name || updated["builtIn"] != false {
+        return Err("unexpected policy update receipt".into());
+    }
+    Ok(())
 }
 
 /// Attach a canned policy to a user via the admin API over the chosen transport.
@@ -2917,25 +2963,205 @@ pub(crate) async fn admin_attach_user_policy_via(
     policy_name: &str,
     username: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={username}&isGroup=false");
-    // `Some("")` preserves the historical wire shape on both transports: awscurl
-    // keeps sending `-d ''` and the signed path attaches an empty body with no
-    // content type.
-    admin_execute_at(
+    set_iam_policy_via(
         transport,
-        http::Method::PUT,
         base_url,
         admin_access_key,
         admin_secret_key,
-        &path,
-        Some(""),
+        policy_name,
+        &format!("users/{username}"),
     )
     .await
+}
+
+/// The previous set-user-or-group-policy operation replaced the principal's policy.
+pub(crate) async fn set_iam_policy_via(
+    transport: AdminTransport,
+    base_url: &str,
+    admin_access_key: &str,
+    admin_secret_key: &str,
+    policy_name: &str,
+    principal: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let policy = format!("policies/{policy_name}");
+    // Binding mutations are single-node only. SetUserAccess uses the access
+    // revision on both topologies and leaves existing group membership alone.
+    if let Some(id) = principal.strip_prefix("users/") {
+        let path = format!("users/{}", urlencoding::encode(id));
+        let user = iam_request(
+            transport,
+            base_url,
+            admin_access_key,
+            admin_secret_key,
+            http::Method::GET,
+            &format!("{path}?view=DETAIL"),
+            None,
+        )
+        .await?;
+        if user["name"] != principal || user["accessKey"] != id {
+            return Err("unexpected user before policy assignment".into());
+        }
+        let etag = user["accessEtag"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or("missing user access revision")?;
+        let updated = iam_request(
+            transport,
+            base_url,
+            admin_access_key,
+            admin_secret_key,
+            http::Method::POST,
+            &format!("{path}:setAccess"),
+            Some(serde_json::json!({"etag":etag, "policies":[policy]})),
+        )
+        .await?;
+        if updated["name"] != principal || updated["accessKey"] != id || updated["accessEtag"].as_str().is_none_or(str::is_empty)
+        {
+            return Err("unexpected user access receipt".into());
+        }
+        return Ok(());
+    }
+    if !principal.starts_with("groups/") {
+        return Err("invalid fixture principal".into());
+    }
+    let page = iam_request(
+        transport,
+        base_url,
+        admin_access_key,
+        admin_secret_key,
+        http::Method::POST,
+        "policyBindings:search",
+        Some(serde_json::json!({"principals":[principal]})),
+    )
+    .await?;
+    let etag = binding_revision(&page, principal)?;
+    let binding = iam_request(
+        transport,
+        base_url,
+        admin_access_key,
+        admin_secret_key,
+        http::Method::POST,
+        "policyBindings:replace",
+        Some(serde_json::json!({"principal":principal,"policies":[policy],"etag":etag})),
+    )
+    .await?;
+    if binding["principal"] != principal || binding["policies"] != serde_json::json!([policy]) {
+        return Err("V5 policy binding did not include the requested principal and policy".into());
+    }
+    Ok(())
+}
+
+/// V5 refuses to delete a user or policy while an assignment is active.
+pub(crate) async fn remove_iam_fixture(
+    env: &RustFSTestEnvironment,
+    user: &str,
+    policy: Option<&str>,
+    issued_session: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(policy) = policy {
+        let principal = format!("users/{user}");
+        let expected = serde_json::json!([format!("policies/{policy}")]);
+        let admin = env.management_url()?;
+        let page = iam_request(
+            AdminTransport::Awscurl,
+            &admin,
+            &env.access_key,
+            &env.secret_key,
+            http::Method::POST,
+            "policyBindings:search",
+            Some(serde_json::json!({"principals":[principal]})),
+        )
+        .await?;
+        let etag = binding_revision(&page, &principal)?;
+        if page["policyBindings"][0]["policies"] != expected {
+            return Err("unexpected policy assignment during IAM fixture cleanup".into());
+        }
+        let binding = iam_request(
+            AdminTransport::Awscurl,
+            &admin,
+            &env.access_key,
+            &env.secret_key,
+            http::Method::POST,
+            "policyBindings:detach",
+            Some(serde_json::json!({"principal":principal,"policies":expected,"etag":etag})),
+        )
+        .await?;
+        if binding["principal"] != principal || binding["policies"] != serde_json::json!([]) {
+            return Err("IAM fixture policy is still assigned".into());
+        }
+    }
+    // A user with a live STS child cannot be deleted. The isolated server
+    // owns that session and its parent until the fixture drops its disks.
+    if !issued_session {
+        delete_iam_resource(env, "users", user).await?;
+    }
+    if let Some(policy) = policy {
+        delete_iam_resource(env, "policies", policy).await?;
+    }
+    Ok(())
+}
+
+async fn delete_iam_resource(
+    env: &RustFSTestEnvironment,
+    collection: &str,
+    id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !matches!(collection, "users" | "policies") || id.is_empty() || id.contains('/') || matches!(id, "." | "..") {
+        return Err("invalid IAM fixture resource".into());
+    }
+    let admin = env.management_url()?;
+    let path = format!("{collection}/{}", urlencoding::encode(id));
+    let current = iam_request(
+        AdminTransport::Awscurl,
+        &admin,
+        &env.access_key,
+        &env.secret_key,
+        http::Method::GET,
+        &path,
+        None,
+    )
+    .await?;
+    if current["name"] != format!("{collection}/{id}") || (collection == "policies" && current["builtIn"] != false) {
+        return Err("unexpected IAM cleanup resource".into());
+    }
+    let etag = current["etag"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("missing IAM revision")?;
+    iam_request(
+        AdminTransport::Awscurl,
+        &admin,
+        &env.access_key,
+        &env.secret_key,
+        http::Method::DELETE,
+        &format!("{path}?etag={}", urlencoding::encode(etag)),
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_revision_requires_one_matching_complete_row() {
+        use serde_json::json;
+        let row = json!({"principal":"users/one", "etag":"rev"});
+        let page = json!({"policyBindings":[row]});
+        assert_eq!(binding_revision(&page, "users/one").unwrap(), "rev");
+        assert!(binding_revision(&page, "users/two").is_err());
+        for invalid in [
+            json!({"policyBindings":[]}),
+            json!({"policyBindings":[row, row]}),
+            json!({"policyBindings":[row],"nextPageToken":"page"}),
+            json!({"policyBindings":[{"principal":"users/one"}]}),
+            json!({"policyBindings":[{"principal":"users/one","etag":""}]}),
+        ] {
+            assert!(binding_revision(&invalid, "users/one").is_err());
+        }
+    }
 
     #[test]
     fn normalizes_rustfs_build_features() {

@@ -26,12 +26,12 @@ use tokio::sync::Barrier;
 
 #[tokio::test]
 async fn four_node_bucket_tags_opa_refreshes_warm_peer_caches() -> TestResult {
-    use super::harness::cluster_admin_ok;
+    use crate::common::{AdminTransport, admin_create_user_via};
     use crate::sts_query_compat_test::{OPA_AUTH_TOKEN, OpaMock, set_department};
 
     init_logging();
     let mut opa = OpaMock::start().await?;
-    let dist = DistCluster::start_with_env(
+    let dist = DistCluster::start_with_management(
         DistLayout::FourNodeFourDisk,
         &[
             ("RUSTFS_POLICY_PLUGIN_URL", opa.url.as_str()),
@@ -40,11 +40,13 @@ async fn four_node_bucket_tags_opa_refreshes_warm_peer_caches() -> TestResult {
     )
     .await?;
     let secret = uuid::Uuid::new_v4().to_string();
-    cluster_admin_ok(
-        &dist.cluster,
-        http::Method::PUT,
-        "/rustfs/admin/v3/add-user?accessKey=opabuckettags",
-        Some(serde_json::json!({"secretKey": secret, "status": "enabled"}).to_string()),
+    admin_create_user_via(
+        AdminTransport::Signed,
+        &dist.cluster.nodes[0].admin_url(),
+        &dist.cluster.access_key,
+        &dist.cluster.secret_key,
+        "opabuckettags",
+        &secret,
     )
     .await?;
     let bucket = unique_bucket("opa-tags");
