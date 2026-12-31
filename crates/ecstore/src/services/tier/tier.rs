@@ -3553,6 +3553,26 @@ fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<External
         ..Default::default()
     };
 
+    // These providers share the legacy S3 payload and retain their type in the hint.
+    macro_rules! write_s3_alias {
+        ($field:ident) => {{
+            let backend = tier
+                .$field
+                .as_ref()
+                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
+            out.tier_type = EXTERNAL_TIER_TYPE_S3;
+            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
+            out.s3 = Some(external_tier_s3_from_compatible_payload(
+                backend.endpoint.clone(),
+                backend.access_key.clone(),
+                backend.secret_key.clone(),
+                backend.bucket.clone(),
+                backend.prefix.clone(),
+                backend.region.clone(),
+            ));
+        }};
+    }
+
     match tier.tier_type {
         TierType::S3 => {
             let s3 = tier
@@ -3641,86 +3661,11 @@ fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<External
                 backend.region.clone(),
             ));
         }
-        TierType::RustFS => {
-            let backend = tier
-                .rustfs
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Aliyun => {
-            let backend = tier
-                .aliyun
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Tencent => {
-            let backend = tier
-                .tencent
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Huaweicloud => {
-            let backend = tier
-                .huaweicloud
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::R2 => {
-            let backend = tier
-                .r2
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
+        TierType::RustFS => write_s3_alias!(rustfs),
+        TierType::Aliyun => write_s3_alias!(aliyun),
+        TierType::Tencent => write_s3_alias!(tencent),
+        TierType::Huaweicloud => write_s3_alias!(huaweicloud),
+        TierType::R2 => write_s3_alias!(r2),
         TierType::Unsupported => {
             out.tier_type = EXTERNAL_TIER_TYPE_UNSUPPORTED;
         }
@@ -3800,6 +3745,22 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
     };
 
     cfg.tier_type = tier_type.clone();
+
+    // RustFS also reads the stored storage class, so it keeps its own arm.
+    macro_rules! read_s3_alias {
+        ($backend:ident) => {{
+            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
+            crate::services::tier::tier_config::$backend {
+                name: cfg.name.clone(),
+                endpoint: m.endpoint,
+                access_key: m.access_key,
+                secret_key: m.secret_key,
+                bucket: m.bucket,
+                prefix: m.prefix,
+                region: m.region,
+            }
+        }};
+    }
 
     match tier_type {
         TierType::S3 => {
@@ -3930,54 +3891,10 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
                 storage_class: m.storage_class,
             });
         }
-        TierType::Aliyun => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.aliyun = Some(crate::services::tier::tier_config::TierAliyun {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::Tencent => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.tencent = Some(crate::services::tier::tier_config::TierTencent {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::Huaweicloud => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.huaweicloud = Some(crate::services::tier::tier_config::TierHuaweicloud {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::R2 => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.r2 = Some(crate::services::tier::tier_config::TierR2 {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
+        TierType::Aliyun => cfg.aliyun = Some(read_s3_alias!(TierAliyun)),
+        TierType::Tencent => cfg.tencent = Some(read_s3_alias!(TierTencent)),
+        TierType::Huaweicloud => cfg.huaweicloud = Some(read_s3_alias!(TierHuaweicloud)),
+        TierType::R2 => cfg.r2 = Some(read_s3_alias!(TierR2)),
         TierType::Unsupported => {}
     }
     Ok(cfg)
