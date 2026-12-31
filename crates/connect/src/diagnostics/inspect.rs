@@ -50,8 +50,6 @@ const MAX_FINDINGS: usize = 3;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024;
-const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 define_collector_lease!(CollectorLease, INSPECT_ACTIVE, InspectError);
 
 #[derive(Clone, Debug)]
@@ -1043,23 +1041,7 @@ impl InspectRequest {
         if self.capability != INSPECT_CAPABILITY {
             return Err(InspectError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(InspectError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(InspectError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(InspectError::Expired)?;
-        if self.produced_at_unix > now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now
-        {
-            return Err(InspectError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now, InspectError)?;
         if self.drive_roots.is_empty()
             || self.drive_roots.len() > 256
             || self.rules.is_empty()

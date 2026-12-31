@@ -61,8 +61,6 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 #[cfg(unix)]
 const OUTPUT_MODE: u32 = 0o600;
 const SCRATCH_MODE: u32 = 0o700;
@@ -478,23 +476,7 @@ impl DrivePerformanceRequest {
         if self.capability != DRIVE_CAPABILITY {
             return Err(DrivePerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(DrivePerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(DrivePerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(DrivePerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(DrivePerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, DrivePerformanceError)?;
         validate_drive_limits(self.duration, self.scratch_bytes, self.block_bytes)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)

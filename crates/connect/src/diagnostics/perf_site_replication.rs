@@ -52,8 +52,6 @@ const MAX_LATE_ARRIVAL_CLEANUP: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 1_064_960;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_RESULT_BYTES: usize = 262_144;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
@@ -889,23 +887,7 @@ impl SiteReplicationPerformanceRequest {
         if self.capability != SITE_REPLICATION_CAPABILITY {
             return Err(SiteReplicationPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(SiteReplicationPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(SiteReplicationPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(SiteReplicationPerformanceError::Expired)?;
-        if self.produced_at_unix > now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now
-        {
-            return Err(SiteReplicationPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now, SiteReplicationPerformanceError)?;
         validate_site_replication_limits(self.duration, self.traffic_bytes, self.late_arrival_cleanup)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)

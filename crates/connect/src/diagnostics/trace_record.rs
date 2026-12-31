@@ -49,8 +49,6 @@ pub const TELEMETRY_REPLAY_CAPABILITY: &str = "telemetry.replay@1";
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_BUILD_FEATURES: usize = 64;
 static TELEMETRY_LEASED: AtomicBool = AtomicBool::new(false);
 
@@ -800,23 +798,7 @@ impl TelemetryArtifactRequest {
         if self.schema_version != TELEMETRY_SCHEMA_VERSION {
             return Err(TelemetryArtifactError::UnsupportedVersion);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(TelemetryArtifactError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(TelemetryArtifactError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(TelemetryArtifactError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || self.expires_at_unix <= now_unix
-            || validity > MAX_VALIDITY_SECONDS
-        {
-            return Err(TelemetryArtifactError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, TelemetryArtifactError)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
