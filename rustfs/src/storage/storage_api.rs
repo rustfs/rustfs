@@ -85,8 +85,10 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod bucket {
+        #[cfg(test)]
+        pub(crate) use super::super::storage_contracts::BucketInfo;
         pub(crate) use super::super::storage_contracts::{
-            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketInfo, BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
+            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
         };
     }
 
@@ -647,11 +649,9 @@ pub(crate) mod ecstore_data_usage {
 #[allow(unused_imports)]
 pub(crate) mod ecstore_disk {
     pub(crate) use rustfs_ecstore::api::disk::{
-        BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoveryDiscovery,
-        BoundedDeleteRecoveryInspection, BoundedDeleteRecoverySettlement, BoundedDeleteRecoverySettlementReply, CheckPartsResp,
-        ConditionalFileUpdate, DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES,
-        DELETE_RECOVERY_PROTOCOL_VERSION, DeleteOptions, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest,
-        DeleteRecoveryInspection, DeleteRecoveryPage, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply, DiskAPI, DiskInfo,
+        BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoverySettlement, ConditionalFileUpdate,
+        DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, DELETE_RECOVERY_PROTOCOL_VERSION,
+        DeleteOptions, DeleteRecoveryAction, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply, DiskAPI, DiskInfo,
         DiskInfoOptions, DiskStore, FileInfoVersions, FileReader, FileWriter, GuardedDeleteVersionsPayload,
         GuardedFileInfoVersions, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION,
         MultipartSourceOperation, MultipartSourceRequest, MultipartSourceResponse, MultipartSourceV2Operation,
@@ -659,8 +659,8 @@ pub(crate) mod ecstore_disk {
         PartTransactionAction, PoolMetaNativeRecoveryRequest, PoolMetaNativeRecoveryResponse,
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
-        UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
-        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
+        UpdateMetadataOpts, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path, require_source_condition,
+        validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
         with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
@@ -917,15 +917,16 @@ pub(crate) type BucketMetadata = ecstore_bucket::metadata::BucketMetadata;
 pub(crate) type BucketMetadataSys = ecstore_bucket::metadata_sys::BucketMetadataSys;
 pub(crate) type BucketVersioningSys = ecstore_bucket::versioning_sys::BucketVersioningSys;
 pub(crate) type BucketBandwidthMonitor = ecstore_bucket::bandwidth::monitor::Monitor;
-pub(crate) type CheckPartsResp = ecstore_disk::CheckPartsResp;
 pub(crate) type CollectMetricsOpts = ecstore_metrics::CollectMetricsOpts;
 pub(crate) type DailyAllTierStats = ecstore_bucket::lifecycle::tier_last_day_stats::DailyAllTierStats;
 pub(crate) type TierDailyStatsWire = ecstore_bucket::lifecycle::tier_last_day_stats::TierDailyStatsWire;
 pub(crate) type DeleteOptions = ecstore_disk::DeleteOptions;
+pub(crate) use ecstore_disk::DiskAPI as StorageDiskRpcExt;
+#[cfg(test)]
+pub(crate) use ecstore_disk::{BoundedDeleteRecoverySettlement, DeleteRecoveryAction, DiskInfo};
+pub(crate) use ecstore_rpc::PeerS3Client as StoragePeerS3ClientExt;
 pub(crate) type DiskError = ecstore_disk::error::DiskError;
-pub(crate) type DiskInfo = ecstore_disk::DiskInfo;
 pub(crate) type DiskInfoOptions = ecstore_disk::DiskInfoOptions;
-pub(crate) type DiskResult<T> = ecstore_disk::error::Result<T>;
 pub(crate) type DiskStore = ecstore_disk::DiskStore;
 #[cfg(test)]
 pub(crate) type DisksLayout = ecstore_layout::DisksLayout;
@@ -944,7 +945,6 @@ pub(crate) type EndpointServerPools = ecstore_layout::EndpointServerPools;
 pub(crate) type EventArgs = ecstore_event::EventArgs;
 pub(crate) type ExpiryState = ecstore_bucket::lifecycle::bucket_lifecycle_ops::ExpiryState;
 pub(crate) type FileInfoVersions = ecstore_disk::FileInfoVersions;
-pub(crate) type GuardedFileInfoVersions = ecstore_disk::GuardedFileInfoVersions;
 pub(crate) type GuardedDeleteVersionsPayload = ecstore_disk::GuardedDeleteVersionsPayload;
 pub(crate) type FileReader = ecstore_disk::FileReader;
 pub(crate) type FileWriter = ecstore_disk::FileWriter;
@@ -958,14 +958,12 @@ pub(crate) type PeerRestClient = ecstore_rpc::PeerRestClient;
 #[cfg(test)]
 pub(crate) type ScannerScopedDirtyUsageAckEntry = ecstore_rpc::ScannerScopedDirtyUsageAckEntry;
 pub(crate) type MetricType = ecstore_metrics::MetricType;
-pub(crate) type ObjectPartInfo = rustfs_filemeta::ObjectPartInfo;
 pub(crate) type ObjectLockBlockReason = ecstore_bucket::object_lock::objectlock_sys::ObjectLockBlockReason;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
 pub(crate) type PolicySys = ecstore_bucket::policy_sys::PolicySys;
 pub(crate) type WorkloadAdmissionSnapshotProviderRef = rustfs_ecstore::WorkloadAdmissionSnapshotProviderRef;
 pub(crate) type QuotaError = ecstore_bucket::quota::QuotaError;
-pub(crate) type RawFileInfo = rustfs_filemeta::RawFileInfo;
 pub(crate) type BatchReadVersionReq = ecstore_disk::BatchReadVersionReq;
 pub(crate) type BatchReadVersionResp = ecstore_disk::BatchReadVersionResp;
 pub(crate) type ConditionalFileUpdate = ecstore_disk::ConditionalFileUpdate;
@@ -973,15 +971,6 @@ pub(crate) type ReadMultipleReq = ecstore_disk::ReadMultipleReq;
 pub(crate) type ReadMultipleResp = ecstore_disk::ReadMultipleResp;
 pub(crate) type ReadOptions = ecstore_disk::ReadOptions;
 pub(crate) type OldCurrentSize = ecstore_disk::OldCurrentSize;
-pub(crate) type BoundedDeleteRecoveryDiscovery = ecstore_disk::BoundedDeleteRecoveryDiscovery;
-pub(crate) type BoundedDeleteRecoveryInspection = ecstore_disk::BoundedDeleteRecoveryInspection;
-pub(crate) type BoundedDeleteRecoverySettlement = ecstore_disk::BoundedDeleteRecoverySettlement;
-pub(crate) type BoundedDeleteRecoverySettlementReply = ecstore_disk::BoundedDeleteRecoverySettlementReply;
-pub(crate) type DeleteRecoveryCursor = ecstore_disk::DeleteRecoveryCursor;
-pub(crate) type DeleteRecoveryPage = ecstore_disk::DeleteRecoveryPage;
-pub(crate) type DeleteRecoveryInspection = ecstore_disk::DeleteRecoveryInspection;
-pub(crate) type DeleteRecoveryDigest = ecstore_disk::DeleteRecoveryDigest;
-pub(crate) type DeleteRecoveryAction = ecstore_disk::DeleteRecoveryAction;
 pub(crate) type DeleteRecoveryRpcOperation = ecstore_disk::DeleteRecoveryRpcOperation;
 pub(crate) type DeleteRecoveryRpcReply = ecstore_disk::DeleteRecoveryRpcReply;
 pub(crate) use rustfs_ecstore::api::disk::BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION;
@@ -998,7 +987,6 @@ pub(crate) type TransitionState = ecstore_bucket::lifecycle::bucket_lifecycle_op
 pub(crate) type Error = ecstore_error::Error;
 pub(crate) type Result<T> = ecstore_error::Result<T>;
 pub(crate) type UpdateMetadataOpts = ecstore_disk::UpdateMetadataOpts;
-pub(crate) type VolumeInfo = ecstore_disk::VolumeInfo;
 pub(crate) type WalkDirOptions = ecstore_disk::WalkDirOptions;
 pub(crate) type WriteEncryption = ecstore_rio::WriteEncryption;
 pub(crate) type WritePlan = ecstore_rio::WritePlan;
@@ -1763,534 +1751,6 @@ pub(crate) fn try_migrate_server_config(store: Arc<ECStore>) -> BoxFuture<'stati
             Arc::new(|data: &[u8]| rustfs_iam::try_decrypt_iam_blob(data));
         ecstore_config::try_migrate_server_config(store, Some(decrypt_fn)).await;
     })
-}
-
-pub(crate) trait StorageDiskRpcExt {
-    async fn list_multipart_index_roots(
-        &self,
-        bucket: &str,
-        marker: Option<&str>,
-    ) -> DiskResult<ecstore_disk::MultipartIndexPage>;
-
-    async fn supports_guarded_delete_versions(&self) -> DiskResult<()>;
-    async fn delete_versions_guarded_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<GuardedFileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>>;
-    async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo>;
-    async fn delete_volume(&self, volume: &str, force_delete: bool) -> DiskResult<()>;
-    async fn read_multiple(&self, req: ReadMultipleReq) -> DiskResult<Vec<ReadMultipleResp>>;
-    async fn batch_read_version(&self, req: BatchReadVersionReq) -> DiskResult<Vec<BatchReadVersionResp>>;
-    async fn delete_versions(&self, volume: &str, versions: Vec<FileInfoVersions>, opts: DeleteOptions)
-    -> Vec<Option<DiskError>>;
-    async fn delete_version(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()>;
-    async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> DiskResult<RawFileInfo>;
-    async fn read_version(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        version_id: &str,
-        opts: &ReadOptions,
-    ) -> DiskResult<rustfs_filemeta::FileInfo>;
-    async fn write_metadata(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-    ) -> DiskResult<()>;
-    async fn update_metadata(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        opts: &UpdateMetadataOpts,
-    ) -> DiskResult<()>;
-    async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes>;
-    async fn delete_paths(&self, volume: &str, paths: &[String]) -> DiskResult<()>;
-    async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> DiskResult<SnapshotLeaseToken>;
-    async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<()>;
-    async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<SnapshotLeaseToken>;
-    async fn stat_volume(&self, volume: &str) -> DiskResult<VolumeInfo>;
-    async fn list_volumes(&self) -> DiskResult<Vec<VolumeInfo>>;
-    async fn make_volume(&self, volume: &str) -> DiskResult<()>;
-    async fn make_volumes(&self, volume: Vec<&str>) -> DiskResult<()>;
-    async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
-    async fn read_file(&self, volume: &str, path: &str) -> DiskResult<FileReader>;
-    async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader>;
-    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes>;
-    async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()>;
-    async fn rename_file_durable(
-        &self,
-        _src_volume: &str,
-        _src_path: &str,
-        _dst_volume: &str,
-        _dst_path: &str,
-    ) -> DiskResult<()> {
-        Err(DiskError::MethodNotAllowed)
-    }
-    async fn rename_part(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()>;
-    async fn prepare_part_transaction(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()>;
-    async fn delete_version_recoverable(
-        &self,
-        volume: &str,
-        object: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()>;
-    async fn delete_versions_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>>;
-    async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> DiskResult<bool>;
-    async fn discover_delete_transactions_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryDiscovery>;
-    async fn inspect_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryInspection>;
-    async fn settle_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        request: BoundedDeleteRecoverySettlement,
-    ) -> DiskResult<BoundedDeleteRecoverySettlementReply>;
-    async fn discover_delete_prefix_transactions(
-        &self,
-        volume: &str,
-        prefix: &str,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage>;
-    async fn discover_delete_transactions(
-        &self,
-        volume: &str,
-        object: Option<&str>,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage>;
-    async fn inspect_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-    ) -> DiskResult<DeleteRecoveryInspection>;
-    async fn settle_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        expected_fingerprint: DeleteRecoveryDigest,
-        action: DeleteRecoveryAction,
-    ) -> DiskResult<DeleteRecoveryInspection>;
-    async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> DiskResult<()>;
-    async fn delete(&self, volume: &str, path: &str, options: DeleteOptions) -> DiskResult<()>;
-    async fn verify_file(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp>;
-    async fn check_parts(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp>;
-    async fn read_parts(&self, bucket: &str, paths: &[String]) -> DiskResult<Vec<ObjectPartInfo>>;
-    async fn walk_dir<W: tokio::io::AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> DiskResult<()>;
-    async fn write_all(&self, volume: &str, path: &str, data: bytes::Bytes) -> DiskResult<()>;
-    async fn compare_and_update_file(
-        &self,
-        volume: &str,
-        path: &str,
-        expected: Option<bytes::Bytes>,
-        replacement: Option<bytes::Bytes>,
-    ) -> DiskResult<ConditionalFileUpdate>;
-    async fn read_all(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes>;
-    async fn append_file(&self, volume: &str, path: &str) -> DiskResult<FileWriter>;
-    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> DiskResult<FileWriter>;
-}
-
-impl<T> StorageDiskRpcExt for T
-where
-    T: ecstore_disk::DiskAPI,
-{
-    async fn list_multipart_index_roots(
-        &self,
-        bucket: &str,
-        marker: Option<&str>,
-    ) -> DiskResult<ecstore_disk::MultipartIndexPage> {
-        ecstore_disk::DiskAPI::list_multipart_index_roots(self, bucket, marker).await
-    }
-    async fn supports_guarded_delete_versions(&self) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::supports_guarded_delete_versions(self).await
-    }
-    async fn delete_versions_guarded_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<GuardedFileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions_guarded_recoverable(self, volume, versions, opts).await
-    }
-    async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo> {
-        ecstore_disk::DiskAPI::disk_info(self, opts).await
-    }
-
-    async fn delete_volume(&self, volume: &str, force_delete: bool) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_volume(self, volume, force_delete).await
-    }
-
-    async fn read_multiple(&self, req: ReadMultipleReq) -> DiskResult<Vec<ReadMultipleResp>> {
-        ecstore_disk::DiskAPI::read_multiple(self, req).await
-    }
-
-    async fn batch_read_version(&self, req: BatchReadVersionReq) -> DiskResult<Vec<BatchReadVersionResp>> {
-        ecstore_disk::DiskAPI::batch_read_version(self, req).await
-    }
-
-    async fn delete_versions(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions(self, volume, versions, opts).await
-    }
-
-    async fn delete_version(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_version(self, volume, path, file_info, force_del_marker, opts).await
-    }
-
-    async fn read_xl(&self, volume: &str, path: &str, read_data: bool) -> DiskResult<RawFileInfo> {
-        ecstore_disk::DiskAPI::read_xl(self, volume, path, read_data).await
-    }
-
-    async fn read_version(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        version_id: &str,
-        opts: &ReadOptions,
-    ) -> DiskResult<rustfs_filemeta::FileInfo> {
-        ecstore_disk::DiskAPI::read_version(self, org_volume, volume, path, version_id, opts).await
-    }
-
-    async fn write_metadata(
-        &self,
-        org_volume: &str,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::write_metadata(self, org_volume, volume, path, file_info).await
-    }
-
-    async fn update_metadata(
-        &self,
-        volume: &str,
-        path: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        opts: &UpdateMetadataOpts,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::update_metadata(self, volume, path, file_info, opts).await
-    }
-
-    async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_metadata(self, volume, path).await
-    }
-
-    async fn delete_paths(&self, volume: &str, paths: &[String]) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_paths(self, volume, paths).await
-    }
-
-    async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> DiskResult<SnapshotLeaseToken> {
-        ecstore_disk::DiskAPI::acquire_snapshot_lease(self, volume, path).await
-    }
-
-    async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::release_snapshot_lease(self, volume, path, token).await
-    }
-
-    async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> DiskResult<SnapshotLeaseToken> {
-        ecstore_disk::DiskAPI::renew_snapshot_lease(self, volume, path, token).await
-    }
-
-    async fn stat_volume(&self, volume: &str) -> DiskResult<VolumeInfo> {
-        ecstore_disk::DiskAPI::stat_volume(self, volume).await
-    }
-
-    async fn list_volumes(&self) -> DiskResult<Vec<VolumeInfo>> {
-        ecstore_disk::DiskAPI::list_volumes(self).await
-    }
-
-    async fn make_volume(&self, volume: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::make_volume(self, volume).await
-    }
-
-    async fn make_volumes(&self, volume: Vec<&str>) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::make_volumes(self, volume).await
-    }
-
-    async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>> {
-        ecstore_disk::DiskAPI::list_dir(self, origvolume, volume, dir_path, count).await
-    }
-
-    async fn read_file(&self, volume: &str, path: &str) -> DiskResult<FileReader> {
-        ecstore_disk::DiskAPI::read_file(self, volume, path).await
-    }
-
-    async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader> {
-        ecstore_disk::DiskAPI::read_file_stream(self, volume, path, offset, length).await
-    }
-
-    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_file_mmap_copy(self, volume, path, offset, length).await
-    }
-
-    async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_file(self, src_volume, src_path, dst_volume, dst_path).await
-    }
-
-    async fn rename_file_durable(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_file_durable(self, src_volume, src_path, dst_volume, dst_path).await
-    }
-
-    async fn rename_part(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::rename_part(self, src_volume, src_path, dst_volume, dst_path, meta).await
-    }
-
-    async fn prepare_part_transaction(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        dst_volume: &str,
-        dst_path: &str,
-        meta: bytes::Bytes,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::prepare_part_transaction(self, src_volume, src_path, dst_volume, dst_path, meta).await
-    }
-
-    async fn delete_version_recoverable(
-        &self,
-        volume: &str,
-        object: &str,
-        file_info: rustfs_filemeta::FileInfo,
-        force_del_marker: bool,
-        opts: DeleteOptions,
-    ) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete_version_recoverable(self, volume, object, file_info, force_del_marker, opts).await
-    }
-    async fn delete_versions_recoverable(
-        &self,
-        volume: &str,
-        versions: Vec<FileInfoVersions>,
-        opts: DeleteOptions,
-    ) -> Vec<Option<DiskError>> {
-        ecstore_disk::DiskAPI::delete_versions_recoverable(self, volume, versions, opts).await
-    }
-
-    async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> DiskResult<bool> {
-        ecstore_disk::DiskAPI::has_delete_transaction_evidence(self, volume, object).await
-    }
-
-    async fn discover_delete_transactions_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryDiscovery> {
-        ecstore_disk::DiskAPI::discover_delete_transactions_bounded(self, volume, object, max_entries).await
-    }
-    async fn inspect_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        max_entries: u32,
-    ) -> DiskResult<BoundedDeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::inspect_delete_transaction_bounded(self, volume, object, transaction, max_entries).await
-    }
-    async fn settle_delete_transaction_bounded(
-        &self,
-        volume: &str,
-        request: BoundedDeleteRecoverySettlement,
-    ) -> DiskResult<BoundedDeleteRecoverySettlementReply> {
-        ecstore_disk::DiskAPI::settle_delete_transaction_bounded(self, volume, request, None).await
-    }
-    async fn discover_delete_prefix_transactions(
-        &self,
-        volume: &str,
-        prefix: &str,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage> {
-        ecstore_disk::DiskAPI::discover_delete_prefix_transactions(self, volume, prefix, cursor, limit).await
-    }
-    async fn discover_delete_transactions(
-        &self,
-        volume: &str,
-        object: Option<&str>,
-        cursor: Option<DeleteRecoveryCursor>,
-        limit: u32,
-    ) -> DiskResult<DeleteRecoveryPage> {
-        ecstore_disk::DiskAPI::discover_delete_transactions(self, volume, object, cursor, limit).await
-    }
-    async fn inspect_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-    ) -> DiskResult<DeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::inspect_delete_transaction(self, volume, object, transaction).await
-    }
-    async fn settle_delete_transaction(
-        &self,
-        volume: &str,
-        object: &str,
-        transaction: uuid::Uuid,
-        expected_fingerprint: DeleteRecoveryDigest,
-        action: DeleteRecoveryAction,
-    ) -> DiskResult<DeleteRecoveryInspection> {
-        ecstore_disk::DiskAPI::settle_delete_transaction(self, volume, object, transaction, expected_fingerprint, action).await
-    }
-
-    async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::settle_part_transaction(self, volume, path, action).await
-    }
-
-    async fn delete(&self, volume: &str, path: &str, options: DeleteOptions) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::delete(self, volume, path, options).await
-    }
-
-    async fn verify_file(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp> {
-        ecstore_disk::DiskAPI::verify_file(self, volume, path, file_info).await
-    }
-
-    async fn check_parts(&self, volume: &str, path: &str, file_info: &rustfs_filemeta::FileInfo) -> DiskResult<CheckPartsResp> {
-        ecstore_disk::DiskAPI::check_parts(self, volume, path, file_info).await
-    }
-
-    async fn read_parts(&self, bucket: &str, paths: &[String]) -> DiskResult<Vec<ObjectPartInfo>> {
-        ecstore_disk::DiskAPI::read_parts(self, bucket, paths).await
-    }
-
-    async fn walk_dir<W: tokio::io::AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::walk_dir(self, opts, wr).await
-    }
-
-    async fn write_all(&self, volume: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
-        ecstore_disk::DiskAPI::write_all(self, volume, path, data).await
-    }
-
-    async fn compare_and_update_file(
-        &self,
-        volume: &str,
-        path: &str,
-        expected: Option<bytes::Bytes>,
-        replacement: Option<bytes::Bytes>,
-    ) -> DiskResult<ConditionalFileUpdate> {
-        ecstore_disk::DiskAPI::compare_and_update_file(self, volume, path, expected, replacement).await
-    }
-
-    async fn read_all(&self, volume: &str, path: &str) -> DiskResult<bytes::Bytes> {
-        ecstore_disk::DiskAPI::read_all(self, volume, path).await
-    }
-
-    async fn append_file(&self, volume: &str, path: &str) -> DiskResult<FileWriter> {
-        ecstore_disk::DiskAPI::append_file(self, volume, path).await
-    }
-
-    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> DiskResult<FileWriter> {
-        ecstore_disk::DiskAPI::create_file(self, origvolume, volume, path, file_size).await
-    }
-}
-
-pub(crate) trait StoragePeerS3ClientExt {
-    async fn heal_bucket_with_fence(
-        &self,
-        bucket: &str,
-        opts: &rustfs_heal_contracts::heal_channel::HealOpts,
-        fenced_pools: &[usize],
-    ) -> DiskResult<rustfs_madmin::heal_commands::HealResultItem>;
-    async fn make_bucket(&self, bucket: &str, opts: &contract::bucket::MakeBucketOptions) -> DiskResult<()>;
-    async fn list_bucket(&self, opts: &contract::bucket::BucketOptions) -> DiskResult<Vec<contract::bucket::BucketInfo>>;
-    async fn delete_bucket(&self, bucket: &str, opts: &contract::bucket::DeleteBucketOptions) -> DiskResult<()>;
-    async fn get_bucket_info(
-        &self,
-        bucket: &str,
-        opts: &contract::bucket::BucketOptions,
-    ) -> DiskResult<contract::bucket::BucketInfo>;
-}
-
-impl StoragePeerS3ClientExt for LocalPeerS3Client {
-    async fn heal_bucket_with_fence(
-        &self,
-        bucket: &str,
-        opts: &rustfs_heal_contracts::heal_channel::HealOpts,
-        fenced_pools: &[usize],
-    ) -> DiskResult<rustfs_madmin::heal_commands::HealResultItem> {
-        ecstore_rpc::PeerS3Client::heal_bucket_with_fence(self, bucket, opts, fenced_pools).await
-    }
-
-    async fn make_bucket(&self, bucket: &str, opts: &contract::bucket::MakeBucketOptions) -> DiskResult<()> {
-        ecstore_rpc::PeerS3Client::make_bucket(self, bucket, opts).await
-    }
-
-    async fn list_bucket(&self, opts: &contract::bucket::BucketOptions) -> DiskResult<Vec<contract::bucket::BucketInfo>> {
-        ecstore_rpc::PeerS3Client::list_bucket(self, opts).await
-    }
-
-    async fn delete_bucket(&self, bucket: &str, opts: &contract::bucket::DeleteBucketOptions) -> DiskResult<()> {
-        ecstore_rpc::PeerS3Client::delete_bucket(self, bucket, opts).await
-    }
-
-    async fn get_bucket_info(
-        &self,
-        bucket: &str,
-        opts: &contract::bucket::BucketOptions,
-    ) -> DiskResult<contract::bucket::BucketInfo> {
-        ecstore_rpc::PeerS3Client::get_bucket_info(self, bucket, opts).await
-    }
 }
 
 #[cfg(test)]
