@@ -4397,12 +4397,22 @@ pub struct CachedBucketSummary(Arc<BucketMetadata>);
 
 impl CachedBucketSummary {
     fn published(name: &str, row: &BucketMetadata) -> bool {
+        row.bucket_incarnation_sidecar && !row.bucket_incarnation_id.is_nil() && Self::committed(name, row)
+    }
+
+    fn committed(name: &str, row: &BucketMetadata) -> bool {
         row.name == name
-            && row.bucket_incarnation_sidecar
-            && !row.bucket_incarnation_id.is_nil()
             && !row.is_uncommitted_creation_intent()
             && !row.needs_bucket_creation_commit()
             && !row.bucket_retirement_committed
+    }
+
+    /// Resolve the stored family, including legacy table markers.
+    ///
+    /// # Errors
+    /// Rejects inconsistent identity records and family markers.
+    pub fn bucket_kind(&self) -> Result<crate::storage_api_contracts::bucket::BucketKind> {
+        self.0.bucket_kind()
     }
 
     pub fn incarnation(&self) -> Uuid {
@@ -5054,6 +5064,39 @@ impl BucketMetadataSys {
                 (CachedBucketSummary::published(name, row) && row.created != OffsetDateTime::UNIX_EPOCH).then_some(row.created)
             })
             .collect()
+    }
+
+    /// Read a discovery row using the same peer-reloaded metadata as ListTableBuckets.
+    /// Cache misses use a read-only authority check and never migrate metadata.
+    /// A discovery row alone cannot certify a distributed policy, usage or ETag.
+    ///
+    /// # Errors
+    /// Rejects invalid metadata or a change of serving store.
+    pub async fn read_bucket_summary(&self, store: &Arc<ECStore>, bucket: &str) -> Result<Option<CachedBucketSummary>> {
+        if !self.object_store_if_live().is_some_and(|owner| Arc::ptr_eq(&owner, store)) {
+            return Err(Error::PreconditionFailed);
+        }
+        if let Ok(row) = self.get(bucket).await
+            && CachedBucketSummary::published(bucket, &row)
+        {
+            return Ok(Some(CachedBucketSummary(row)));
+        }
+        match read_scoped_authority(store, bucket, "bucket_summary_read").await? {
+            BucketMetadataAuthority::MissingBucket => Ok(None),
+            // A volume confirmed at read quorum can predate bucket metadata.
+            // It has no family marker or certified incarnation until migration.
+            BucketMetadataAuthority::Fabricated => Ok(Some(CachedBucketSummary(Arc::new(BucketMetadata {
+                name: bucket.to_owned(),
+                ..Default::default()
+            })))),
+            BucketMetadataAuthority::Authoritative(row)
+                if CachedBucketSummary::committed(bucket, &row)
+                    && row.bucket_incarnation_sidecar != row.bucket_incarnation_id.is_nil() =>
+            {
+                Ok(Some(CachedBucketSummary(row)))
+            }
+            _ => Err(Error::PreconditionFailed),
+        }
     }
 
     /// Project only this page from the serving instance's published index.
@@ -7757,6 +7800,62 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn bucket_summary_reads_legacy_volumes_without_migrating_metadata() {
+        use crate::storage_api_contracts::bucket::BucketKind;
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let sys = store.ctx.bucket_metadata_sys().unwrap().read().await.clone();
+        for (name, sidecar) in [("legacy-volume", None), ("legacy-sidecar", Some(Uuid::new_v4()))] {
+            for dir in &dirs {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            }
+            if let Some(id) = sidecar {
+                save_bucket_incarnation(store.clone(), name, id).await.unwrap();
+            }
+
+            let row = sys.read_bucket_summary(&store, name).await.unwrap().unwrap();
+            assert_eq!(row.bucket_kind().unwrap(), BucketKind::General);
+            assert!(row.incarnation().is_nil());
+            assert!(row.created().is_none());
+            assert!(!row.table_bucket_enabled());
+            let (_, persisted) = load_bucket_metadata_parse_with_presence(store.clone(), name, true)
+                .await
+                .unwrap();
+            assert!(!persisted);
+            assert_eq!(load_bucket_incarnation(store.clone(), name).await.unwrap(), sidecar);
+        }
+        assert!(sys.read_bucket_summary(&store, "missing-volume").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn bucket_summary_follows_periodic_refresh_after_a_missed_peer_notification() {
+        use crate::storage_api_contracts::bucket::BucketKind;
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let writer = BucketMetadataSys::new(store.clone());
+        let peer = Arc::new(RwLock::new(BucketMetadataSys::new(store.clone())));
+        let bucket = "summary-peer-refresh";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).unwrap();
+        }
+        let mut metadata = BucketMetadata::new(bucket);
+        writer.persist_new_and_set(metadata.clone()).await.unwrap();
+        peer.read().await.reload_from_store(bucket).await.unwrap();
+        let sys = peer.read().await.clone();
+        let before = sys.read_bucket_summary(&store, bucket).await.unwrap().unwrap();
+        assert_eq!(before.bucket_kind().unwrap(), BucketKind::General);
+
+        metadata.table_bucket_config_json = b"{}".to_vec();
+        writer.persist_new_and_set(metadata).await.unwrap();
+        refresh_buckets_metadata_once(peer).await;
+        let after = sys.read_bucket_summary(&store, bucket).await.unwrap().unwrap();
+        assert_eq!(after.bucket_kind().unwrap(), BucketKind::Table);
+        assert_eq!(before.incarnation(), after.incarnation());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn summary_index_rejects_another_store_and_uncommitted_generations() {
         let (_one, store) = isolated_store_over_temp_disks().await;
         let (_two, other) = isolated_store_over_temp_disks().await;
@@ -7776,6 +7875,11 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert!(page["visible"].policy().unwrap().is_none());
         assert!(!page["visible"].table_bucket_enabled());
+        assert_eq!(
+            page["visible"].bucket_kind().unwrap(),
+            crate::storage_api_contracts::bucket::BucketKind::General
+        );
+        assert!(sys.read_bucket_summary(&other, "visible").await.is_err());
         sys.remove("visible").await;
         assert_ne!(sys.summary_generation(&store), Some(before));
         assert!(sys.cached_bucket_summaries(&store, &names).await.unwrap().is_empty());

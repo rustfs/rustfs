@@ -241,7 +241,7 @@ pub mod bucket {
 
         pub use crate::bucket::metadata_sys::{
             BucketConfigPublishHook, BucketEngineSnapshot, BucketListingSnapshot, BucketMetadataMutationGuard, BucketMetadataSys,
-            MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
+            CachedBucketSummary, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
             acquire_bucket_metadata_transaction_lock, acquire_bucket_metadata_transaction_lock_for_incarnation,
             acquire_scanner_bucket_incarnation_fence, acquire_scanner_bucket_incarnation_read_fence,
             capture_bucket_metadata_incarnation, delete, delete_if_incarnation, delete_if_incarnation_at,
