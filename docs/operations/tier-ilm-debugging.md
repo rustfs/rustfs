@@ -70,7 +70,7 @@ Recovery passes that observe retained entries, failed pages, continuation marker
 
 Deleting every visible object in a versioned bucket does not prove that a tier is unused. Historical versions, lifecycle references, hidden free versions, and persisted deletion/transition records can still own remote data. Tier deletion remains synchronous and checks these references again under its existing mutation protocol. The legacy `XMinioAdminTierBackendInUse` response remains unchanged, including when `force=true` cannot bypass a durable owner.
 
-`GET /rustfs/admin/v3/tier/{tier}/deletion-check` requires `admin:ListTier` and returns a read-only, bounded observation. It never probes the remote backend or schedules cleanup. `reasons[].kind` is one of:
+The V5 tier deletion check requires `admin:ListTier` and returns a read-only, bounded observation. It never probes the remote backend or schedules cleanup. `reasons[].kind` is one of:
 
 | Reason | Next action |
 |--------|-------------|
@@ -82,7 +82,7 @@ Deleting every visible object in a versioned bucket does not prove that a tier i
 
 The check stops after the first observed blocker and reports `scanStatus: "stopped_after_blocker"`, `proofComplete: false`. Other reasons may also exist. A complete scan is advisory: concurrent writes and remote backend state can still prevent the subsequent DELETE. Responses include `remote.state: "not_checked"` and contain no object inventory or credential material.
 
-`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry` requires `admin:SetTier` and performs a bounded pass through the existing free-version recovery reader and expiry queue. It runs on the receiving node, so it does not depend on reaching the background recovery leader. Concurrent retry passes for the same backend identity share a distributed lock. HTTP 202 reports queue acceptance or `status: "busy"`; neither result means the tier was deleted. Lock contention or unavailable lock quorum can both produce `busy`.
+The V5 tier cleanup retry action requires `admin:SetTier` and performs a bounded pass through the existing free-version recovery reader and expiry queue. It runs on the receiving node, so it does not depend on reaching the background recovery leader. Concurrent retry passes for the same backend identity share a distributed lock. HTTP 202 reports queue acceptance or `status: "busy"`; neither result means the tier was deleted. Lock contention or unavailable lock quorum can both produce `busy`.
 
 The pass has a 10-second work deadline, followed by at most five seconds to stop its active walk, and scans at most 100 buckets / 10,000 objects with up to 1,000 matching free versions enqueued. `enqueued` and `failed` count queue outcomes for the requested tier. `unreadableObjects` counts unreadable keys encountered anywhere in this pass, including keys whose tier could not be determined. `scanTruncated` indicates that the pass reached a scan or queue-candidate limit. Zero enqueues do not prove that there is no remaining cleanup. A full queue, cancellation, or remote cleanup failure leaves the durable owner available to existing recovery. Background recovery keeps its own cursor and continues independently; repeated manual passes start at the namespace beginning. Persisted deletion journals and transition transactions retain their existing recovery cadence and procedures.
 
@@ -92,17 +92,17 @@ After cleanup, rerun the check and explicitly retry tier deletion. A retry reque
 
 A non-force tier removal can spend more than 15 minutes checking current objects, historical versions and persisted work for references to the tier. Each unit of completed scan work renews the 15-minute idle deadline. A scan that makes no progress for the full interval stops and reports HTTP 504 with `TierProofStalled`. The original tier remains configured after a successful abort. A backend, disk or authorization error keeps its existing error semantics.
 
-Use a signed request for these management operations.
+Use the management alias that submitted the request. Substitute the exact tier name and retain the mutation UUID.
 
-| Operation | Method and path | Permission |
+| Operation | Command | Permission |
 | --- | --- | --- |
-| Read the active mutation | `GET /rustfs/admin/v3/tier/{tier}/mutation` | `admin:ListTier` |
-| Read a specific mutation | `GET /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:ListTier` |
-| Request cancellation | `DELETE /rustfs/admin/v3/tier/{tier}/mutations/{mutationId}` | `admin:SetTier` |
+| Read the active mutation | `rc ilm tier status "$TIER" local` | `admin:ListTier` |
+| Read a specific mutation | `rc ilm tier status "$TIER" local --mutation-id "$MUTATION_ID"` | `admin:ListTier` |
+| Request cancellation | `rc ilm tier cancel "$TIER" local --mutation-id "$MUTATION_ID"` | `admin:SetTier` |
 
-Record the UUID returned by the first request. Use that same UUID in later status and cancellation requests to avoid targeting a replacement operation. The response includes its state, progress sequence and milliseconds since the last advance. A node that does not own the scan reports the most recent published snapshot. A cancelled or completed mutation remains queryable by ID for at least 20 minutes after cleanup. A wrong tier or unknown UUID returns `TierMutationNotFound`.
+Record the UUID from the initial mutation. Use the same ID for status and cancellation so that a replacement operation cannot be selected by mistake. Check the returned state and progress before retrying.
 
-Once cancellation is accepted, the original request returns HTTP 409 with `TierMutationCancelled` after cleanup. The cancellation request itself returns HTTP 202 while cancellation is in progress and HTTP 200 after it is complete. Once a timeout or commit wins the decision, cancellation returns HTTP 409 with `TierMutationNotCancelable`. A `TierMutationCleanupPending` response includes the UUID for checking the outcome as recovery converges. Disconnecting the original client leaves the service-side task running.
+Cancellation is a request. Poll the same mutation until it reaches a terminal state and verify the tier configuration. A timeout or a transport failure alone cannot establish the outcome.
 
 In a rolling upgrade, crossing the original Prepared deadline requires the active coordinator and all participating peers to support mutation ownership. A missing capability or a changed peer generation keeps the original expiration check. Restarting a coordinator relinquishes its ownership and lets recovery resolve the durable decision.
 
@@ -230,76 +230,34 @@ Historical transition transactions in `upload_outcome_unknown` state can use an 
 
 Current fleets can produce two valid v1 state profiles. The legacy profile begins at `upload_started@1` and normally reaches `upload_outcome_unknown@2`, `uploaded`, `local_commit_started`, and `committed`. The compact profile is admitted only while every current member proves `transition_transaction_compaction_v1`; it begins at `upload_outcome_unknown@1` and moves directly to `local_commit_started@2` with a known remote version. Treat `upload_outcome_unknown@1` as a pre-PUT fence, not proof that PUT ran. Treat `local_commit_started@2` as an exact commit fence: if the matching `xl.meta` tuple is complete, recovery removes only the record; otherwise it retains the owner evidence. Do not rewrite either state by hand. An unavailable or older peer automatically makes new transitions use the legacy profile.
 
-1. Inspect the transaction without changing it:
+1. Inspect the exact V5 transition transaction with a management client. Retain its `etag` and opaque `observationReceipt`. Keep independent provider evidence with the incident record.
 
-   ```text
-   GET /rustfs/admin/v3/ilm/transition/reconcile/<transaction-id>
-   ```
+2. Use the V5 reconciliation action with that revision and receipt in validation mode (`validateOnly=true`). Stop on a changed revision, an expired observation, a different destination or an ambiguous provider result.
 
-2. If independent provider evidence identifies the exact remote version to remove, submit that opaque version identifier with explicit confirmation. This performs only an exact version delete; the response reports whether the transaction journal was still observed afterwards, since background recovery may have finalized the same transaction concurrently:
+3. Proceed only when the validated action matches the exact transaction and the approved recovery. Use the same scope with `validateOnly=false`, retain the operation name, and inspect it with `rc admin operation local "$OPERATION"`. Re-read the transaction before another attempt.
 
-   ```json
-   POST /rustfs/admin/v3/ilm/transition/reconcile/<transaction-id>
-   {
-     "action": "delete_candidate",
-     "confirm": true,
-     "remote_version_id": "<exact-provider-version>"
-   }
-   ```
-
-3. If the journal remains, inspect again and finalize only after the live provider probe proves the candidate is missing:
-
-   ```json
-   POST /rustfs/admin/v3/ilm/transition/reconcile/<transaction-id>
-   {
-     "action": "finalize_missing",
-     "confirm": true
-   }
-   ```
-
-`finalize_missing` re-runs the provider probe and fails closed for `unversioned_present`, `versioned_present`, `ambiguous`, `unsupported`, or probe errors. It never accepts an operator assertion in place of a live `missing` result. Providers without an authoritative probe or exact version deletion remain pending; the endpoint does not infer provider capabilities, accept external absence assertions, or select a candidate automatically.
+Never guess a remote version or delete a provider prefix. An ambiguous, unsupported or unavailable provider result requires investigation. Keep the recovery record until the server can establish the outcome.
 
 ## Inspect and disposition retained recovery records
 
-Current servers expose the routes below for retained recovery controls. Do not remove internal metadata objects by hand: that loses ETag, all-pool, decommission, export, and audit guarantees.
+Use V5 recovery records for retained controls. Removing internal metadata by hand bypasses revision checks, all-pool validation and the audit trail.
 
-The approved read-only inventory is bounded and paginated:
-
-```text
-GET /rustfs/admin/v3/ilm/recovery/records?protocol=<protocol>&classification=<classification>&limit=<n>&marker=<opaque>
-GET /rustfs/admin/v3/ilm/recovery/records/<control-id>
-```
+List by protocol and optional filter. Pass `nextPageToken` unchanged on the next page with the same selection. Inspect the returned record name and preserve its revision before requesting any action.
 
 List and redacted inspect require `admin:ListTier`. The server reconstructs the canonical source identity, strongly reads every authoritative copy, and reports one logical record with its schema, classification (`retrying`, `retained_ambiguous`, `corrupt`, `operator_required`, `abandoned`, or `terminal`), stable reason code, copy/content digests, retry deadline/counters, fleet readiness, scan completeness, and decommission coverage. It does not return raw legacy bytes, object/version names, endpoints, credentials, or provider error text in the default JSON. Incomplete pool coverage, divergent copies, a missing ETag, corruption, or a truncated page without a continuation marker is fail-closed and cannot produce an actionable receipt.
 
-Inspect returns a 15-minute opaque observation receipt. It binds the authenticated actor, canonical record, every source copy/ETag/digest, topology/fleet generation, requested action class, issue/expiry time, and nonce. The receipt prevents a stale request from widening its target; it is not cleanup authority.
+Use the opaque `observationReceipt` from the current record where required. If it expires, the actor changes or the underlying evidence changes, inspect again. Keep the receipt private.
 
 For a strictly decoded v1/v2 tier-delete journal, the approved evidence-preserving flow is:
 
 1. Inspect the exact record and independently decide whether retaining the local cleanup obligation is still useful.
 2. With `admin:SetTier`, create an immutable server-side export from the current observation receipt. The export contains the exact raw journal bytes and copy manifest, is installed create-only at the canonical digest-derived export ID, strongly read back, and downloaded through a no-store attachment response:
 
-   ```text
-   POST /rustfs/admin/v3/ilm/recovery/records/<control-id>
-   { "action": "export", "observation_receipt": "<opaque>" }
-
-   GET /rustfs/admin/v3/ilm/recovery/exports/<export-id>
-   ```
+   Keep the operation name and confirm the export succeeded. Preserve the immutable export ID and SHA-256 digest alongside the matching record.
 
 3. Only after preserving that export, submit a fresh exact disposition with `admin:SetTier`:
 
-   ```json
-   POST /rustfs/admin/v3/ilm/recovery/records/<control-id>
-   {
-     "action": "abandon_remote_cleanup",
-     "confirm": true,
-     "acknowledge_remote_cleanup_abandoned": true,
-     "observation_receipt": "<opaque>",
-     "export_id": "<export-id>",
-     "export_sha256": "<sha256>",
-     "reason_code": "<bounded-operator-reason>"
-   }
-   ```
+   For the V5 abandon-remote-cleanup action, validate the scoped observation receipt, export ID, export digest and reason first. Execution also requires explicit confirmation and acknowledgment that remote cleanup is being abandoned. Stop if any of the evidence has changed.
 
 The last action removes only the exact local v1/v2 journal generations by per-copy `If-Match` after a durable `Prepared` disposition receipt and fresh all-member capability proof. The receipt advances `Prepared -> Applying -> Completed` and records a monotonic per-copy `confirmed_absent` set. If the server deletes copy A and crashes before recording progress, recovery may confirm A absent under the unchanged source/control, topology, process-epoch, migration, and decommission proofs, persist that progress, and continue with still-exact copy B. A replacement ETag is always a conflict; recovery never widens the immutable copy manifest.
 
@@ -313,32 +271,11 @@ Automatic retry state survives restart. Retryable transport/quorum failures use 
 
 ### Retry a retained transition transaction
 
-For a `transition_transaction` control, inspect returns an additional `transition_retry` object when the exact transaction source and recovery-control generation are still consistent. It contains `retry_ready`, `control_revision`, `source_generation_sha256`, the current classification and counters, and a bounded refusal reason. A missing `transition_retry` with `transition_retry_not_ready_reason=source_or_control_not_ready` means the server could not reconstruct exact live evidence; do not retry from an older response.
+Inspect the specific V5 transition recovery record. A retry requires its current `revision` and `sourceGenerationSha256`. Stop if either is absent or the source has changed.
 
-First perform a dry-run with the exact revision and source-generation digest returned by the latest inspect:
+First validate the retry with the observed values as `expectedControlRevision` and `expectedSourceGenerationSha256`. Resolve any reported storage, tier or capability problem and obtain a fresh observation before retrying.
 
-```json
-POST /rustfs/admin/v3/ilm/recovery/records/<control-id>
-{
-  "action": "retry_transition_recovery",
-  "mode": "dry_run",
-  "expected_control_revision": 7,
-  "expected_source_generation_sha256": "<sha256>"
-}
-```
-
-After repairing the reported storage, tier, or capability problem, repeat inspect and dry-run, then execute with the newly observed values:
-
-```json
-POST /rustfs/admin/v3/ilm/recovery/records/<control-id>
-{
-  "action": "retry_transition_recovery",
-  "mode": "execute",
-  "expected_control_revision": 7,
-  "expected_source_generation_sha256": "<sha256>",
-  "confirm": true
-}
-```
+For an approved execution, supply the newly validated revision and digest and explicitly confirm the retry. Retain the operation name and check its result before starting another attempt.
 
 Execution performs one ETag-CAS update of the exact ownerless `retained_ambiguous` or `operator_required` control to `retrying`. It preserves the lifetime attempt count and failure history, clears only the consecutive-failure backoff, and does not mutate the transaction source or issue a tier PUT, GET, probe, or DELETE. The normal recovery worker then acquires a fresh bounded owner lease and repeats every source and remote proof before any side effect.
 
@@ -348,20 +285,15 @@ The full schema, lease, mixed-version, retry, privacy, and metric requirements a
 
 ## Reconcile legacy transition-version metadata
 
-The single-record inspection routes below are implemented. GET audits every physical metadata copy, verifies the legacy tuple, and performs a bounded live version-model probe. POST validates confirmation and the complete expected tuple, repeats inspection, and returns `backend-unavailable` with `reason_code: write_fence_unavailable`, `changed: false`, and `post_ready: false` when migration is needed. Persistent backfill remains disabled until conditional per-generation `xl.meta` writes and the dedicated fleet capability are available. An already explicit, converged record can return `migrated` without changing bytes.
+V5 transition state inspection selects exactly one local object version. The server audits the metadata and checks the destination version model. Reconciliation must use the corresponding observation and a fresh precondition.
 
 Do not use the transaction reconcile route above for this purpose: that route owns an upload transaction candidate and may delete it, while legacy metadata inspection never mutates the remote tier or local metadata.
 
-The interface is synchronous and accepts exactly one bucket/object/local-version tuple:
+Use the bucket, exact object key and local version ID as one selector. Use the literal `null` for a locally unversioned object. Never substitute the remote version ID.
 
-```text
-GET  /rustfs/admin/v3/ilm/transition/state/reconcile?bucket=<bucket>&object=<object>&versionId=<local-version-id>
-POST /rustfs/admin/v3/ilm/transition/state/reconcile?bucket=<bucket>&object=<object>&versionId=<local-version-id>
-```
+Inspection requires `admin:ListTier`. Record the returned state, `etag` and scoped `planId`. A readiness-only result does not authorize a repair.
 
-`versionId` is required; use the literal `null` for a locally unversioned object. An omitted or empty selector is invalid. GET requires `admin:ListTier`. It reports the authoritative all-pool tuple, destination identity, fleet/topology readiness, live probe classification, opaque expected-tuple digest, and a machine-readable diagnosis. It returns `ready-to-migrate`, not `migrated`, when a missing state is provable because GET is read-only.
-
-POST requires `admin:SetTier`, `confirm: true`, and the complete immutable source tuple, original per-set missing-state representations, proposed target, and reconciliation digest returned by GET. The current implementation rejects any changed expected tuple and does not write. The approved future writer must reread every authoritative copy and repeat the bounded live backend probe; provider console output or an operator-supplied state is diagnostic evidence only, never write authority. Its retry may accept only copies that still match their digest-bound original representation or already equal the exact proven target; any other divergence is stale or corrupt. That writer may persist only one of these exact state/version pairs, together with the bound destination identity:
+Reconciliation requires `admin:SetTier`. Validate with the same plan and revision first. Execute only after confirming the intended source and destination. Stop on a stale plan or changed revision. The table below describes the version identity that must be preserved.
 
 | Proven remote model | State | Version value |
 |---|---|---|
