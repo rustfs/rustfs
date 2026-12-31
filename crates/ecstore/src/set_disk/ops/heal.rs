@@ -2953,6 +2953,8 @@ impl SetDisks {
                                 None
                             };
 
+                        self.prepare_admin_repair(&latest_meta).await?;
+
                         // From here the staged data is renamed into place. The guard
                         // must not remove the prefix under a rename that outlives a
                         // dropped future.
@@ -3999,6 +4001,7 @@ impl SetDisks {
             }
         }
 
+        self.prepare_admin_repair(candidate).await?;
         let mut wrote = 0usize;
         for (index, disk) in disks.iter().enumerate() {
             let Some(disk) = disk else {

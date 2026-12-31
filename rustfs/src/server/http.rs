@@ -2128,7 +2128,7 @@ fn assemble_s3_stack(
             if methods.contains(&"ReloadKms") {
                 admin::handlers::kms_dynamic::reload_v5::install(&server_ctx);
             }
-            admin::handlers::admin_v5::peer_capabilities(&methods)
+            admin::handlers::admin_v5::management_peer_capabilities(&methods, router.admin_v5_disabled_methods())
         });
     }
     let control_plane =
@@ -5907,6 +5907,8 @@ mod tests {
         const ROOT_SECRET: &str = "rustfs-gateway-root-secret";
         const USER_SECRET: &str = "native-admin-user-secret";
 
+        #[path = "../admin_objects.rs"]
+        mod admin_objects;
         #[path = "../admin_v5.rs"]
         mod admin_v5;
         #[path = "../admin_v5_access_keys.rs"]

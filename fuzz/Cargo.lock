@@ -6968,6 +6968,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "md-5",
+ "memchr",
  "memmap2",
  "metrics",
  "moka",

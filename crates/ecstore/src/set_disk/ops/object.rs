@@ -5356,8 +5356,11 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     ];
 
     let mut changed = false;
+    let mut lock_changed = false;
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
+        let is_lock_category = timestamp_suffix == SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP
+            || timestamp_suffix == SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP;
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
         if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
             && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
@@ -5398,6 +5401,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
                 rotate_tag_revision(target);
             }
             changed = true;
+            lock_changed |= is_lock_category;
         }
 
         if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339) {
@@ -5408,8 +5412,13 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             {
                 insert_str(target, timestamp_suffix, source_authored);
                 changed = true;
+                lock_changed |= is_lock_category;
             }
         }
+    }
+
+    if lock_changed && opts.admin_publication_id.is_none() {
+        rustfs_utils::http::metadata_compat::remove_str(target, crate::disk::local::admin_publication::PROTECTION);
     }
 
     changed
@@ -7734,6 +7743,8 @@ impl SetDisks {
                 || quota_mutation_fence;
             let commit_write_path_label = write_path.metric_label();
             let commit_is_versioned = opts.versioned || opts.version_suspended;
+            let admin_publication = opts.admin_publication_id.zip(opts.expected_bucket_incarnation_id);
+            let admin_upload_commit = opts.admin_upload_commit.clone();
             let commit_versioned = opts.versioned;
             let commit_version_suspended = opts.version_suspended;
             let commit_restore_version_id = expected_restore_operation_id.and_then(|_| opts.version_id.clone());
@@ -7868,6 +7879,13 @@ impl SetDisks {
                             rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_TRANSACTION_FENCE_VERIFY,
                             transaction_fence_verify_started,
                         );
+                    }
+                    // A prepared upload may be retried until this exact
+                    // publication wins its receipt CAS under the target lock.
+                    if let Some(admit) = admin_upload_commit.as_ref()
+                        && (admin_publication.is_none() || !admit().await)
+                    {
+                        return Err(StorageError::ErasureWriteQuorum);
                     }
                     let second_fence_check_started = rustfs_io_metrics::put_stage_timer();
                     if quota_reservation.is_lock_lost()
@@ -8341,6 +8359,9 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                if let Some((attempt, incarnation)) = admin_publication {
+                    commit_set.record_admin_publication(&commit_bucket, &commit_object, &fi, commit_is_versioned, attempt, incarnation).await;
+                }
                 if crate::disk::local::express_checkpoint::is_checkpoint(&commit_bucket, &commit_object) {
                     crate::disk::local::express_checkpoint::strip(&mut fi);
                 }
@@ -13286,8 +13307,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // content headers, tags, lock state, and the encryption
                 // material sealing the rewritten bytes. The destination
                 // options carry none of it.
+                let admin_publication = dst_opts
+                    .admin_publication_id
+                    .filter(|id| !id.is_nil())
+                    .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
                 let mut put_opts = dst_opts.clone();
+                put_opts.admin_publication_id = admin_publication.map(|(attempt, _)| attempt);
                 put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
+                if let Some((attempt, _)) = admin_publication {
+                    rustfs_utils::http::insert_str(
+                        &mut put_opts.user_defined,
+                        crate::disk::local::admin_publication::BODY,
+                        attempt.to_string(),
+                    );
+                }
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -13496,7 +13529,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         } else {
             None
         };
+        let admin_publication = dst_opts
+            .admin_publication_id
+            .filter(|id| !id.is_nil())
+            .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
         let mut replacement_metadata = (*src_info.user_defined).clone();
+        rustfs_utils::http::metadata_compat::remove_str(&mut replacement_metadata, crate::disk::local::admin_publication::BODY);
+        rustfs_utils::http::metadata_compat::remove_str(
+            &mut replacement_metadata,
+            crate::disk::local::admin_publication::PROTECTION,
+        );
+        if let Some((attempt, _)) = admin_publication {
+            rustfs_utils::http::insert_str(
+                &mut replacement_metadata,
+                crate::disk::local::admin_publication::BODY,
+                attempt.to_string(),
+            );
+        }
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut replacement_metadata);
         rustfs_utils::http::metadata_compat::remove_str(
             &mut replacement_metadata,
@@ -13711,6 +13760,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             )
             .await
             .map_err(|e| to_object_err(e.into(), vec![src_bucket, src_object]))?;
+        }
+
+        if let Some((attempt, incarnation)) = admin_publication {
+            self.record_admin_publication(
+                src_bucket,
+                src_object,
+                &fi,
+                src_opts.versioned || src_opts.version_suspended,
+                attempt,
+                incarnation,
+            )
+            .await;
         }
 
         self.invalidate_get_object_metadata_cache(src_bucket, src_object).await;
@@ -16377,6 +16438,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let obj_info = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
 
+        if let Some(expected) = opts.expected_protection_revision {
+            let incarnation = opts.expected_bucket_incarnation_id.ok_or(Error::PreconditionFailed)?;
+            if obj_info.protection_revision(incarnation) != Some(expected) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+
         let eval_metadata = match opts.replication_status_writeback.as_deref() {
             Some(condition) => replication_writeback_metadata(&obj_info, condition, opts.eval_metadata.as_ref())?,
             None => opts.eval_metadata.as_ref().map(Cow::Borrowed),
@@ -16411,6 +16479,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
         drop(obj_info);
 
+        if opts.admin_publication_id.is_none()
+            && eval_metadata.as_deref().is_some_and(|values| {
+                values.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD) || values.contains_key(metadata_keys::OBJECT_LOCK_MODE)
+            })
+        {
+            // A standalone S3 lock edit supersedes the Admin attempt. Do not
+            // attribute this edit to an earlier writer during crash recovery.
+            rustfs_utils::http::remove_str(&mut fi.metadata, "admin-protection-id");
+        }
+
         if let Some(mt) = eval_metadata.as_deref()
             && merge_evaluated_metadata(&mut fi.metadata, mt)?
         {
@@ -16429,6 +16507,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         self.update_object_meta(bucket, object, &fi, &online_disks)
             .await
             .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+
+        if let Some((attempt, incarnation)) = opts.admin_publication_id.zip(opts.expected_bucket_incarnation_id) {
+            self.record_admin_publication(bucket, object, &fi, opts.versioned || opts.version_suspended, attempt, incarnation)
+                .await;
+        }
 
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
@@ -33356,6 +33439,40 @@ mod put_object_tags_early_stop_regression_tests {
             store.put_object_tags(bucket, key, "a=stale", &stale).await,
             Err(Error::PreconditionFailed)
         ));
+    }
+
+    #[tokio::test]
+    async fn protection_update_rejects_a_same_content_replacement_under_the_metadata_lock() {
+        let (_dir, disks, store) = hermetic_set_disks(4).await;
+        let bucket = "protection-revision";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create protection fixture");
+        }
+        let plain = ObjectOptions::default();
+        let incarnation = Uuid::new_v4();
+        let mut reader = PutObjReader::from_vec(vec![7; 1024]);
+        let first = store.put_object(bucket, key, &mut reader, &plain).await.expect("first write");
+        let stale = ObjectOptions {
+            expected_protection_revision: Some(first.protection_revision(incarnation).expect("first write identity")),
+            expected_bucket_incarnation_id: Some(incarnation),
+            eval_metadata: Some(HashMap::from([(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned())])),
+            ..Default::default()
+        };
+        let mut replacement = PutObjReader::from_vec(vec![7; 1024]);
+        store
+            .put_object(bucket, key, &mut replacement, &plain)
+            .await
+            .expect("same-content replacement");
+        assert!(matches!(
+            store.put_object_metadata(bucket, key, &stale).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let current = store
+            .get_object_info(bucket, key, &plain)
+            .await
+            .expect("replacement remains readable");
+        assert!(!current.user_defined.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD));
     }
 
     #[tokio::test]

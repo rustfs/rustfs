@@ -930,26 +930,6 @@ impl BucketOperations for Sets {
     }
 }
 
-fn materialized_set_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut metadata = source.clone();
-    for suffix in [
-        rustfs_utils::http::SUFFIX_INLINE_DATA,
-        rustfs_utils::http::SUFFIX_TRANSITION_STATUS,
-        rustfs_utils::http::SUFFIX_TRANSITIONED_OBJECTNAME,
-        rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_ID,
-        rustfs_utils::http::SUFFIX_TRANSITIONED_VERSION_STATE,
-        rustfs_utils::http::SUFFIX_TRANSITION_TIER,
-        rustfs_utils::http::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
-        rustfs_utils::http::SUFFIX_TRANSITION_TRANSACTION_ID,
-        rustfs_utils::http::SUFFIX_FREE_VERSION,
-        rustfs_utils::http::SUFFIX_TIER_FV_ID,
-        rustfs_utils::http::SUFFIX_TIER_FV_MARKER,
-    ] {
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, suffix);
-    }
-    metadata
-}
-
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::object::ObjectOperations for Sets {
     type Error = Error;
@@ -1017,12 +997,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
             }
         }
 
+        let admin_publication = dst_opts
+            .admin_publication_id
+            .filter(|id| !id.is_nil())
+            .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
+        let mut user_defined = crate::store::materialized_copy_user_defined(if dst_opts.user_defined.is_empty() {
+            src_info.user_defined.as_ref()
+        } else {
+            &dst_opts.user_defined
+        });
+        if let Some((attempt, _)) = admin_publication {
+            rustfs_utils::http::insert_str(&mut user_defined, crate::disk::local::admin_publication::BODY, attempt.to_string());
+        }
         let put_opts = ObjectOptions {
-            user_defined: materialized_set_copy_user_defined(if dst_opts.user_defined.is_empty() {
-                src_info.user_defined.as_ref()
-            } else {
-                &dst_opts.user_defined
-            }),
+            user_defined,
+            admin_publication_id: admin_publication.map(|(attempt, _)| attempt),
             shard_integrity_write_mode: Some(src_info.shard_integrity_write_mode()),
             versioned: dst_opts.versioned,
             version_suspended: dst_opts.version_suspended,
