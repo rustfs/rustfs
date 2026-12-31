@@ -165,12 +165,7 @@ pub struct SignedLogExport {
     pub dropped_event_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedLogExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedLogExport);
 
 #[derive(Debug, Error)]
 pub enum LogCaptureError {

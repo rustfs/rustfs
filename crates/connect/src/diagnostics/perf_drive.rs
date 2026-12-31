@@ -227,24 +227,9 @@ pub struct DriveMeasurement {
     pub target: DriveTargetResult,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedDriveExport {
-    pub artifact_uid: String,
-    pub outcome: DriveOutcome,
-    pub reason_code: DriveReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedDriveExport, DriveOutcome, DriveReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedDriveExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedDriveExport);
 
 #[derive(Debug, Error)]
 pub enum DrivePerformanceError {

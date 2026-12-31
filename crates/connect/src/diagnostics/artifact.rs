@@ -206,3 +206,33 @@ macro_rules! impl_export_errors {
 }
 
 pub(super) use impl_export_errors;
+
+// Keep each tool's public type distinct even when its diagnostic export has the same fields.
+macro_rules! define_signed_export {
+    ($name:ident, $outcome:ident, $reason:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            pub artifact_uid: String,
+            pub outcome: $outcome,
+            pub reason_code: $reason,
+            pub envelope_json: Vec<u8>,
+            pub envelope_signature: Vec<u8>,
+            pub result_json: Vec<u8>,
+            pub archive_bytes: Vec<u8>,
+            pub archive_sha256: String,
+        }
+    };
+}
+
+macro_rules! define_saved_export {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            pub artifact_uid: String,
+            pub archive_size_bytes: u64,
+            pub archive_sha256: String,
+        }
+    };
+}
+
+pub(super) use {define_saved_export, define_signed_export};

@@ -254,17 +254,7 @@ impl HealthDiagnosticResult {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedHealthExport {
-    pub artifact_uid: String,
-    pub outcome: HealthOutcome,
-    pub reason_code: HealthResultReason,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedHealthExport, HealthOutcome, HealthResultReason);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HealthError {
