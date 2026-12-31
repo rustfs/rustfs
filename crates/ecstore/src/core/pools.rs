@@ -20956,6 +20956,39 @@ impl ECStore {
         let mut source_cleaned = false;
 
         for version in fivs.versions.iter() {
+            // Retry the current version on contention after the copy path has released
+            // its permit and checked its fences. Restart the entry if the source changed.
+            macro_rules! retry_busy_target {
+                ($result:ident, $bucket:ident, $target_permit:ident, $target_busy_attempt:ident) => {
+                    if let Some(target_pool_index) = $result
+                        .as_ref()
+                        .err()
+                        .and_then(decommission_capacity_target_gate_busy_index)
+                    {
+                        $target_busy_attempt = $target_busy_attempt.saturating_add(1);
+                        let Some(permit) = self
+                            .wait_decommission_target_gate_retry(
+                                &rx,
+                                idx,
+                                generation,
+                                target_pool_index,
+                                capacity_owner,
+                                set.as_ref(),
+                                &entry,
+                                &$bucket,
+                                version,
+                                $target_busy_attempt,
+                            )
+                            .await?
+                        else {
+                            return Ok(DecommissionEntryAttemptOutcome::SourceChanged);
+                        };
+                        $target_permit = Some(permit);
+                        continue;
+                    }
+                };
+            }
+
             if self.decommission_cancel_requested(idx, &rx).await {
                 rx.cancel();
             }
@@ -20995,29 +21028,7 @@ impl ECStore {
                         .await;
                     drop(target_permit.take());
                     check_decommission_copy_cancellation(&rx, &result)?;
-                    if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
-                    {
-                        target_busy_attempt = target_busy_attempt.saturating_add(1);
-                        let Some(permit) = self
-                            .wait_decommission_target_gate_retry(
-                                &rx,
-                                idx,
-                                generation,
-                                target_pool_index,
-                                capacity_owner,
-                                set.as_ref(),
-                                &entry,
-                                &bucket,
-                                version,
-                                target_busy_attempt,
-                            )
-                            .await?
-                        else {
-                            return Ok(DecommissionEntryAttemptOutcome::SourceChanged);
-                        };
-                        target_permit = Some(permit);
-                        continue;
-                    }
+                    retry_busy_target!(result, bucket, target_permit, target_busy_attempt);
 
                     match classify_decommission_free_version_attempt(result) {
                         DecommissionFreeVersionAttempt::Migrated => {
@@ -21178,29 +21189,7 @@ impl ECStore {
                         .await;
                     drop(target_permit.take());
                     check_decommission_copy_cancellation(&rx, &result)?;
-                    if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
-                    {
-                        target_busy_attempt = target_busy_attempt.saturating_add(1);
-                        let Some(permit) = self
-                            .wait_decommission_target_gate_retry(
-                                &rx,
-                                idx,
-                                generation,
-                                target_pool_index,
-                                capacity_owner,
-                                set.as_ref(),
-                                &entry,
-                                &bucket,
-                                version,
-                                target_busy_attempt,
-                            )
-                            .await?
-                        else {
-                            return Ok(DecommissionEntryAttemptOutcome::SourceChanged);
-                        };
-                        target_permit = Some(permit);
-                        continue;
-                    }
+                    retry_busy_target!(result, bucket, target_permit, target_busy_attempt);
                     #[cfg(test)]
                     let result = decommission_test_wrap_result(
                         "delete_marker_copy",
@@ -21366,29 +21355,7 @@ impl ECStore {
                         .await;
                     drop(target_permit.take());
                     check_decommission_copy_cancellation(&rx, &result)?;
-                    if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
-                    {
-                        target_busy_attempt = target_busy_attempt.saturating_add(1);
-                        let Some(permit) = self
-                            .wait_decommission_target_gate_retry(
-                                &rx,
-                                idx,
-                                generation,
-                                target_pool_index,
-                                capacity_owner,
-                                set.as_ref(),
-                                &entry,
-                                &bucket,
-                                version,
-                                target_busy_attempt,
-                            )
-                            .await?
-                        else {
-                            return Ok(DecommissionEntryAttemptOutcome::SourceChanged);
-                        };
-                        target_permit = Some(permit);
-                        continue;
-                    }
+                    retry_busy_target!(result, bucket, target_permit, target_busy_attempt);
                     #[cfg(test)]
                     let result = decommission_test_wrap_result(
                         "decommission_tiered_object",
@@ -21585,32 +21552,7 @@ impl ECStore {
                 drop(target_permit.take());
                 check_decommission_copy_cancellation(&rx, &migrate_result)?;
                 ensure_decommission_metadata_lease(metadata_lease.as_deref(), &bucket_name, &object_name)?;
-                if let Some(target_pool_index) = migrate_result
-                    .as_ref()
-                    .err()
-                    .and_then(decommission_capacity_target_gate_busy_index)
-                {
-                    target_busy_attempt = target_busy_attempt.saturating_add(1);
-                    let Some(permit) = self
-                        .wait_decommission_target_gate_retry(
-                            &rx,
-                            idx,
-                            generation,
-                            target_pool_index,
-                            capacity_owner,
-                            set.as_ref(),
-                            &entry,
-                            &bucket_name,
-                            version,
-                            target_busy_attempt,
-                        )
-                        .await?
-                    else {
-                        return Ok(DecommissionEntryAttemptOutcome::SourceChanged);
-                    };
-                    target_permit = Some(permit);
-                    continue;
-                }
+                retry_busy_target!(migrate_result, bucket_name, target_permit, target_busy_attempt);
                 #[cfg(test)]
                 let migrate_result = decommission_test_wrap_result(
                     DECOMMISSION_STAGE_MIGRATE_OBJECT,
@@ -22377,15 +22319,13 @@ impl ECStore {
         const DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS: usize = 24;
 
         for routine_attempt in 1..=DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-            if let Err(err) = self
-                .ensure_pool_meta_side_effects_safe("decommission cannot run while pool metadata requires recovery")
-                .await
-            {
-                if is_transient_decommission_infra_error(&err) {
+            // Keep the retry in this future and a distinct tracing callsite for each phase.
+            macro_rules! retry_or_pause {
+                ($format:tt $err:ident, $message:literal $(,)?) => {{
                     if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
                         return Err(Error::other(DecommissionTransientPause {
                             pool_index: idx,
-                            source: err,
+                            source: $err,
                         }));
                     }
                     let delay = decommission_routine_transient_retry_delay(routine_attempt);
@@ -22398,13 +22338,22 @@ impl ECStore {
                         max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
                         retry_delay_ms = delay.as_millis(),
                         state = "routine_transient_retry",
-                        error = %err,
-                        "Decommission preflight hit transient error; retrying"
+                        error = $format $err,
+                        $message
                     );
                     if wait_decommission_retry_backoff(&rx, delay).await {
                         return Ok(());
                     }
                     continue;
+                }};
+            }
+
+            if let Err(err) = self
+                .ensure_pool_meta_side_effects_safe("decommission cannot run while pool metadata requires recovery")
+                .await
+            {
+                if is_transient_decommission_infra_error(&err) {
+                    retry_or_pause!(%err, "Decommission preflight hit transient error; retrying");
                 }
                 return Err(err);
             }
@@ -22422,29 +22371,7 @@ impl ECStore {
                     return Ok(());
                 }
                 Err(err) if is_transient_decommission_infra_error(&err) => {
-                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-                        return Err(Error::other(DecommissionTransientPause {
-                            pool_index: idx,
-                            source: err,
-                        }));
-                    }
-                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
-                    warn!(
-                        event = EVENT_DECOMMISSION_STATE,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_POOLS,
-                        pool_index = idx,
-                        attempt = routine_attempt,
-                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
-                        retry_delay_ms = delay.as_millis(),
-                        state = "routine_transient_retry",
-                        error = %err,
-                        "Decommission promotion hit transient error; retrying"
-                    );
-                    if wait_decommission_retry_backoff(&rx, delay).await {
-                        return Ok(());
-                    }
-                    continue;
+                    retry_or_pause!(%err, "Decommission promotion hit transient error; retrying");
                 }
                 Err(err) => {
                     resolve_decommission_terminal_mark_after_error_result(
@@ -22500,29 +22427,7 @@ impl ECStore {
                         .await
                 }
                 Err(err) if is_transient_decommission_infra_error(&err) => {
-                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-                        return Err(Error::other(DecommissionTransientPause {
-                            pool_index: idx,
-                            source: err,
-                        }));
-                    }
-                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
-                    warn!(
-                        event = EVENT_DECOMMISSION_STATE,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_POOLS,
-                        pool_index = idx,
-                        attempt = routine_attempt,
-                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
-                        retry_delay_ms = delay.as_millis(),
-                        state = "routine_transient_retry",
-                        error = %err,
-                        "Decommission intent adoption hit transient error; retrying"
-                    );
-                    if wait_decommission_retry_backoff(&rx, delay).await {
-                        return Ok(());
-                    }
-                    continue;
+                    retry_or_pause!(%err, "Decommission intent adoption hit transient error; retrying");
                 }
                 Err(err) => Err(decommission_intent_adoption_failure(err)),
             };
@@ -22581,29 +22486,7 @@ impl ECStore {
                 }
 
                 if is_transient_decommission_infra_error(&err) && final_state != DecommissionFinalState::Failed {
-                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-                        return Err(Error::other(DecommissionTransientPause {
-                            pool_index: idx,
-                            source: err,
-                        }));
-                    }
-                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
-                    warn!(
-                        event = EVENT_DECOMMISSION_STATE,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_POOLS,
-                        pool_index = idx,
-                        attempt = routine_attempt,
-                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
-                        retry_delay_ms = delay.as_millis(),
-                        state = "routine_transient_retry",
-                        error = ?err,
-                        "Decommission background pass hit transient error; retrying"
-                    );
-                    if wait_decommission_retry_backoff(&rx, delay).await {
-                        return Ok(());
-                    }
-                    continue;
+                    retry_or_pause!(?err, "Decommission background pass hit transient error; retrying");
                 }
 
                 error!(
@@ -22705,29 +22588,7 @@ impl ECStore {
                                         info.queued_buckets = all_buckets.into_iter().map(|b| b.to_string()).collect();
                                     }
                                 }
-                                if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-                                    return Err(Error::other(DecommissionTransientPause {
-                                        pool_index: idx,
-                                        source: err,
-                                    }));
-                                }
-                                let delay = decommission_routine_transient_retry_delay(routine_attempt);
-                                warn!(
-                                    event = EVENT_DECOMMISSION_STATE,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_POOLS,
-                                    pool_index = idx,
-                                    attempt = routine_attempt,
-                                    max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
-                                    retry_delay_ms = delay.as_millis(),
-                                    state = "routine_transient_retry",
-                                    error = %err,
-                                    "Decommission post-check hit transient or concurrent-drain condition; retrying"
-                                );
-                                if wait_decommission_retry_backoff(&rx, delay).await {
-                                    return Ok(());
-                                }
-                                continue;
+                                retry_or_pause!(%err, "Decommission post-check hit transient or concurrent-drain condition; retrying");
                             }
                             resolve_decommission_terminal_mark_result(
                                 self.decommission_failed_for_operation(idx, canceler).await,
@@ -22753,29 +22614,7 @@ impl ECStore {
                         .await
                     {
                         if is_transient_decommission_infra_error(&err) {
-                            if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
-                                return Err(Error::other(DecommissionTransientPause {
-                                    pool_index: idx,
-                                    source: err,
-                                }));
-                            }
-                            let delay = decommission_routine_transient_retry_delay(routine_attempt);
-                            warn!(
-                                event = EVENT_DECOMMISSION_STATE,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_POOLS,
-                                pool_index = idx,
-                                attempt = routine_attempt,
-                                max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
-                                retry_delay_ms = delay.as_millis(),
-                                state = "routine_transient_retry",
-                                error = %err,
-                                "Decommission completion commit hit transient error; retrying"
-                            );
-                            if wait_decommission_retry_backoff(&rx, delay).await {
-                                return Ok(());
-                            }
-                            continue;
+                            retry_or_pause!(%err, "Decommission completion commit hit transient error; retrying");
                         }
                         resolve_decommission_terminal_mark_result(
                             self.decommission_failed_for_operation(idx, canceler).await,
