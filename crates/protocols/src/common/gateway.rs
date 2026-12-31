@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::error;
 
-use super::session::{SessionContext, is_temporary_credential};
+use super::session::{Protocol, SessionContext, is_temporary_credential};
 
 /// Authorization errors
 #[derive(Debug, Error)]
@@ -139,124 +139,39 @@ impl S3Action {
 }
 
 /// Check if operation is supported for the given protocol
-pub fn is_operation_supported(protocol: super::session::Protocol, action: &S3Action) -> bool {
-    match protocol {
-        super::session::Protocol::Ftps => match action {
-            // Bucket operations
-            S3Action::CreateBucket => true,
-            S3Action::DeleteBucket => true,
+pub fn is_operation_supported(protocol: Protocol, action: &S3Action) -> bool {
+    match action {
+        S3Action::CreateBucket
+        | S3Action::DeleteBucket
+        | S3Action::ListBucket
+        | S3Action::ListBuckets
+        | S3Action::HeadBucket
+        | S3Action::GetObject
+        | S3Action::PutObject
+        | S3Action::DeleteObject
+        | S3Action::HeadObject => true,
 
-            // Object operations
-            S3Action::GetObject => true,    // RETR command
-            S3Action::PutObject => true,    // STOR and APPE commands both map to PutObject
-            S3Action::DeleteObject => true, // DELE command
-            S3Action::HeadObject => true,   // SIZE command
-
-            // Multipart operations
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-
-            // Other operations
-            S3Action::CopyObject => true,  // RNFR/RNTO maps to copy + delete
-            S3Action::ListBucket => true,  // LIST command
-            S3Action::ListBuckets => true, // LIST at root level
-            S3Action::HeadBucket => true,  // Can check if directory exists
+        // FTPS and SFTP rename by copying and deleting. Swift exposes COPY directly.
+        S3Action::CopyObject => match protocol {
+            Protocol::Ftps | Protocol::Swift | Protocol::Sftp => true,
+            Protocol::WebDav => false,
         },
-        super::session::Protocol::Swift => match action {
-            // Swift supports most S3 operations via translation
-            S3Action::CreateBucket => true, // PUT container
-            S3Action::DeleteBucket => true, // DELETE container
-            S3Action::GetObject => true,    // GET object
-            S3Action::PutObject => true,    // PUT object
-            S3Action::DeleteObject => true, // DELETE object
-            S3Action::HeadObject => true,   // HEAD object
-            S3Action::CopyObject => true,   // COPY method
-            S3Action::ListBucket => true,   // GET container
-            S3Action::ListBuckets => true,  // GET account
-            S3Action::HeadBucket => true,   // HEAD container
 
-            // Multipart not directly supported by Swift API (uses different approach)
-            S3Action::CreateMultipartUpload => false,
-            S3Action::UploadPart => false,
-            S3Action::CompleteMultipartUpload => false,
-            S3Action::AbortMultipartUpload => false,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations not supported by Swift API (uses different model)
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
+        // Swift uses its own large-object model.
+        S3Action::CreateMultipartUpload
+        | S3Action::UploadPart
+        | S3Action::CompleteMultipartUpload
+        | S3Action::AbortMultipartUpload => match protocol {
+            Protocol::Ftps | Protocol::WebDav | Protocol::Sftp => true,
+            Protocol::Swift => false,
         },
-        super::session::Protocol::WebDav => match action {
-            // Bucket operations
-            S3Action::CreateBucket => true, // MKCOL at root level
-            S3Action::DeleteBucket => true, // DELETE at root level
-            S3Action::ListBucket => true,   // PROPFIND
-            S3Action::ListBuckets => true,  // PROPFIND at root
-            S3Action::HeadBucket => true,   // PROPFIND/HEAD
 
-            // Object operations
-            S3Action::GetObject => true,    // GET
-            S3Action::PutObject => true,    // PUT
-            S3Action::DeleteObject => true, // DELETE
-            S3Action::HeadObject => true,   // HEAD/PROPFIND
-            S3Action::CopyObject => false,  // COPY (not implemented yet)
-
-            // Multipart operations: streamed large PUT path used by the driver.
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations (not supported in WebDAV)
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-        },
-        super::session::Protocol::Sftp => match action {
-            // Bucket operations: SFTP exposes top-level buckets as directories.
-            S3Action::CreateBucket => true, // MKDIR at the root
-            S3Action::DeleteBucket => true, // RMDIR at the root
-            S3Action::ListBucket => true,   // OPENDIR/READDIR within a bucket
-            S3Action::ListBuckets => true,  // OPENDIR/READDIR at the root
-            S3Action::HeadBucket => true,   // STAT/LSTAT of a bucket entry
-
-            // Object operations
-            S3Action::GetObject => true,    // OPEN/READ
-            S3Action::PutObject => true,    // OPEN(WRITE)/WRITE/CLOSE
-            S3Action::DeleteObject => true, // REMOVE
-            S3Action::HeadObject => true,   // STAT/LSTAT/FSTAT
-            S3Action::CopyObject => true,   // RENAME maps to copy + delete
-
-            // Multipart operations: streamed PUT path used by the write driver.
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations: SFTP has no equivalent surface.
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-        },
+        S3Action::ListMultipartUploads
+        | S3Action::ListParts
+        | S3Action::GetBucketAcl
+        | S3Action::PutBucketAcl
+        | S3Action::GetObjectAcl
+        | S3Action::PutObjectAcl => false,
     }
 }
 
