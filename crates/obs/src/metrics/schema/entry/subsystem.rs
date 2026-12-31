@@ -15,176 +15,86 @@
 use crate::entry::path_utils::format_path_to_metric_name;
 use std::borrow::Cow;
 
-/// The metrics subsystem is a subgroup of metrics within a namespace
-/// The metrics subsystem, which represents a subgroup of metrics within a namespace
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MetricSubsystem {
-    // API related subsystems
-    ApiRequests,
+macro_rules! metric_subsystems {
+    ($($variant:ident, $constant:ident, $path:literal, $name:literal;)+) => {
+        /// A group of metrics within a namespace.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub enum MetricSubsystem {
+            $($variant,)+
+            Custom(String),
+        }
 
-    // bucket related subsystems
-    BucketApi,
-    BucketReplication,
+        impl MetricSubsystem {
+            /// Gets the original path string
+            pub fn path(&self) -> &str {
+                match self {
+                    $(Self::$variant => $path,)+
+                    Self::Custom(path) => path,
+                }
+            }
 
-    // system related subsystems
-    SystemNetworkInternode,
-    SystemNetworkHost,
-    SystemDrive,
-    SystemMemory,
-    SystemCpu,
-    SystemProcess,
+            pub(crate) fn as_metric_str(&self) -> Cow<'_, str> {
+                match self {
+                    $(Self::$variant => Cow::Borrowed($name),)+
+                    Self::Custom(path) => Cow::Owned(format_path_to_metric_name(path)),
+                }
+            }
 
-    SystemGpu,
-    // debug related subsystems
-    DebugGo,
+            /// Create a subsystem enumeration from a path string
+            pub fn from_path(path: &str) -> Self {
+                match path {
+                    $($path => Self::$variant,)+
+                    _ => Self::Custom(path.to_string()),
+                }
+            }
+        }
 
-    // cluster related subsystems
-    ClusterHealth,
-    ClusterUsageObjects,
-    ClusterUsageBuckets,
-    ClusterErasureSet,
-    ClusterIam,
-    ClusterConfig,
+        pub mod subsystems {
+            use super::MetricSubsystem;
 
-    // other service related subsystems
-    Ilm,
-    Tier,
-    Audit,
-    Replication,
-    Notification,
-    Scanner,
-    Compression,
-    OnDemandMigration,
+            pub const CLUSTER_BASE_PATH: &str = "/cluster";
+            $(pub const $constant: MetricSubsystem = MetricSubsystem::$variant;)+
+        }
+    };
+}
 
-    // Custom paths
-    Custom(String),
+metric_subsystems! {
+    ApiRequests, API_REQUESTS, "/api/requests", "api_requests";
+
+    BucketApi, BUCKET_API, "/bucket/api", "bucket_api";
+    BucketReplication, BUCKET_REPLICATION, "/bucket/replication", "bucket_replication";
+
+    SystemNetworkInternode, SYSTEM_NETWORK_INTERNODE, "/system/network/internode", "system_network_internode";
+    SystemNetworkHost, SYSTEM_NETWORK_HOST, "/system/network/host", "system_network_host";
+    SystemDrive, SYSTEM_DRIVE, "/system/drive", "system_drive";
+    SystemMemory, SYSTEM_MEMORY, "/system/memory", "system_memory";
+    SystemCpu, SYSTEM_CPU, "/system/cpu", "system_cpu";
+    SystemProcess, SYSTEM_PROCESS, "/system/process", "system_process";
+    SystemGpu, SYSTEM_GPU, "/system/gpu", "system_gpu";
+
+    DebugGo, DEBUG_GO, "/debug/go", "debug_go";
+
+    ClusterHealth, CLUSTER_HEALTH, "/cluster/health", "cluster_health";
+    ClusterUsageObjects, CLUSTER_USAGE_OBJECTS, "/cluster/usage/objects", "cluster_usage_objects";
+    ClusterUsageBuckets, CLUSTER_USAGE_BUCKETS, "/cluster/usage/buckets", "cluster_usage_buckets";
+    ClusterErasureSet, CLUSTER_ERASURE_SET, "/cluster/erasure-set", "cluster_erasure_set";
+    ClusterIam, CLUSTER_IAM, "/cluster/iam", "cluster_iam";
+    ClusterConfig, CLUSTER_CONFIG, "/cluster/config", "cluster_config";
+
+    Ilm, ILM, "/ilm", "ilm";
+    Tier, TIER, "/tier", "tier";
+    Audit, AUDIT, "/audit", "audit";
+    Replication, REPLICATION, "/replication", "replication";
+    Notification, NOTIFICATION, "/notification", "notification";
+    Scanner, SCANNER, "/scanner", "scanner";
+    Compression, COMPRESSION, "/compression", "compression";
+    OnDemandMigration, ON_DEMAND_MIGRATION, "/on-demand-migration", "on_demand_migration";
 }
 
 impl MetricSubsystem {
-    /// Gets the original path string
-    pub fn path(&self) -> &str {
-        match self {
-            // api related subsystems
-            Self::ApiRequests => "/api/requests",
-
-            // bucket related subsystems
-            Self::BucketApi => "/bucket/api",
-            Self::BucketReplication => "/bucket/replication",
-
-            // system related subsystems
-            Self::SystemNetworkInternode => "/system/network/internode",
-            Self::SystemNetworkHost => "/system/network/host",
-            Self::SystemDrive => "/system/drive",
-            Self::SystemMemory => "/system/memory",
-            Self::SystemCpu => "/system/cpu",
-            Self::SystemProcess => "/system/process",
-
-            // debug related subsystems
-            Self::SystemGpu => "/system/gpu",
-            Self::DebugGo => "/debug/go",
-
-            // cluster related subsystems
-            Self::ClusterHealth => "/cluster/health",
-            Self::ClusterUsageObjects => "/cluster/usage/objects",
-            Self::ClusterUsageBuckets => "/cluster/usage/buckets",
-            Self::ClusterErasureSet => "/cluster/erasure-set",
-            Self::ClusterIam => "/cluster/iam",
-            Self::ClusterConfig => "/cluster/config",
-
-            // other service related subsystems
-            Self::Ilm => "/ilm",
-            Self::Tier => "/tier",
-            Self::Audit => "/audit",
-            Self::Replication => "/replication",
-            Self::Notification => "/notification",
-            Self::Scanner => "/scanner",
-            Self::Compression => "/compression",
-            Self::OnDemandMigration => "/on-demand-migration",
-
-            // Custom paths
-            Self::Custom(path) => path,
-        }
-    }
-
     /// Get the formatted metric name format string
     pub fn as_str(&self) -> String {
         self.as_metric_str().into_owned()
-    }
-
-    pub(crate) fn as_metric_str(&self) -> Cow<'_, str> {
-        match self {
-            Self::ApiRequests => Cow::Borrowed("api_requests"),
-            Self::BucketApi => Cow::Borrowed("bucket_api"),
-            Self::BucketReplication => Cow::Borrowed("bucket_replication"),
-            Self::SystemNetworkInternode => Cow::Borrowed("system_network_internode"),
-            Self::SystemNetworkHost => Cow::Borrowed("system_network_host"),
-            Self::SystemDrive => Cow::Borrowed("system_drive"),
-            Self::SystemMemory => Cow::Borrowed("system_memory"),
-            Self::SystemCpu => Cow::Borrowed("system_cpu"),
-            Self::SystemProcess => Cow::Borrowed("system_process"),
-            Self::SystemGpu => Cow::Borrowed("system_gpu"),
-            Self::DebugGo => Cow::Borrowed("debug_go"),
-            Self::ClusterHealth => Cow::Borrowed("cluster_health"),
-            Self::ClusterUsageObjects => Cow::Borrowed("cluster_usage_objects"),
-            Self::ClusterUsageBuckets => Cow::Borrowed("cluster_usage_buckets"),
-            Self::ClusterErasureSet => Cow::Borrowed("cluster_erasure_set"),
-            Self::ClusterIam => Cow::Borrowed("cluster_iam"),
-            Self::ClusterConfig => Cow::Borrowed("cluster_config"),
-            Self::Ilm => Cow::Borrowed("ilm"),
-            Self::Tier => Cow::Borrowed("tier"),
-            Self::Audit => Cow::Borrowed("audit"),
-            Self::Replication => Cow::Borrowed("replication"),
-            Self::Notification => Cow::Borrowed("notification"),
-            Self::Scanner => Cow::Borrowed("scanner"),
-            Self::Compression => Cow::Borrowed("compression"),
-            Self::OnDemandMigration => Cow::Borrowed("on_demand_migration"),
-            Self::Custom(path) => Cow::Owned(format_path_to_metric_name(path)),
-        }
-    }
-
-    /// Create a subsystem enumeration from a path string
-    pub fn from_path(path: &str) -> Self {
-        match path {
-            // API-related subsystems
-            "/api/requests" => Self::ApiRequests,
-
-            // Bucket-related subsystems
-            "/bucket/api" => Self::BucketApi,
-            "/bucket/replication" => Self::BucketReplication,
-
-            // System-related subsystems
-            "/system/network/internode" => Self::SystemNetworkInternode,
-            "/system/network/host" => Self::SystemNetworkHost,
-            "/system/drive" => Self::SystemDrive,
-            "/system/memory" => Self::SystemMemory,
-            "/system/cpu" => Self::SystemCpu,
-            "/system/process" => Self::SystemProcess,
-
-            "/system/gpu" => Self::SystemGpu,
-            // Debug related subsystems
-            "/debug/go" => Self::DebugGo,
-
-            // Cluster-related subsystems
-            "/cluster/health" => Self::ClusterHealth,
-            "/cluster/usage/objects" => Self::ClusterUsageObjects,
-            "/cluster/usage/buckets" => Self::ClusterUsageBuckets,
-            "/cluster/erasure-set" => Self::ClusterErasureSet,
-            "/cluster/iam" => Self::ClusterIam,
-            "/cluster/config" => Self::ClusterConfig,
-
-            // Other service-related subsystems
-            "/ilm" => Self::Ilm,
-            "/tier" => Self::Tier,
-            "/audit" => Self::Audit,
-            "/replication" => Self::Replication,
-            "/notification" => Self::Notification,
-            "/scanner" => Self::Scanner,
-            "/compression" => Self::Compression,
-            "/on-demand-migration" => Self::OnDemandMigration,
-
-            // Treat other paths as custom subsystems
-            _ => Self::Custom(path.to_string()),
-        }
     }
 
     /// A convenient way to create custom subsystems directly
@@ -210,40 +120,6 @@ impl std::fmt::Display for MetricSubsystem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.path())
     }
-}
-
-pub mod subsystems {
-    use super::MetricSubsystem;
-
-    // cluster base path constant
-    pub const CLUSTER_BASE_PATH: &str = "/cluster";
-
-    // Quick access to constants for each subsystem
-    pub const API_REQUESTS: MetricSubsystem = MetricSubsystem::ApiRequests;
-    pub const BUCKET_API: MetricSubsystem = MetricSubsystem::BucketApi;
-    pub const BUCKET_REPLICATION: MetricSubsystem = MetricSubsystem::BucketReplication;
-    pub const SYSTEM_GPU: MetricSubsystem = MetricSubsystem::SystemGpu;
-    pub const SYSTEM_NETWORK_INTERNODE: MetricSubsystem = MetricSubsystem::SystemNetworkInternode;
-    pub const SYSTEM_NETWORK_HOST: MetricSubsystem = MetricSubsystem::SystemNetworkHost;
-    pub const SYSTEM_DRIVE: MetricSubsystem = MetricSubsystem::SystemDrive;
-    pub const SYSTEM_MEMORY: MetricSubsystem = MetricSubsystem::SystemMemory;
-    pub const SYSTEM_CPU: MetricSubsystem = MetricSubsystem::SystemCpu;
-    pub const SYSTEM_PROCESS: MetricSubsystem = MetricSubsystem::SystemProcess;
-    pub const DEBUG_GO: MetricSubsystem = MetricSubsystem::DebugGo;
-    pub const CLUSTER_HEALTH: MetricSubsystem = MetricSubsystem::ClusterHealth;
-    pub const CLUSTER_USAGE_OBJECTS: MetricSubsystem = MetricSubsystem::ClusterUsageObjects;
-    pub const CLUSTER_USAGE_BUCKETS: MetricSubsystem = MetricSubsystem::ClusterUsageBuckets;
-    pub const CLUSTER_ERASURE_SET: MetricSubsystem = MetricSubsystem::ClusterErasureSet;
-    pub const CLUSTER_IAM: MetricSubsystem = MetricSubsystem::ClusterIam;
-    pub const CLUSTER_CONFIG: MetricSubsystem = MetricSubsystem::ClusterConfig;
-    pub const ILM: MetricSubsystem = MetricSubsystem::Ilm;
-    pub const TIER: MetricSubsystem = MetricSubsystem::Tier;
-    pub const AUDIT: MetricSubsystem = MetricSubsystem::Audit;
-    pub const REPLICATION: MetricSubsystem = MetricSubsystem::Replication;
-    pub const NOTIFICATION: MetricSubsystem = MetricSubsystem::Notification;
-    pub const SCANNER: MetricSubsystem = MetricSubsystem::Scanner;
-    pub const COMPRESSION: MetricSubsystem = MetricSubsystem::Compression;
-    pub const ON_DEMAND_MIGRATION: MetricSubsystem = MetricSubsystem::OnDemandMigration;
 }
 
 #[cfg(test)]
