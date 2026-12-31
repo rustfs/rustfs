@@ -1150,6 +1150,11 @@ register_domain_fuzz_smoke!(
 #[test]
 fn smoke_fuzz_usage_cache_pages_issue_10746() {
     let mut seeds = synthetic_corpus(0x1074_6BA0_CAFE, 128);
+    // Cancel the initializer or a waiter in a 32-reader burst, then invalidate or switch keys.
+    for flags in 0..10 {
+        seeds.push(vec![30, 0, flags]);
+        seeds.push(vec![30, 31, flags]);
+    }
     let mut valid_prefix = b"\x83\xa7pagesV1".to_vec();
     valid_prefix.extend_from_slice(&[0x82, 0xa4, b'b', b'o', b'd', b'y', 0xa6, b'I', b'n', b'l', b'i', b'n', b'e']);
     seeds.push(valid_prefix);

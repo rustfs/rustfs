@@ -738,48 +738,6 @@ async fn reclaim<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     }
 }
 
-#[cfg(test)]
-mod progress_input_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn display_progress_input_reassembles_multilevel_checkpoint_pages() {
-        for count in [0, 3, 16_384] {
-            let mut cache = DataUsageCache::default();
-            cache.info.name = "bucket".into();
-            cache.replace("bucket", "", DataUsageEntry::default());
-            for index in 0..count {
-                let path = format!("bucket/object-{index:05}-{}", "x".repeat(512));
-                cache.replace(
-                    &path,
-                    "bucket",
-                    DataUsageEntry {
-                        objects: 1,
-                        size: 11,
-                        ..Default::default()
-                    },
-                );
-            }
-            let encoded = encode(&cache).expect("encode checkpoint pages");
-            if count == 16_384 {
-                assert!(encoded.root.level >= 2, "the fixture must cover multiple manifest levels");
-            }
-            let chunks = encoded.progress_input().await.expect("borrow immutable serialized chunks");
-            assert_eq!(
-                chunks.iter().map(Bytes::len).sum::<usize>(),
-                usize::try_from(encoded.length()).expect("fixture length")
-            );
-            let bytes = chunks.into_iter().flatten().collect::<Vec<_>>();
-            let recovered = DataUsageCache::unmarshal(&bytes).expect("decode the original MessagePack stream");
-            let totals = recovered
-                .checked_flatten_complete_scope("bucket")
-                .expect("connected checkpoint");
-            assert_eq!((totals.objects, totals.size), (count, count * 11));
-            assert_eq!(recovered.cache.len(), cache.cache.len());
-        }
-    }
-}
-
 #[cfg(feature = "fuzzing")]
 pub(crate) fn fuzz_usage_cache_pages(data: &[u8]) {
     if data.len() > PAGE_MAX * 2 {
@@ -799,8 +757,7 @@ pub(crate) fn fuzz_usage_cache_pages(data: &[u8]) {
         }
         if let Ok(raw_envelope) = rmp_serde::from_slice::<PageEnvelope>(data) {
             let valid = raw_envelope.header.is_valid();
-            let bucket_name = raw_envelope.info.name.clone();
-            let checked = read_envelope(data, &bucket_name);
+            let checked = read_envelope(data, &raw_envelope.info.name);
             assert_eq!(checked.is_ok(), valid);
         }
         if let Ok(header) = rmp_serde::from_slice::<Header>(&data[PREFIX.len()..]) {
@@ -849,5 +806,47 @@ pub(crate) fn fuzz_usage_cache_pages(data: &[u8]) {
         let mut merged = DataUsageEntry::default();
         merged.merge(&entry);
         assert!(merged.failed_objects >= entry.failed_objects);
+    }
+}
+
+#[cfg(test)]
+mod progress_input_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn display_progress_input_reassembles_multilevel_checkpoint_pages() {
+        for count in [0, 3, 16_384] {
+            let mut cache = DataUsageCache::default();
+            cache.info.name = "bucket".into();
+            cache.replace("bucket", "", DataUsageEntry::default());
+            for index in 0..count {
+                let path = format!("bucket/object-{index:05}-{}", "x".repeat(512));
+                cache.replace(
+                    &path,
+                    "bucket",
+                    DataUsageEntry {
+                        objects: 1,
+                        size: 11,
+                        ..Default::default()
+                    },
+                );
+            }
+            let encoded = encode(&cache).expect("encode checkpoint pages");
+            if count == 16_384 {
+                assert!(encoded.root.level >= 2, "the fixture must cover multiple manifest levels");
+            }
+            let chunks = encoded.progress_input().await.expect("borrow immutable serialized chunks");
+            assert_eq!(
+                chunks.iter().map(Bytes::len).sum::<usize>(),
+                usize::try_from(encoded.length()).expect("fixture length")
+            );
+            let bytes = chunks.into_iter().flatten().collect::<Vec<_>>();
+            let recovered = DataUsageCache::unmarshal(&bytes).expect("decode the original MessagePack stream");
+            let totals = recovered
+                .checked_flatten_complete_scope("bucket")
+                .expect("connected checkpoint");
+            assert_eq!((totals.objects, totals.size), (count, count * 11));
+            assert_eq!(recovered.cache.len(), cache.cache.len());
+        }
     }
 }

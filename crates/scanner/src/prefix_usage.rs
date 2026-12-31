@@ -33,6 +33,7 @@ use rustfs_data_usage::{PrefixUsageEntry, PrefixUsageQuery, PrefixUsageSummary};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
+use tokio::sync::OnceCell;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -83,14 +84,16 @@ struct CachedResponse {
 
 /// Cache key: (lowercased bucket, deployment ID, live bucket incarnation, normalized prefix, max entries).
 type PrefixUsageCacheKey = (String, Uuid, Option<Uuid>, String, usize);
+type PrefixUsageReservation = Arc<OnceCell<Arc<BucketPrefixUsageResponse>>>;
+
 enum PrefixUsageCacheEntry {
-    Computing(Arc<()>),
+    Computing(PrefixUsageReservation),
     Ready(CachedResponse),
 }
 
 enum PrefixUsageLookup {
     Hit(Arc<BucketPrefixUsageResponse>),
-    Compute(Arc<()>),
+    Compute(PrefixUsageReservation),
 }
 
 type PrefixUsageCacheMap = Option<HashMap<PrefixUsageCacheKey, PrefixUsageCacheEntry>>;
@@ -168,14 +171,33 @@ pub async fn bucket_prefix_usage_for_store(
         normalized_prefix.clone(),
         max_entries,
     );
-    let reservation = match lookup_or_reserve(&cache_key) {
-        PrefixUsageLookup::Hit(response) => return Ok((*response).clone()),
+    let response = cached_prefix_usage(
+        &cache_key,
+        compute_prefix_usage(store, bucket, live_incarnation, &normalized_prefix, max_entries),
+    )
+    .await;
+    Ok((*response).clone())
+}
+
+async fn cached_prefix_usage(
+    key: &PrefixUsageCacheKey,
+    compute: impl Future<Output = BucketPrefixUsageResponse>,
+) -> Arc<BucketPrefixUsageResponse> {
+    let reservation = match lookup_or_reserve(key) {
+        PrefixUsageLookup::Hit(response) => return response,
         PrefixUsageLookup::Compute(reservation) => reservation,
     };
 
-    let response = Arc::new(compute_prefix_usage(store, bucket, live_incarnation, &normalized_prefix, max_entries).await);
-    store_cached(&cache_key, &reservation, response.clone());
-    Ok((*response).clone())
+    // A cancelled initializer lets one waiter take over. Invalidation detaches
+    // this cell, so a late result can only satisfy callers already using it.
+    reservation
+        .get_or_init(|| async {
+            let response = Arc::new(compute.await);
+            store_cached(key, &reservation, response.clone());
+            response
+        })
+        .await
+        .clone()
 }
 
 fn set_cache_matches_bucket_incarnation(
@@ -356,12 +378,12 @@ fn lookup_or_reserve(key: &PrefixUsageCacheKey) -> PrefixUsageLookup {
             map.clear();
         }
     }
-    let reservation = Arc::new(());
+    let reservation = Arc::new(OnceCell::new());
     map.insert(key.clone(), PrefixUsageCacheEntry::Computing(reservation.clone()));
     PrefixUsageLookup::Compute(reservation)
 }
 
-fn store_cached(key: &PrefixUsageCacheKey, reservation: &Arc<()>, response: Arc<BucketPrefixUsageResponse>) {
+fn store_cached(key: &PrefixUsageCacheKey, reservation: &PrefixUsageReservation, response: Arc<BucketPrefixUsageResponse>) {
     let mut guard = PREFIX_USAGE_CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(entry) = guard.as_mut().and_then(|map| map.get_mut(key))
         && matches!(entry, PrefixUsageCacheEntry::Computing(owner) if Arc::ptr_eq(owner, reservation))
@@ -373,6 +395,9 @@ fn store_cached(key: &PrefixUsageCacheKey, reservation: &Arc<()>, response: Arc<
         });
     }
 }
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod coalescing_checks;
 
 #[cfg(test)]
 mod tests {
@@ -393,6 +418,21 @@ mod tests {
             sets_reporting: 1,
             sets_total: 1,
             last_update_unix_secs: None,
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn overlapping_prefix_usage_requests_share_one_computation() {
+        super::coalescing_checks::check_burst(32, None, 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn prefix_usage_cancelled_initializer_or_waiter_preserves_progress() {
+        for change in 0..5 {
+            super::coalescing_checks::check_burst(4, Some(0), change);
+            super::coalescing_checks::check_burst(4, Some(1), change);
         }
     }
 

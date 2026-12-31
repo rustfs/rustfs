@@ -66,9 +66,14 @@ pub mod e2e_barrier;
 #[doc(hidden)]
 pub mod fuzz_exports {
     /// Exercise the production `pagesV1` usage-cache envelope decoder, CDC page encoder,
-    /// and `VerifiedBackupPages` state without panicking.
+    /// and `VerifiedBackupPages` state, then replay overlapping prefix queries.
     pub fn fuzz_usage_cache_pages(data: &[u8]) {
         crate::data_usage_define::fuzz_usage_cache_pages(data);
+        if let [fanout, cancel, flags, ..] = *data {
+            let count = 2 + usize::from(fanout % 31);
+            let cancelled = (flags & 1 != 0).then_some(usize::from(cancel) % count);
+            crate::prefix_usage::coalescing_checks::check_burst(count, cancelled, (flags >> 1) % 5);
+        }
     }
 }
 pub mod error;

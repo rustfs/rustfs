@@ -41,6 +41,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises archive entry path normalization, prefix application, and bucket-namespace containment checks.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
+- `fuzz_usage_cache_pages`
+  - Checks scanner cache pages and replays overlapping prefix reads through the scanner cache. The first three bytes select the reader count, a cancellation candidate, and whether to cancel, invalidate or vary the query key. Each active reservation must start one computation unless its initializer is cancelled. An old result must never replace a fresh one.
 - `fuzz_usage_observation`
   - Replays hot-bucket observations through the production usage decoder, verifier and Admin projection (#10810). Every valid first observation has a paired invalid control. Covers old incarnations, incomplete pool coverage, plan and epoch changes, and counter overflow. Display estimates must never become authoritative. Run the deterministic matrix with `cargo test --manifest-path fuzz/Cargo.toml --no-default-features --features rustfs-data-usage --lib usage_observation`. This target covers storage metadata. The two Admin HTTP routes and the browser are tested in [auto-testing #366](https://github.com/rustfs/auto-testing/pull/366).
 - `fuzz_multipool_read_quorum`
