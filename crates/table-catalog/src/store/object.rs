@@ -19,7 +19,28 @@ pub const TABLE_REGISTRATION_READ_CONCURRENCY: usize = 8;
 const TABLE_MAINTENANCE_RENAME_MAX_OBJECTS: usize = 4096;
 const TABLE_MAINTENANCE_SCHEDULER_HISTORY_MAX_OBJECTS: usize = 4096;
 
+// BucketHandle caps names at 63 bytes and region at 255 bytes. Canonical
+// empty records fit below 4 KiB even with six-byte JSON escaping.
+const MAX_EMPTY_VECTOR_REGISTRATION_BYTES: usize = 8 * 1024;
+
 type OptionalTaggedEntry<T> = Option<(T, Option<String>)>;
+
+fn decode_catalog_entry<T: DeserializeOwned>(
+    object: &str,
+    data: Option<TableCatalogObject>,
+) -> TableCatalogStoreResult<OptionalTaggedEntry<T>> {
+    let Some(object_data) = data else {
+        return Ok(None);
+    };
+
+    let entry = serde_json::from_slice(&object_data.data)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to parse catalog entry {object}: {err}")))?;
+    Ok(Some((entry, object_data.etag)))
+}
+
+fn table_not_found(table_bucket: &str, namespace: &Namespace, table: &str) -> TableCatalogStoreError {
+    TableCatalogStoreError::NotFound(format!("table {table_bucket}/{}/{table}", namespace.public_name()))
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1923,8 +1944,9 @@ where
     where
         T: DeserializeOwned + 'a,
     {
-        self.read_entry_with(bucket, object, |backend, bucket, object| {
-            Box::pin(async move { backend.read_object(bucket, object).await })
+        Box::pin(async move {
+            let data = self.backend.read_object(bucket, object).await?;
+            decode_catalog_entry(object, data)
         })
     }
 
@@ -1936,36 +1958,9 @@ where
     where
         T: DeserializeOwned + 'a,
     {
-        self.read_entry_with(bucket, object, |backend, bucket, object| {
-            Box::pin(async move { backend.read_object_unlocked(bucket, object).await })
-        })
-    }
-
-    fn read_entry_with<'a, T, F>(
-        &'a self,
-        bucket: &'a str,
-        object: &'a str,
-        read_object: F,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<OptionalTaggedEntry<T>>>
-    where
-        T: DeserializeOwned + 'a,
-        F: FnOnce(
-                &'a B,
-                &'a str,
-                &'a str,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = TableCatalogStoreResult<Option<TableCatalogObject>>> + Send + 'a>,
-            > + Send
-            + 'a,
-    {
         Box::pin(async move {
-            let Some(object_data) = read_object(&self.backend, bucket, object).await? else {
-                return Ok(None);
-            };
-
-            let entry = serde_json::from_slice(&object_data.data)
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to parse catalog entry {object}: {err}")))?;
-            Ok(Some((entry, object_data.etag)))
+            let data = self.backend.read_object_unlocked(bucket, object).await?;
+            decode_catalog_entry(object, data)
         })
     }
 
@@ -3632,21 +3627,31 @@ where
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(TableEntry, String)>>> {
         let table_path = self.paths.table_entry_path(table_bucket, namespace, table);
         Box::pin(async move {
-            let Some((entry, etag)) = self.read_entry::<TableEntry>(self.catalog_bucket(), &table_path).await? else {
-                return Ok(None);
-            };
-            validate_table_entry_object(&self.paths, &table_path, &entry)?;
-            if self.paths.scope == CatalogScope::Vector
-                && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
-                    != Some(self.vector_bucket_for(table_bucket)?)
-            {
-                return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
-            }
-            let Some(etag) = etag else {
-                return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
-            };
-            Ok(Some((entry, etag)))
+            let data = self.read_entry(self.catalog_bucket(), &table_path).await?;
+            self.validate_table_read(table_bucket, &table_path, data)
         })
+    }
+
+    fn validate_table_read(
+        &self,
+        table_bucket: &str,
+        table_path: &str,
+        data: OptionalTaggedEntry<TableEntry>,
+    ) -> TableCatalogStoreResult<Option<(TableEntry, String)>> {
+        let Some((entry, etag)) = data else {
+            return Ok(None);
+        };
+        validate_table_entry_object(&self.paths, table_path, &entry)?;
+        if self.paths.scope == CatalogScope::Vector
+            && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
+                != Some(self.vector_bucket_for(table_bucket)?)
+        {
+            return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
+        }
+        let Some(etag) = etag else {
+            return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
+        };
+        Ok(Some((entry, etag)))
     }
 
     fn load_table_entry<'a>(
@@ -3767,23 +3772,8 @@ where
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(TableEntry, String)>>> {
         let table_path = self.paths.table_entry_path(table_bucket, namespace, table);
         Box::pin(async move {
-            let Some((entry, etag)) = self
-                .read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &table_path)
-                .await?
-            else {
-                return Ok(None);
-            };
-            validate_table_entry_object(&self.paths, &table_path, &entry)?;
-            if self.paths.scope == CatalogScope::Vector
-                && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
-                    != Some(self.vector_bucket_for(table_bucket)?)
-            {
-                return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
-            }
-            let Some(etag) = etag else {
-                return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
-            };
-            Ok(Some((entry, etag)))
+            let data = self.read_entry_unlocked(self.catalog_bucket(), &table_path).await?;
+            self.validate_table_read(table_bucket, &table_path, data)
         })
     }
 
@@ -4369,12 +4359,7 @@ where
             let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
             let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
             let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(table_bucket, &namespace, table.as_str()));
             };
 
             let commit_logs_with_paths = self.read_table_commit_logs(&entry).await?;
@@ -4422,12 +4407,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_table_maintenance_config_for_entry(&entry).await
@@ -4468,12 +4448,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
@@ -4538,12 +4513,7 @@ where
             let namespace = parse_namespace_for_store(namespace)?;
             let table = parse_table_for_store(table)?;
             let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(table_bucket, &namespace, table.as_str()));
             };
 
             self.put_table_maintenance_config_for_entry(&entry, config).await
@@ -4608,12 +4578,7 @@ where
                 .read_table_with_etag(&report.job.table_bucket, &namespace, &table)
                 .await?
             else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    report.job.table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(&report.job.table_bucket, &namespace, table.as_str()));
             };
             self.put_table_metadata_maintenance_report_for_entry(report, &entry).await
         })
@@ -4680,12 +4645,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_table_metadata_maintenance_report_for_entry_unlocked(
@@ -4769,12 +4729,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
                 self.get_table_maintenance_scheduler_report_for_entry_at(&entry, now).await
             })
@@ -5346,12 +5301,7 @@ where
                 .read_table_with_etag_unlocked(heartbeat.table_bucket, &namespace, &table)
                 .await?
             else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    heartbeat.table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(heartbeat.table_bucket, &namespace, table.as_str()));
             };
             self.heartbeat_table_metadata_maintenance_job_for_entry(&entry, heartbeat, now)
                 .await
@@ -6422,12 +6372,7 @@ where
         }
         let _publication_completion = TableCommitPublicationCompletion::new(&publication);
         let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
-            return Err(TableCatalogStoreError::NotFound(format!(
-                "table {}/{}/{}",
-                table_bucket,
-                namespace.public_name(),
-                table.as_str()
-            )));
+            return Err(table_not_found(table_bucket, &namespace, table.as_str()));
         };
         let mutation_fence = publication.object_mutation_fence().unwrap_or_default();
         // A rename source tombstone can still share its table ID with a live destination.
@@ -9132,9 +9077,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         execution: CatalogCleanupExecution,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            // BucketHandle caps names at 63 bytes and region at 255 bytes. Canonical
-            // empty records fit below 4 KiB even with six-byte JSON escaping.
-            const MAX_EMPTY_REGISTRATION_BYTES: usize = 8 * 1024;
             if self.paths.scope != CatalogScope::Vector || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
             {
                 return Err(TableCatalogStoreError::Conflict(
@@ -9198,19 +9140,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             TableCatalogStoreError::Invalid("Vector deletion Catalog record has no ETag".into())
                         })?;
                         if object.key == parent_path {
-                            let (parent, current_etag) = self
-                                .read_entry_with::<TableBucketEntry, _>(
+                            let data = self
+                                .backend
+                                .read_object_unlocked_limited(
                                     self.catalog_bucket(),
                                     &parent_path,
-                                    |backend, bucket, object| {
-                                        Box::pin(async move {
-                                            backend
-                                                .read_object_unlocked_limited(bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                                                .await
-                                        })
-                                    },
+                                    MAX_EMPTY_VECTOR_REGISTRATION_BYTES,
                                 )
-                                .await?
+                                .await?;
+                            let (parent, current_etag) = decode_catalog_entry::<TableBucketEntry>(&parent_path, data)?
                                 .ok_or_else(|| {
                                     TableCatalogStoreError::Conflict(
                                         "Vector parent disappeared during deletion preparation".into(),
@@ -9228,19 +9166,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             }
                             parent_etag = Some(etag);
                         } else if object.key == namespace_path {
-                            let (entry, current_etag) = self
-                                .read_entry_with::<NamespaceEntry, _>(
+                            let data = self
+                                .backend
+                                .read_object_unlocked_limited(
                                     self.catalog_bucket(),
                                     &namespace_path,
-                                    |backend, bucket, object| {
-                                        Box::pin(async move {
-                                            backend
-                                                .read_object_unlocked_limited(bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                                                .await
-                                        })
-                                    },
+                                    MAX_EMPTY_VECTOR_REGISTRATION_BYTES,
                                 )
-                                .await?
+                                .await?;
+                            let (entry, current_etag) = decode_catalog_entry::<NamespaceEntry>(&namespace_path, data)?
                                 .ok_or_else(|| {
                                     TableCatalogStoreError::Conflict(
                                         "Vector namespace disappeared during deletion preparation".into(),
@@ -9302,7 +9236,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         lifecycle: Arc<BucketIncarnationFenceGuard>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<VectorMaintenanceResourceV1>>> {
         Box::pin(async move {
-            const MAX_EMPTY_REGISTRATION_BYTES: usize = 8 * 1024;
             if self.paths.scope != CatalogScope::Vector || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
             {
                 return Err(TableCatalogStoreError::Conflict(
@@ -9320,16 +9253,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let namespace = Namespace::parse("indexes").map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let namespace_path = self.paths.namespace_entry_path(storage_name, &namespace);
 
-            let parent_present = if let Some((parent, _)) = self
-                .read_entry_with::<TableBucketEntry, _>(self.catalog_bucket(), &parent_path, |backend, meta_bucket, object| {
-                    Box::pin(async move {
-                        backend
-                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                            .await
-                    })
-                })
-                .await?
-            {
+            let data = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &parent_path, MAX_EMPTY_VECTOR_REGISTRATION_BYTES)
+                .await?;
+            let parent_present = if let Some((parent, _)) = decode_catalog_entry::<TableBucketEntry>(&parent_path, data)? {
                 validate_table_bucket_entry_object(&self.paths, &parent_path, &parent)?;
                 self.validate_store_bucket_entry(&parent)?;
                 let expected_parent = canonical_vector_bucket_v2(bucket)?;
@@ -9343,16 +9271,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 false
             };
 
-            if let Some((entry, _)) = self
-                .read_entry_with::<NamespaceEntry, _>(self.catalog_bucket(), &namespace_path, |backend, meta_bucket, object| {
-                    Box::pin(async move {
-                        backend
-                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                            .await
-                    })
-                })
-                .await?
-            {
+            let data = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &namespace_path, MAX_EMPTY_VECTOR_REGISTRATION_BYTES)
+                .await?;
+            if let Some((entry, _)) = decode_catalog_entry::<NamespaceEntry>(&namespace_path, data)? {
                 if !parent_present {
                     return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
                 }
