@@ -2807,7 +2807,12 @@ impl HealStorageAPI for MockStorage {
         if let Some(override_item) = &self.object_heal_item {
             item = override_item.clone();
         }
-        Ok(HealStorageObjectResult { item, error, receipt })
+        Ok(HealStorageObjectResult {
+            item,
+            error,
+            receipt,
+            corrupt_index_discarded: false,
+        })
     }
 
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
@@ -3026,6 +3031,7 @@ impl HealStorageAPI for MockStorage {
         _prefix: &str,
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
+        _emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         self.disk_walk_calls.lock().unwrap().push(set_disk_id.to_string());
         if continuation_token.is_some() {

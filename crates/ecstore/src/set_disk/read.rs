@@ -15377,6 +15377,171 @@ mod dangling_read_tests {
     }
 
     #[tokio::test]
+    async fn issue_10820_explicit_heal_remove_discards_nonempty_corrupt_single_drive_index() {
+        use rustfs_heal_contracts::heal_channel::HealOpts;
+
+        for (key, body) in [("inline/key", b"old".to_vec()), ("non-inline/key", vec![b'x'; 50_000])] {
+            let bucket = "discard-corrupt-history";
+            let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+            let old = put(&set, bucket, key, &body, true).await;
+            let object_path = object_dir(&dirs, 0, bucket, key);
+            let path = object_path.join(STORAGE_FORMAT_FILE);
+            let damaged = b"damaged but nonempty index";
+            tokio::fs::write(&path, damaged).await.unwrap();
+            assert!(
+                set.put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(b"blocked".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), damaged);
+
+            let proof = crate::set_disk::AbsenceProofRequest {
+                retirement: None,
+                allow_unversioned: false,
+            };
+            let mut absence = None;
+            let (result, error) = set
+                .heal_object_with_absence(bucket, key, "", &HealOpts::default(), &mut absence, proof)
+                .await
+                .expect("ordinary heal should complete");
+            assert!(error.is_some(), "ordinary heal must keep refusing corrupt metadata: {result:?}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), damaged);
+
+            let mut absence = None;
+            let (result, error) = set
+                .heal_object_with_absence(
+                    bucket,
+                    key,
+                    "",
+                    &HealOpts {
+                        remove: true,
+                        ..Default::default()
+                    },
+                    &mut absence,
+                    proof,
+                )
+                .await
+                .expect("explicit heal remove should complete");
+            assert_eq!(error, None, "corrupt metadata should be discarded: {result:?}");
+            assert!(absence.is_some_and(|absence| absence.removed));
+            assert!(!path.exists(), "corrupt xl.meta must be removed: {result:?}");
+            assert!(!object_path.exists(), "discarded object directory should be pruned: {result:?}");
+
+            let new = put(&set, bucket, key, b"new", true).await;
+            assert_ne!(new.version_id, old.version_id);
+            assert_eq!(get(&set, bucket, key, None).await.unwrap(), b"new");
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_10820_explicit_heal_remove_preserves_nested_children_of_corrupt_key() {
+        use rustfs_heal_contracts::heal_channel::HealOpts;
+
+        let bucket = "discard-corrupt-with-child";
+        let key = "nested/key";
+        let child = "nested/key/child";
+        let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+        put(&set, bucket, child, b"child", true).await;
+        put(&set, bucket, key, b"old", true).await;
+        let path = object_dir(&dirs, 0, bucket, key).join(STORAGE_FORMAT_FILE);
+        let damaged = b"damaged but nonempty index";
+        tokio::fs::write(&path, damaged).await.unwrap();
+
+        let mut absence = None;
+        let (result, error) = set
+            .heal_object_with_absence(
+                bucket,
+                key,
+                "",
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+                &mut absence,
+                crate::set_disk::AbsenceProofRequest {
+                    retirement: None,
+                    allow_unversioned: false,
+                },
+            )
+            .await
+            .expect("explicit heal remove should complete");
+        assert!(error.is_some(), "nested child must stop discard: {result:?}");
+        assert!(!absence.is_some_and(|absence| absence.removed));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), damaged);
+        assert_eq!(get(&set, bucket, child, None).await.unwrap(), b"child");
+    }
+
+    #[tokio::test]
+    async fn issue_10820_explicit_heal_remove_preserves_healthy_version_in_crc_valid_multi_version_index() {
+        use rustfs_filemeta::FileMeta;
+        use rustfs_heal_contracts::heal_channel::HealOpts;
+
+        let bucket = "preserve-healthy-version-in-corrupt-index";
+        let key = "multi/version.bin";
+        let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+        let old = put(&set, bucket, key, b"healthy-older-version", true).await;
+        let latest = put(&set, bucket, key, b"corrupt-latest-version", true).await;
+        let path = object_dir(&dirs, 0, bucket, key).join(STORAGE_FORMAT_FILE);
+        let raw = tokio::fs::read(&path).await.unwrap();
+        let mut meta = FileMeta::load(&raw).expect("fixture xl.meta should decode");
+        let latest_id = latest.version_id.expect("versioned PUT must return a UUID");
+        let latest_index = meta
+            .versions
+            .iter()
+            .position(|version| version.header.version_id == Some(latest_id))
+            .expect("latest version header should exist");
+        assert!(meta.versions.len() >= 2, "fixture needs a healthy sibling version");
+        meta.versions[latest_index].meta = vec![0xff, 0x00];
+        let damaged = meta.marshal_msg().expect("CRC-valid corrupt-version wrapper should marshal");
+        assert!(FileMeta::load(&damaged).is_ok(), "container envelope must remain CRC-valid");
+        tokio::fs::write(&path, &damaged).await.unwrap();
+
+        let mut absence = None;
+        let outcome = set
+            .heal_object_with_absence(
+                bucket,
+                key,
+                "",
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+                &mut absence,
+                crate::set_disk::AbsenceProofRequest {
+                    retirement: None,
+                    allow_unversioned: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&outcome, Ok((_, Some(_))) | Err(_)),
+            "healthy sibling version must prevent whole-index discard: {outcome:?}"
+        );
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            damaged,
+            "CRC-valid index with a healthy version must not be deleted"
+        );
+        let preserved = FileMeta::load(&damaged).expect("preserved index should still decode");
+        let old_id = old.version_id.expect("versioned PUT must return a UUID");
+        assert!(
+            preserved
+                .versions
+                .iter()
+                .any(|version| { version.header.version_id == Some(old_id) && version.into_fileinfo(bucket, key, true).is_ok() }),
+            "healthy older version must remain present and decodable"
+        );
+    }
+
+    #[tokio::test]
     async fn versioned_put_decisive_absence_survives_two_stalled_drives() {
         use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
 
