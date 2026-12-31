@@ -7981,6 +7981,35 @@ fn validate_vector_delete_intent_object(
     Ok(())
 }
 
+pub(super) fn canonical_vector_bucket_v2(bucket: &BucketHandle) -> TableCatalogStoreResult<TableBucketEntry> {
+    let storage_name = bucket.storage_bucket_id().as_str();
+    Ok(TableBucketEntry {
+        vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
+        version: 2,
+        table_bucket: storage_name.into(),
+        catalog_type: "s3vectors".into(),
+        warehouse_root: format!("s3://{storage_name}/"),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        active_rename_id: None,
+        created_at: None,
+        updated_at: None,
+    })
+}
+
+pub(super) fn canonical_vector_namespace_v1(bucket: &BucketHandle, namespace: &Namespace) -> NamespaceEntry {
+    NamespaceEntry {
+        version: 1,
+        table_bucket: bucket.storage_bucket_id().as_str().into(),
+        namespace: namespace.public_name(),
+        namespace_id: namespace.storage_id(),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        created_at: None,
+        updated_at: None,
+    }
+}
+
 fn initial_vector_entry(
     intent: &VectorIndexCreateIntentV1,
     candidate: &VectorIndexCreateCandidateV1,
@@ -9138,28 +9167,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let namespace =
                     Namespace::parse("indexes").map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
                 let namespace_path = self.paths.namespace_entry_path(storage_name, &namespace);
-                let expected_parent = TableBucketEntry {
-                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                    version: 2,
-                    table_bucket: storage_name.into(),
-                    catalog_type: "s3vectors".into(),
-                    warehouse_root: format!("s3://{storage_name}/"),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    active_rename_id: None,
-                    created_at: None,
-                    updated_at: None,
-                };
-                let expected_namespace = NamespaceEntry {
-                    version: 1,
-                    table_bucket: storage_name.into(),
-                    namespace: namespace.public_name(),
-                    namespace_id: namespace.storage_id(),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_parent = canonical_vector_bucket_v2(bucket)?;
+                let expected_namespace = canonical_vector_namespace_v1(bucket, &namespace);
                 let mut parent_etag = None;
                 let mut namespace_etag = None;
                 let mut cursor: Option<String> = None;
@@ -9323,18 +9332,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             {
                 validate_table_bucket_entry_object(&self.paths, &parent_path, &parent)?;
                 self.validate_store_bucket_entry(&parent)?;
-                let expected_parent = TableBucketEntry {
-                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                    version: 2,
-                    table_bucket: storage_name.into(),
-                    catalog_type: "s3vectors".into(),
-                    warehouse_root: format!("s3://{storage_name}/"),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    active_rename_id: None,
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_parent = canonical_vector_bucket_v2(bucket)?;
                 if parent != expected_parent {
                     return Err(TableCatalogStoreError::Conflict(
                         "Vector parent differs from canonical empty registration".into(),
@@ -9359,16 +9357,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
                 }
                 validate_namespace_entry_object(&self.paths, &namespace_path, &entry)?;
-                let expected_namespace = NamespaceEntry {
-                    version: 1,
-                    table_bucket: storage_name.into(),
-                    namespace: namespace.public_name(),
-                    namespace_id: namespace.storage_id(),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_namespace = canonical_vector_namespace_v1(bucket, &namespace);
                 if entry != expected_namespace {
                     return Err(TableCatalogStoreError::Conflict(
                         "Vector namespace differs from canonical empty registration".into(),
@@ -9616,18 +9605,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     fence.extend_signals([parent_lock.lock_lost_signal()]);
                     fence.ensure_held()?;
                     self.backend.revalidate_bucket_handle(bucket).await?;
-                    let parent = TableBucketEntry {
-                        vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                        version: 2,
-                        table_bucket: bucket.storage_bucket_id().as_str().into(),
-                        catalog_type: "s3vectors".into(),
-                        warehouse_root: format!("s3://{}/", bucket.storage_bucket_id().as_str()),
-                        state: TableCatalogEntryState::Active,
-                        properties: BTreeMap::new(),
-                        active_rename_id: None,
-                        created_at: None,
-                        updated_at: None,
-                    };
+                    let parent = canonical_vector_bucket_v2(bucket)?;
                     match self
                         .read_table_bucket_with_etag_unlocked(bucket.storage_bucket_id().as_str())
                         .await?
@@ -9668,16 +9646,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .await?;
                     fence.extend_signals([namespace_lock.lock_lost_signal()]);
                     fence.ensure_held()?;
-                    let entry = NamespaceEntry {
-                        version: 1,
-                        table_bucket: bucket.storage_bucket_id().as_str().into(),
-                        namespace: namespace.public_name(),
-                        namespace_id: namespace.storage_id(),
-                        state: TableCatalogEntryState::Active,
-                        properties: BTreeMap::new(),
-                        created_at: None,
-                        updated_at: None,
-                    };
+                    let entry = canonical_vector_namespace_v1(bucket, &namespace);
                     match self
                         .read_entry_unlocked::<NamespaceEntry>(self.catalog_bucket(), &namespace_path)
                         .await?
