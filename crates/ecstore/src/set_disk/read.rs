@@ -994,6 +994,11 @@ async fn capture_prefix_replay_sources(
         // opened/available then, this shard is not a replay source either.
         reader?;
         let disk_store = disks.get(idx).and_then(Option::as_ref)?;
+        // A streaming shard without a local descriptor makes the entire snapshot
+        // unusable. Fall back before opening files on any other disk.
+        if !matches!(disk_store.as_ref(), crate::disk::Disk::Local(_)) {
+            return None;
+        }
         let file = file?;
         let path = disk_shard_path(object, file, part_number)?;
         sources.push(None);
@@ -14486,7 +14491,7 @@ mod tests {
             }
         }
 
-        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let (_dirs, set) = make_local_set_disks(4, 2).await;
         let bucket = "codec-remote-late-degradation";
         let object = "remote-late-degradation-object";
         let opts = ObjectOptions {
@@ -14530,8 +14535,13 @@ mod tests {
         let remote_opens = Arc::new(AtomicUsize::new(0));
         for index in 0..local_disks.len() {
             let file = &files[index];
-            let data_dir = file.data_dir.expect("object data directory").to_string();
-            let part_path = dirs[index].path().join(bucket).join(object).join(data_dir).join("part.1");
+            let data_dir = file.data_dir.expect("object data directory");
+            let part_path = local_disks[index]
+                .as_ref()
+                .expect("fixture disk")
+                .local_snapshot_path_for_tests(bucket, &format!("{object}/{data_dir}/part.1"))
+                .expect("local disk")
+                .expect("snapshot path");
             if file.erasure.index > file.erasure.data_blocks {
                 let bytes = Bytes::from(std::fs::read(&part_path).expect("read parity shard"));
                 assert!(bytes.len() % 2 == 0, "64 MiB object must have an even number of full stripes");
@@ -14571,6 +14581,18 @@ mod tests {
             2
         );
         let erasure_cache = Arc::new(ErasureCache::new());
+        let shard_path = data_shard_path.expect("second data shard path");
+        #[cfg(not(windows))]
+        let (snapshot_opens, _hook) = {
+            use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+
+            let opens = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&opens);
+            let hook = install_at(Stage::SnapshotReadOpen, &shard_path, move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            });
+            (opens, hook)
+        };
 
         temp_env::async_with_vars(
             [
@@ -14607,6 +14629,12 @@ mod tests {
                     .expect("remote parity fallback must verify the intact object digest");
                 assert_eq!(body, payload);
                 assert!(remote_opens.load(Ordering::Relaxed) > 0, "remote parity transport must be read");
+                #[cfg(not(windows))]
+                assert_eq!(
+                    snapshot_opens.load(Ordering::Relaxed),
+                    0,
+                    "remote parity rules out snapshot replay before any local snapshot opens"
+                );
                 assert_eq!(
                     crate::set_disk::read::test_prefix_replay_count(object),
                     0,
@@ -14614,7 +14642,6 @@ mod tests {
                 );
                 drop(stream);
 
-                let shard_path = data_shard_path.expect("data shard 1 path");
                 let mut shard = std::fs::read(&shard_path).expect("read data shard for stale tail");
                 let half = shard.len() / 2;
                 shard.copy_within(..half, half);
