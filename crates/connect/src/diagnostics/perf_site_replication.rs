@@ -59,7 +59,7 @@ const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
-static SITE_REPLICATION_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, SITE_REPLICATION_COLLECTOR_ACTIVE, SiteReplicationPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -676,13 +676,7 @@ pub fn measure_site_replication<'a>(
 ) -> futures::future::BoxFuture<'a, Result<SiteReplicationMeasurement, SiteReplicationPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if SITE_REPLICATION_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(SiteReplicationPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -957,14 +951,6 @@ impl SiteReplicationPerformanceRequest {
             return Err(SiteReplicationPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        SITE_REPLICATION_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 

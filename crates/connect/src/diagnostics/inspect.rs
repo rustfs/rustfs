@@ -52,7 +52,7 @@ const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024;
 const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-static INSPECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, INSPECT_ACTIVE, InspectError);
 
 #[derive(Clone, Debug)]
 pub struct InspectRequest {
@@ -1101,23 +1101,6 @@ impl InspectRequest {
             return Err(InspectError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, InspectError> {
-        INSPECT_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| InspectError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        INSPECT_ACTIVE.store(false, Ordering::Release);
     }
 }
 

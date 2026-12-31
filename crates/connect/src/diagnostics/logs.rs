@@ -53,7 +53,7 @@ const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-static LOG_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, LOG_COLLECTOR_ACTIVE, LogCaptureError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -279,23 +279,6 @@ struct SourceChunk {
     bytes: Vec<u8>,
     next_offset: u64,
     truncated_prefix: bool,
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, LogCaptureError> {
-        LOG_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| LogCaptureError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        LOG_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
 }
 
 pub fn export_logs<'a>(

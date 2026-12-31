@@ -75,7 +75,7 @@ const UNSUPPORTED_CHECKS: [&str; 11] = [
     "kubernetes.configuration",
 ];
 
-static HEALTH_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, HEALTH_COLLECTOR_ACTIVE, HealthError);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalHealthConsent {
@@ -315,23 +315,6 @@ pub enum HealthSaveError {
     Io(#[source] std::io::Error),
     #[error("health_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, HealthError> {
-        HEALTH_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| HealthError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        HEALTH_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
 }
 
 pub fn collect_runtime_health<'a>(

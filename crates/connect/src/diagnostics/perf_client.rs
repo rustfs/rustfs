@@ -59,7 +59,7 @@ const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 const CLIENT_SPEEDTEST_PATH: &str = "/rustfs/admin/media/v5/speedTest";
 const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
 
-static CLIENT_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, CLIENT_COLLECTOR_ACTIVE, ClientPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -521,13 +521,7 @@ pub fn measure_client<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ClientMeasurement, ClientPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if CLIENT_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ClientPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -788,14 +782,6 @@ impl ClientPerformanceRequest {
             return Err(ClientPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        CLIENT_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 

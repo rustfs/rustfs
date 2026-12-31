@@ -68,7 +68,7 @@ const OUTPUT_MODE: u32 = 0o600;
 const SCRATCH_MODE: u32 = 0o700;
 const SCRATCH_PREFIX: &str = ".rustfs-connect-drive-";
 
-static DRIVE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub CollectorLease, DRIVE_COLLECTOR_ACTIVE, DrivePerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -759,23 +759,6 @@ impl Drop for ScratchGuard {
             let _ = fs::remove_file(&self.file);
             let _ = fs::remove_dir(&self.directory);
         }
-    }
-}
-
-pub struct CollectorLease;
-
-impl CollectorLease {
-    pub fn acquire() -> Result<Self, DrivePerformanceError> {
-        DRIVE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| DrivePerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        DRIVE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 

@@ -63,7 +63,7 @@ const LOG_COMPONENT_CONNECT: &str = "connect";
 const LOG_SUBSYSTEM_PERFORMANCE_OBJECT: &str = "performance_object";
 const EVENT_OBJECT_CLEANUP_FAILED: &str = "connect_object_cleanup_failed";
 
-static OBJECT_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, OBJECT_COLLECTOR_ACTIVE, ObjectPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -673,13 +673,7 @@ pub fn measure_object<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ObjectMeasurement, ObjectPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if OBJECT_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ObjectPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -938,14 +932,6 @@ impl ObjectPerformanceRequest {
             return Err(ObjectPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        OBJECT_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 
