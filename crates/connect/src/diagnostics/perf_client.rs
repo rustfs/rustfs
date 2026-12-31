@@ -18,9 +18,7 @@
 //! bounded RustFS admin speedtest endpoint. It never reads or writes customer
 //! objects and keeps deployment credentials local to the invoking process.
 
-use std::fs;
 use std::future::Future;
-use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -548,56 +546,12 @@ pub fn validate_client_limits(duration: Duration, traffic_bytes: u64) -> Result<
 }
 
 pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>, ClientPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(ClientPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ClientPerformanceError::InvalidCredential);
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(ClientPerformanceError::Io)?;
-        let opened = file.metadata().map_err(ClientPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(ClientPerformanceError::InvalidCredential);
-        }
-        read_credential_value(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::File::open(path).map_err(ClientPerformanceError::Io)?;
-        read_credential_value(&mut file)
-    }
-}
+    use super::credential;
 
-fn read_credential_value(reader: &mut impl Read) -> Result<Zeroizing<String>, ClientPerformanceError> {
-    let mut bytes = Vec::with_capacity(256);
-    reader
-        .take(4_097)
-        .read_to_end(&mut bytes)
-        .map_err(ClientPerformanceError::Io)?;
-    if bytes.is_empty() || bytes.len() > 4_096 || bytes.contains(&0) {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    let value = String::from_utf8(bytes).map_err(|_| ClientPerformanceError::InvalidCredential)?;
-    if value.is_empty() || value.len() > 4_096 || value.trim() != value {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    Ok(Zeroizing::new(value))
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
+    credential::read_transfer(path).map_err(|err| match err {
+        credential::Error::Invalid => ClientPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => ClientPerformanceError::Io(err),
+    })
 }
 
 impl ClientPerformanceRequest {
