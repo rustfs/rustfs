@@ -68,74 +68,36 @@ pub struct ApiDetails {
 #[derive(Default, Clone)]
 pub struct ApiDetailsBuilder(pub ApiDetails);
 
+macro_rules! optional_setters {
+    ($($field:ident($arg:ident: $ty:ty) => $value:expr;)+) => {
+        $(
+            pub fn $field(mut self, $arg: $ty) -> Self {
+                self.0.$field = Some($value);
+                self
+            }
+        )+
+    };
+}
+
 impl ApiDetailsBuilder {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.0.name = Some(name.into());
-        self
-    }
-
-    pub fn bucket(mut self, bucket: impl Into<String>) -> Self {
-        self.0.bucket = Some(bucket.into());
-        self
-    }
-
-    pub fn object(mut self, object: impl Into<String>) -> Self {
-        self.0.object = Some(object.into());
-        self
-    }
-
-    pub fn objects(mut self, objects: Vec<ObjectVersion>) -> Self {
-        self.0.objects = Some(objects);
-        self
-    }
-
-    pub fn status(mut self, status: impl Into<String>) -> Self {
-        self.0.status = Some(status.into());
-        self
-    }
-
-    pub fn status_code(mut self, code: i32) -> Self {
-        self.0.status_code = Some(code);
-        self
-    }
-
-    pub fn input_bytes(mut self, bytes: i64) -> Self {
-        self.0.input_bytes = Some(bytes);
-        self
-    }
-
-    pub fn output_bytes(mut self, bytes: i64) -> Self {
-        self.0.output_bytes = Some(bytes);
-        self
-    }
-
-    pub fn header_bytes(mut self, bytes: i64) -> Self {
-        self.0.header_bytes = Some(bytes);
-        self
-    }
-
-    pub fn time_to_first_byte(mut self, t: impl Into<String>) -> Self {
-        self.0.time_to_first_byte = Some(t.into());
-        self
-    }
-
-    pub fn time_to_first_byte_in_ns(mut self, t: impl Into<String>) -> Self {
-        self.0.time_to_first_byte_in_ns = Some(t.into());
-        self
-    }
-
-    pub fn time_to_response(mut self, t: impl Into<String>) -> Self {
-        self.0.time_to_response = Some(t.into());
-        self
-    }
-
-    pub fn time_to_response_in_ns(mut self, t: impl Into<String>) -> Self {
-        self.0.time_to_response_in_ns = Some(t.into());
-        self
+    optional_setters! {
+        name(name: impl Into<String>) => name.into();
+        bucket(bucket: impl Into<String>) => bucket.into();
+        object(object: impl Into<String>) => object.into();
+        objects(objects: Vec<ObjectVersion>) => objects;
+        status(status: impl Into<String>) => status.into();
+        status_code(code: i32) => code;
+        input_bytes(bytes: i64) => bytes;
+        output_bytes(bytes: i64) => bytes;
+        header_bytes(bytes: i64) => bytes;
+        time_to_first_byte(t: impl Into<String>) => t.into();
+        time_to_first_byte_in_ns(t: impl Into<String>) => t.into();
+        time_to_response(t: impl Into<String>) => t.into();
+        time_to_response_in_ns(t: impl Into<String>) => t.into();
     }
 
     pub fn build(self) -> ApiDetails {
@@ -222,14 +184,9 @@ impl AuditEntryBuilder {
         self
     }
 
-    pub fn deployment_id(mut self, id: impl Into<String>) -> Self {
-        self.0.deployment_id = Some(id.into());
-        self
-    }
-
-    pub fn site_name(mut self, name: impl Into<String>) -> Self {
-        self.0.site_name = Some(name.into());
-        self
+    optional_setters! {
+        deployment_id(id: impl Into<String>) => id.into();
+        site_name(name: impl Into<String>) => name.into();
     }
 
     pub fn time(mut self, time: Timestamp) -> Self {
@@ -237,79 +194,22 @@ impl AuditEntryBuilder {
         self
     }
 
-    pub fn entry_type(mut self, entry_type: impl Into<String>) -> Self {
-        self.0.entry_type = Some(entry_type.into());
-        self
-    }
-
-    pub fn remote_host(mut self, host: impl Into<String>) -> Self {
-        self.0.remote_host = Some(host.into());
-        self
-    }
-
-    pub fn request_id(mut self, id: impl Into<String>) -> Self {
-        self.0.request_id = Some(id.into());
-        self
-    }
-
-    pub fn user_agent(mut self, agent: impl Into<String>) -> Self {
-        self.0.user_agent = Some(agent.into());
-        self
-    }
-
-    pub fn req_path(mut self, path: impl Into<String>) -> Self {
-        self.0.req_path = Some(path.into());
-        self
-    }
-
-    pub fn req_host(mut self, host: impl Into<String>) -> Self {
-        self.0.req_host = Some(host.into());
-        self
-    }
-
-    pub fn req_node(mut self, node: impl Into<String>) -> Self {
-        self.0.req_node = Some(node.into());
-        self
-    }
-
-    pub fn req_claims(mut self, claims: HashMap<String, Value>) -> Self {
-        self.0.req_claims = Some(claims);
-        self
-    }
-
-    pub fn req_query(mut self, query: HashMap<String, String>) -> Self {
-        self.0.req_query = Some(query);
-        self
-    }
-
-    pub fn req_header(mut self, header: HashMap<String, String>) -> Self {
-        self.0.req_header = Some(header);
-        self
-    }
-
-    pub fn resp_header(mut self, header: HashMap<String, String>) -> Self {
-        self.0.resp_header = Some(header);
-        self
-    }
-
-    pub fn tags(mut self, tags: HashMap<String, Value>) -> Self {
-        self.0.tags = Some(tags);
-        self
-    }
-
-    pub fn access_key(mut self, key: impl Into<String>) -> Self {
-        self.0.access_key = Some(key.into());
-        self
-    }
-
-    pub fn parent_user(mut self, user: impl Into<String>) -> Self {
-        self.0.parent_user = Some(user.into());
-        self
-    }
-
-    pub fn error(mut self, error: impl Into<String>) -> Self {
-        self.0.error = Some(error.into());
-        self
+    optional_setters! {
+        entry_type(entry_type: impl Into<String>) => entry_type.into();
+        remote_host(host: impl Into<String>) => host.into();
+        request_id(id: impl Into<String>) => id.into();
+        user_agent(agent: impl Into<String>) => agent.into();
+        req_path(path: impl Into<String>) => path.into();
+        req_host(host: impl Into<String>) => host.into();
+        req_node(node: impl Into<String>) => node.into();
+        req_claims(claims: HashMap<String, Value>) => claims;
+        req_query(query: HashMap<String, String>) => query;
+        req_header(header: HashMap<String, String>) => header;
+        resp_header(header: HashMap<String, String>) => header;
+        tags(tags: HashMap<String, Value>) => tags;
+        access_key(key: impl Into<String>) => key.into();
+        parent_user(user: impl Into<String>) => user.into();
+        error(error: impl Into<String>) => error.into();
     }
 
     /// Construct the final `AuditEntry`.
