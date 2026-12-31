@@ -219,6 +219,11 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 let discovered = read().await;
                 let interrupted = interrupt_text_build(&fixture, &catalog, &discovered).await;
                 put("after-discovery").await;
+                let checkpoint = |entry: &VectorCatalogEntry| {
+                    LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
+                        .expect("decode checkpoint")
+                };
+                let expected = checkpoint(&discovered).expect("pending text build at discovery");
                 let (first, second) = tokio::join!(
                     run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered),
                     run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered)
@@ -237,19 +242,26 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 assert_eq!(
                     results
                         .iter()
-                        .filter(|result| matches!(
-                            result,
-                            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
-                        ))
+                        .filter(|result| match result {
+                            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged) => true,
+                            VectorMaintenanceWorkerResult::TextRetry {
+                                resource: deferred,
+                                checkpoint: pending,
+                                diagnostic: None,
+                                ..
+                            } => *pending == expected && deferred.identity().is_ok_and(|id| &id == resource),
+                            _ => false,
+                        })
                         .count(),
-                    1
+                    1,
+                    "competing TextBuild worker must skip or defer the same batch: {results:?}"
                 );
-                let checkpoint = |entry: &VectorCatalogEntry| {
-                    LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
-                        .expect("decode checkpoint")
-                };
                 let pending = read().await;
-                assert_eq!(checkpoint(&pending).expect("one batch completed").1, 1);
+                assert_eq!(
+                    checkpoint(&pending),
+                    Some((expected.0, 1)),
+                    "one batch completed for the discovered build"
+                );
                 let shutdown = CancellationToken::new();
                 // A fresh server slot has no pending notification from the accepted API call.
                 let reopened = crate::runtime_sources::ServerContextSlot::new();
