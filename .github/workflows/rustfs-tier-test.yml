@@ -56,6 +56,7 @@ jobs:
     outputs:
       binary: ${{ steps.pin.outputs.binary }}
       archive: ${{ steps.pin.outputs.archive }}
+      artifact_name: ${{ steps.pin.outputs.artifact_name }}
     steps:
       - name: Require a complete override
         if: (inputs.rc_archive_url != '' && (inputs.rc_archive_sha256 == '' || inputs.rc_sha256 == '')) || (inputs.rc_archive_url == '' && (inputs.rc_archive_sha256 != '' || inputs.rc_sha256 != ''))
@@ -78,13 +79,16 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl --bin rc
           strip target/x86_64-unknown-linux-musl/release/rc
           tar -czf rustfs-cli.tar.gz -C target/x86_64-unknown-linux-musl/release rc
-          echo "binary=$(sha256sum target/x86_64-unknown-linux-musl/release/rc | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "archive=$(sha256sum rustfs-cli.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo "binary=$(sha256sum target/x86_64-unknown-linux-musl/release/rc | cut -d' ' -f1)"
+            echo "archive=$(sha256sum rustfs-cli.tar.gz | cut -d' ' -f1)"
+            echo "artifact_name=tier-rc-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
       - name: Share this run's verified CLI
         if: inputs.rc_archive_url == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tier-rc-${{ github.run_attempt }}
+          name: ${{ steps.pin.outputs.artifact_name }}
           path: rustfs-cli.tar.gz
           if-no-files-found: error
           retention-days: 3
@@ -143,7 +147,7 @@ jobs:
         if: inputs.rc_archive_url == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: tier-rc-${{ github.run_attempt }}
+          name: ${{ needs.cli.outputs.artifact_name }}
           path: ${{ runner.temp }}/tier-client
 
       - name: Prepare pinned RustFS CLI
