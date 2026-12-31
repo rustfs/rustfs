@@ -518,31 +518,6 @@ pub fn get_drive_list_dir_timeout() -> Duration {
     )
 }
 
-pub(crate) trait DiskStoreRenameDataExt {
-    async fn rename_data_borrowed(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        fi: &FileInfo,
-        dst_volume: &str,
-        dst_path: &str,
-    ) -> Result<RenameDataResp>;
-
-    async fn rename_data_borrowed_with_guard(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        fi: &FileInfo,
-        dst_volume: &str,
-        dst_path: &str,
-        external_guard: Option<Arc<dyn Send + Sync>>,
-    ) -> Result<RenameDataResp> {
-        let _ = external_guard;
-        self.rename_data_borrowed(src_volume, src_path, fi, dst_volume, dst_path)
-            .await
-    }
-}
-
 /// Run a mutation in an owned task when a caller supplied publication guard.
 /// RPC cancellation drops only the waiter; the mutation owner keeps the guard
 /// until its operation has returned, including any detached blocking syscall.
@@ -564,43 +539,6 @@ where
     ))
     .await
     .map_err(|_| Error::other("owned mutation task failed"))?
-}
-
-impl DiskStoreRenameDataExt for LocalDiskWrapper {
-    async fn rename_data_borrowed(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        fi: &FileInfo,
-        dst_volume: &str,
-        dst_path: &str,
-    ) -> Result<RenameDataResp> {
-        self.track_disk_health_mutation(
-            "rename_data",
-            DiskMetricMutation::Write,
-            || async {
-                self.disk
-                    .rename_data_borrowed(src_volume, src_path, fi, dst_volume, dst_path)
-                    .await
-            },
-            get_max_timeout_duration(),
-        )
-        .await
-    }
-
-    async fn rename_data_borrowed_with_guard(
-        &self,
-        src_volume: &str,
-        src_path: &str,
-        fi: &FileInfo,
-        dst_volume: &str,
-        dst_path: &str,
-        external_guard: Option<Arc<dyn Send + Sync>>,
-    ) -> Result<RenameDataResp> {
-        self.rename_data_observed(src_volume, src_path, fi, dst_volume, dst_path, external_guard)
-            .await
-            .result
-    }
 }
 
 // Direct calls use their method name as the metric label. Keep the operation lazy so
@@ -676,6 +614,27 @@ impl LocalDiskWrapper {
                 self.disk
                     .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner)
                     .boxed()
+                    .await
+            },
+            get_max_timeout_duration(),
+        )
+        .await
+    }
+
+    async fn rename_data_borrowed(
+        &self,
+        src_volume: &str,
+        src_path: &str,
+        fi: &FileInfo,
+        dst_volume: &str,
+        dst_path: &str,
+    ) -> Result<RenameDataResp> {
+        self.track_disk_health_mutation(
+            "rename_data",
+            DiskMetricMutation::Write,
+            || async {
+                self.disk
+                    .rename_data_borrowed(src_volume, src_path, fi, dst_volume, dst_path)
                     .await
             },
             get_max_timeout_duration(),

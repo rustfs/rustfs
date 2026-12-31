@@ -20,7 +20,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -28,7 +27,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -47,62 +46,31 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
 define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NetworkOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl NetworkOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum NetworkOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NetworkReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    PermissionDenied,
-    UnsupportedTool,
-    UnsupportedVersion,
-    UnsupportedPlatform,
-    Cancelled,
-    InvalidInput,
-    CollectionFailed,
-}
-
-impl NetworkReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::UnsupportedVersion => "UNSUPPORTED_VERSION",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::Cancelled => "CANCELLED",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum NetworkReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        UnsupportedVersion => "UNSUPPORTED_VERSION",
+        UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
+        Cancelled => "CANCELLED",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -206,24 +174,9 @@ pub trait NetworkPeerHarness: Send + Sync {
     fn probe<'a>(&'a self, peer_alias: &'a str, traffic_bytes: u64, cancel: &'a CancellationToken) -> PeerProbeFuture<'a>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedNetworkExport {
-    pub artifact_uid: String,
-    pub outcome: NetworkOutcome,
-    pub reason_code: NetworkReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedNetworkExport, NetworkOutcome, NetworkReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedNetworkExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedNetworkExport);
 
 #[derive(Debug, Error)]
 pub enum NetworkPerformanceError {
@@ -432,11 +385,7 @@ pub fn sign_network_export(
     if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
         return Err(NetworkPerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -449,28 +398,9 @@ pub fn sign_network_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_json.len() as u64,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| NetworkPerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(NetworkPerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(NetworkPerformanceError::Expired);
@@ -518,23 +448,7 @@ impl NetworkPerformanceRequest {
         if self.capability != NETWORK_CAPABILITY {
             return Err(NetworkPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(NetworkPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(NetworkPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(NetworkPerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(NetworkPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, NetworkPerformanceError)?;
         if self.duration.is_zero()
             || self.duration.as_millis() == 0
             || self.duration > MAX_NETWORK_DURATION
@@ -661,13 +575,4 @@ fn elapsed_millis(duration: Duration) -> u64 {
 
 fn elapsed_millis_allow_zero(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(30_000)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }

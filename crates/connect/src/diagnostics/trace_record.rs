@@ -22,7 +22,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use rustfs_common::trace_bus::{
     TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, subscribe_telemetry_trace_events,
 };
@@ -33,7 +32,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -49,8 +48,6 @@ pub const TELEMETRY_REPLAY_CAPABILITY: &str = "telemetry.replay@1";
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_BUILD_FEATURES: usize = 64;
 static TELEMETRY_LEASED: AtomicBool = AtomicBool::new(false);
 
@@ -218,55 +215,27 @@ impl TelemetryTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TelemetryOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl TelemetryOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum TelemetryOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TelemetryReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    PermissionDenied,
-    UnsupportedTool,
-    Cancelled,
-    InvalidInput,
-    CollectionFailed,
-    CounterReset,
-}
-
-impl TelemetryReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::Cancelled => "CANCELLED",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-            Self::CounterReset => "COUNTER_RESET",
-        }
+define_diagnostic_codes! {
+    pub enum TelemetryReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        Cancelled => "CANCELLED",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
+        CounterReset => "COUNTER_RESET",
     }
 }
 
@@ -406,12 +375,7 @@ pub struct SignedTelemetryExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedTelemetryExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedTelemetryExport);
 
 #[derive(Clone, Copy, Debug)]
 pub struct TraceRecordLimits {
@@ -713,10 +677,7 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
     if result_bytes.is_empty() || result_bytes.len() > MAX_TELEMETRY_RESULT_BYTES {
         return Err(TelemetryArtifactError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_bytes, signature_bytes) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -729,28 +690,9 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_bytes.len() as u64,
-            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
-        },
-    };
-    let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| TelemetryArtifactError::Encoding)?;
-    if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(TelemetryArtifactError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
-    let decompressed = result_bytes
-        .len()
-        .checked_add(envelope_bytes.len())
-        .and_then(|size| size.checked_add(signature_bytes.len()))
-        .ok_or(TelemetryArtifactError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(TelemetryArtifactError::LimitExceeded);
-    }
+    .sign(key, &result_bytes, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(TelemetryArtifactError::Expired);
@@ -800,23 +742,7 @@ impl TelemetryArtifactRequest {
         if self.schema_version != TELEMETRY_SCHEMA_VERSION {
             return Err(TelemetryArtifactError::UnsupportedVersion);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(TelemetryArtifactError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(TelemetryArtifactError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(TelemetryArtifactError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || self.expires_at_unix <= now_unix
-            || validity > MAX_VALIDITY_SECONDS
-        {
-            return Err(TelemetryArtifactError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, TelemetryArtifactError)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
@@ -857,8 +783,4 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), TelemetryArtifactError
 
 fn bounded_duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(30_000)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }

@@ -20,6 +20,7 @@ use base64_simd::URL_SAFE_NO_PAD;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -34,6 +35,8 @@ pub(super) const OUTPUT_MODE: u32 = 0o600;
 
 #[derive(Debug, Error)]
 pub(super) enum ArtifactError {
+    #[error("diagnostic size limit exceeded")]
+    LimitExceeded,
     #[error("diagnostic signing failed")]
     Signing,
     #[error("diagnostic encoding failed")]
@@ -42,12 +45,11 @@ pub(super) enum ArtifactError {
     Io(#[from] std::io::Error),
 }
 
-// Field order is part of the signed JSON. Profiles and telemetry serialize tool IDs as enums.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Envelope<'a, ToolId> {
-    pub(super) format_version: &'static str,
-    pub(super) protocol_version: &'static str,
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
+    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
+}
+
+pub(super) struct EnvelopeMetadata<'a, ToolId> {
     pub(super) organization_name: &'a str,
     pub(super) cluster_name: &'a str,
     pub(super) device_name: &'a str,
@@ -60,9 +62,82 @@ pub(super) struct Envelope<'a, ToolId> {
     pub(super) policy_revision: u64,
     pub(super) produced_at: String,
     pub(super) expires_at: String,
-    pub(super) nonce: String,
-    pub(super) device_key_id: &'a str,
-    pub(super) payload: Payload<'a>,
+    pub(super) nonce: [u8; 32],
+}
+
+impl<ToolId: Serialize> EnvelopeMetadata<'_, ToolId> {
+    pub(super) fn sign(
+        self,
+        key: &DeviceIdentity,
+        result: &[u8],
+        max_envelope_bytes: usize,
+        max_decompressed_bytes: Option<usize>,
+    ) -> Result<(Vec<u8>, Vec<u8>), ArtifactError> {
+        let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
+        let envelope = Envelope {
+            format_version: "rustfs.connect.diagnosticEnvelope/1",
+            protocol_version: "v1",
+            organization_name: self.organization_name,
+            cluster_name: self.cluster_name,
+            device_name: self.device_name,
+            run_uid: self.run_uid,
+            artifact_uid: self.artifact_uid,
+            tool_id: self.tool_id,
+            schema_version: self.schema_version,
+            classification: self.classification,
+            consent_uid: self.consent_uid,
+            policy_revision: self.policy_revision,
+            produced_at: self.produced_at,
+            expires_at: self.expires_at,
+            nonce: URL_SAFE_NO_PAD.encode_to_string(self.nonce),
+            device_key_id: &device_key_id,
+            payload: Payload {
+                path: RESULT_PATH,
+                media_type: "application/json",
+                size_bytes: u64::try_from(result.len()).map_err(|_| ArtifactError::LimitExceeded)?,
+                sha256: &hex_lower(&Sha256::digest(result)),
+            },
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(|_| ArtifactError::Encoding)?;
+        if bytes.is_empty() || bytes.len() > max_envelope_bytes {
+            return Err(ArtifactError::LimitExceeded);
+        }
+        let signature = signature_document(key, &device_key_id, &bytes)?;
+        if let Some(limit) = max_decompressed_bytes {
+            let decompressed = result
+                .len()
+                .checked_add(bytes.len())
+                .and_then(|size| size.checked_add(signature.len()))
+                .ok_or(ArtifactError::LimitExceeded)?;
+            if decompressed > limit {
+                return Err(ArtifactError::LimitExceeded);
+            }
+        }
+        Ok((bytes, signature))
+    }
+}
+
+// Field order is part of the signed JSON. Profiles and telemetry serialize tool IDs as enums.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope<'a, ToolId> {
+    format_version: &'static str,
+    protocol_version: &'static str,
+    organization_name: &'a str,
+    cluster_name: &'a str,
+    device_name: &'a str,
+    run_uid: &'a str,
+    artifact_uid: &'a str,
+    tool_id: ToolId,
+    schema_version: u16,
+    classification: &'static str,
+    consent_uid: &'a str,
+    policy_revision: u64,
+    produced_at: String,
+    expires_at: String,
+    nonce: String,
+    device_key_id: &'a str,
+    payload: Payload<'a>,
 }
 
 #[derive(Serialize)]
@@ -183,6 +258,7 @@ macro_rules! impl_export_errors {
             fn from(error: $crate::diagnostics::artifact::ArtifactError) -> Self {
                 use $crate::diagnostics::artifact::ArtifactError;
                 match error {
+                    ArtifactError::LimitExceeded => Self::LimitExceeded,
                     ArtifactError::Signing => Self::Signing,
                     ArtifactError::Encoding => Self::Encoding,
                     ArtifactError::Io(error) => Self::Io(error),
@@ -206,3 +282,33 @@ macro_rules! impl_export_errors {
 }
 
 pub(super) use impl_export_errors;
+
+// Keep each tool's public type distinct even when its diagnostic export has the same fields.
+macro_rules! define_signed_export {
+    ($name:ident, $outcome:ident, $reason:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            pub artifact_uid: String,
+            pub outcome: $outcome,
+            pub reason_code: $reason,
+            pub envelope_json: Vec<u8>,
+            pub envelope_signature: Vec<u8>,
+            pub result_json: Vec<u8>,
+            pub archive_bytes: Vec<u8>,
+            pub archive_sha256: String,
+        }
+    };
+}
+
+macro_rules! define_saved_export {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            pub artifact_uid: String,
+            pub archive_size_bytes: u64,
+            pub archive_sha256: String,
+        }
+    };
+}
+
+pub(super) use {define_saved_export, define_signed_export};

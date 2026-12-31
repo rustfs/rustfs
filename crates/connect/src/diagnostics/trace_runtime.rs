@@ -1450,7 +1450,7 @@ fn capture_local_runtime_profile<'a>(
         if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
             return Err(RuntimeErrorCode::ConsentExpired);
         }
-        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
+        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::validation::MAX_VALIDITY_SECONDS {
             return Err(RuntimeErrorCode::Expired);
         }
         if input.duration_millis == 0
@@ -1560,7 +1560,7 @@ fn capture_local_native_threads_profile<'a>(
         if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
             return Err(RuntimeErrorCode::ConsentExpired);
         }
-        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
+        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::validation::MAX_VALIDITY_SECONDS {
             return Err(RuntimeErrorCode::Expired);
         }
         if input.duration_millis == 0

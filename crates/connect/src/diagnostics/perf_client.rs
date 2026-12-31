@@ -26,7 +26,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
@@ -37,7 +36,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -51,8 +50,6 @@ pub const MAX_CLIENT_RESULT_BYTES: usize = 262_144;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
@@ -61,59 +58,28 @@ const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
 
 define_collector_lease!(ActiveGuard, CLIENT_COLLECTOR_ACTIVE, ClientPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOperation {
-    GetObject,
-    PutObject,
-}
-
-impl ClientOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetObject => "GET_OBJECT",
-            Self::PutObject => "PUT_OBJECT",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOperation {
+        GetObject => "GET_OBJECT",
+        PutObject => "PUT_OBJECT",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl ClientOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientReasonCode {
-    Complete,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl ClientReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientReasonCode {
+        Complete => "COMPLETE",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -427,24 +393,9 @@ struct ClientDevnullResponse {
     rx_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedClientExport {
-    pub artifact_uid: String,
-    pub outcome: ClientOutcome,
-    pub reason_code: ClientReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedClientExport, ClientOutcome, ClientReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedClientExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedClientExport);
 
 #[derive(Debug, Error)]
 pub enum ClientPerformanceError {
@@ -554,11 +505,7 @@ pub fn sign_client_export(
     if result_json.is_empty() || result_json.len() > MAX_CLIENT_RESULT_BYTES {
         return Err(ClientPerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -571,28 +518,9 @@ pub fn sign_client_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).map_err(|_| ClientPerformanceError::LimitExceeded)?,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| ClientPerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(ClientPerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(ClientPerformanceError::Expired);
@@ -721,23 +649,7 @@ impl ClientPerformanceRequest {
         if self.capability != CLIENT_CAPABILITY {
             return Err(ClientPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(ClientPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(ClientPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(ClientPerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(ClientPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, ClientPerformanceError)?;
         validate_client_limits(self.duration, self.traffic_bytes)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
@@ -928,13 +840,4 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ClientPerformanceError
     } else {
         Ok(())
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }

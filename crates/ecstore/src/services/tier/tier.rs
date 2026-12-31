@@ -60,10 +60,7 @@ use crate::storage_api_contracts::{
     bucket::BucketOperations,
     list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
     namespace::NamespaceLocking,
-    object::{
-        DeletedObject, EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete,
-    },
-    range::HTTPRangeSpec,
+    object::{EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions},
 };
 use crate::{
     bucket::lifecycle::{
@@ -75,11 +72,20 @@ use crate::{
     config::com::{CONFIG_PREFIX, read_config, read_config_with_metadata},
     disk::{MIGRATING_META_BUCKET, RUSTFS_META_BUCKET},
     layout::endpoints::EndpointServerPools,
-    object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader},
+    object_api::{ObjectInfo, ObjectOptions, PutObjReader},
     runtime::sources as runtime_sources,
     set_disk::get_lock_acquire_timeout,
     store::ECStore,
 };
+#[cfg(test)]
+use crate::{
+    object_api::GetObjectReader,
+    storage_api_contracts::{
+        object::{DeletedObject, ObjectIO, ObjectOperations, ObjectToDelete},
+        range::HTTPRangeSpec,
+    },
+};
+#[cfg(test)]
 use rustfs_filemeta::FileInfo;
 use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
 use rustfs_rio::HashReader;
@@ -7745,15 +7751,7 @@ impl TierConfigMgr {
 
     pub async fn save_tiering_config<S>(&self, api: Arc<S>) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         let data = encode_external_tiering_config_blob(self)?;
         let config_file = tier_config_path(TIER_CONFIG_FILE);
@@ -7768,15 +7766,7 @@ impl TierConfigMgr {
         version: Option<&str>,
     ) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_tiering_config_if_current_with_info(api, version, ObjectOptions::default())
             .await?;
@@ -7812,15 +7802,7 @@ impl TierConfigMgr {
 
     pub async fn save_config<S>(&self, api: Arc<S>, file: &str, data: Bytes) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_config_with_opts(
             api,
@@ -7842,15 +7824,7 @@ impl TierConfigMgr {
         opts: &ObjectOptions,
     ) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_config_with_opts_info(api, file, data, opts).await?;
         Ok(())
@@ -8342,22 +8316,7 @@ where
 
 pub async fn try_migrate_tiering_config<S>(api: Arc<S>)
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
+    S: EcstoreObjectIO + EcstoreObjectOperations,
 {
     async move {
         let target_path = tier_config_path(TIER_CONFIG_FILE);

@@ -589,6 +589,58 @@ pub(crate) mod ecstore_bucket {
     pub(crate) use rustfs_ecstore::api::bucket::{config_parse_mode, quota, versioning, versioning_sys};
 }
 
+pub(crate) mod bucket_metadata_reads {
+    use super::ecstore_bucket::{
+        durability::BucketDurabilityConfig, etag::BucketEtagConfig, metadata_sys, quota::BucketQuota, target::BucketTargets,
+    };
+    use super::{BoxFuture, BucketMetadata, Result};
+    use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
+    use rustfs_gateway_types::persistence::{
+        PersistedBucketEncryptionConfiguration, PersistedLifecycleConfiguration, PersistedNotificationConfiguration,
+        PersistedObjectLockConfiguration, PersistedPublicAccessBlockConfiguration, PersistedReplicationConfiguration,
+        PersistedVersioningConfiguration,
+    };
+    use rustfs_policy::policy::BucketPolicy;
+    use std::sync::Arc;
+    use time::OffsetDateTime;
+
+    // Keep the storage future off the caller's stack and box it only once.
+    macro_rules! boxed_reads {
+        ($($name:ident -> $value:ty),+ $(,)?) => {
+            $(
+                pub(crate) fn $name(bucket: &str) -> BoxFuture<'_, Result<$value>> {
+                    Box::pin(metadata_sys::$name(bucket))
+                }
+            )+
+        };
+    }
+
+    boxed_reads! {
+        get -> Arc<BucketMetadata>,
+        get_bucket_policy -> (BucketPolicy, OffsetDateTime),
+        get_bucket_policy_raw -> (String, OffsetDateTime),
+        get_bucket_targets_config -> BucketTargets,
+        get_cors_config -> (PersistedCorsConfiguration, OffsetDateTime),
+        get_durability_config -> (Option<BucketDurabilityConfig>, OffsetDateTime),
+        get_etag_config -> (Option<BucketEtagConfig>, OffsetDateTime),
+        get_lifecycle_config -> (PersistedLifecycleConfiguration, OffsetDateTime),
+        get_notification_config -> Option<PersistedNotificationConfiguration>,
+        get_object_lock_config -> (PersistedObjectLockConfiguration, OffsetDateTime),
+        get_public_access_block_config -> (PersistedPublicAccessBlockConfiguration, OffsetDateTime),
+        get_quota_config -> (BucketQuota, OffsetDateTime),
+        get_replication_config -> (PersistedReplicationConfiguration, OffsetDateTime),
+        get_s3_tagging_config -> (PersistedTagging, OffsetDateTime),
+        get_sse_config -> (PersistedBucketEncryptionConfiguration, OffsetDateTime),
+        get_versioning_config -> (PersistedVersioningConfiguration, OffsetDateTime),
+        list_bucket_targets -> BucketTargets,
+    }
+}
+
+pub(crate) use bucket_metadata_reads::{
+    get as get_bucket_metadata, get_cors_config as get_bucket_cors_config,
+    get_notification_config as get_bucket_notification_config, get_sse_config as get_bucket_sse_config,
+};
+
 pub(crate) mod ecstore_capacity {
     pub(crate) use rustfs_ecstore::api::capacity::{
         DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolDecommissionInfo, PoolMeta, PoolStatus, get_total_usable_capacity,
@@ -1474,12 +1526,6 @@ pub(crate) fn all_local_disk() -> BoxFuture<'static, Vec<DiskStore>> {
     Box::pin(async move { ecstore_storage::all_local_disk().await })
 }
 
-pub(crate) fn get_bucket_notification_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<Option<rustfs_gateway_types::persistence::PersistedNotificationConfiguration>>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_notification_config(bucket).await })
-}
-
 pub(crate) fn bucket_metadata_runtime_initialized() -> bool {
     ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys().is_some()
 }
@@ -1787,10 +1833,6 @@ pub(crate) fn delete_bucket_metadata_config_if_incarnation<'a>(
     })
 }
 
-pub(crate) fn get_bucket_metadata<'a>(bucket: &'a str) -> BoxFuture<'a, Result<Arc<BucketMetadata>>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get(bucket).await })
-}
-
 pub(crate) mod managed {
     pub(crate) use super::BucketMetadata;
     pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
@@ -1938,12 +1980,6 @@ pub(crate) mod managed {
     }
 }
 
-pub(crate) fn get_bucket_cors_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<(rustfs_gateway_types::cors_tagging::PersistedCorsConfiguration, time::OffsetDateTime)>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_cors_config(bucket).await })
-}
-
 pub(crate) fn persist_force_delete_intent(
     api: Arc<ECStore>,
     entry: ecstore_bucket::replication::MrfReplicateEntry,
@@ -1957,18 +1993,6 @@ pub(crate) fn commit_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::
 
 pub(crate) fn complete_force_delete_intent(api: Arc<ECStore>, operation_id: uuid::Uuid) -> BoxFuture<'static, Result<()>> {
     Box::pin(async move { ecstore_bucket::replication::complete_force_delete_intent(api, operation_id).await })
-}
-
-pub(crate) fn get_bucket_sse_config<'a>(
-    bucket: &'a str,
-) -> BoxFuture<
-    'a,
-    Result<(
-        rustfs_gateway_types::persistence::PersistedBucketEncryptionConfiguration,
-        time::OffsetDateTime,
-    )>,
-> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::get_sse_config(bucket).await })
 }
 
 pub(crate) fn get_bucket_website_config_for_store<'a>(

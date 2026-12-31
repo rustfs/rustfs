@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -33,7 +32,7 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{self, ArtifactError};
+use super::artifact::{self, ArtifactError, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -49,8 +48,6 @@ pub const MAX_ARCHIVE_BYTES: usize = 524_288;
 pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 pub const MAX_ENVELOPE_BYTES: usize = 16_384;
 
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 define_collector_lease!(CollectorLease, LOG_COLLECTOR_ACTIVE, LogCaptureError);
@@ -165,12 +162,7 @@ pub struct SignedLogExport {
     pub dropped_event_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedLogExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedLogExport);
 
 #[derive(Debug, Error)]
 pub enum LogCaptureError {
@@ -209,6 +201,7 @@ pub enum LogCaptureError {
 impl From<ArtifactError> for LogCaptureError {
     fn from(error: ArtifactError) -> Self {
         match error {
+            ArtifactError::LimitExceeded => Self::LimitExceeded,
             ArtifactError::Signing => Self::Signing,
             ArtifactError::Encoding => Self::Encoding,
             ArtifactError::Io(error) => Self::Io(error),
@@ -472,10 +465,7 @@ fn encode_signed_export(
     if result_bytes.is_empty() || result_bytes.len() > MAX_RESULT_BYTES {
         return Err(LogCaptureError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_bytes, signature_bytes) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -488,28 +478,9 @@ fn encode_signed_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_bytes.len() as u64,
-            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
-        },
-    };
-    let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| LogCaptureError::Encoding)?;
-    if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(LogCaptureError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
-    let decompressed = result_bytes
-        .len()
-        .checked_add(envelope_bytes.len())
-        .and_then(|size| size.checked_add(signature_bytes.len()))
-        .ok_or(LogCaptureError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(LogCaptureError::LimitExceeded);
-    }
+    .sign(key, &result_bytes, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
@@ -579,23 +550,7 @@ impl LogCaptureRequest {
         if self.capability != LOGS_CAPABILITY {
             return Err(LogCaptureError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(LogCaptureError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(LogCaptureError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(LogCaptureError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || self.expires_at_unix <= now_unix
-            || validity > MAX_VALIDITY_SECONDS
-        {
-            return Err(LogCaptureError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, LogCaptureError)?;
         if self.duration.is_zero() || self.duration > MAX_CAPTURE_DURATION || self.max_events == 0 || self.max_events > MAX_EVENTS
         {
             return Err(LogCaptureError::LimitExceeded);
@@ -647,15 +602,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), LogCaptureError> {
     } else {
         Ok(())
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }
 
 fn map_create_error(error: std::io::Error) -> LogCaptureError {

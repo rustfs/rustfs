@@ -51,17 +51,7 @@ pub(crate) fn authorize_delete_objects<R: AuthorizationRequest + ?Sized>(req: &m
 }
 
 /// Both RestoreObject edges retain the bucket generation read before policy evaluation.
-pub(crate) fn authorize_restore_object<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_restore_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_restore_object_erased<'a>(
+pub(crate) fn authorize_restore_object<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -85,17 +75,7 @@ fn authorize_restore_object_erased<'a>(
 
 /// DeleteObject's authorization on either edge: the bucket generation is loaded before the
 /// decision, and the guard it becomes is installed for the use case after an allow.
-pub(crate) fn authorize_delete_object<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_delete_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_delete_object_erased<'a>(
+pub(crate) fn authorize_delete_object<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -198,15 +178,7 @@ fn decide_delete_object_erased<'a>(
 }
 
 /// Select reads the current object and needs the same GetObject permission on either edge.
-pub(crate) fn authorize_select_object_content<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_select_object_content_erased(req.as_dyn_mut(), bucket, key)
-}
-
-fn authorize_select_object_content_erased<'a>(
+pub(crate) fn authorize_select_object_content<'a>(
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
     key: &'a str,

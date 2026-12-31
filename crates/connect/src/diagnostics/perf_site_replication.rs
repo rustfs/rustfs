@@ -52,8 +52,6 @@ const MAX_LATE_ARRIVAL_CLEANUP: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 1_064_960;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_RESULT_BYTES: usize = 262_144;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
@@ -61,45 +59,22 @@ const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 define_collector_lease!(ActiveGuard, SITE_REPLICATION_COLLECTOR_ACTIVE, SiteReplicationPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-    Unsupported,
-}
-
-impl SiteReplicationOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-            Self::Unsupported => "UNSUPPORTED",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
+        Unsupported => "UNSUPPORTED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationReasonCode {
-    Complete,
-    CollectionFailed,
-    PermissionDenied,
-    Cancelled,
-    UnsupportedTool,
-}
-
-impl SiteReplicationReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationReasonCode {
+        Complete => "COMPLETE",
+        CollectionFailed => "COLLECTION_FAILED",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
     }
 }
 
@@ -690,24 +665,9 @@ pub fn measure_site_replication<'a>(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub outcome: SiteReplicationOutcome,
-    pub reason_code: SiteReplicationReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedSiteReplicationExport, SiteReplicationOutcome, SiteReplicationReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedSiteReplicationExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedSiteReplicationExport);
 
 pub fn sign_site_replication_export(
     request: &SiteReplicationPerformanceRequest,
@@ -889,23 +849,7 @@ impl SiteReplicationPerformanceRequest {
         if self.capability != SITE_REPLICATION_CAPABILITY {
             return Err(SiteReplicationPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(SiteReplicationPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(SiteReplicationPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(SiteReplicationPerformanceError::Expired)?;
-        if self.produced_at_unix > now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now
-        {
-            return Err(SiteReplicationPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now, SiteReplicationPerformanceError)?;
         validate_site_replication_limits(self.duration, self.traffic_bytes, self.late_arrival_cleanup)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
