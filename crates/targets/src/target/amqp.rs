@@ -574,13 +574,7 @@ impl<E> Target<E> for AMQPTarget<E>
 where
     E: PluginEvent,
 {
-    fn replays_queued_payload(&self) -> bool {
-        true
-    }
-
-    fn id(&self) -> TargetID {
-        self.id.clone()
-    }
+    single_queue_target_methods!(clone_box);
 
     async fn is_active(&self) -> Result<bool, TargetError> {
         // A disabled target is never active; avoid opening a connection for it
@@ -627,14 +621,6 @@ where
         close_result
     }
 
-    fn store(&self) -> Option<&(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync)> {
-        self.store.as_deref()
-    }
-
-    fn clone_dyn(&self) -> Box<dyn Target<E> + Send + Sync> {
-        self.clone_box()
-    }
-
     async fn init(&self) -> Result<(), TargetError> {
         if !self.is_enabled() {
             return Ok(());
@@ -647,22 +633,6 @@ where
             }
             Err(err) => Err(err),
         }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.args.enable
-    }
-
-    fn delivery_snapshot(&self) -> TargetDeliverySnapshot {
-        self.delivery_counters.snapshot(
-            self.store.as_deref().map_or(0, |store| store.len() as u64),
-            // AMQP targets record no terminal failures and keep no failed store.
-            0,
-        )
-    }
-
-    fn record_final_failure(&self) {
-        self.delivery_counters.record_final_failure();
     }
 }
 

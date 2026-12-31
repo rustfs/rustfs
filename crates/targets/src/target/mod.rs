@@ -33,6 +33,42 @@ const LOG_COMPONENT_TARGETS: &str = "targets";
 const LOG_SUBSYSTEM_REPLAY: &str = "replay";
 const EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED: &str = "target_replay_queue_entry_dropped";
 
+macro_rules! single_queue_target_methods {
+    ($clone:ident) => {
+        fn replays_queued_payload(&self) -> bool {
+            true
+        }
+
+        fn id(&self) -> TargetID {
+            self.id.clone()
+        }
+
+        fn store(&self) -> Option<&(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync)> {
+            self.store.as_deref()
+        }
+
+        fn clone_dyn(&self) -> Box<dyn Target<E> + Send + Sync> {
+            self.$clone()
+        }
+
+        fn is_enabled(&self) -> bool {
+            self.args.enable
+        }
+
+        fn delivery_snapshot(&self) -> TargetDeliverySnapshot {
+            self.delivery_counters.snapshot(
+                self.store.as_deref().map_or(0, |store| store.len() as u64),
+                // Single-queue targets have no separate failed-event store.
+                0,
+            )
+        }
+
+        fn record_final_failure(&self) {
+            self.delivery_counters.record_final_failure();
+        }
+    };
+}
+
 pub mod amqp;
 pub mod kafka;
 pub mod mqtt;
