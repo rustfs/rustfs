@@ -1424,12 +1424,20 @@ impl HealTask {
                     HealType::Bucket { bucket } => current_task.heal_bucket(bucket).await,
                     HealType::Prefix { bucket, prefix } => current_task.heal_prefix(bucket, prefix).await,
 
-                    HealType::Metadata { bucket, object } => current_task.heal_metadata(bucket, object).await,
+                    HealType::Metadata { bucket, object } => {
+                        current_task
+                            .heal_single_version(bucket, object, heal_metadata::ObjectRepair::Metadata)
+                            .await
+                    }
                     HealType::ECDecode {
                         bucket,
                         object,
                         version_id,
-                    } => current_task.heal_ec_decode(bucket, object, version_id.as_deref()).await,
+                    } => {
+                        current_task
+                            .heal_single_version(bucket, object, heal_metadata::ObjectRepair::EcDecode(version_id.as_deref()))
+                            .await
+                    }
                     HealType::DeleteMarkerPurge {
                         bucket,
                         object,
