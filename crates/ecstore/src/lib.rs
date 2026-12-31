@@ -141,7 +141,9 @@ pub mod fuzz_exports {
         total_length: usize,
         rustfs_engine: bool,
         single_inflight: bool,
-    ) -> std::io::Result<Vec<u8>>
+        part_digest: Option<[u8; 16]>,
+        output: &mut Vec<u8>,
+    ) -> std::io::Result<usize>
     where
         R: ShardSource + 'static,
     {
@@ -163,24 +165,25 @@ pub mod fuzz_exports {
         } else {
             CodecStreamingDecodeEngine::legacy(erasure)
         };
-        let mut object = Vec::new();
-        if single_inflight {
+        let reader = if single_inflight {
             ErasureDecodeReader::new_single_inflight_with_metrics_path(
                 source,
                 engine,
                 total_length,
                 GET_OBJECT_PATH_CODEC_STREAMING,
             )?
-            .read_to_end(&mut object)
-            .await?;
         } else {
-            let reader =
-                ErasureDecodeReader::new_with_metrics_path(source, engine, total_length, GET_OBJECT_PATH_CODEC_STREAMING)?;
-            SyncErasureDecodeReader::new_with_metrics_path(reader, GET_OBJECT_PATH_CODEC_STREAMING)
-                .read_to_end(&mut object)
-                .await?;
+            ErasureDecodeReader::new_with_metrics_path(source, engine, total_length, GET_OBJECT_PATH_CODEC_STREAMING)?
         }
-        Ok(object)
+        .with_part_digest(part_digest);
+        if single_inflight {
+            let mut reader = reader;
+            reader.read_to_end(output).await
+        } else {
+            SyncErasureDecodeReader::new_with_metrics_path(reader, GET_OBJECT_PATH_CODEC_STREAMING)
+                .read_to_end(output)
+                .await
+        }
     }
 
     pub use crate::set_disk::{

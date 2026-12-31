@@ -86,6 +86,8 @@ pub struct HealStorageObjectResult {
     pub item: HealResultItem,
     pub error: Option<Error>,
     pub receipt: Option<HealObjectReceipt>,
+    /// An unversioned retry actually discarded the whole corrupt single-drive index.
+    pub corrupt_index_discarded: bool,
 }
 
 fn incarnation_storage_error(bucket: &str, expected: Uuid, error: StorageError) -> Error {
@@ -115,6 +117,7 @@ impl From<(HealResultItem, Option<Error>)> for HealStorageObjectResult {
             item,
             error,
             receipt: None,
+            corrupt_index_discarded: false,
         }
     }
 }
@@ -727,6 +730,28 @@ pub trait HealStorageAPI: Send + Sync {
         self.heal_object(bucket, object, version_id, opts).await.map(Into::into)
     }
 
+    /// Discard a whole unreadable single-drive index without mutating any
+    /// decodable version. Returns `None` when the index is not discardable.
+    async fn discard_corrupt_single_drive_index_with_receipt(
+        &self,
+        _bucket: &str,
+        _object: &str,
+        _opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        Ok(None)
+    }
+
+    /// Incarnation-fenced variant of [`Self::discard_corrupt_single_drive_index_with_receipt`].
+    async fn discard_corrupt_single_drive_index_at_incarnation(
+        &self,
+        _bucket: &str,
+        _object: &str,
+        _expected: Uuid,
+        _opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        Ok(None)
+    }
+
     /// Heal bucket using ecstore
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem>;
 
@@ -846,6 +871,13 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the selected erasure set has exactly one drive slot. Alternate
+    /// backends must fail closed so the single-drive corrupt-index retry only
+    /// runs where the storage owner can discard the whole index.
+    fn heal_erasure_set_is_single_drive(&self, _opts: &HealOpts) -> bool {
+        false
+    }
+
     /// Return online formatted drive counts per `(pool_index, set_index)` so
     /// MRF backoff timers can wake immediately when an offline drive recovers.
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
@@ -875,6 +907,7 @@ pub trait HealStorageAPI: Send + Sync {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        _emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         self.list_objects_for_heal_page(bucket, prefix, continuation_token, include_lifecycle_object_info)
             .await
@@ -898,7 +931,7 @@ pub trait HealStorageAPI: Send + Sync {
         continuation_token: Option<&str>,
         _replacement_targets: &[String],
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, continuation_token, false)
+        self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, continuation_token, false, false)
             .await
     }
 
@@ -1147,6 +1180,7 @@ impl ECStoreHealStorage {
     /// One page of the per-set disk walk: the union of every drive when
     /// `replacement_targets` is `None`, otherwise only the replacement's source
     /// drives, complete for every version they can rebuild.
+    #[allow(clippy::too_many_arguments)]
     async fn disk_walk_heal_page(
         &self,
         set_disk_id: &str,
@@ -1154,6 +1188,7 @@ impl ECStoreHealStorage {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
         replacement_targets: Option<&[String]>,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         // Per-page bounds for the disk-walk union enumerator. Objects are atomic
@@ -1197,6 +1232,7 @@ impl ECStoreHealStorage {
                 BATCH_OBJECTS,
                 VERSION_BUDGET,
                 include_lifecycle_object_info,
+                emit_corrupt_entries,
             ),
             Some(targets) => store.heal_walk_source_versions_page(
                 pool_idx,
@@ -1378,6 +1414,29 @@ impl ECStoreHealStorage {
         }
     }
 
+    async fn adapt_optional_object_heal_result_with_receipt(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+        expected: Option<Uuid>,
+        backend_result: Result<Option<EcstoreHealObjectStorageResult>>,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        match backend_result {
+            Ok(Some(result)) => Ok(Some(
+                self.object_result_with_receipt(bucket, object, None, opts, result, expected)
+                    .await,
+            )),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                if !matches!(&err, Error::StaleBucketIncarnation { .. }) {
+                    Self::log_object_heal_storage_failure("discard_corrupt_single_drive_index", bucket, object, None, opts, &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn adapt_object_heal_result(
         bucket: &str,
         object: &str,
@@ -1444,6 +1503,8 @@ impl ECStoreHealStorage {
     ) -> HealStorageObjectResult {
         let item = result.item;
         let error = result.error.map(Error::Storage);
+        let mut corrupt_index_discarded = false;
+        let mut receipt_version_id = version_id.map(ToOwned::to_owned);
         let receipt = if let Some(proof) = result.absence {
             if error.is_none()
                 && !opts.dry_run
@@ -1459,6 +1520,10 @@ impl ECStoreHealStorage {
                     opts.pool.is_none_or(|expected| expected == *pool) && opts.set.is_none_or(|expected| expected == *set)
                 })
             {
+                corrupt_index_discarded = proof.corrupt_index_discarded;
+                if corrupt_index_discarded {
+                    receipt_version_id = None;
+                }
                 Some(HealObjectReceipt {
                     deep_check_observed: false,
                     quorum_selected_data_dir: None,
@@ -1466,7 +1531,7 @@ impl ECStoreHealStorage {
                         kind: HealObjectKind::Object,
                         bucket: proof.bucket,
                         object: proof.object,
-                        version_id: version_id.map(ToOwned::to_owned),
+                        version_id: receipt_version_id,
                         bucket_incarnation_id: Some(proof.bucket_incarnation_id),
                         pool_index: proof.pool_index,
                         set_index: proof.set_index,
@@ -1495,7 +1560,13 @@ impl ECStoreHealStorage {
         } else {
             None
         };
-        HealStorageObjectResult { item, error, receipt }
+        let corrupt_index_discarded = corrupt_index_discarded && receipt.is_some();
+        HealStorageObjectResult {
+            item,
+            error,
+            receipt,
+            corrupt_index_discarded,
+        }
     }
 
     /// Read back an object's bytes, capped to bound memory.
@@ -1624,6 +1695,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         Ok(HealStorageObjectResult {
             item: HealResultItem::default(),
             error: None,
+            corrupt_index_discarded: false,
             receipt: Some(HealObjectReceipt {
                 deep_check_observed: false,
                 quorum_selected_data_dir: None,
@@ -2210,7 +2282,14 @@ impl HealStorageAPI for ECStoreHealStorage {
                         error = %e,
                         "Heal storage request failed"
                     );
-                    Err(Error::other(e))
+                    if matches!(e, StorageError::FileCorrupt) {
+                        // Preserve corruption as a typed error so explicit admin
+                        // heal can defer to the locked storage path instead of
+                        // aborting on the unlocked existence hint.
+                        Err(Error::Storage(e))
+                    } else {
+                        Err(Error::other(e))
+                    }
                 }
             }
         }
@@ -2272,6 +2351,55 @@ impl HealStorageAPI for ECStoreHealStorage {
                     backend,
                 )
                 .await
+            }),
+        )
+        .await
+    }
+
+    async fn discard_corrupt_single_drive_index_with_receipt(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &Option<HealStorageObjectResult>| result.as_ref().is_none_or(|result| result.error.is_none()),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .discard_corrupt_single_drive_index_with_proof(bucket, object, opts)
+                    .await
+                    .map_err(Error::Storage);
+                self.adapt_optional_object_heal_result_with_receipt(bucket, object, opts, None, backend)
+                    .await
+            }),
+        )
+        .await
+    }
+
+    async fn discard_corrupt_single_drive_index_at_incarnation(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected: Uuid,
+        opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &Option<HealStorageObjectResult>| result.as_ref().is_none_or(|result| result.error.is_none()),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .discard_corrupt_single_drive_index_at_incarnation(bucket, object, expected, opts)
+                    .await
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_optional_object_heal_result_with_receipt(bucket, object, opts, Some(expected), backend)
+                    .await
             }),
         )
         .await
@@ -2608,6 +2736,14 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(Error::Storage)
     }
 
+    fn heal_erasure_set_is_single_drive(&self, opts: &HealOpts) -> bool {
+        let counts = StorageAdminApi::set_drive_counts(self.live_ecstore().as_ref());
+        match opts.pool {
+            Some(pool) => counts.get(pool) == Some(&1),
+            None => counts == [1],
+        }
+    }
+
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
         self.live_ecstore().online_drive_counts_by_set().await
     }
@@ -2649,9 +2785,18 @@ impl HealStorageAPI for ECStoreHealStorage {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, include_lifecycle_object_info, None)
-            .await
+        self.disk_walk_heal_page(
+            set_disk_id,
+            bucket,
+            prefix,
+            continuation_token,
+            include_lifecycle_object_info,
+            emit_corrupt_entries,
+            None,
+        )
+        .await
     }
 
     async fn list_versions_for_replacement_heal_page(
@@ -2662,7 +2807,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         continuation_token: Option<&str>,
         replacement_targets: &[String],
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, false, Some(replacement_targets))
+        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, false, false, Some(replacement_targets))
             .await
     }
 

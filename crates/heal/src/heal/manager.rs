@@ -56,14 +56,14 @@ use uuid::Uuid;
 
 use super::{DiskError, Endpoint, HealDiskExt as _, local_disk_map_read};
 
-// Four long-lived loops have fixed receipts; finished dynamic jobs leave the
+// Five long-lived loops have fixed receipts; finished dynamic jobs leave the
 // tracker immediately. No manager/cache lock is needed by a drain waiter.
 type HealWorkerJoin = Shared<BoxFuture<'static, std::result::Result<(), Arc<tokio::task::JoinError>>>>;
 
 struct HealWorkerRegistration {
     open: bool,
     stopping: usize,
-    fixed: [Option<HealWorkerJoin>; 4],
+    fixed: [Option<HealWorkerJoin>; 5],
 }
 
 #[derive(Clone)]
@@ -1396,7 +1396,7 @@ pub struct HealManager {
     /// Durable handoff of interrupted administrator root traversals.
     root_recovery: Arc<root_recovery::RootHealRecovery>,
     /// Serialize admin starts and forceStart replacement with shutdown.
-    admin_start_shutdown: Mutex<()>,
+    admin_start_shutdown: Arc<Mutex<()>>,
     /// Storage layer interface
     storage: Arc<dyn HealStorageAPI>,
     /// Cancel token
@@ -2072,6 +2072,105 @@ impl HealManager {
         Ok(())
     }
 
+    async fn start_root_recovery_retry(&self) -> Result<()> {
+        const ROOT_RECOVERY_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+        const ROOT_RECOVERY_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+        let cancel = self.cancel_token.clone();
+        let root_recovery = self.root_recovery.clone();
+        let storage = self.storage.clone();
+        let active_heals = self.active_heals.clone();
+        let heal_queue = self.heal_queue.clone();
+        let retrying_heals = self.retrying_heals.clone();
+        let completed_heals = self.completed_heals.clone();
+        let admin_start_shutdown = self.admin_start_shutdown.clone();
+        let notify = self.notify.clone();
+        let runtime = self.runtime.clone();
+        self.workers.spawn_fixed(4, move |_parent| async move {
+            let mut backoff = ROOT_RECOVERY_RETRY_INITIAL_BACKOFF;
+            let mut attempts: u32 = 0;
+            let mut last_error: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = runtime.sleep(backoff) => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                attempts = attempts.saturating_add(1);
+                // Disk/quorum inventory and bucket-incarnation checks run outside
+                // `admin_start_shutdown` so concurrent admin heals and `stop()` never stall.
+                let result = root_recovery::replay_root_heals_with_handles(
+                    &root_recovery,
+                    &storage,
+                    &active_heals,
+                    &heal_queue,
+                    &retrying_heals,
+                    &completed_heals,
+                    Some((&admin_start_shutdown, &cancel)),
+                )
+                .await;
+                match result {
+                    Ok(outcome) => {
+                        if outcome.restored > 0 {
+                            notify.notify_one();
+                        }
+                        if outcome.deferred > 0 {
+                            backoff = backoff.saturating_mul(2).min(ROOT_RECOVERY_RETRY_MAX_BACKOFF);
+                            continue;
+                        }
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "recovered").increment(1);
+                        info!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            state = "root_recovery_recovered",
+                            attempts,
+                            restored = outcome.restored,
+                            "Root heal restart recovery succeeded after retry"
+                        );
+                        break;
+                    }
+                    Err(error) if root_recovery::is_permanent_root_recovery_error(&error) => {
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "permanent_failure").increment(1);
+                        error!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            state = "root_recovery_permanent_failure",
+                            attempts,
+                            error = %error,
+                            "Root heal restart recovery stopped due to permanent error"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "failed").increment(1);
+                        let err_text = error.to_string();
+                        if last_error.as_deref() != Some(err_text.as_str()) {
+                            warn!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_MANAGER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "root_recovery_retry_failed",
+                                attempts,
+                                error = %error,
+                                "Root heal restart recovery retry failed"
+                            );
+                            last_error = Some(err_text);
+                        }
+                        backoff = backoff.saturating_mul(2).min(ROOT_RECOVERY_RETRY_MAX_BACKOFF);
+                    }
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     /// Create new HealManager
     pub fn new(storage: Arc<dyn HealStorageAPI>, config: Option<HealConfig>) -> Self {
         Self::new_with_workload_provider(storage, config, None)
@@ -2155,7 +2254,7 @@ impl HealManager {
             replacement_recovery_anchors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replacement_recovery_blocks: ReplacementRecoveryBlocks::default(),
             root_recovery,
-            admin_start_shutdown: Mutex::new(()),
+            admin_start_shutdown: Arc::new(Mutex::new(())),
             storage,
             cancel_token: CancellationToken::new(),
             statistics: Arc::new(RwLock::new(HealStatistics::new())),
@@ -2227,12 +2326,13 @@ impl HealManager {
         // repair can admit overlapping work. The same gate serializes admin
         // admission with this reconciliation, so a fresh forceStart cannot
         // race the durable-owner inventory.
-        {
+        let root_recovery_deferred = {
             let _admin_start_guard = self.admin_start_shutdown.lock().await;
             if let Err(error) = self.replay_root_heals().await {
-                // A missing owner or invalid root record must not block existing
-                // replacement recovery. Keep its file for a later restart after
-                // the owner is readable or the record has been repaired.
+                // A transient disk/quorum read error at startup must not block
+                // existing replacement recovery or permanently suspend durable
+                // root heals until restart. Keep its file and retry in the
+                // background with bounded exponential backoff.
                 warn!(
                     target: "rustfs::heal::manager",
                     event = EVENT_HEAL_MANAGER_STATE,
@@ -2240,10 +2340,13 @@ impl HealManager {
                     subsystem = LOG_SUBSYSTEM_MANAGER,
                     state = "root_recovery_deferred",
                     error = %error,
-                    "Root heal restart recovery deferred"
+                    "Root heal restart recovery deferred; scheduling background retry"
                 );
+                true
+            } else {
+                false
             }
-        }
+        };
 
         // start scheduler
         self.start_scheduler().await?;
@@ -2255,6 +2358,9 @@ impl HealManager {
         // Inspect resume artifacts in a bounded, fail-closed background task.
         self.start_resume_gc().await?;
         self.start_root_recovery_terminal_gc().await?;
+        if root_recovery_deferred {
+            self.start_root_recovery_retry().await?;
+        }
 
         // start auto disk scanner to heal unformatted disks
         if self.config.read().await.enable_auto_heal {

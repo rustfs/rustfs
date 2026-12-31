@@ -169,6 +169,19 @@ impl NamespaceLockWrapper {
             .await
     }
 
+    /// Non-blocking exclusive leader probe: acquires immediately or returns
+    /// `LockError::AlreadyLocked` on active holder contention without waiting,
+    /// while preserving `LockError::Timeout` / `LockError::QuorumNotReached`
+    /// for RPC timeouts and quorum transport errors.
+    pub async fn try_get_write_lock_leader(
+        &self,
+        rpc_timeout: Duration,
+    ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
+        self.lock
+            .try_get_write_lock_leader(self.resource.clone(), &self.owner, rpc_timeout)
+            .await
+    }
+
     /// Acquire read lock (shared lock) with timeout
     /// Returns the guard if acquisition succeeds, or an error if it fails
     pub async fn get_read_lock(&self, timeout: Duration) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
@@ -541,6 +554,28 @@ impl NamespaceLock {
                 Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
                 Err(e) => Err(e),
             },
+        }
+    }
+
+    /// Non-blocking exclusive leader probe distinguishing active holder contention
+    /// (`LockError::AlreadyLocked`) from RPC timeouts (`LockError::Timeout`) and
+    /// quorum failures (`LockError::QuorumNotReached`).
+    pub async fn try_get_write_lock_leader(
+        &self,
+        resource: ObjectKey,
+        owner: &str,
+        rpc_timeout: Duration,
+    ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
+        let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
+        match self {
+            Self::Distributed(lock) => lock
+                .try_lock_guard_leader_quiet(resource, owner, rpc_timeout, lock.default_write_lease_ttl)
+                .await
+                .map(NamespaceLockGuard::Standard),
+            Self::Local(lock) => lock
+                .try_lock_guard_leader(resource, owner, ttl)
+                .await
+                .map(NamespaceLockGuard::Fast),
         }
     }
 

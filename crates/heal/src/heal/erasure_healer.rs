@@ -938,7 +938,10 @@ impl ErasureSetHealer {
                 )
                 .await;
 
-            if matches!(bucket_result, Err(Error::TaskCancelled | Error::TaskTimeout)) {
+            if matches!(
+                bucket_result,
+                Err(Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })
+            ) {
                 return bucket_result.map(|_| ());
             }
 
@@ -1807,6 +1810,10 @@ impl ErasureSetHealer {
             || self.admin_task.is_some();
         let lifecycle_expiry_context = self.storage.load_heal_lifecycle_expiry_context(bucket).await?;
         let include_lifecycle_object_info = lifecycle_expiry_context.is_some();
+        let emit_corrupt_entries = self.replacement_task_id.is_none()
+            && self.heal_opts.remove
+            && !self.heal_opts.dry_run
+            && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal);
 
         loop {
             page_rate.wait_before_page(&self.cancel_token).await?;
@@ -1823,6 +1830,7 @@ impl ErasureSetHealer {
                         "",
                         continuation_token.as_deref(),
                         include_lifecycle_object_info,
+                        emit_corrupt_entries,
                     )
                     .await?
             } else {
@@ -2221,7 +2229,9 @@ impl ErasureSetHealer {
                         );
                         CheckpointObjectOutcome::Processed
                     }
-                    Err(err @ Error::TaskCancelled) | Err(err @ Error::TaskTimeout) => return Err(err),
+                    Err(err @ (Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })) => {
+                        return Err(err);
+                    }
                     Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
                         let message = err.to_string();
                         telemetry_unknown |= !increment_counter(counters.skipped_objects);
@@ -3104,7 +3114,12 @@ mod resume_loop_tests {
                     _ => {}
                 }
             }
-            Ok(crate::heal::storage::HealStorageObjectResult { item, error, receipt })
+            Ok(crate::heal::storage::HealStorageObjectResult {
+                item,
+                error,
+                receipt,
+                corrupt_index_discarded: false,
+            })
         }
 
         async fn object_exists(&self, _b: &str, _o: &str) -> Result<bool> {
@@ -3278,6 +3293,7 @@ mod resume_loop_tests {
             prefix: &str,
             token: Option<&str>,
             include: bool,
+            _emit_corrupt_entries: bool,
         ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
             self.list_objects_for_heal_page(bucket, prefix, token, include).await
         }
@@ -3296,7 +3312,7 @@ mod resume_loop_tests {
             if self.fail_replacement_listing.load(Ordering::SeqCst) {
                 return Err(Error::other("injected source listing below read quorum"));
             }
-            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false)
+            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false, false)
                 .await
         }
         async fn get_disk_for_resume(&self, _id: &str) -> Result<DiskStore> {

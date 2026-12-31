@@ -2328,7 +2328,6 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "UpdateScannerConfig"
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
-                    | "ListBucketSummaries"
                     | "GetBucketReplication"
                     | "CreateReplicationTarget"
                     | "UpdateReplicationTarget"
@@ -2339,6 +2338,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RegisterSiteAdminEndpoint"
                     | "GetSiteRemovalCapabilities"
                     | "GetSiteResync"
+                    | "ListBucketSummaries"
                     | "AddReplicationSites"
                     | "RemoveReplicationSites"
                     | "UpdateSiteReplication"
@@ -2384,6 +2384,104 @@ pub(crate) fn peer_capabilities(methods: &[&str]) -> AdminV5PeerCapabilities {
     }
 }
 
+// Only the inter-node probe carries these capabilities. Old members must
+// not mistake support for the local v5 methods for a distributed writer.
+const OBJECT_WRITES: [&str; 7] = [
+    "CreateObjectUpload",
+    "CreateEmptyObject",
+    "RestoreObjectVersion",
+    "UpdateObjectProtection",
+    "ModifyObjectTags",
+    "CreateObjectDeletion",
+    "CreateObjectTransfer",
+];
+
+fn object_write_enabled(method: &str, disabled: &[String]) -> bool {
+    OBJECT_WRITES.contains(&method)
+        && !disabled.iter().any(|off| {
+            off == method
+                || matches!(
+                    (method, off.as_str()),
+                    ("CreateObjectTransfer" | "CreateObjectDeletion", "GetOperation")
+                        | ("CreateObjectDeletion", "ListOperationResults" | "CancelOperation")
+                        | ("CreateObjectUpload", "WriteObjectUploadPart" | "CompleteObjectUpload" | "ListOperations")
+                )
+        })
+}
+
+fn object_method_enabled(name: &str, disabled: &[String]) -> bool {
+    if OBJECT_WRITES.contains(&name) {
+        return object_write_enabled(name, disabled);
+    }
+    !disabled.iter().any(|method| method == name)
+}
+
+pub(crate) fn management_peer_capabilities(methods: &[&str], disabled: &[String]) -> AdminV5PeerCapabilities {
+    let mut caps = peer_capabilities(methods);
+    caps.methods.extend(
+        super::object_api::methods()
+            .filter(|name| object_method_enabled(name, disabled))
+            .map(|name| format!("distributed-v2/{name}")),
+    );
+    caps
+}
+
+const OBJECT_FEATURE: &str = "OBJECT_MANAGEMENT_V2";
+
+fn object_features(disabled: &[String], remote: Option<&[AdminV5PeerCapabilities]>, can_write: bool) -> Vec<String> {
+    let enabled: Vec<_> = super::object_api::methods()
+        .filter(|name| object_method_enabled(name, disabled))
+        .filter(|name| can_write || !OBJECT_WRITES.contains(name))
+        .filter(|name| {
+            // A returning legacy peer must not prevent the current listener
+            // from checking an existing grant, polling or cancelling by ID.
+            matches!(*name, "ReadObjectDownload" | "GetObjectUpload" | "DeleteObjectUpload")
+                || remote.is_none_or(|peers| all_object_peers_support(peers, name))
+        })
+        .collect();
+    if enabled.len() == super::object_api::methods().len() {
+        return vec![OBJECT_FEATURE.to_owned()];
+    }
+    enabled.into_iter().map(|name| format!("{OBJECT_FEATURE}/{name}")).collect()
+}
+
+// A failed peer probe cannot advertise general operation history. The local
+// listener can still resolve the caller's own upload IDs under the same ACL.
+fn local_upload_history(disabled: &[String], methods: &[&str]) -> bool {
+    !methods.contains(&"ListOperations")
+        && !disabled
+            .iter()
+            .any(|name| matches!(name.as_str(), "ListOperations" | "GetObjectUpload"))
+}
+
+pub(super) async fn object_writes_available(req: &AdminRequest, store: &ECStore, method: &str) -> bool {
+    if !object_write_enabled(method, req.disabled_v5_methods.as_deref().unwrap_or_default()) || !supports_revisioned_writes(store)
+    {
+        return false;
+    }
+    let Some(endpoints) = store.instance_endpoint_snapshot() else { return false };
+    if all_endpoints_local(&endpoints) {
+        return true;
+    }
+    let context = app_context_from_envelope(req.envelope());
+    let Some(notification) = current_notification_system_for_context(context.as_deref()) else {
+        return false;
+    };
+    let Some(peers) = notification.admin_v5_peer_capabilities(&endpoints).await else { return false };
+    store
+        .instance_endpoint_snapshot()
+        .is_some_and(|now| Arc::ptr_eq(&now, &endpoints))
+        && all_object_peers_support(&peers, method)
+}
+
+fn all_object_peers_support(peers: &[AdminV5PeerCapabilities], method: &str) -> bool {
+    let entry = format!("distributed-v2/{method}");
+    !peers.is_empty()
+        && peers
+            .iter()
+            .all(|peer| peer.contract_revision == *PEER_CONTRACT_REVISION && peer.methods.contains(&entry))
+}
+
 fn intersect_peer_methods(mut methods: Vec<&'static str>, peers: &[AdminV5PeerCapabilities]) -> Vec<&'static str> {
     if peers.is_empty() || peers.iter().any(|peer| peer.contract_revision != *PEER_CONTRACT_REVISION) {
         return Vec::new();
@@ -2425,6 +2523,12 @@ fn retain_available_batch_jobs(methods: &mut Vec<&'static str>, store: &ECStore)
 }
 
 pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> Vec<&'static str> {
+    deployment_offer(req, store, None).await
+}
+
+// Keep the legacy method list and the management-only features on the same
+// topology snapshot and probe. Never advertise a V2 method as a V5 route.
+async fn deployment_offer(req: &AdminRequest, store: &ECStore, objects: Option<&mut Vec<String>>) -> Vec<&'static str> {
     let Some(endpoints) = store.instance_endpoint_snapshot() else {
         return Vec::new();
     };
@@ -2512,6 +2616,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
         }
+        if let Some(features) = objects {
+            *features = object_features(disabled, None, supports_revisioned_writes(store));
+        }
         return methods;
     }
 
@@ -2527,6 +2634,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         .is_some_and(|current| Arc::ptr_eq(&current, &endpoints))
     {
         return Vec::new();
+    }
+    if let Some(features) = objects {
+        *features = object_features(disabled, Some(&peers), supports_revisioned_writes(store));
     }
     let mut methods = filter_pool_count(intersect_peer_methods(cluster_methods(disabled), &peers), store.pools.len());
     if !supports_revisioned_writes(store) {
@@ -2809,7 +2919,14 @@ impl Operation for GetApiCapabilitiesHandler {
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let single_node = single_node_deployment(&store);
-        let mut methods = deployment_methods(&req, &store).await;
+        // If the topology or a probe is unavailable, keep only local recovery
+        // routes. A successful probe replaces these with the negotiated offer.
+        let mut objects = if req.management_listener() {
+            object_features(req.disabled_v5_methods.as_deref().unwrap_or_default(), Some(&[]), false)
+        } else {
+            Vec::new()
+        };
+        let mut methods = deployment_offer(&req, &store, req.management_listener().then_some(&mut objects)).await;
         let inactive_site = if methods
             .iter()
             .any(|method| requires_inactive_site_replication(method) || *method == "CreateUser")
@@ -2829,13 +2946,23 @@ impl Operation for GetApiCapabilitiesHandler {
             .and_then(|slot| slot.admin_v5_strict_paths.get())
             .copied()
             .unwrap_or(false);
+        if req.management_listener() && local_upload_history(req.disabled_v5_methods.as_deref().unwrap_or_default(), &methods) {
+            objects.push("OBJECT_UPLOAD_HISTORY".to_owned());
+        }
         // Kind filtering needs per-bucket checks. Direct root uses the local
         // owner path even when other callers rely on an external evaluator.
         let direct_root = owner && cred.session_token.is_empty() && !cred.is_service_account();
         let local_bucket_auth =
             direct_root || !rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::is_policy_plugin_ready();
-        let capabilities = render_deployment_capabilities(methods, single_node, strict_paths, inactive_site, local_bucket_auth);
-        Ok(AdminResponse::new(StatusCode::OK, Body::from(capabilities.to_string())))
+        let mut offer = render_deployment_capabilities(methods, single_node, strict_paths, inactive_site, local_bucket_auth);
+        if !objects.is_empty() {
+            let features = offer
+                .as_object_mut()
+                .and_then(|offer| offer.entry("features").or_insert_with(|| json!([])).as_array_mut())
+                .ok_or_else(|| s3_error!(InternalError))?;
+            features.extend(objects.into_iter().map(Value::String));
+        }
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(offer.to_string())))
     }
 }
 
@@ -2906,6 +3033,72 @@ mod tests {
             .await
             .expect_err("no credentials");
         assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn object_discovery_intersects_the_management_contract_independently_of_legacy_writes() {
+        let methods = cluster_methods(&[]);
+        let full = management_peer_capabilities(&methods, &[]);
+        let peers = std::slice::from_ref(&full);
+        assert_eq!(object_features(&[], Some(peers), true), [OBJECT_FEATURE]);
+        let old = peer_capabilities(&methods);
+        let recovery = [
+            "OBJECT_MANAGEMENT_V2/ReadObjectDownload",
+            "OBJECT_MANAGEMENT_V2/GetObjectUpload",
+            "OBJECT_MANAGEMENT_V2/DeleteObjectUpload",
+        ];
+        assert_eq!(object_features(&[], Some(&[old]), true), recovery);
+        assert_eq!(object_features(&[], Some(&[]), false), recovery);
+        let legacy = intersect_peer_methods(methods.clone(), peers);
+        assert!(legacy.contains(&"ListBucketSummaries"));
+        assert!(!legacy.contains(&"CreateObjectDeletion"));
+        let off = ["CompleteObjectUpload".to_owned()];
+        let limited = management_peer_capabilities(&methods, &off);
+        let available = object_features(&[], Some(&[full, limited]), true);
+        assert_eq!(available, object_features(&off, None, true));
+        for method in ["InspectObject", "ReadObjectDownload", "DeleteObjectUpload", "GetObjectUpload"] {
+            assert!(available.contains(&format!("{OBJECT_FEATURE}/{method}")));
+        }
+        for method in ["CreateObjectUpload", "CompleteObjectUpload"] {
+            assert!(!available.contains(&format!("{OBJECT_FEATURE}/{method}")));
+        }
+    }
+
+    #[test]
+    fn object_discovery_only_offers_local_upload_history_when_allowed_and_not_already_negotiated() {
+        assert!(local_upload_history(&[], &[]));
+        assert!(local_upload_history(&[], &["GetOperation"]));
+        assert!(!local_upload_history(&[], &["ListOperations"]));
+        for disabled in ["ListOperations", "GetObjectUpload"] {
+            assert!(!local_upload_history(&[disabled.to_owned()], &[]));
+        }
+    }
+
+    #[test]
+    fn object_writes_require_explicit_support_on_every_peer() {
+        let enabled = management_peer_capabilities(&["GetOperation"], &[]);
+        let legacy = peer_capabilities(&["GetOperation", "CreateObjectUpload"]);
+        let disabled = management_peer_capabilities(&["GetOperation"], &["CreateObjectUpload".to_owned()]);
+        let no_status = management_peer_capabilities(&[], &["GetOperation".to_owned()]);
+        for method in ["CreateObjectDeletion", "CreateObjectTransfer"] {
+            assert!(!all_object_peers_support(std::slice::from_ref(&no_status), method));
+        }
+        assert!(!object_write_enabled("CreateObjectUpload", &["CompleteObjectUpload".to_owned()]));
+        assert!(object_write_enabled("UpdateObjectProtection", &["GetOperation".to_owned()]));
+        let mut unknown = enabled.clone();
+        unknown.contract_revision.clear();
+        assert!(!all_object_peers_support(&[], "CreateObjectUpload"));
+        for method in OBJECT_WRITES {
+            assert!(all_object_peers_support(std::slice::from_ref(&enabled), method));
+        }
+        assert!(all_object_peers_support(std::slice::from_ref(&disabled), "CreateEmptyObject"));
+        assert_eq!(
+            intersect_peer_methods(vec!["GetOperation"], &[enabled.clone(), legacy.clone()]),
+            vec!["GetOperation"]
+        );
+        for incompatible in [legacy, disabled, unknown] {
+            assert!(!all_object_peers_support(&[enabled.clone(), incompatible], "CreateObjectUpload"));
+        }
     }
 
     #[test]

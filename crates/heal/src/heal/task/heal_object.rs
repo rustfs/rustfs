@@ -136,6 +136,24 @@ impl HealTask {
             Err(err @ Error::TransientSkip { .. }) => {
                 return self.skip_due_to_transient_object_exists(bucket, object, &err).await;
             }
+            Err(Error::Storage(StorageError::FileCorrupt))
+                if heal_opts.remove
+                    && !heal_opts.dry_run
+                    && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal) =>
+            {
+                debug!(
+                    target: "rustfs::heal::task",
+                    event = EVENT_HEAL_OBJECT_STAGE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                    task_id = %self.id,
+                    bucket,
+                    object,
+                    stage = "corrupt_existence_deferred",
+                    "Heal object existence check hit corrupt metadata; deferring to storage heal"
+                );
+                true
+            }
             Err(err) => return Err(err),
         };
 
@@ -351,6 +369,9 @@ impl HealTask {
                 {
                     let mut progress = self.progress.write().await;
                     progress.update_object_progress(1, 1, 0, 0, object_size);
+                }
+                if storage_result.corrupt_index_discarded {
+                    expected_identity.version_id = None;
                 }
                 if !self
                     .record_verified_storage_receipt(&expected_identity, storage_result.receipt)

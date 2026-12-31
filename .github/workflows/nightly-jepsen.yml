@@ -100,9 +100,8 @@ jobs:
       candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
       candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}
 
-  # Publishing records the gate in rustfs/performance reports/jespen/.
-  # It never changes the Jepsen verdict: a missing token or publish error
-  # stays on this job and is not an alert input.
+  # Public publication stays in place until a live mailbox send is proven.
+  # Email is additional. Neither step changes the Jepsen verdict.
   publish-jepsen-report:
     name: Publish daily Jepsen report
     needs: [resolve-candidate, jepsen-expansion-gate]
@@ -120,15 +119,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-
-      - name: Checkout daily report publisher
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: rustfs/auto-testing
-          ref: main
-          path: auto-testing-publisher
-          fetch-depth: 1
           persist-credentials: false
 
       - name: Download Jepsen expansion evidence
@@ -152,19 +142,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
           REPORT_FILE: artifacts/jepsen-daily-report.md
-          SUITE: expansion-gate
-          SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
-          GITHUB_SHA: ${{ needs.resolve-candidate.outputs.source_sha }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
             exit 1
           fi
-          python3 auto-testing-publisher/scripts/publish_daily_report.py \
-            --category jespen \
-            --suite "${SUITE}" \
-            --report-file "${REPORT_FILE:-}"
+          DATE="$(date -u +%Y-%m-%d)"
+          REPORT_PATH="reports/jespen/${DATE}.md"
+          endpoint="repos/rustfs/performance/contents/${REPORT_PATH}"
+          if ! gh api "${endpoint}" > previous.json; then
+            jq -e '.status == "404"' previous.json >/dev/null
+            echo null > previous.json
+          fi
+          python3 scripts/test_report_delivery.py daily-payload --report-file "${REPORT_FILE}" \
+            --message "report: jespen ${DATE}" < previous.json \
+            | gh api --method PUT "${endpoint}" --input - >/dev/null
+
+      - name: Email daily Jepsen report
+        if: always()
+        continue-on-error: true
+        env:
+          REPORT_FILE: artifacts/jepsen-daily-report.md
+          TEST_REPORT_EMAIL_RECIPIENTS: ${{ vars.TEST_REPORT_EMAIL_RECIPIENTS }}
+          TEST_REPORT_SMTP_HOST: ${{ secrets.TEST_REPORT_SMTP_HOST }}
+          TEST_REPORT_SMTP_PORT: ${{ secrets.TEST_REPORT_SMTP_PORT }}
+          TEST_REPORT_SMTP_USERNAME: ${{ secrets.TEST_REPORT_SMTP_USERNAME }}
+          TEST_REPORT_SMTP_PASSWORD: ${{ secrets.TEST_REPORT_SMTP_PASSWORD }}
+          TEST_REPORT_EMAIL_FROM: ${{ secrets.TEST_REPORT_EMAIL_FROM }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test_report_delivery.py email \
+            --report-file "${REPORT_FILE}" \
+            --subject "RustFS nightly Jepsen report"
 
   alert-on-failure:
     name: Alert on scheduled Jepsen failure

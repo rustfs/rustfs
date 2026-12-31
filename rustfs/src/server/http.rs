@@ -2128,7 +2128,7 @@ fn assemble_s3_stack(
             if methods.contains(&"ReloadKms") {
                 admin::handlers::kms_dynamic::reload_v5::install(&server_ctx);
             }
-            admin::handlers::admin_v5::peer_capabilities(&methods)
+            admin::handlers::admin_v5::management_peer_capabilities(&methods, router.admin_v5_disabled_methods())
         });
     }
     let control_plane =
@@ -5907,6 +5907,8 @@ mod tests {
         const ROOT_SECRET: &str = "rustfs-gateway-root-secret";
         const USER_SECRET: &str = "native-admin-user-secret";
 
+        #[path = "../admin_objects.rs"]
+        mod admin_objects;
         #[path = "../admin_v5.rs"]
         mod admin_v5;
         #[path = "../admin_v5_access_keys.rs"]
@@ -13318,13 +13320,12 @@ mod tests {
         // - Admin control-plane POST on svc_a unfenced
         // - S3 PUT on svc_b (registered most recently) unfenced
         // - S3 PUT on svc_u (unregistered slot) unfenced
-        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
-
-        let resp_a = svc_a
-            .clone()
-            .oneshot(make_req(Method::PUT, "/bucket/key"))
-            .await
-            .expect("svc_a put");
+        let reconcile = crate::pool_reload::defer_pending_cutover_for_test(&slot_a);
+        let mut put = std::pin::pin!(svc_a.clone().oneshot(make_req(Method::PUT, "/bucket/key")));
+        assert!(futures::poll!(&mut put).is_pending());
+        reconcile();
+        assert!(futures::poll!(&mut put).is_pending());
+        let resp_a = put.await.expect("svc_a put");
         assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp_a.headers().get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
         assert_eq!(

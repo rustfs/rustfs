@@ -3159,8 +3159,17 @@ fn check_batch_delete_condition(object: &ObjectToDelete, snapshot: &ConditionalD
 /// version-only same-key copies do not use this helper and continue to preserve
 /// the existing version's protected state.
 fn materialized_copy_options(source: &HashMap<String, String>, dst_opts: &ObjectOptions) -> ObjectOptions {
+    let admin_publication = dst_opts
+        .admin_publication_id
+        .filter(|id| !id.is_nil())
+        .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
+    let mut user_defined = materialized_copy_user_defined(source);
+    if let Some((attempt, _)) = admin_publication {
+        rustfs_utils::http::insert_str(&mut user_defined, crate::disk::local::admin_publication::BODY, attempt.to_string());
+    }
     ObjectOptions {
-        user_defined: materialized_copy_user_defined(source),
+        user_defined,
+        admin_publication_id: admin_publication.map(|(attempt, _)| attempt),
         versioned: dst_opts.versioned,
         version_suspended: dst_opts.version_suspended,
         shard_integrity_write_mode: dst_opts.shard_integrity_write_mode,
@@ -3194,6 +3203,8 @@ pub(crate) fn materialized_copy_user_defined(source: &HashMap<String, String>) -
         rustfs_utils::http::SUFFIX_FREE_VERSION,
         rustfs_utils::http::SUFFIX_TIER_FV_ID,
         rustfs_utils::http::SUFFIX_TIER_FV_MARKER,
+        crate::disk::local::admin_publication::BODY,
+        crate::disk::local::admin_publication::PROTECTION,
     ] {
         rustfs_utils::http::metadata_compat::remove_str(&mut metadata, suffix);
     }
@@ -8297,6 +8308,14 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        if opts.expected_protection_revision.is_some()
+            && (opts.no_lock
+                || self.ctx.lock_manager().is_disabled()
+                || opts.expected_bucket_incarnation_id.is_none()
+                || opts.audited_replica_repair.is_some())
+        {
+            return Err(Error::PreconditionFailed);
+        }
         if let Some(evidence) = &opts.audited_replica_repair {
             if opts.no_lock
                 || self.ctx.lock_manager().is_disabled()
@@ -9096,6 +9115,83 @@ mod tests {
                 "materialized copy retained protected internal suffix {suffix}"
             );
         }
+    }
+
+    #[test]
+    fn materialized_copy_strips_admin_markers_and_reattaches_only_explicit_admin_publication() {
+        let old_body = Uuid::new_v4();
+        let old_protection = Uuid::new_v4();
+        let restore_attempt = Uuid::new_v4();
+        let mut source = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+        rustfs_utils::http::insert_str(&mut source, crate::disk::local::admin_publication::BODY, old_body.to_string());
+        rustfs_utils::http::insert_str(
+            &mut source,
+            crate::disk::local::admin_publication::PROTECTION,
+            old_protection.to_string(),
+        );
+
+        let ordinary = materialized_copy_options(&source, &ObjectOptions::default());
+        assert_eq!(ordinary.user_defined.get("content-type").map(String::as_str), Some("text/plain"));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &ordinary.user_defined,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &ordinary.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
+
+        let nil_attempt = materialized_copy_options(
+            &source,
+            &ObjectOptions {
+                admin_publication_id: Some(Uuid::nil()),
+                ..Default::default()
+            },
+        );
+        assert!(!rustfs_utils::http::contains_key_str(
+            &nil_attempt.user_defined,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &nil_attempt.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
+
+        let missing_incarnation = materialized_copy_options(
+            &source,
+            &ObjectOptions {
+                admin_publication_id: Some(restore_attempt),
+                ..Default::default()
+            },
+        );
+        assert!(missing_incarnation.admin_publication_id.is_none());
+        assert!(!rustfs_utils::http::contains_key_str(
+            &missing_incarnation.user_defined,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &missing_incarnation.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
+
+        let restore = materialized_copy_options(
+            &source,
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(Uuid::new_v4()),
+                admin_publication_id: Some(restore_attempt),
+                ..Default::default()
+            },
+        );
+        assert_eq!(restore.admin_publication_id, Some(restore_attempt));
+        assert_eq!(
+            rustfs_utils::http::try_get_consistent_str(&restore.user_defined, crate::disk::local::admin_publication::BODY)
+                .expect("consistent body marker"),
+            Some(restore_attempt.to_string().as_str())
+        );
+        assert!(!rustfs_utils::http::contains_key_str(
+            &restore.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
     }
 
     #[test]

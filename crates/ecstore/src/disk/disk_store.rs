@@ -1994,6 +1994,60 @@ pub struct LocalDiskWrapper {
 }
 
 impl LocalDiskWrapper {
+    /// Open a retained read-only shard descriptor while the GET still holds
+    /// the namespace read lock. Used only for degraded prefix verification.
+    /// The capture honours the same health, admission and timeout gates as an
+    /// ordinary object disk read so a faulty or stalled drive fails the
+    /// capture instead of delaying the response before its first byte.
+    pub(crate) async fn open_read_snapshot_file(&self, volume: &str, path: &str) -> Result<std::fs::File> {
+        self.track_disk_health_with_op(
+            "open_read_snapshot_file",
+            || self.disk.open_read_snapshot_file(volume, path),
+            get_object_disk_read_timeout(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_path_for_tests(&self, volume: &str, key: &str) -> Result<PathBuf> {
+        self.disk.snapshot_path_for_tests(volume, key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_state_for_tests(&self) -> (usize, usize) {
+        (
+            self.io_admission.foreground_active_for_tests(),
+            LOCAL_DISK_MAX_IN_FLIGHT_OPS.saturating_sub(self.in_flight_ops_gate.available_permits()),
+        )
+    }
+
+    /// Clone a retained snapshot descriptor, seek to `offset`, and return an
+    /// admitted stream limited to `limit` bytes for prefix replay. The clone
+    /// and seek run under the wrapper's health/admission/timeout gates, and
+    /// the returned reader acquires a drive admission permit for each read.
+    pub(crate) async fn open_read_snapshot_replay_reader(
+        &self,
+        file: &std::fs::File,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>> {
+        self.track_disk_health_with_op(
+            "open_read_snapshot_replay_reader",
+            || async move {
+                let clone = file.try_clone().map_err(DiskError::Io)?;
+                let mut reader = tokio::fs::File::from_std(clone);
+                tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(offset))
+                    .await
+                    .map_err(DiskError::Io)?;
+                let reader = tokio::io::AsyncReadExt::take(reader, limit);
+                Ok(Box::new(AdmissionReader::new(reader, self.io_admission.clone(), self.disk_io_context()))
+                    as Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>)
+            },
+            get_object_disk_read_timeout(),
+        )
+        .await
+    }
+
     /// Create a new LocalDiskWrapper
     pub fn new(disk: Arc<LocalDisk>, health_check: bool) -> Self {
         let admission = DiskIoAdmission::new(disk.endpoint().to_string());
@@ -8401,5 +8455,30 @@ mod tests {
             ),
             LocalDiskRecoveryProbeOutcome::StillFaulty
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_open_and_replay_reader_require_a_healthy_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("tempdir path")).expect("local endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local drive"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        wrapper.health.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        assert_eq!(
+            wrapper
+                .open_read_snapshot_file("bucket", "object/0/part.1")
+                .await
+                .expect_err("faulty drive must reject snapshot capture"),
+            DiskError::FaultyDisk
+        );
+        let snapshot_path = dir.path().join("snapshot");
+        std::fs::write(&snapshot_path, b"snapshot").expect("write snapshot fixture");
+        let file = std::fs::File::open(&snapshot_path).expect("open snapshot handle");
+        let replay_err = wrapper
+            .open_read_snapshot_replay_reader(&file, 0, 16)
+            .await
+            .err()
+            .expect("faulty drive must reject replay reads");
+        assert_eq!(replay_err, DiskError::FaultyDisk);
     }
 }
