@@ -38,6 +38,81 @@ pub(super) async fn project(access: &Access, req: &AdminRequest, job: &Job, payl
     Ok(view)
 }
 
+// A cursor refers to the coordinator's exact sequence. Never filter a row
+// out of the middle or substitute a count from the bounded outcome.
+pub(super) async fn result_window(
+    access: &Access,
+    req: &AdminRequest,
+    job: &Job,
+    payload: &HealTaskStatusPayload,
+    after: u64,
+) -> S3Result<Value> {
+    let (min, next, truncated) = window_bounds(payload, after)?;
+    if job.path().is_empty() {
+        return Ok(root_window(min, next, truncated, payload.items.len()));
+    }
+    let mut rows = Vec::with_capacity(payload.items.len());
+    let mut checked = std::collections::HashSet::new();
+    for item in &payload.items {
+        if !job.covers(&item.bucket, &item.object)
+            || (item.heal_item_type == "bucket" && job.path() != encode_heal_control_path(&item.bucket, &item.object))
+        {
+            return Err(unavailable());
+        }
+        if checked.insert((&item.bucket, &item.object)) {
+            access
+                .authorize(req, AdminResourceScope::bucket_object(&item.bucket, &item.object))
+                .await?;
+        }
+        rows.push(window_item(item)?);
+    }
+    Ok(json!({"minSeq":min.to_string(), "nextSeq":next.to_string(), "truncated":truncated, "items":rows}))
+}
+
+// Root progress is aggregate-only, including for callers with global access.
+fn root_window(min: u64, next: u64, truncated: bool, count: usize) -> Value {
+    json!({"minSeq":min.to_string(), "nextSeq":next.to_string(), "truncated":truncated, "returnedCount":count})
+}
+
+fn window_bounds(payload: &HealTaskStatusPayload, after: u64) -> S3Result<(u64, u64, bool)> {
+    // Queue entries and tasks cancelled before the worker starts have
+    // no result sequence. The coordinator omits both zeroes on the wire.
+    let (min, next) = match (payload.min_seq, payload.next_seq) {
+        (None, None) if payload.items.is_empty() => return Ok((0, 0, payload.truncated)),
+        (Some(min), Some(next)) if min > 0 && next >= min => (min, next),
+        _ => return Err(unavailable()),
+    };
+    let available = next.saturating_sub(min.max(after.saturating_add(1)));
+    if payload.items.len() > report::MAX_ITEMS || payload.items.len() as u64 > available {
+        return Err(unavailable());
+    }
+    Ok((
+        min,
+        next,
+        payload.truncated || after.saturating_add(1) < min || available != payload.items.len() as u64,
+    ))
+}
+
+fn window_item(item: &HealResultItem) -> S3Result<Value> {
+    if item.bucket.is_empty()
+        || item.bucket.len() > 63
+        || item.object.len() > 1024
+        || item.version_id.len() > 1024
+        || [&item.bucket, &item.object, &item.version_id]
+            .iter()
+            .any(|s| s.contains('\0'))
+    {
+        return Err(unavailable());
+    }
+    match item.heal_item_type.as_str() {
+        "bucket" if item.version_id.is_empty() => Ok(json!({"bucket":item.bucket})),
+        "object" if !item.object.is_empty() => Ok(json!({
+            "bucket":item.bucket,"object":item.object,"versionId":item.version_id,"objectSize":item.object_size.to_string()
+        })),
+        _ => Err(unavailable()),
+    }
+}
+
 // A selector echoed in the outcome does not establish the version or size
 // observed by the storage worker. Only project items already authorized above.
 fn measurements(items: &[HealResultItem], allowed: impl Fn(&HealResultItem) -> bool) -> S3Result<(Vec<Value>, bool)> {
@@ -111,6 +186,11 @@ mod tests {
         });
         item.after = item.before.clone();
         item.after.drives[0].state = "ok".into();
+        assert_eq!(
+            window_item(&item).unwrap(),
+            json!({"bucket":"logs", "object":"a/b","versionId":"v1","objectSize":"917"})
+        );
+        assert!(window_item(&HealResultItem::default()).is_err());
         let items = std::slice::from_ref(&item);
         assert_eq!(measurements(items, |_| false).unwrap(), (vec![], true));
         let (rows, omitted) = measurements(items, |_| true).unwrap();
@@ -156,6 +236,61 @@ mod tests {
         assert_eq!(view["objectsTruncated"], true);
         assert!(!view.to_string().contains("private"));
         assert!(!view.to_string().contains("hidden-endpoint"));
+    }
+
+    #[test]
+    fn window_keeps_bucket_rows_and_never_invents_sequence_bounds() {
+        assert_eq!(
+            root_window(1, 3, false, 2),
+            json!({"minSeq":"1","nextSeq":"3","truncated":false,"returnedCount":2})
+        );
+        let mut payload = HealTaskStatusPayload::default();
+        assert_eq!(window_bounds(&payload, 0).unwrap(), (0, 0, false));
+        payload.items.push(HealResultItem {
+            heal_item_type: "bucket".into(),
+            bucket: "logs".into(),
+            ..Default::default()
+        });
+        assert_eq!(window_item(&payload.items[0]).unwrap(), json!({"bucket":"logs"}));
+        payload.items[0].object = "a/".into();
+        assert_eq!(window_item(&payload.items[0]).unwrap(), json!({"bucket":"logs"}));
+        assert!(window_bounds(&payload, 0).is_err());
+        payload.next_seq = Some(4);
+        assert!(window_bounds(&payload, 0).is_err());
+        payload.min_seq = Some(3);
+        assert_eq!(window_bounds(&payload, 0).unwrap(), (3, 4, true));
+        assert_eq!(window_bounds(&payload, 2).unwrap(), (3, 4, false));
+        assert!(window_bounds(&payload, 3).is_err());
+        payload.items.clear();
+        assert_eq!(window_bounds(&payload, 2).unwrap(), (3, 4, true));
+        assert_eq!(window_bounds(&payload, 3).unwrap(), (3, 4, false));
+    }
+
+    #[test]
+    fn incremental_window_is_exclusive_to_execution() {
+        for query in [
+            "afterSequence=0",
+            "view=REPAIR&afterSequence=1",
+            "view=AUTOMATIC&afterSequence=1",
+            "view=EXECUTION&afterSequence=1&pageSize=2",
+        ] {
+            assert!(parse_query::<Page>(Some(query)).unwrap().execution().is_err());
+        }
+        for invalid in ["", "-1", "01", "+1", "18446744073709551616", "1&afterSequence=1"] {
+            assert!(parse_query::<Page>(Some(&format!("view=EXECUTION&afterSequence={invalid}"))).is_err());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn incremental_sequence_is_canonical(n in proptest::prelude::any::<u64>()) {
+            let raw = format!("view=EXECUTION&afterSequence={n}");
+            let page: Page = parse_query(Some(&raw)).unwrap();
+            proptest::prop_assert!(page.execution().unwrap());
+            proptest::prop_assert_eq!(page.after_sequence, Some(n));
+            let invalid = format!("view=EXECUTION&afterSequence=0{n}");
+            proptest::prop_assert!(parse_query::<Page>(Some(&invalid)).is_err());
+        }
     }
 
     #[test]

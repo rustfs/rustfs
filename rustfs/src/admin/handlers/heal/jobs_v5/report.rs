@@ -73,12 +73,23 @@ pub(super) struct Page {
     bucket: Option<String>,
     object: Option<String>,
     version_id: Option<String>,
+    #[serde(default, deserialize_with = "sequence")]
+    pub(super) after_sequence: Option<u64>,
+}
+
+fn sequence<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    let raw = String::deserialize(decoder)?;
+    raw.parse::<u64>()
+        .ok()
+        .filter(|value| value.to_string() == raw)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid result sequence"))
 }
 
 // Only the bounded, redacted observations go in the authenticated cursor.
 // The live ring can slide and a legacy terminal marker can lack its report.
 // Pinning this projection keeps continuation stable through both transitions.
-const MAX_ITEMS: usize = 1024;
+pub(super) const MAX_ITEMS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Observation {
@@ -176,6 +187,9 @@ pub(super) struct Window {
 impl Page {
     pub(super) fn execution(&self) -> S3Result<bool> {
         if self.view.as_deref() != Some("EXECUTION") {
+            if self.after_sequence.is_some() {
+                return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+            }
             return Ok(false);
         }
         if self.page_size.is_some()

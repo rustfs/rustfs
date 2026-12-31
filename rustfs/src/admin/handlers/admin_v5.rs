@@ -1283,6 +1283,10 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "HealAlreadyRunning" {
+        let body = error_details(status, "ABORTED", "HEAL_ALREADY_RUNNING", "The requested Heal task is already running.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "HealOverlappingPaths" {
         let body = error_details(
             status,

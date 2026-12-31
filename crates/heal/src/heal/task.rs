@@ -1758,8 +1758,9 @@ impl HealTask {
     }
 
     pub(super) async fn record_result_item(&self, result: HealResultItem) {
-        let seq = self.next_item_seq.fetch_add(1, Ordering::Relaxed);
         let mut result_items = self.result_items.write().await;
+        // A writer cancelled while waiting must not consume a sequence.
+        let seq = self.next_item_seq.fetch_add(1, Ordering::Relaxed);
         if result_items.len() < MAX_RETAINED_HEAL_RESULT_ITEMS {
             result_items.push_back((seq, result));
         } else {

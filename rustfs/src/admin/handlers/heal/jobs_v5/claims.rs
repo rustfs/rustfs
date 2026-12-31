@@ -148,6 +148,7 @@ pub(super) enum Disposition {
     // Never infer one from a retry or from the current queue depth.
     QueueFull,
     OverlappingPaths,
+    AlreadyRunning,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +228,7 @@ impl Claim {
             }
             HealAdmissionResult::Full => Disposition::QueueFull,
             HealAdmissionResult::Dropped(HealAdmissionDropReason::OverlappingPaths) => Disposition::OverlappingPaths,
+            HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning) => Disposition::AlreadyRunning,
             HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
             HealAdmissionResult::Dropped(_) => Disposition::Rejected,
         };
@@ -238,6 +240,7 @@ impl Claim {
             Disposition::Pending | Disposition::Accepted => self.job.as_ref().ok_or_else(unavailable),
             Disposition::QueueFull => Err(admission_error("HealQueueFull", StatusCode::SERVICE_UNAVAILABLE)),
             Disposition::OverlappingPaths => Err(admission_error("HealOverlappingPaths", StatusCode::CONFLICT)),
+            Disposition::AlreadyRunning => Err(admission_error("HealAlreadyRunning", StatusCode::CONFLICT)),
             Disposition::Busy => Err(s3_error!(SlowDown)),
             Disposition::Rejected => Err(s3_error!(OperationAborted)),
         }
@@ -419,7 +422,7 @@ mod tests {
             (HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull), "SlowDown", 503),
             (
                 HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning),
-                "OperationAborted",
+                "HealAlreadyRunning",
                 409,
             ),
         ] {

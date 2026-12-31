@@ -4029,6 +4029,7 @@
               }
             },
             {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC","REPAIR","EXECUTION"]},"description":"Read a local automatic worker or the redacted drive observations for one version of an admitted job. AUTOMATIC and REPAIR require bucket and object. EXECUTION returns bounded typed evidence for the admitted scope and rejects selectors. All three views disallow paging."},
+            {"name":"afterSequence","in":"query","schema":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},"description":"Exclusive unsigned 64-bit result cursor for an EXECUTION view. Root scans report only aggregate sequence bounds and counts. Start at 0. Only advance through returned rows, starting at the greater of minSeq and the supplied cursor plus one."},
             {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC or REPAIR."},
             {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC or REPAIR. Maximum 1024 bytes."},
             {"name":"versionId","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Required only for REPAIR. Maximum 1024 bytes."},
@@ -16939,6 +16940,35 @@
             },
             "measurementsTruncated": {"type": "boolean", "description": "True when filtering, retention or the 64 KiB measurement budget omitted object observations."},
             "resultsTruncated": {"type":"boolean","readOnly":true},
+            "resultWindow": {
+              "description": "Authorized bucket and object results in coordinator sequence order. minSeq is the oldest retained sequence. nextSeq is the next to allocate. A pair of zeroes means the worker has no sequence yet. A bucket-only row occupies one sequence. Truncation can indicate a retention gap or a trimmed response.",
+              "type": "object",
+              "readOnly": true,
+              "additionalProperties": false,
+              "required": ["minSeq","nextSeq","truncated"],
+              "oneOf": [{"required":["items"]},{"required":["returnedCount"]}],
+              "properties": {
+                "returnedCount": {"type":"integer","minimum":0,"maximum":1024},
+                "minSeq": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+                "nextSeq": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+                "truncated": {"type":"boolean"},
+                "items": {
+                  "type": "array",
+                  "maxItems": 1024,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "oneOf": [{"required":["bucket"],"maxProperties":1},{"required":["bucket","object","versionId","objectSize"]}],
+                    "properties": {
+                      "bucket": {"type":"string","minLength":1,"maxLength":63},
+                      "object": {"type":"string","minLength":1,"maxLength":1024},
+                      "versionId": {"type":"string","maxLength":1024},
+                      "objectSize": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"}
+                    }
+                  }
+                }
+              }
+            },
             "settings": {"type":"object","readOnly":true,"description":"Effective traversal options observed by the coordinator."},
             "outcome": {"$ref":"#/components/schemas/HealExecutionOutcome"},
             "repairEvidence": {"$ref":"#/components/schemas/HealRepairEvidence"},

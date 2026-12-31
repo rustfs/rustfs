@@ -246,31 +246,29 @@ impl Access {
     }
 
     async fn status(&self, job: &Job, items: bool) -> S3Result<HealTaskStatusPayload> {
+        self.status_since(job, (!items).then_some(u64::MAX)).await
+    }
+
+    async fn status_since(&self, job: &Job, since: Option<u64>) -> S3Result<HealTaskStatusPayload> {
         let path = job.path();
         let is_root = path.is_empty();
-        let response = self.query(job, path, items).await?;
+        let response = self.query(job, path, since).await?;
         if !is_root && token_mismatch(&response) {
             // v3 reports a mismatched token when the old report expires while
             // another job still owns this path. Confirm absence by the original
             // ID on the same coordinator. Never expose a result for another path.
-            let confirmation = self.query(job, String::new(), false).await?;
+            let confirmation = self.query(job, String::new(), Some(u64::MAX)).await?;
             status_payload(&confirmation)?;
             return Err(unavailable());
         }
         status_payload(&response)
     }
 
-    async fn query(&self, job: &Job, path: String, items: bool) -> S3Result<HealChannelResponse> {
+    async fn query(&self, job: &Job, path: String, since: Option<u64>) -> S3Result<HealChannelResponse> {
         let route = job.route(&self.app)?;
         let id = Uuid::new_v4().to_string();
-        let command = Envelope::query(
-            id.clone(),
-            new_heal_control_metadata(&route)?,
-            path,
-            job.token.to_string(),
-            (!items).then_some(u64::MAX),
-        )
-        .map_err(|_| unavailable())?;
+        let command = Envelope::query(id.clone(), new_heal_control_metadata(&route)?, path, job.token.to_string(), since)
+            .map_err(|_| unavailable())?;
         submit_cluster_heal_channel_command(self.app.clone(), route, command, &id, job.token.to_string()).await
     }
 }
@@ -369,8 +367,12 @@ impl Operation for GetHealJobV5Handler {
         let id = job_id(params)?;
         if page.execution()? {
             let job = access.read_job(&req, id).await?;
-            let payload = access.status(&job, true).await?;
-            return owned_json_response(StatusCode::OK, &execution::project(&access, &req, &job, &payload).await?);
+            let payload = access.status_since(&job, page.after_sequence).await?;
+            let mut view = execution::project(&access, &req, &job, &payload).await?;
+            if let Some(after) = page.after_sequence {
+                view["resultWindow"] = execution::result_window(&access, &req, &job, &payload, after).await?;
+            }
+            return owned_json_response(StatusCode::OK, &view);
         }
         if let Some((bucket, object, version)) = page.repair_target()? {
             let job = access.read_job(&req, id).await?;
