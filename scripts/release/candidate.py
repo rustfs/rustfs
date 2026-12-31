@@ -44,6 +44,7 @@ RECIPE_PATHS = (
     ".github/actions/setup/action.yml",
     ".github/actions/setup/download_release_asset.py",
     "scripts/release/candidate.py",
+    "scripts/release/console_assets.py",
     "scripts/release/pipeline.py",
     "scripts/release/verify.py",
     "scripts/release/deliver.py",
@@ -180,6 +181,10 @@ def console_asset(release):
 
 
 def console_from_lock(lock):
+    if isinstance(lock, dict) and type(lock.get("schema")) is int and lock["schema"] == 2:
+        require(set(lock) == {"schema", "commit"} and isinstance(lock["commit"], str)
+                and HEX40.fullmatch(lock["commit"]), f"invalid {CONSOLE_LOCK}")
+        return {"commit": lock["commit"]}
     require(isinstance(lock, dict) and set(lock) == {"schema", "tag", "asset", "sha256"}
             and type(lock["schema"]) is int and lock["schema"] == 1, f"invalid {CONSOLE_LOCK}")
     console = console_identity(lock["tag"], lock["asset"], lock["sha256"])
@@ -208,7 +213,7 @@ def pin_console(tag, root=ROOT):
     path = root / CONSOLE_LOCK
     if path.exists():
         previous = console_from_lock(read_json(path))
-        require(previous["tag"] != tag or previous == console, "refusing to replace a pinned Console tag with different bytes")
+        require(previous.get("tag") != tag or previous == console, "refusing to replace a pinned Console tag with different bytes")
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
         subprocess.run([sys.executable, str(root / ".github/actions/setup/download_release_asset.py"),
@@ -277,10 +282,12 @@ def freeze(version, source_sha, workflow_sha, toolchain, run_id, run_number, cli
     recipe = recipe_digest(workflow_sha, root)
     require(recipe_digest(source_sha, root) == recipe, "candidate must contain the reviewed release recipe")
     plan = json.loads(git_file(workflow_sha, ".config/release-validation-plan.json", root))
+    console = pinned_console(source_sha, root)
+    require("commit" not in console, "pin a published V5 Console ZIP before freezing a release candidate")
     value = {"schema": SCHEMA, "version": version, "candidate_id": f"{version}-preview.{run_number}",
              "source_sha": source_sha, "workflow_sha": workflow_sha, "recipe_sha256": recipe,
              "lock_sha256": hashlib.sha256(git_file(source_sha, "Cargo.lock", root)).hexdigest(),
-             "plan_sha256": digest(plan), "toolchain": toolchain, "console": pinned_console(source_sha, root),
+             "plan_sha256": digest(plan), "toolchain": toolchain, "console": console,
              "origin_run_id": run_id, "origin_run_number": run_number, "ci": ci,
              "cli": {target: release_asset(cli, "rustfs/cli", f"rustfs-cli-linux-{'amd64' if 'x86_64' in target else 'arm64'}{'-gnu' if target.endswith('gnu') else ''}-{cli['tag_name']}.tar.gz") for target in LINUX},
              "previous": release_asset(previous, REPOSITORY, f"rustfs-linux-x86_64-gnu-v{previous['tag_name'].lstrip('v')}.zip")}
