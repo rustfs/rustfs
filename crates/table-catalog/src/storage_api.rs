@@ -100,7 +100,7 @@ impl ManagedBucketStorage for EcstoreStore {
     }
 
     async fn managed_bucket_retired(&self, bucket: &str, incarnation: uuid::Uuid) -> Result<bool, StorageError> {
-        self.is_bucket_incarnation_retired(bucket, incarnation).await
+        self.is_vector_bucket_retired_for_maintenance(bucket, incarnation).await
     }
 
     async fn acquire_managed_bucket_fence(
