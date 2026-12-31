@@ -56,22 +56,16 @@ impl Served for dto::CompleteMultipartUpload {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return Box::pin(super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input)).await;
-            }
-            let output = DefaultMultipartUsecase::with_context(context)
-                .execute_complete_multipart_upload(envelope, input)
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return Box::pin(super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input)).await;
+        }
+        let output = DefaultMultipartUsecase::with_context(context)
+            .execute_complete_multipart_upload(envelope, input)
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::CopyObject {
@@ -158,60 +152,54 @@ impl Served for dto::CopyObject {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let source = copy_source(&request)?;
-            refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
-            if let Some(CopySourceValue::Bucket {
-                bucket: src_b,
-                key: src_k,
-                version_id: src_ver,
-            }) = &source
+    execute!(context, envelope, request, {
+        let source = copy_source(&request)?;
+        refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
+        if let Some(CopySourceValue::Bucket {
+            bucket: src_b,
+            key: src_k,
+            version_id: src_ver,
+        }) = &source
+        {
+            if let Some(dest_target) =
+                super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
             {
-                if let Some(dest_target) =
-                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
-                {
-                    return Box::pin(super::s3_express::execute_copy_object(
-                        context.as_deref(),
-                        envelope,
-                        &dest_target,
-                        CopySourceObject {
-                            bucket: src_b,
-                            key: src_k,
-                            version_id: src_ver.as_deref(),
-                        },
-                        request.into_input(),
-                    ))
-                    .await;
-                }
-                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
-                    if src_ver.as_deref().is_some_and(|version| version != "null") {
-                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
-                    }
-                    let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
-                    return Box::pin(super::s3_express::execute_copy_from_directory_to_general(
-                        context,
-                        envelope,
-                        &src_target,
-                        src_k,
-                        request.into_input(),
-                        retain_until_offset,
-                    ))
-                    .await;
-                }
+                return Box::pin(super::s3_express::execute_copy_object(
+                    context.as_deref(),
+                    envelope,
+                    &dest_target,
+                    CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    },
+                    request.into_input(),
+                ))
+                .await;
             }
-            let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
-            let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
-            let output = DefaultObjectUsecase::with_context(context)
-                .execute_copy_object_owned(envelope, input)
-                .await?;
-            Ok(Resp::new(copy_output(output)))
-        })
-    }
+            if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                if src_ver.as_deref().is_some_and(|version| version != "null") {
+                    return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                }
+                let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+                return Box::pin(super::s3_express::execute_copy_from_directory_to_general(
+                    context,
+                    envelope,
+                    &src_target,
+                    src_k,
+                    request.into_input(),
+                    retain_until_offset,
+                ))
+                .await;
+            }
+        }
+        let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+        let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
+        let output = DefaultObjectUsecase::with_context(context)
+            .execute_copy_object_owned(envelope, input)
+            .await?;
+        Ok(Resp::new(copy_output(output)))
+    });
 }
 
 impl Served for dto::UploadPartCopy {
@@ -278,106 +266,97 @@ impl Served for dto::UploadPartCopy {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
-            refuse_engine_copy_source(Some(&source), Self::NAME)?;
-            if let CopySourceValue::Bucket {
-                bucket: ref src_b,
-                key: ref src_k,
-                version_id: ref src_ver,
-            } = source
+    execute!(context, envelope, request, {
+        let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
+        refuse_engine_copy_source(Some(&source), Self::NAME)?;
+        if let CopySourceValue::Bucket {
+            bucket: ref src_b,
+            key: ref src_k,
+            version_id: ref src_ver,
+        } = source
+        {
+            if let Some(dest_target) =
+                super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
             {
-                if let Some(dest_target) =
-                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
-                {
-                    return Box::pin(super::s3_express::execute_upload_part_copy(
-                        context.as_deref(),
-                        envelope,
-                        &dest_target,
-                        CopySourceObject {
-                            bucket: src_b,
-                            key: src_k,
-                            version_id: src_ver.as_deref(),
-                        },
-                        request.into_input(),
-                    ))
-                    .await;
-                }
-                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
-                    if src_ver.as_deref().is_some_and(|version| version != "null") {
-                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
-                    }
-                    return Box::pin(super::s3_express::execute_upload_part_copy_from_directory_to_general(
-                        context,
-                        envelope,
-                        &src_target,
-                        src_k,
-                        request.into_input(),
-                    ))
-                    .await;
-                }
+                return Box::pin(super::s3_express::execute_upload_part_copy(
+                    context.as_deref(),
+                    envelope,
+                    &dest_target,
+                    CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    },
+                    request.into_input(),
+                ))
+                .await;
             }
-            let input = request.into_input();
-            let input = UploadPartCopyWriteInput {
-                target: UploadPartTarget::Gateway {
-                    bucket: input.bucket,
-                    key: input.key,
-                    upload_id: input.upload_id,
-                },
-                part_number: input.part_number,
-                copy_source: source,
-                copy_source_range: input.copy_source_range,
-                copy_source_if_match: input
-                    .copy_source_if_match
-                    .as_deref()
-                    .map(CopySourceCondition::parse)
-                    .transpose()?,
-                copy_source_if_none_match: input
-                    .copy_source_if_none_match
-                    .as_deref()
-                    .map(CopySourceCondition::parse)
-                    .transpose()?,
-                copy_source_dates: CopySourceDates::new(
-                    input.copy_source_if_modified_since,
-                    input.copy_source_if_unmodified_since,
-                ),
-                sse_customer_algorithm: input.sse_customer_algorithm,
-                sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
-                sse_customer_key_md5: input.sse_customer_key_md5,
-                copy_source_sse_customer_algorithm: input.copy_source_sse_customer_algorithm,
-                copy_source_sse_customer_key: input.copy_source_sse_customer_key.map(|key| key.expose_secret().to_owned()),
-                copy_source_sse_customer_key_md5: input.copy_source_sse_customer_key_md5,
-            };
-            let output = DefaultMultipartUsecase::with_context(context)
-                .execute_upload_part_copy_with_audit(envelope, input)
-                .await?;
-            let tag = output
-                .e_tag
+            if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                if src_ver.as_deref().is_some_and(|version| version != "null") {
+                    return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                }
+                return Box::pin(super::s3_express::execute_upload_part_copy_from_directory_to_general(
+                    context,
+                    envelope,
+                    &src_target,
+                    src_k,
+                    request.into_input(),
+                ))
+                .await;
+            }
+        }
+        let input = request.into_input();
+        let input = UploadPartCopyWriteInput {
+            target: UploadPartTarget::Gateway {
+                bucket: input.bucket,
+                key: input.key,
+                upload_id: input.upload_id,
+            },
+            part_number: input.part_number,
+            copy_source: source,
+            copy_source_range: input.copy_source_range,
+            copy_source_if_match: input
+                .copy_source_if_match
                 .as_deref()
-                .ok_or_else(|| s3_error!(InternalError, "copy part result is missing its ETag"))?;
-            Ok(Resp::new(dto::UploadPartCopyOutput {
-                bucket_key_enabled: output.bucket_key_enabled,
-                e_tag: dto_values::stored_etag(tag),
-                last_modified: output.last_modified.map(dto_values::timestamp),
-                copy_source_version_id: output.copy_source_version_id,
-                server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
-                ssekms_key_id: output.ssekms_key_id,
-                sse_customer_algorithm: output.sse_customer_algorithm,
-                sse_customer_key_md5: output.sse_customer_key_md5,
-                checksum_crc32: output.checksum_crc32,
-                checksum_crc32c: output.checksum_crc32c,
-                checksum_sha1: output.checksum_sha1,
-                checksum_sha256: output.checksum_sha256,
-                checksum_crc64nvme: output.checksum_crc64nvme,
-                ..Default::default()
-            }))
-        })
-    }
+                .map(CopySourceCondition::parse)
+                .transpose()?,
+            copy_source_if_none_match: input
+                .copy_source_if_none_match
+                .as_deref()
+                .map(CopySourceCondition::parse)
+                .transpose()?,
+            copy_source_dates: CopySourceDates::new(input.copy_source_if_modified_since, input.copy_source_if_unmodified_since),
+            sse_customer_algorithm: input.sse_customer_algorithm,
+            sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
+            sse_customer_key_md5: input.sse_customer_key_md5,
+            copy_source_sse_customer_algorithm: input.copy_source_sse_customer_algorithm,
+            copy_source_sse_customer_key: input.copy_source_sse_customer_key.map(|key| key.expose_secret().to_owned()),
+            copy_source_sse_customer_key_md5: input.copy_source_sse_customer_key_md5,
+        };
+        let output = DefaultMultipartUsecase::with_context(context)
+            .execute_upload_part_copy_with_audit(envelope, input)
+            .await?;
+        let tag = output
+            .e_tag
+            .as_deref()
+            .ok_or_else(|| s3_error!(InternalError, "copy part result is missing its ETag"))?;
+        Ok(Resp::new(dto::UploadPartCopyOutput {
+            bucket_key_enabled: output.bucket_key_enabled,
+            e_tag: dto_values::stored_etag(tag),
+            last_modified: output.last_modified.map(dto_values::timestamp),
+            copy_source_version_id: output.copy_source_version_id,
+            server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+            ssekms_key_id: output.ssekms_key_id,
+            sse_customer_algorithm: output.sse_customer_algorithm,
+            sse_customer_key_md5: output.sse_customer_key_md5,
+            checksum_crc32: output.checksum_crc32,
+            checksum_crc32c: output.checksum_crc32c,
+            checksum_sha1: output.checksum_sha1,
+            checksum_sha256: output.checksum_sha256,
+            checksum_crc64nvme: output.checksum_crc64nvme,
+            ..Default::default()
+        }))
+    });
 }
 
 fn copy_source<O: rustfs_gateway::Operation<DerivedResources = rustfs_gateway::CopySourceResources>>(

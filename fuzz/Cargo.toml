@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["core", "s3-select"]
+heal = ["dep:rustfs-heal"]
 core = [
     "dep:flatbuffers",
     "dep:ipnetwork",
@@ -32,7 +33,7 @@ core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-gateway-sig",
-    "dep:rustfs-heal",
+    "heal",
     "dep:rustfs-iam",
     "dep:rustfs-keystone",
     "dep:rustfs-kms",
@@ -78,8 +79,8 @@ flatbuffers = { version = "26.12.11", optional = true }
 http = "1.6.0"
 http-body-util = "0.1"
 hyper = { version = "=1.13.1" }
-hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
-ipnetwork = { version = "0.21.1", optional = true }
+hyper-util = { version = "0.1.23", features = ["server-auto", "tokio"] }
+ipnetwork = { version = "0.22.0", optional = true }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 nkeys = { path = "../vendor/nkeys", features = ["xkeys"], optional = true }
@@ -102,7 +103,7 @@ rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-iam = { path = "../crates/iam", optional = true }
 rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
-rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.19.0", default-features = false, optional = true }
+rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.19.0", default-features = false, optional = true }
 rustfs-keystone = { path = "../crates/keystone", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-kvcache = { path = "../crates/kvcache", optional = true }
@@ -150,7 +151,6 @@ zstd = { path = "../crates/zstd-compat", optional = true }
 [patch.crates-io]
 hyper = { path = "../vendor/hyper" }
 nkeys = { path = "../vendor/nkeys" }
-openidconnect = { path = "../vendor/openidconnect" }
 zstd = { path = "../crates/zstd-compat" }
 
 [profile.dev]

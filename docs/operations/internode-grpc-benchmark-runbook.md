@@ -3,7 +3,9 @@
 **Use this when:** collecting before/after evidence for an env-gated internode gRPC transport stage (P0 transport tuning, P1 channel isolation, P2 msgpack-only codec, P3 prewarm/offline bypass) on a real multi-node cluster.
 **Source of truth:** `scripts/run_internode_grpc_ab_bench.sh` (stage/phase driver), `crates/config/src/constants/internode.rs` (`ENV_INTERNODE_*` / `DEFAULT_INTERNODE_*`), `crates/io-metrics/src/internode_metrics.rs` (metric names), [internode-msgpack-json-convergence-runbook.md](internode-msgpack-json-convergence-runbook.md) (the P2 gate).
 
-Every stage is env-gated, so "before" and "after" run the *same binary* with different server env; no rebuild between runs. Live runs need a multi-node cluster (Docker compose or two or more endpoints), a load tool (`warp` or `s3bench`), and a metrics sink; they are not runnable in a single-process sandbox.
+The stage names in the A/B driver refer to tuning presets. For the separate P0 ReadVersion, P1 RenameData and P2 external shard decisions, see the [stream architecture](../architecture/internode-bidirectional-rpc-streaming.md) and [step-by-step field guide in Chinese](internode-rpc-validation-zh.md). The driver's P1 and P2 presets cannot enable bidirectional rename or file transfer.
+
+Each tuning preset uses the same binary with different server settings before and after the change. Live runs need a multi-node cluster (Docker compose or two or more endpoints), a load tool (`warp` or `s3bench`), and a metrics sink.
 
 ## Prerequisites
 
@@ -11,7 +13,7 @@ Every stage is env-gated, so "before" and "after" run the *same binary* with dif
 | --- | --- |
 | RPC secret | Internode RPC fails closed: remote endpoints with default credentials and no `RUSTFS_RPC_SECRET` abort startup with `store init aborted: endpoints include remote nodes but ...` (`crates/ecstore/src/store/init.rs`). Set a non-default `RUSTFS_RPC_SECRET`, identical on every node. |
 | systemd start timeout | `deploy/build/rustfs.service` is `Type=notify` and ships `TimeoutStartSec=120s`; READY fires only after quorum. If freshly purged disks need longer, raise it in a drop-in rather than lowering it. |
-| Metrics export | RustFS has no Prometheus pull endpoint (`/admin/v3/realtime` is NDJSON, see `rustfs/src/admin/handlers/realtime.rs`); it pushes OTLP. Run an otel-collector (OTLP receiver → Prometheus exporter) and set `RUSTFS_OBS_ENDPOINT`, `RUSTFS_OBS_METRICS_EXPORT_ENABLED=true`, `RUSTFS_OBS_METER_INTERVAL=5`. For lock p99 also set `RUSTFS_OBJECT_LOCK_DIAG_ENABLE=true` (default off). |
+| Metrics export | RustFS has no Prometheus pull endpoint (the realtime management stream uses NDJSON); it pushes OTLP. Run an otel-collector (OTLP receiver → Prometheus exporter) and set `RUSTFS_OBS_ENDPOINT`, `RUSTFS_OBS_METRICS_EXPORT_ENABLED=true`, `RUSTFS_OBS_METER_INTERVAL=5`. For lock p99 also set `RUSTFS_OBJECT_LOCK_DIAG_ENABLE=true` (default off). |
 | Server env | `RUSTFS_INTERNODE_*` are **server** env. For p0/p1/p2, source the emitted `server-env.sh` on every node and restart before the run; the driver cannot mutate a running server. |
 
 ## Driver
@@ -97,6 +99,28 @@ Internode clients retain up to 8,192 locally reset streams per connection so lat
 Verify `RUSTFS_OBS_METRICS_EXPORT_ENABLED=true` and that the Collector exports the intended node/process identities. The client `success` outcome denotes an `Ok` tonic exchange. Interpret payload-level success using the returned operation result and operation error counters. RPC duration buckets use milliseconds and resolve sub-millisecond samples; object-lock duration buckets use seconds. The active-client metric counts the complete measured unary future, while tonic's transport concurrency limit ends when its HTTP response future completes. The two counts have different lifetimes. `BatchReadVersion` traffic requires the batch gate, such as `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=on` on compatible peers; verify actual batch request counts and keep that setting identical across A/B legs.
 
 ### Slow synchronous rename slots
+
+With detailed PUT metrics enabled, `set_disk_rename_batch_rpc_open` measures a successful `RenameDataBatch` call from invoking the Tonic client through receipt of the response stream. Look for the stage in the local PUT summary or the `rustfs_s3_put_object_stage_duration_ms` histogram. One batch contributes one observation regardless of its width. Routing, admission and canonical body preparation precede this interval. The existing `client_stream_to_first` starts after it. A peer can start disk work before returning headers, so the opening time may include server work. Check fallback, missing results and quarantined slots separately. An opened stream counts neither as a completed write nor as a quorum vote.
+
+For the opt-in bidirectional route, `set_disk_rename_stream_submit` includes session acquisition, bounded window admission and local handoff. Here `client_stream_to_first` includes transport time after handoff. Compare the sum of opening or submission, first response and last response for matched groups. A smaller submission time alone cannot quantify savings. Keep the disk sync policy, endpoint layout and batch eligibility fixed, and check per-slot dispatch and outcome counters alongside S3 success.
+
+For the bidirectional path, use the following detailed PUT stages to locate delays. Each name below has the prefix `set_disk_rename_stream_`. Keep clocks local to each process. The stages overlap existing intervals, so adding them to the group total would double-count work.
+
+| Stage | Recorded interval |
+|---|---|
+| `credit_wait` | Successful submission's peer window and process permit acquisition, in that order |
+| `peer_wait` | Peer batch-window acquisition, included in `credit_wait` |
+| `process_wait` | Process-wide permit acquisition after peer admission, included in `credit_wait` |
+| `order_wait` | Time from completing the proof until the sender can hand off its frame in sequence |
+| `order_held` | Exclusive turn through pending registration, handoff and signalling the next sender |
+| `sign` | Session-bound batch digest, nonce generation and both proofs, computed before waiting for publication order |
+| `send_queue` | Sender handoff until Tonic pulls the frame for encoding, including any downstream backpressure |
+| `dispatch_queue` | Verified batch task submission until the runtime starts polling the disk task |
+| `first_ready` | First disk completion until the reply stream takes it from the batch queue |
+
+Compare each change separately against a warm session at the same concurrency, encoded batch size and sampling rate. Keep the peer window at 32 outside controlled experiments. Check lock time alongside signing time and compare the two permit waits before attributing a queue increase to the peer. Only successfully handed-off frames contribute sender timing samples.
+
+A Tonic poll can precede a socket write. A rising wire-queue time may include scheduling, buffering or flow control. Inspect it alongside admission counters, server timings, quorum latency and per-success CPU. Capture peer losses and timeouts separately because interrupted groups can have fewer timing samples.
 
 For a diagnostic run, enable `RUSTFS_OBS_PUT_STAGE_METRICS_ENABLED=true` with the local stage summary or metrics export. Add `rustfs_ecstore::rename_slot_diag=trace` to the log filter. A completed unary slot in the synchronous fanout emits `set_disk_rename_slot_slow` when its total time from fanout setup reaches 50 ms.
 
@@ -295,6 +319,8 @@ Every stage rolls back by restoring the baseline column and restarting. P2 rollb
 
 ## Bidirectional GET experiment
 
+The [P0 field procedure](internode-rpc-validation-zh.md#p0-readversionstream) includes a dry run, cross-node content checks, independent PUT controls and a fault matrix.
+
 Use the [stream contract](../architecture/internode-bidirectional-rpc-streaming.md) and keep the historical transport tuning presets separate. Use isolated TLS peers with identical binaries, topology, cache warmup, inline policy, codec, HTTP/2 windows, drive budgets and load generators. Record effective settings after each restart. Leave both GET switches unset for A. Compare A against B with only `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=auto`, then separately against C with only `RUSTFS_GET_READ_VERSION_STREAM=on`. Test `auto` against unsupported peers separately. Verify actual method coverage from counters and reject a candidate that only exercised fallback.
 
 Use `rustfs_read_version_stream_total` with events `opened`, `request`, `response`, `cancelled`, `late`, `protocol_error` and `closed`. Compare `rustfs_read_version_stream_fallback_total` by reason, `rustfs_read_version_stream_active`, `rustfs_read_version_stream_queue_seconds`, `rustfs_read_version_stream_queue_depth` and `rustfs_read_version_stream_inflight`. Queue and in-flight distributions sample admission and dispatch. The stream timer includes connection establishment and queue time. Split out fallback because it can add a separate unary sample.
@@ -303,4 +329,4 @@ For queue pressure compare `node_wait`, `queue_wait`, `queue_admitted` and `busy
 
 Start with four nodes and four drives each. Measure random and hot GET, PUT and mixed traffic at 4 KiB, 32 KiB, 128 KiB and 1 MiB, concurrency 1, 16, 64 and 128. Include concurrency 256 for small objects and 4 MiB and 16 MiB controls. Capture inline hits, fanout, queue wait, stream requests, cancellations, fallback, disk read, rename and quorum times, CPU per success, memory, errors, throughput and p99 including control calls. Check versioned, encrypted, range and external-body reads, slow drives, reconnect, TLS rotation and shutdown separately from steady state.
 
-Qualify repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.
+Record repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. If a drift check fails, complete the remaining scheduled windows on the same configuration, retain every sample and report the failed gate. Investigate after the run, then make changes in a separate comparison. Integrity failures, lost resource isolation and exhausted budgets remain stop conditions. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.

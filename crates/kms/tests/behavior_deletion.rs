@@ -468,3 +468,80 @@ async fn the_background_sweep_never_removes_an_un_due_key() {
         .await
         .expect("a key the sweep left alone must still be cancellable");
 }
+
+/// A client that observed a previous plan must not cancel its replacement.
+#[tokio::test]
+async fn conditional_deletion_rejects_a_stale_plan_on_each_supported_provider() {
+    use common::{BackendKind, for_each_backend};
+    use rustfs_kms::{KeyStateEdit, OperationContext};
+    for_each_backend(|case| async move {
+        let id = &case.key_id;
+        let ctx = OperationContext::internal();
+        let service = case.kms.kms().await;
+        let enabled = service.observe_key_with_context(id, &ctx).await.expect("read initial key");
+        let mut guard = case.kms.manager().admin_write().await;
+        let first = guard
+            .update_key_state_if_current(id, &enabled.revision, KeyStateEdit::ScheduleDeletion(7), &ctx)
+            .await;
+        if !matches!(case.kind(), BackendKind::Local | BackendKind::VaultTransit) {
+            assert_unsupported_capability(first.map(|key| key.map(|seen| seen.metadata)), "conditional deletion planning");
+            return;
+        }
+        let plan = first.expect("schedule").expect("current revision");
+        assert_eq!(plan.metadata.key_state, KeyState::PendingDeletion);
+        let old = plan.revision;
+        assert!(
+            guard
+                .update_key_state_if_current(id, &enabled.revision, KeyStateEdit::CancelDeletion, &ctx)
+                .await
+                .expect("stale")
+                .is_none()
+        );
+        let cancelled = guard
+            .update_key_state_if_current(id, &old, KeyStateEdit::CancelDeletion, &ctx)
+            .await
+            .expect("cancel")
+            .expect("first plan");
+        assert_eq!(cancelled.metadata.key_state, KeyState::Enabled);
+        if case.kind() == BackendKind::VaultTransit {
+            assert_ne!(enabled.revision, cancelled.revision);
+            assert!(
+                guard
+                    .update_key_state_if_current(id, &enabled.revision, KeyStateEdit::ScheduleDeletion(7), &ctx)
+                    .await
+                    .expect("stale enabled state")
+                    .is_none()
+            );
+        }
+        let second = guard
+            .update_key_state_if_current(id, &cancelled.revision, KeyStateEdit::ScheduleDeletion(10), &ctx)
+            .await
+            .expect("reschedule")
+            .expect("second plan");
+        let new = second.revision;
+        assert_ne!(old, new);
+        assert!(
+            guard
+                .update_key_state_if_current(id, &old, KeyStateEdit::CancelDeletion, &ctx)
+                .await
+                .expect("stale cancel")
+                .is_none()
+        );
+        assert_eq!(
+            service
+                .observe_key_with_context(id, &ctx)
+                .await
+                .expect("current plan")
+                .revision,
+            new
+        );
+        let current = guard
+            .update_key_state_if_current(id, &new, KeyStateEdit::CancelDeletion, &ctx)
+            .await
+            .expect("cancel")
+            .expect("second plan");
+        assert_eq!(current.metadata.key_state, KeyState::Enabled);
+        assert!(current.metadata.deletion_date.is_none());
+    })
+    .await;
+}

@@ -14,63 +14,9 @@
 use super::disposition::record_task_disposition;
 /// The heal scheduler: queue consumption loop and its skip/metric helpers.
 use super::*;
-#[cfg(not(feature = "dst"))]
-use rustfs_heal_contracts::read_quorum::ReadQuorumWindow as QuorumCooldownWindow;
+use rustfs_madmin::heal_commands::ReadQuorumFailureScope;
 
-#[cfg(feature = "dst")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum QuorumCooldownWindow {
-    Witnessed {
-        bucket: String,
-        object: String,
-        until: HealInstant,
-    },
-    Cooling {
-        until: HealInstant,
-    },
-}
-
-#[cfg(feature = "dst")]
-impl QuorumCooldownWindow {
-    const WINDOW: Duration = Duration::from_secs(2);
-
-    fn first_failure(bucket: &str, object: &str, now: HealInstant) -> Self {
-        Self::Witnessed {
-            bucket: bucket.into(),
-            object: object.into(),
-            until: now + Self::WINDOW,
-        }
-    }
-
-    fn observe_failure(&mut self, bucket: &str, object: &str, now: HealInstant) {
-        if self.expires_at() <= now {
-            *self = Self::first_failure(bucket, object, now);
-        } else if let Self::Witnessed {
-            bucket: first_bucket,
-            object: first_object,
-            ..
-        } = self
-            && (first_bucket.as_str(), first_object.as_str()) != (bucket, object)
-        {
-            *self = Self::Cooling {
-                until: now + Self::WINDOW,
-            };
-        }
-    }
-
-    fn expires_at(&self) -> HealInstant {
-        match self {
-            Self::Witnessed { until, .. } | Self::Cooling { until } => *until,
-        }
-    }
-
-    fn cooling_until(&self, now: HealInstant) -> Option<HealInstant> {
-        match self {
-            Self::Cooling { until } if *until > now => Some(*until),
-            _ => None,
-        }
-    }
-}
+type QuorumCooldownWindow = rustfs_heal_contracts::read_quorum::ReadQuorumWindow<HealInstant>;
 
 #[cfg(test)]
 pub(super) struct RescanHandoffTestHook {
@@ -158,7 +104,14 @@ pub(super) fn running_mainline_pacer_with_runtime(
     })
 }
 
-pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), QuorumCooldownWindow>>;
+pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), SetQuorumBackoff>>;
+
+pub(super) struct SetQuorumBackoff {
+    window: QuorumCooldownWindow,
+    // A late completion can start the next witness window before dispatch.
+    // Preserve the previous cooldown's turn independently of that witness.
+    mrf_turn: bool,
+}
 
 fn request_bypasses_quorum_cooldown(request: &HealRequest) -> bool {
     request.force_start || request.source == HealRequestSource::Admin || request.priority > HealPriority::Normal
@@ -172,25 +125,68 @@ fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
 }
 
 fn cooling_sets(cooldowns: &QuorumCooldowns, now: HealInstant) -> HashSet<(usize, usize)> {
-    let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    windows.retain(|_, window| window.expires_at() > now);
+    // A replay poll must not consume the scheduler's expiry handoff.
+    let windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     windows
         .iter()
-        .filter_map(|(&set, window)| window.cooling_until(now).map(|_| set))
+        .filter_map(|(&set, state)| state.window.cooling_until(now).map(|_| set))
         .collect()
+}
+
+fn durable_mrf_set(request: &HealRequest) -> Option<(usize, usize)> {
+    if request.source == HealRequestSource::Mrf && request.expected_mrf_bucket_incarnation_id.is_some() {
+        cooldown_scope(request)
+    } else {
+        None
+    }
+}
+
+// Called with active and queue locked, so completions cannot replace a window
+// between this snapshot and dispatch. Only scan queued work on expiry.
+fn mrf_handoffs(cooldowns: &QuorumCooldowns, queue: &PriorityHealQueue, now: HealInstant) -> HashSet<(usize, usize)> {
+    let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut waiting = HashSet::new();
+    if windows
+        .values()
+        .any(|state| state.mrf_turn && state.window.cooling_until(now).is_none())
+    {
+        waiting.extend(queue.requests().filter_map(durable_mrf_set).filter(|set| {
+            windows
+                .get(set)
+                .is_some_and(|state| state.mrf_turn && state.window.cooling_until(now).is_none())
+        }));
+    }
+    windows.retain(|set, state| {
+        state.mrf_turn &= state.window.cooling_until(now).is_some() || waiting.contains(set);
+        state.window.expires_at() > now || state.mrf_turn
+    });
+    waiting
 }
 
 fn cooling(request: &HealRequest, sets: &HashSet<(usize, usize)>) -> bool {
     !sets.is_empty() && cooldown_scope(request).is_some_and(|set| sets.contains(&set))
 }
 
-fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: HealInstant) {
+pub(super) fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: HealInstant) {
     use std::collections::hash_map::Entry;
     let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match windows.entry(set) {
-        Entry::Occupied(mut entry) => entry.get_mut().observe_failure(key.0, key.1, now),
+        Entry::Occupied(mut entry) => {
+            let state = entry.get_mut();
+            let was_cooling = state.window.cooling_until(now).is_some();
+            state.window.observe_failure(key.0, key.1, now);
+            if !was_cooling && let Some(until) = state.window.cooling_until(now) {
+                state.mrf_turn = true;
+                drop(windows);
+                counter!("rustfs_heal_quorum_cooldowns_total").increment(1);
+                counter!("rustfs_heal_quorum_cooldown_seconds_total").increment(until.saturating_duration_since(now).as_secs());
+            }
+        }
         Entry::Vacant(entry) => {
-            entry.insert(QuorumCooldownWindow::first_failure(key.0, key.1, now));
+            entry.insert(SetQuorumBackoff {
+                window: QuorumCooldownWindow::first_failure(key.0, key.1, now),
+                mrf_turn: false,
+            });
         }
     }
 }
@@ -198,7 +194,13 @@ fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), 
 #[cfg(test)]
 #[test]
 fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
+    #[cfg(not(feature = "dst"))]
     let now = HealRuntime::prod().now_instant();
+    #[cfg(feature = "dst")]
+    let now = {
+        use rustfs_dst_runtime::clock::{Clock as _, SimClock};
+        HealInstant::from_sim(SimClock::new().now_instant())
+    };
     let windows = QuorumCooldowns::default();
     let request = |pool, set| {
         let mut request = HealRequest::new(
@@ -243,6 +245,44 @@ fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
 }
 
 impl HealManager {
+    // Replay samples may go stale during bucket identity resolution. Recheck
+    // under the admission locks and leave capacity for a runnable healthy set.
+    pub(super) fn mrf_standby_full(
+        cooldowns: &QuorumCooldowns,
+        runtime: &HealRuntime,
+        request: &HealRequest,
+        active: &HashMap<String, Arc<HealTask>>,
+        queue: &PriorityHealQueue,
+        capacity: usize,
+    ) -> bool {
+        let Some(set) = durable_mrf_set(request) else { return false };
+        if !cooldowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&set)
+            .is_some_and(|state| state.window.cooling_until(runtime.now_instant()).is_some())
+        {
+            return false;
+        }
+        let normal_capacity = capacity.saturating_sub(best_effort_queue_reserve(capacity));
+        queue.len() >= normal_capacity.saturating_sub(1)
+            || queue.requests().any(|other| durable_mrf_set(other) == Some(set))
+            || active.values().any(|task| {
+                task.source == HealRequestSource::Mrf
+                    && task.expected_mrf_bucket_incarnation_id.is_some()
+                    && matches!(task.heal_type, HealType::Object { .. })
+                    && task.options.pool_index.zip(task.options.set_index) == Some(set)
+            })
+    }
+
+    #[cfg(test)]
+    pub(in crate::heal) fn cool_set_for_test(&self, set: (usize, usize)) {
+        let now = self.runtime.now_instant();
+        for key in ["a", "b"] {
+            record_read_quorum_failure(&self.quorum_cooldowns, set, ("bucket", key), now);
+        }
+    }
+
     pub(in crate::heal) fn read_quorum_cooling_sets(&self, now: HealInstant) -> HashSet<(usize, usize)> {
         cooling_sets(&self.quorum_cooldowns, now)
     }
@@ -280,7 +320,7 @@ impl HealManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .values()
-                    .filter_map(|window| window.cooling_until(now))
+                    .filter_map(|state| state.window.cooling_until(now))
                     .min();
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
@@ -387,7 +427,9 @@ impl HealManager {
 
         let mut queue = heal_queue.lock().await;
         // Snapshot under the active-task lock, in the same order as completion.
-        let cooldowns = cooling_sets(quorum_cooldowns, runtime.now_instant());
+        let now = runtime.now_instant();
+        let cooldowns = cooling_sets(quorum_cooldowns, now);
+        let mut handoffs = mrf_handoffs(quorum_cooldowns, &queue, now);
         let has_deferred_metadata = !queued_pool_metadata.lock().deferred.is_empty();
         if has_deferred_metadata {
             let mut retrying = retrying_heals.lock().await;
@@ -414,7 +456,8 @@ impl HealManager {
                 let mut metadata_payloads = queued_pool_metadata.lock();
                 let (selected_request, skipped_sets) = queue.pop_runnable_with_fairness(
                     |request| {
-                        if cooling(request, &cooldowns) {
+                        if cooling(request, &cooldowns) || (is_best_effort_source(request.source) && cooling(request, &handoffs))
+                        {
                             return false;
                         }
                         // Physical metadata repair requires exclusive use of its set
@@ -443,6 +486,15 @@ impl HealManager {
             }
 
             if let Some(mut request) = selected_request {
+                if let Some(set) = durable_mrf_set(&request)
+                    && handoffs.remove(&set)
+                    && let Some(state) = quorum_cooldowns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&set)
+                {
+                    state.mrf_turn = false;
+                }
                 // Automatic erasure-set heals (replacement, unclean-shutdown
                 // recovery and pool-metadata recovery) have their own durable
                 // retry budget and resume from a checkpoint. A generic task
@@ -660,7 +712,7 @@ impl HealManager {
                     let current_owner = active_heals_guard.get(&task_id);
                     let owns_completion = current_owner.is_some_and(|owner| Arc::ptr_eq(owner, &task));
                     if owns_completion
-                        && let Some((set, cooldowns)) = quorum_scope
+                        && let Some((set, ref cooldowns)) = quorum_scope
                         && let HealType::Object { bucket, object, .. } = &task.heal_type
                         && matches!(
                             &result,
@@ -670,7 +722,20 @@ impl HealManager {
                             )) | Err(Error::Disk(crate::heal::DiskError::ErasureReadQuorum))
                         )
                     {
-                        record_read_quorum_failure(&cooldowns, set, (bucket, object), runtime_for_spawn.now_instant());
+                        let scope = completed_status_entry
+                            .outcome
+                            .as_ref()
+                            .map(|outcome| outcome.read_quorum_failure_scope)
+                            .unwrap_or_default();
+                        let label = match scope {
+                            ReadQuorumFailureScope::Object => "object",
+                            ReadQuorumFailureScope::ErasureSet => "set",
+                            ReadQuorumFailureScope::Unknown => "unknown",
+                        };
+                        counter!("rustfs_heal_read_quorum_failures_total", "scope" => label).increment(1);
+                        if scope != ReadQuorumFailureScope::Object {
+                            record_read_quorum_failure(cooldowns, set, (bucket, object), runtime_for_spawn.now_instant());
+                        }
                     }
                     if !owns_completion {
                         retry_request_for_queue = None;
@@ -1003,7 +1068,25 @@ impl HealManager {
 
                                 #[cfg(test)]
                                 tests::admin_overlap::pause_before_retry_queue(&retry_request_id).await;
+                                let standby_active = if durable_mrf_set(&retry_request).is_some() {
+                                    Some(retry_active_heals.lock().await)
+                                } else {
+                                    None
+                                };
                                 let mut queue = retry_heal_queue.lock().await;
+                                if let (Some(active), Some((_, cooldowns))) = (&standby_active, &quorum_scope)
+                                    && Self::mrf_standby_full(
+                                        cooldowns,
+                                        &retry_runtime,
+                                        &retry_request,
+                                        active,
+                                        &queue,
+                                        retry_config.queue_size,
+                                    )
+                                {
+                                    continue;
+                                }
+                                drop(standby_active);
                                 let mut retrying = retrying_heals_for_spawn.lock().await;
                                 // Cancellation may win after the backoff checks but
                                 // before queue acquisition. Keep ownership through

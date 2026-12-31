@@ -51,123 +51,79 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::GetBucketCors {
     const METRIC: S3Operation = S3Operation::GetBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketCorsAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketCorsAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let stored = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_cors(request.input().bucket.as_str())
-                .await?;
-            let config = dto_values::stored_config(&stored, parse_cors_dto)?;
-            Ok(Resp::new(dto::GetBucketCorsOutput {
-                cors_rules: config.cors_rules,
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let stored = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_cors(request.input().bucket.as_str())
+            .await?;
+        let config = dto_values::stored_config(&stored, parse_cors_dto)?;
+        Ok(Resp::new(dto::GetBucketCorsOutput {
+            cors_rules: config.cors_rules,
+        }))
+    });
 }
 
 impl Served for dto::DeleteBucketEncryption {
     const METRIC: S3Operation = S3Operation::DeleteBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketEncryptionAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketEncryptionAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let bucket = request.input().bucket.as_str();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
-                return super::s3_express::execute_delete_bucket_encryption(context.as_deref(), &target).await;
-            }
-            DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_encryption(envelope, bucket)
-                .await?;
-            Ok(Resp::new(dto::DeleteBucketEncryptionOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let bucket = request.input().bucket.as_str();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+            return super::s3_express::execute_delete_bucket_encryption(context.as_deref(), &target).await;
+        }
+        DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_encryption(envelope, bucket)
+            .await?;
+        Ok(Resp::new(dto::DeleteBucketEncryptionOutput::default()))
+    });
 }
 
 impl Served for dto::PutBucketEncryption {
     const METRIC: S3Operation = S3Operation::PutBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketEncryptionAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketEncryptionAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_put_bucket_encryption(
-                    context.as_deref(),
-                    &target,
-                    input.server_side_encryption_configuration,
-                )
-                .await;
-            }
-            let prepared = serialize_bucket_encryption_dto(&input.server_side_encryption_configuration)
-                .map_err(|err| s3_error!(MalformedXML, "{err}"))
-                .and_then(|bytes| parse_bucket_encryption(&bytes).map_err(|err| s3_error!(MalformedXML, "{err}")));
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_encryption(envelope, input.bucket.as_str(), prepared)
-                .await?;
-            Ok(Resp::new(dto::PutBucketEncryptionOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_put_bucket_encryption(
+                context.as_deref(),
+                &target,
+                input.server_side_encryption_configuration,
+            )
+            .await;
+        }
+        let prepared = serialize_bucket_encryption_dto(&input.server_side_encryption_configuration)
+            .map_err(|err| s3_error!(MalformedXML, "{err}"))
+            .and_then(|bytes| parse_bucket_encryption(&bytes).map_err(|err| s3_error!(MalformedXML, "{err}")));
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_encryption(envelope, input.bucket.as_str(), prepared)
+            .await?;
+        Ok(Resp::new(dto::PutBucketEncryptionOutput::default()))
+    });
 }
 
 impl Served for dto::GetBucketEncryption {
     const METRIC: S3Operation = S3Operation::GetBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketEncryptionAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketEncryptionAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let bucket = request.input().bucket.as_str();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
-                return super::s3_express::execute_get_bucket_encryption(context.as_deref(), &target).await;
-            }
-            let stored = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_encryption(bucket)
-                .await?;
-            let config = dto_values::stored_config(&stored, parse_bucket_encryption_dto)?;
-            Ok(Resp::new(dto::GetBucketEncryptionOutput {
-                server_side_encryption_configuration: Some(config),
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let bucket = request.input().bucket.as_str();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+            return super::s3_express::execute_get_bucket_encryption(context.as_deref(), &target).await;
+        }
+        let stored = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_encryption(bucket)
+            .await?;
+        let config = dto_values::stored_config(&stored, parse_bucket_encryption_dto)?;
+        Ok(Resp::new(dto::GetBucketEncryptionOutput {
+            server_side_encryption_configuration: Some(config),
+        }))
+    });
 }
 
 impl Served for dto::DeleteBucketTagging {
@@ -177,212 +133,129 @@ impl Served for dto::DeleteBucketTagging {
         Box::pin(async move { authorize_bucket_tag_deletion(envelope, request.input().bucket.as_str()).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_tagging(envelope, request.input().bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::DeleteBucketTaggingOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_tagging(envelope, request.input().bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::DeleteBucketTaggingOutput::default()))
+    });
 }
 
 impl Served for dto::PutBucketTagging {
     const METRIC: S3Operation = S3Operation::PutBucketTagging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketTaggingAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketTaggingAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let tagging = PersistedTagging {
-                tag_set: input
-                    .tagging
-                    .tag_set
-                    .into_iter()
-                    .map(|tag| PersistedTag {
-                        key: tag.key,
-                        value: tag.value,
-                    })
-                    .collect(),
-            };
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_tagging(envelope, input.bucket.as_str(), tagging)
-                .await?;
-            Ok(Resp::new(dto::PutBucketTaggingOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let tagging = PersistedTagging {
+            tag_set: input
+                .tagging
+                .tag_set
+                .into_iter()
+                .map(|tag| PersistedTag {
+                    key: tag.key,
+                    value: tag.value,
+                })
+                .collect(),
+        };
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_tagging(envelope, input.bucket.as_str(), tagging)
+            .await?;
+        Ok(Resp::new(dto::PutBucketTaggingOutput::default()))
+    });
 }
 
 impl Served for dto::GetBucketTagging {
     const METRIC: S3Operation = S3Operation::GetBucketTagging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketTaggingAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketTaggingAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let stored = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_tagging(request.input().bucket.as_str())
-                .await?;
-            let config = dto_values::stored_config(&stored, parse_tagging_dto)?;
-            Ok(Resp::new(dto::GetBucketTaggingOutput { tag_set: config.tag_set }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let stored = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_tagging(request.input().bucket.as_str())
+            .await?;
+        let config = dto_values::stored_config(&stored, parse_tagging_dto)?;
+        Ok(Resp::new(dto::GetBucketTaggingOutput { tag_set: config.tag_set }))
+    });
 }
 
 impl Served for dto::PutBucketCors {
     const METRIC: S3Operation = S3Operation::PutBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketCorsAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketCorsAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_cors(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_cors(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::DeleteBucketCors {
     const METRIC: S3Operation = S3Operation::DeleteBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketCorsAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketCorsAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_cors(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_cors(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::GetPublicAccessBlock {
     const METRIC: S3Operation = S3Operation::GetPublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketPublicAccessBlockAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketPublicAccessBlockAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let stored = DefaultBucketUsecase::with_context(context)
-                .execute_get_public_access_block(request.input().bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::GetPublicAccessBlockOutput {
-                public_access_block_configuration: Some(dto::PublicAccessBlockConfiguration {
-                    block_public_acls: Some(stored.block_public_acls.unwrap_or(false)),
-                    ignore_public_acls: Some(stored.ignore_public_acls.unwrap_or(false)),
-                    block_public_policy: Some(stored.block_public_policy.unwrap_or(false)),
-                    restrict_public_buckets: Some(stored.restrict_public_buckets.unwrap_or(false)),
-                }),
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let stored = DefaultBucketUsecase::with_context(context)
+            .execute_get_public_access_block(request.input().bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::GetPublicAccessBlockOutput {
+            public_access_block_configuration: Some(dto::PublicAccessBlockConfiguration {
+                block_public_acls: Some(stored.block_public_acls.unwrap_or(false)),
+                ignore_public_acls: Some(stored.ignore_public_acls.unwrap_or(false)),
+                block_public_policy: Some(stored.block_public_policy.unwrap_or(false)),
+                restrict_public_buckets: Some(stored.restrict_public_buckets.unwrap_or(false)),
+            }),
+        }))
+    });
 }
 
 impl Served for dto::PutPublicAccessBlock {
     const METRIC: S3Operation = S3Operation::PutPublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPublicAccessBlockAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketPublicAccessBlockAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let config = input.public_access_block_configuration;
-            let prepared = PersistedPublicAccessBlockConfiguration {
-                block_public_acls: config.block_public_acls,
-                ignore_public_acls: config.ignore_public_acls,
-                block_public_policy: config.block_public_policy,
-                restrict_public_buckets: config.restrict_public_buckets,
-            };
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_public_access_block(envelope, input.bucket.as_str(), Ok(prepared))
-                .await?;
-            Ok(Resp::new(dto::PutPublicAccessBlockOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let config = input.public_access_block_configuration;
+        let prepared = PersistedPublicAccessBlockConfiguration {
+            block_public_acls: config.block_public_acls,
+            ignore_public_acls: config.ignore_public_acls,
+            block_public_policy: config.block_public_policy,
+            restrict_public_buckets: config.restrict_public_buckets,
+        };
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_public_access_block(envelope, input.bucket.as_str(), Ok(prepared))
+            .await?;
+        Ok(Resp::new(dto::PutPublicAccessBlockOutput::default()))
+    });
 }
 
 impl Served for dto::DeletePublicAccessBlock {
     const METRIC: S3Operation = S3Operation::DeletePublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketPublicAccessBlockAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketPublicAccessBlockAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            DefaultBucketUsecase::with_context(context)
-                .execute_delete_public_access_block(envelope, request.input().bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::DeletePublicAccessBlockOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        DefaultBucketUsecase::with_context(context)
+            .execute_delete_public_access_block(envelope, request.input().bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::DeletePublicAccessBlockOutput::default()))
+    });
 }

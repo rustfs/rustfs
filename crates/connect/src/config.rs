@@ -233,7 +233,7 @@ fn read_proxy_secret(path: PathBuf, maximum: usize) -> Result<Zeroizing<String>,
         source,
     })?;
     if !opened.is_file()
-        || opened.uid() != process_uid()
+        || opened.uid() != crate::process_uid()
         || opened.dev() != initial.dev()
         || opened.ino() != initial.ino()
         || opened.len() > maximum as u64 + 2
@@ -251,13 +251,6 @@ fn read_proxy_secret(path: PathBuf, maximum: usize) -> Result<Zeroizing<String>,
     let value = Zeroizing::new(String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| ProxyConfigError::Authentication)?);
     validate_proxy_secret(&value, maximum)?;
     Ok(value)
-}
-
-#[cfg(unix)]
-// SAFETY: geteuid has no pointer arguments or caller preconditions.
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    unsafe { libc::geteuid() }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -601,6 +601,19 @@ pub(crate) fn identity_config_error(message: &'static str) -> Error {
     Error::other(BucketIdentityConfigError(message))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("bucket incarnation sidecar is missing for new-format metadata: {0}")]
+struct MissingIncarnationSidecar(String);
+
+impl Error {
+    /// Identifies the strict metadata read that found no sidecar for this bucket.
+    pub fn is_missing_incarnation_sidecar(&self, bucket: &str) -> bool {
+        matches!(self, Self::Io(error) if error.get_ref()
+            .and_then(|source| source.downcast_ref::<MissingIncarnationSidecar>())
+            .is_some_and(|missing| missing.0 == bucket))
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BucketIdentityRecordV1 {
@@ -785,6 +798,27 @@ impl Default for BucketMetadata {
             bucket_acl_config: Default::default(),
         }
     }
+}
+
+// Clear the cached value before decoding. Nonempty bytes with no parsed
+// value retain the failure for readers. Keep a distinct warning site per config.
+macro_rules! refresh_config {
+    ($metadata:ident, $name:literal, $decode:path, $raw:ident => $parsed:ident) => {
+        $metadata.$parsed = None;
+        if !$metadata.$raw.is_empty()
+            && let Err(e) = $decode(&$metadata.$raw).map(|c| $metadata.$parsed = Some(c))
+        {
+            tracing::warn!(
+                event = "bucket_metadata_parse_failed",
+                component = "ecstore",
+                subsystem = "bucket_metadata",
+                bucket = %$metadata.name,
+                config = $name,
+                error = %e,
+                "Failed to parse bucket metadata config"
+            );
+        }
+    };
 }
 
 impl BucketMetadata {
@@ -1918,7 +1952,7 @@ impl BucketMetadata {
 
     fn parse_policy_config(&mut self) -> Result<()> {
         if !self.policy_config_json.is_empty() {
-            self.policy_config = Some(serde_json::from_slice(&self.policy_config_json)?);
+            self.policy_config = Some(BucketPolicy::from_stored_json(&self.policy_config_json)?);
         } else {
             self.policy_config = None;
         }
@@ -1927,35 +1961,8 @@ impl BucketMetadata {
 
     /// Parse only the configuration used for foreground write/delete admission.
     pub(super) fn parse_admission_configs(&mut self) {
-        self.object_lock_config = None;
-        if !self.object_lock_config_xml.is_empty()
-            && let Err(e) =
-                deserialize::<ObjectLockConfiguration>(&self.object_lock_config_xml).map(|c| self.object_lock_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "object_lock",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.quota_config = None;
-        if !self.quota_config_json.is_empty()
-            && let Err(e) = serde_json::from_slice(&self.quota_config_json).map(|c| self.quota_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "quota",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
+        refresh_config!(self, "object_lock", deserialize, object_lock_config_xml => object_lock_config);
+        refresh_config!(self, "quota", serde_json::from_slice, quota_config_json => quota_config);
     }
 
     /// Decode every stored sub-configuration into its typed field.
@@ -2004,96 +2011,13 @@ impl BucketMetadata {
                 "Failed to parse bucket metadata config"
             );
         }
-        self.notification_config = None;
-        if !self.notification_config_xml.is_empty()
-            && let Err(e) = deserialize::<NotificationConfiguration>(&self.notification_config_xml)
-                .map(|c| self.notification_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "notification",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.lifecycle_config = None;
-        if !self.lifecycle_config_xml.is_empty()
-            && let Err(e) = deserialize::<PersistedLifecycleConfiguration>(&self.lifecycle_config_xml)
-                .map(|c| self.lifecycle_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "lifecycle",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
+        refresh_config!(self, "notification", deserialize, notification_config_xml => notification_config);
+        refresh_config!(self, "lifecycle", deserialize, lifecycle_config_xml => lifecycle_config);
         self.parse_admission_configs();
-        self.versioning_config = None;
-        if !self.versioning_config_xml.is_empty()
-            && let Err(e) =
-                deserialize::<VersioningConfiguration>(&self.versioning_config_xml).map(|c| self.versioning_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "versioning",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.sse_config = None;
-        if !self.encryption_config_xml.is_empty()
-            && let Err(e) =
-                deserialize::<ServerSideEncryptionConfiguration>(&self.encryption_config_xml).map(|c| self.sse_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "encryption",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.tagging_config = None;
-        if !self.tagging_config_xml.is_empty()
-            && let Err(e) = deserialize::<Tagging>(&self.tagging_config_xml).map(|c| self.tagging_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "tagging",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.replication_config = None;
-        if !self.replication_config_xml.is_empty()
-            && let Err(e) = deserialize::<PersistedReplicationConfiguration>(&self.replication_config_xml)
-                .map(|c| self.replication_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "replication",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
+        refresh_config!(self, "versioning", deserialize, versioning_config_xml => versioning_config);
+        refresh_config!(self, "encryption", deserialize, encryption_config_xml => sse_config);
+        refresh_config!(self, "tagging", deserialize, tagging_config_xml => tagging_config);
+        refresh_config!(self, "replication", deserialize, replication_config_xml => replication_config);
         // A stored targets blob that cannot be decoded must not collapse into
         // the empty target set: that is indistinguishable from "no replication
         // configured", so replication stops and no caller ever sees an error
@@ -2118,93 +2042,12 @@ impl BucketMetadata {
         } else {
             self.bucket_target_config = Some(BucketTargets::default());
         }
-        self.cors_config = None;
-        if !self.cors_config_xml.is_empty()
-            && let Err(e) = deserialize::<CORSConfiguration>(&self.cors_config_xml).map(|c| self.cors_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "cors",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.logging_config = None;
-        if !self.logging_config_xml.is_empty()
-            && let Err(e) = deserialize::<BucketLoggingStatus>(&self.logging_config_xml).map(|c| self.logging_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "logging",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.website_config = None;
-        if !self.website_config_xml.is_empty()
-            && let Err(e) = deserialize::<WebsiteConfiguration>(&self.website_config_xml).map(|c| self.website_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "website",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.accelerate_config = None;
-        if !self.accelerate_config_xml.is_empty()
-            && let Err(e) =
-                deserialize::<AccelerateConfiguration>(&self.accelerate_config_xml).map(|c| self.accelerate_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "accelerate",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.request_payment_config = None;
-        if !self.request_payment_config_xml.is_empty()
-            && let Err(e) = deserialize::<RequestPaymentConfiguration>(&self.request_payment_config_xml)
-                .map(|c| self.request_payment_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "request_payment",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
-        self.public_access_block_config = None;
-        if !self.public_access_block_config_xml.is_empty()
-            && let Err(e) = deserialize::<PublicAccessBlockConfiguration>(&self.public_access_block_config_xml)
-                .map(|c| self.public_access_block_config = Some(c))
-        {
-            tracing::warn!(
-                event = "bucket_metadata_parse_failed",
-                component = "ecstore",
-                subsystem = "bucket_metadata",
-                bucket = %self.name,
-                config = "public_access_block",
-                error = %e,
-                "Failed to parse bucket metadata config"
-            );
-        }
+        refresh_config!(self, "cors", deserialize, cors_config_xml => cors_config);
+        refresh_config!(self, "logging", deserialize, logging_config_xml => logging_config);
+        refresh_config!(self, "website", deserialize, website_config_xml => website_config);
+        refresh_config!(self, "accelerate", deserialize, accelerate_config_xml => accelerate_config);
+        refresh_config!(self, "request_payment", deserialize, request_payment_config_xml => request_payment_config);
+        refresh_config!(self, "public_access_block", deserialize, public_access_block_config_xml => public_access_block_config);
         if !self.bucket_acl_config_json.is_empty()
             && let Err(e) = String::from_utf8(self.bucket_acl_config_json.clone()).map(|acl| self.bucket_acl_config = Some(acl))
         {
@@ -2331,9 +2174,7 @@ async fn load_bucket_metadata_inner(
                 && (bm.is_uncommitted_creation_intent()
                     || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
             if !allow_missing_sidecar {
-                return Err(Error::other(format!(
-                    "bucket incarnation sidecar is missing for new-format metadata: {bucket}"
-                )));
+                return Err(Error::other(MissingIncarnationSidecar(bucket.to_owned())));
             }
             bm.bucket_incarnation_sidecar = false;
         }
@@ -3526,6 +3367,22 @@ mod test {
         // Corrupted payloads must degrade to "no override", never to a tier.
         bm.durability_config_json = b"not-json".to_vec();
         assert!(bm.durability_config().is_none());
+    }
+
+    #[test]
+    fn legacy_null_if_exists_loads_only_from_stored_bucket_metadata() {
+        use crate::storage_api_contracts::bucket::ManagedBucketConfigMutation;
+
+        let policy_json = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::example-bucket/*","Condition":{"NullIfExists":{"aws:UserAgent":"false"}}}]}"#.to_vec();
+        let mut bm = BucketMetadata::new("example-bucket");
+        bm.policy_config_json = policy_json.clone();
+        bm.parse_policy_config().expect("reload persisted bucket policy");
+        let policy = bm.policy_config.as_ref().unwrap();
+        assert!(serde_json::to_string(policy).unwrap().contains("NullIfExists"));
+        assert!(
+            bm.managed_config_mutation_data(ManagedBucketConfigMutation::PutPolicy { policy_json })
+                .is_err()
+        );
     }
 
     /// After policy deletion (policy_config_json cleared), parse_policy_config sets policy_config to None.

@@ -142,6 +142,7 @@ impl std::error::Error for TcpServiceError {
     }
 }
 
+#[derive(Default)]
 struct TcpExternalBody(super::layer::ForegroundResponseBody<tower_http::body::UnsyncBoxBody<Bytes, EdgeError>>);
 
 impl http_body::Body for TcpExternalBody {
@@ -3158,6 +3159,7 @@ async fn start_http_server_inner(
             }
         };
         let graceful = GracefulShutdown::new();
+        let external_stopped = Arc::new(AtomicBool::new(false));
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
         let internode_rpc_shutdown = tokio_util::sync::CancellationToken::new();
         debug!(
@@ -3168,13 +3170,24 @@ async fn start_http_server_inner(
             "HTTP accept loop started"
         );
 
-        'accept_root: loop {
+        // Keep the same listener and connection cap for peer redials. New
+        // external requests are rejected as soon as the drain starts.
+        let stop = async {
+            if !stopped_during_warmup {
+                let _ = shutdown_rx.recv().await;
+            }
+            let deadline = tokio::time::Instant::now() + http_graceful_shutdown_timeout;
+            if role == ListenerRole::Data {
+                external_stopped.store(true, Ordering::Release);
+                // Reserve at least half the original budget for the HTTP drain.
+                super::vector::drain_peer_workers(&server_ctx, deadline - http_graceful_shutdown_timeout / 2).await;
+            }
+            deadline
+        };
+        tokio::pin!(stop);
+        let deadline = 'accept_root: loop {
             tasks.reap_ready();
             trace!("Waiting for new connection");
-            if stopped_during_warmup || !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty))
-            {
-                break;
-            }
             // Keep the original queued permit future while observing child completion.
             let connection_permit = match &connection_limiter {
                 None => None,
@@ -3194,7 +3207,7 @@ async fn start_http_server_inner(
                         loop {
                             tokio::select! {
                                 biased;
-                                _ = shutdown_rx.recv() => {
+                                deadline = &mut stop => {
                             info!(
                                 event = EVENT_HTTP_ACCEPT_LOOP_STATE,
                                 component = LOG_COMPONENT_SERVER,
@@ -3202,11 +3215,11 @@ async fn start_http_server_inner(
                                 state = "shutdown_signal_received",
                                 "HTTP accept loop state changed"
                             );
-                                    break 'accept_root;
+                                    break 'accept_root deadline;
                                 }
                                 result = permit.as_mut() => match result {
                                     Ok(permit) => break Some(permit),
-                                    Err(_) => break 'accept_root,
+                                    Err(_) => break 'accept_root tokio::time::Instant::now() + http_graceful_shutdown_timeout,
                                 },
                                 () = tasks.reap_one() => {}
                             }
@@ -3220,7 +3233,7 @@ async fn start_http_server_inner(
                     loop {
                         tokio::select! {
                             biased;
-                            _ = shutdown_rx.recv() => {
+                            deadline = &mut stop => {
                             info!(
                                 event = EVENT_HTTP_ACCEPT_LOOP_STATE,
                                 component = LOG_COMPONENT_SERVER,
@@ -3228,7 +3241,7 @@ async fn start_http_server_inner(
                                 state = "shutdown_signal_received",
                                 "HTTP accept loop state changed"
                             );
-                                break 'accept_root;
+                                break 'accept_root deadline;
                             }
                             res = listener.accept() => match res {
                                 Ok(conn) => break conn,
@@ -3253,7 +3266,7 @@ async fn start_http_server_inner(
                     loop {
                         tokio::select! {
                             biased;
-                            _ = shutdown_rx.recv() => {
+                            deadline = &mut stop => {
                             info!(
                                 event = EVENT_HTTP_ACCEPT_LOOP_STATE,
                                 component = LOG_COMPONENT_SERVER,
@@ -3261,7 +3274,7 @@ async fn start_http_server_inner(
                                 state = "shutdown_signal_received",
                                 "HTTP accept loop state changed"
                             );
-                                break 'accept_root;
+                                break 'accept_root deadline;
                             }
                             res = listener.accept() => match res {
                                 Ok(conn) => break conn,
@@ -3282,8 +3295,8 @@ async fn start_http_server_inner(
                     }
                 }
             };
-            if !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)) {
-                break;
+            if let Some(deadline) = futures::FutureExt::now_or_never(stop.as_mut()) {
+                break deadline;
             }
             configure_accepted_socket(&socket);
 
@@ -3302,6 +3315,7 @@ async fn start_http_server_inner(
                 rate_limit_layer: api_rate_limit_layer.clone(),
                 server_ctx: Arc::clone(&server_ctx),
                 tls_handshake_timeout: Duration::from_secs(http1_header_read_timeout),
+                external_stopped: Arc::clone(&external_stopped),
                 tls_handshake_stop: tls_handshake_stop.clone(),
                 internode_rpc_shutdown: internode_rpc_shutdown.clone(),
                 request_body_idle_timeout: http_request_body_read_timeout,
@@ -3328,7 +3342,7 @@ async fn start_http_server_inner(
             }
             #[cfg(not(test))]
             let _ = connection_task;
-        }
+        };
 
         let active_connections = graceful.count();
         if active_connections > 0 {
@@ -3356,7 +3370,6 @@ async fn start_http_server_inner(
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
         let unverified_h3 = false;
-        let deadline = tokio::time::Instant::now() + http_graceful_shutdown_timeout;
         if let Some(task) = &tls_reload_task {
             task.request_stop();
         }
@@ -3473,6 +3486,7 @@ struct ConnectionContext {
     /// the existing slow-client bound for the pre-request phase, and is pre-computed with the
     /// other transport parameters to avoid a per-connection env read.
     tls_handshake_timeout: Duration,
+    external_stopped: Arc<AtomicBool>,
     tls_handshake_stop: tokio_util::sync::CancellationToken,
     internode_rpc_shutdown: tokio_util::sync::CancellationToken,
     /// Inter-chunk timeout used while discarding a raw HTTP/1 request body
@@ -3488,13 +3502,15 @@ type PathResponseFuture<S, ReqBody, Body, R> =
 struct PathDispatchService<A, B> {
     external: TowerToHyperService<A>,
     internode: Option<TowerToHyperService<B>>,
+    external_stopped: Arc<AtomicBool>,
 }
 
 impl<A, B> PathDispatchService<A, B> {
-    fn new(external: A, internode: Option<B>) -> Self {
+    fn new(external: A, internode: Option<B>, external_stopped: Arc<AtomicBool>) -> Self {
         Self {
             external: TowerToHyperService::new(external),
             internode: internode.map(TowerToHyperService::new),
+            external_stopped,
         }
     }
 
@@ -3505,13 +3521,17 @@ impl<A, B> PathDispatchService<A, B> {
 
 impl<A, B, ReqBody, ExternalBody, InternodeBody> hyper::service::Service<HttpRequest<ReqBody>> for PathDispatchService<A, B>
 where
+    ExternalBody: Default,
     A: Service<HttpRequest<ReqBody>, Response = Response<ExternalBody>> + Clone,
     B: Service<HttpRequest<ReqBody>, Response = Response<InternodeBody>, Error = A::Error> + Clone,
 {
     type Response = Response<http_body_util::Either<ExternalBody, InternodeBody>>;
     type Error = A::Error;
     type Future = futures::future::Either<
-        PathResponseFuture<A, ReqBody, ExternalBody, Self::Response>,
+        futures::future::Either<
+            PathResponseFuture<A, ReqBody, ExternalBody, Self::Response>,
+            std::future::Ready<std::result::Result<Self::Response, Self::Error>>,
+        >,
         PathResponseFuture<B, ReqBody, InternodeBody, Self::Response>,
     >;
 
@@ -3526,11 +3546,23 @@ where
                     .map_ok(|response| response.map(http_body_util::Either::Right)),
             )
         } else {
-            Either::Left(
+            // Tonic uses a different path from HTTP RPC. Preserve its normal
+            // routing and authentication on established HTTP/2 connections.
+            if self.internode.is_some()
+                && self.external_stopped.load(Ordering::Acquire)
+                && !(super::hybrid::is_grpc_request(&req)
+                    && (crate::server::has_path_prefix(req.uri().path(), TONIC_RPC_PREFIX)
+                        || matches!(req.uri().path(), rustfs_protos::READ_STREAM_PATH | rustfs_protos::RENAME_STREAM_PATH)))
+            {
+                let mut response = Response::new(http_body_util::Either::Left(ExternalBody::default()));
+                *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+                return Either::Left(Either::Right(std::future::ready(Ok(response))));
+            }
+            Either::Left(Either::Left(
                 self.external
                     .call(req)
                     .map_ok(|response| response.map(http_body_util::Either::Left)),
-            )
+            ))
         }
     }
 }
@@ -3761,6 +3793,7 @@ fn process_connection(
                 rate_limit_layer,
                 server_ctx,
                 tls_handshake_timeout,
+                external_stopped,
                 tls_handshake_stop,
                 internode_rpc_shutdown,
                 request_body_idle_timeout,
@@ -3771,6 +3804,9 @@ fn process_connection(
             // deployment-wide setting.
             let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
             let connection_is_tls = tls_handshake.is_some();
+            let rename_stream_enabled = listener_settings.role == ListenerRole::Data
+                && rustfs_protos::rename_stream_enabled()
+                && rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", true);
             let stream_enabled = listener_settings.role == ListenerRole::Data
                 && matches!(
                     rustfs_protos::ReadStreamMode::configured(),
@@ -3832,6 +3868,15 @@ fn process_connection(
                     controls = controls.add_service(InterceptedService::new(
                         make_server_for_slot(Arc::clone(&server_ctx))
                             .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
+                        check_auth,
+                    ));
+                }
+                if let Some((_, rotation)) = &tls_handshake
+                    && rename_stream_enabled
+                {
+                    controls = controls.add_service(InterceptedService::new(
+                        make_server_for_slot(Arc::clone(&server_ctx))
+                            .into_rename_stream_service(internode_rpc_shutdown.clone(), rotation.clone()),
                         check_auth,
                     ));
                 }
@@ -3926,7 +3971,7 @@ fn process_connection(
                     compression_config,
                 )
             });
-            let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
+            let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service, external_stopped);
 
             #[cfg(test)]
             let hybrid_service = HttpLeafTestService {
@@ -3964,7 +4009,8 @@ fn process_connection(
                 match accepted {
                     Ok(tls_socket) => {
                         trace!("TLS handshake successful");
-                        let rotate_h2 = stream_enabled && tls_socket.get_ref().1.alpn_protocol() == Some(b"h2");
+                        let rotate_h2 =
+                            (stream_enabled || rename_stream_enabled) && tls_socket.get_ref().1.alpn_protocol() == Some(b"h2");
                         let stream = TokioIo::new(tls_socket);
                         let conn = conn_server().serve_connection(stream, hybrid_service);
                         let result = if rotate_h2 {
@@ -4211,7 +4257,7 @@ fn rpc_auth_failure_status(error: &std::io::Error) -> Status {
 }
 
 #[allow(clippy::result_large_err)]
-fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
+fn check_auth(mut req: Request<()>) -> std::result::Result<Request<()>, Status> {
     let local_node_name =
         storage::try_current_local_node_name().ok_or_else(|| Status::unavailable("RPC identity unavailable"))?;
     let target = req
@@ -4228,6 +4274,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .strip_prefix(TONIC_RPC_PREFIX)
         .and_then(|suffix| suffix.strip_prefix('/'))
         .or_else(|| (target.uri.path() == rustfs_protos::READ_STREAM_PATH).then_some("ReadVersionStream"))
+        .or_else(|| (target.uri.path() == rustfs_protos::RENAME_STREAM_PATH).then_some("RenameDataStream"))
         .or_else(|| (target.uri.path() == HEAL_CONTROL_TONIC_RPC_PATH).then_some("HealControl"))
         .or_else(|| (target.uri.path() == SCANNER_SCOPED_DIRTY_USAGE_ACK_TONIC_RPC_PATH).then_some("ScannerScopedDirtyUsageAck"))
         .or_else(|| (target.uri.path() == SCANNER_USAGE_WATCH_TONIC_RPC_PATH).then_some("ScannerUsageWatch"))
@@ -4346,6 +4393,16 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         }
     })?;
     mark_rpc_signature_verified(&req, &audience);
+    if target.uri.path() == rustfs_protos::RENAME_STREAM_PATH {
+        if storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true)
+            || !req.metadata().contains_key("x-rustfs-rpc-signature-v3")
+        {
+            return Err(Status::permission_denied("foreground replay-scoped rename stream required"));
+        }
+        req.extensions_mut()
+            .insert(storage::tonic_service::RenameStreamPeer { audience, peer_ip });
+        return Ok(req);
+    }
 
     if rpc_method == "ReadVersionStream" && storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true) {
         return Err(Status::permission_denied("foreground read stream required"));
@@ -10729,17 +10786,79 @@ mod tests {
         result.expect("bounded stream test");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_stream_requires_foreground_auth_and_retires_on_rotation() {
+        use rustfs_protos::proto_gen::node_service::{
+            RenameStreamRequest, rename_stream_response::Result as Outcome,
+            rename_stream_service_client::RenameStreamServiceClient,
+        };
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let old = rustfs_common::get_global_local_node_name().await;
+        let audience = "127.0.0.1:9000";
+        rustfs_common::set_global_local_node_name(audience).await;
+        let rotation = tokio_util::sync::CancellationToken::new();
+        let service = InterceptedService::new(
+            make_server().into_rename_stream_service(tokio_util::sync::CancellationToken::new(), rotation.clone()),
+            check_auth,
+        );
+        let routes = RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
+        let mut client = RenameStreamServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            let unsigned = client.rename_data_stream(tokio_stream::empty()).await.expect_err("unsigned");
+            assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
+            let (tx, rx) = tokio::sync::mpsc::channel::<RenameStreamRequest>(1);
+            let legacy = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            assert_eq!(
+                client.rename_data_stream(legacy).await.expect_err("v1 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
+            let mut v2 = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            v2.metadata_mut()
+                .insert(rustfs_protos::RENAME_STREAM_VERSION_HEADER, "2".parse().expect("version"));
+            assert_eq!(
+                client.rename_data_stream(v2).await.expect_err("v2 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
+            let mut request = signed_stream(
+                audience,
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+                rustfs_protos::RENAME_STREAM_PATH,
+            );
+            request.metadata_mut().insert(
+                rustfs_protos::RENAME_STREAM_VERSION_HEADER,
+                rustfs_protos::RENAME_STREAM_VERSION.parse().expect("version"),
+            );
+            let mut stream = client.rename_data_stream(request).await.expect("authenticated").into_inner();
+            let ready = stream.message().await.expect("ready").expect("first frame");
+            assert_eq!(ready.request_id, 0);
+            assert!(matches!(ready.result,Some(Outcome::ReadySessionV3(ref bytes)) if bytes.len()==16));
+            rotation.cancel();
+            let marker = stream.message().await.expect("retirement").expect("boundary frame");
+            assert_eq!(marker.request_id, 0);
+            assert_eq!(marker.result, Some(Outcome::RetiredAfterRequestId(0)));
+            assert!(stream.message().await.expect("retired").is_none());
+            drop(tx);
+        })
+        .await;
+        rustfs_common::set_global_local_node_name(&old).await;
+        outcome.expect("rename stream must retire without any writes");
+    }
+
     fn signed_read_stream<T>(audience: &str, body: T) -> Request<T> {
+        signed_stream(audience, body, rustfs_protos::READ_STREAM_PATH)
+    }
+
+    fn signed_stream<T>(audience: &str, body: T, path: &str) -> Request<T> {
         let mut request = Request::new(body);
         let challenge = uuid::Uuid::new_v4();
         let proof = storage::tonic_boot_epoch_response_headers(audience, challenge).expect("signed epoch");
         let epoch = storage::verify_tonic_boot_epoch_response(audience, challenge, &proof).expect("epoch");
-        let mut headers =
-            storage::gen_tonic_signature_headers(audience, "node_service.ReadVersionService", "ReadVersionStream", None)
-                .expect("signature");
+        let (service, method) = path.trim_start_matches('/').split_once('/').expect("RPC path");
+        let mut headers = storage::gen_tonic_signature_headers(audience, service, method, None).expect("signature");
         let replay = storage::gen_tonic_replay_scope_headers(
             audience,
-            "/node_service.ReadVersionService/ReadVersionStream",
+            path,
             headers["x-rustfs-timestamp"].to_str().expect("timestamp"),
             headers["x-rustfs-content-sha256"].to_str().expect("digest"),
             epoch,
@@ -12150,6 +12269,7 @@ mod tests {
         let service = PathDispatchService::new(
             MarkerService::new("external", Arc::clone(&hits)),
             Some(MarkerService::new("internode", Arc::clone(&hits))),
+            Arc::default(),
         );
         for (path, expected) in [
             (crate::server::RPC_PREFIX, "internode"),
@@ -12166,9 +12286,113 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn vector_drain_keeps_signed_ping_available_and_rejects_unsigned_peers() {
+        use crate::server::vector::peer_worker_status;
+        use rustfs_protos::proto_gen::node_service::{PingRequest, node_service_client::NodeServiceClient};
+
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let previous = rustfs_common::get_global_local_node_name().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        rustfs_common::set_global_local_node_name(&addr.to_string()).await;
+        let slot = ServerContextSlot::new();
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let owner = slot.track_vector_worker(&stopping);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let gate = stopped.clone();
+        let node = InterceptedService::new(NodeServiceServer::new(make_server_for_slot(slot)), check_auth);
+        let rpc = RpcRequestPathService::new(Routes::new(node).prepare());
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((socket, peer)) = listener.accept().await {
+                let service = ServiceBuilder::new()
+                    .layer(AddExtensionLayer::new(Some(RemoteAddr(peer))))
+                    .map_response(|res: Response<RpcCompletionBody<tonic::body::Body>>| res.map(BodyExt::boxed_unsync))
+                    .service(rpc.clone());
+                let service = PathDispatchService::new(service.clone(), Some(service), gate.clone());
+                connections.spawn(async move {
+                    let _ = ConnBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            let running = peer_worker_status(&url).await;
+            stopping.cancel();
+            stopped.store(true, Ordering::Release);
+            let draining = peer_worker_status(&url).await;
+            let channel = tonic::transport::Endpoint::from_shared(url.clone()).unwrap().connect_lazy();
+            let mut client = NodeServiceClient::new(channel);
+            let unsigned = client
+                .ping(PingRequest {
+                    version: 1,
+                    body: Bytes::new(),
+                })
+                .await;
+            drop(owner);
+            (running, draining, unsigned, peer_worker_status(&url).await)
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        rustfs_common::set_global_local_node_name(&previous).await;
+        let (running, draining, unsigned, finished) = observed.expect("bounded peer observation");
+        assert_eq!(running.as_deref(), Some("running"));
+        assert_eq!(draining.as_deref(), Some("draining"));
+        assert_eq!(unsigned.unwrap_err().code(), tonic::Code::Unauthenticated);
+        assert_eq!(finished, None);
+    }
+
+    #[tokio::test]
+    async fn draining_data_listener_accepts_only_internode_calls_on_existing_connections() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let service = PathDispatchService::new(
+            MarkerService::new("external", Arc::clone(&hits)),
+            Some(MarkerService::new("internode", Arc::clone(&hits))),
+            Arc::clone(&stopped),
+        );
+        let accepted = hyper::service::Service::call(&service, HttpRequest::new(()));
+        stopped.store(true, Ordering::Release);
+        assert_eq!(accepted.await.unwrap().status(), StatusCode::OK);
+        hits.lock().unwrap().clear();
+        for (path, grpc, lane) in [
+            ("/bucket/object", false, None),
+            ("/bucket/object", true, None),
+            ("/rustfs/rpcx", false, None),
+            ("/node_service.NodeService/Lock", false, None),
+            ("/rustfs/rpc/put_file_stream", false, Some("internode")),
+            ("/node_service.NodeService/Lock", true, Some("external")),
+            (rustfs_protos::READ_STREAM_PATH, true, Some("external")),
+            (rustfs_protos::RENAME_STREAM_PATH, true, Some("external")),
+        ] {
+            let mut request = HttpRequest::builder().uri(path).version(Version::HTTP_2);
+            if grpc {
+                request = request.header(http::header::CONTENT_TYPE, "application/grpc");
+            }
+            let response = hyper::service::Service::call(&service, request.body(()).unwrap())
+                .await
+                .unwrap();
+            let mut hits = hits.lock().unwrap();
+            if let Some(lane) = lane {
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                assert_eq!(*hits, ["clone", "ready", lane], "{path}");
+            } else {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                assert!(hits.is_empty(), "{path}");
+            }
+            hits.clear();
+        }
+    }
+
+    #[tokio::test]
     async fn management_rpc_paths_cannot_bypass_the_external_boundary() {
         let hits = Arc::new(Mutex::new(Vec::new()));
-        let service = PathDispatchService::new(MarkerService::new("external", Arc::clone(&hits)), None::<MarkerService>);
+        let service =
+            PathDispatchService::new(MarkerService::new("external", Arc::clone(&hits)), None::<MarkerService>, Arc::default());
         let request = HttpRequest::builder()
             .uri("/rustfs/rpc/put_file_stream")
             .body(())
@@ -12204,7 +12428,7 @@ mod tests {
                     )
                 });
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, Some(internode)))
+                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, Some(internode), Arc::default()))
                     .await
                     .expect("route connection completion");
             }

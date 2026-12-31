@@ -17,7 +17,10 @@
 use super::ClaimedHead;
 use crate::admin::handlers::site_replication::reject_site_replicator_on_public_admin;
 use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
-use crate::admin::{authenticate_envelope_credentials, validate_admin_request, validate_admin_request_with_bucket};
+use crate::admin::{
+    AdminResourceScope, authenticate_envelope_credentials, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope, validate_admin_request, validate_admin_request_with_bucket,
+};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
 use crate::runtime_sources::ServerContextSlot;
@@ -179,6 +182,7 @@ pub(super) async fn authorize(
             | ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME
             | ops::get_v5_tls_certificate::NAME
             | ops::get_v5_tls_diagnostics::NAME
+            | ops::get_v5_top_locks::NAME
             | ops::get_v5_trace_entries::NAME
             | ops::get_v5_transition_jobs_by_job::NAME
             | ops::get_v5_transition_state::NAME
@@ -210,6 +214,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_site_replication::NAME
             | ops::patch_v5_storage_units::NAME
             | ops::patch_v5_tiers_by_tier::NAME
+            | ops::post_v5_access_keys_revoke_sessions::NAME
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_change_password::NAME
@@ -405,8 +410,11 @@ pub(super) async fn authorize(
     }
     let session = get_session_token(&head.uri, &headers).map(str::to_owned);
     let credentials = RequestCredentials::without_secret_key(identity.access_key_id().to_owned(), session);
-    if request.operation == ops::put_v3_storage_units::NAME {
-        permission(request)?;
+    if matches!(
+        request.operation,
+        ops::put_v3_storage_units::NAME | ops::get_v5_server_license::NAME | ops::post_v5_server_license_import::NAME
+    ) {
+        let required = permission(request)?;
         let transport = context.server_extensions();
         let mut extensions = Extensions::new();
         extensions.insert(Arc::clone(server_ctx));
@@ -427,6 +435,23 @@ pub(super) async fn authorize(
             },
             extensions,
         );
+        if request.operation != ops::put_v3_storage_units::NAME {
+            let Permission::Admin { action, bucket: None } = required else {
+                return Err(s3_error!(AccessDenied));
+            };
+            let input = envelope.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+            let (credential, owner) = authenticate_envelope_credentials_with_context(input, &envelope).await?;
+            authorize_authenticated_admin_envelope_with_context_and_scope(
+                &envelope,
+                &credential,
+                owner,
+                vec![action],
+                AdminResourceScope::bucket_object("", ""),
+            )
+            .await
+            .map_err(crate::admin::handlers::admin_v5::pre_body_permission_error)?;
+            return Ok(());
+        }
         let permit = AuthorizedStorageUnitsUpdate::authorize(&envelope).await?;
         return head.record_storage_units_update(permit);
     }
@@ -757,6 +782,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_scanner_progress::NAME => {
             Some((ops::get_v5_scanner_progress::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_server_license::NAME => Some((ops::get_v5_server_license::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_service_accounts::NAME => {
             Some((ops::get_v5_service_accounts::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -808,6 +834,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
         ops::get_v5_tls_diagnostics::NAME => Some((ops::get_v5_tls_diagnostics::AUTH, Some(AdminAction::ProfilingAdminAction))),
+        ops::get_v5_top_locks::NAME => Some((ops::get_v5_top_locks::AUTH, Some(AdminAction::TopLocksAdminAction))),
         ops::get_v5_trace_entries::NAME => Some((ops::get_v5_trace_entries::AUTH, Some(AdminAction::TraceAdminAction))),
         ops::get_v5_transition_jobs_by_job::NAME => {
             Some((ops::get_v5_transition_jobs_by_job::AUTH, Some(AdminAction::SetTierAction)))
@@ -866,6 +893,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::patch_v5_storage_units::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::patch_v5_tiers_by_tier::NAME => Some((ops::patch_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
+        ops::post_v5_access_keys_revoke_sessions::NAME => Some((
+            ops::post_v5_access_keys_revoke_sessions::AUTH,
+            Some(AdminAction::RemoveServiceAccountAdminAction),
+        )),
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -1099,6 +1130,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_scanner_reset_usage::NAME => {
             Some((ops::post_v5_scanner_reset_usage::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::post_v5_server_license_import::NAME => {
+            Some((ops::post_v5_server_license_import::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::post_v5_service_accounts::NAME => {
             Some((ops::post_v5_service_accounts::AUTH, Some(AdminAction::CreateServiceAccountAdminAction)))
@@ -1433,6 +1467,29 @@ mod tests {
     use rustfs_gateway::{BucketName, TargetOrigin};
     use rustfs_gateway_core::op::AuthRequirement;
     use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn server_license_routes_require_the_exact_action_before_reading_the_body() {
+        for (name, action, expected) in [
+            (ops::get_v5_server_license::NAME, "admin:ServerInfo", AdminAction::ServerInfoAdminAction),
+            (
+                ops::post_v5_server_license_import::NAME,
+                "admin:ConfigUpdate",
+                AdminAction::ConfigUpdateAdminAction,
+            ),
+        ] {
+            let mut req = route(name, AuthRequirement::new(action, ResourceShape::Service), None);
+            assert_eq!(
+                permission(&req).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(expected),
+                    bucket: None
+                }
+            );
+            req.action = "admin:ListUsers";
+            assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
 
     fn route<'a>(operation: &'static str, auth: AuthRequirement, bucket: Option<&'a BucketName>) -> AuthzRequest<'a> {
         AuthzRequest {
@@ -2428,6 +2485,11 @@ mod tests {
                 Some(AdminAction::ServerInfoAdminAction),
             ),
             (
+                ops::post_v5_access_keys_revoke_sessions::NAME,
+                ops::post_v5_access_keys_revoke_sessions::AUTH,
+                Some(AdminAction::RemoveServiceAccountAdminAction),
+            ),
+            (
                 ops::post_v5_identity_providers_by_provider_revoke_tokens::NAME,
                 ops::post_v5_identity_providers_by_provider_revoke_tokens::AUTH,
                 Some(AdminAction::RemoveServiceAccountAdminAction),
@@ -2708,6 +2770,11 @@ mod tests {
                 Some(AdminAction::HealAdminAction),
             ),
             (ops::get_v5_locks::NAME, ops::get_v5_locks::AUTH, Some(AdminAction::TopLocksAdminAction)),
+            (
+                ops::get_v5_top_locks::NAME,
+                ops::get_v5_top_locks::AUTH,
+                Some(AdminAction::TopLocksAdminAction),
+            ),
             (
                 ops::post_v5_locks_by_lock_force_unlock::NAME,
                 ops::post_v5_locks_by_lock_force_unlock::AUTH,

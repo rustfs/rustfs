@@ -91,7 +91,7 @@ DEPLOY_MODE=docker ./scripts/s3-tests/run.sh
 Connect to an already running RustFS service:
 
 ```bash
-DEPLOY_MODE=existing S3_HOST=127.0.0.1 S3_PORT=9000 ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing S3_HOST=127.0.0.1 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=http://127.0.0.1:9001 ./scripts/s3-tests/run.sh
 
 # Connect to remote service
 DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=https://admin.example.com ./scripts/s3-tests/run.sh
@@ -138,8 +138,9 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=ht
 - `S3_HOST`: S3 service host (default: `127.0.0.1`)
 - `S3_PORT`: S3 service port (default: `9000`)
 - `S3_ADMIN_PORT`: Loopback management port for a server started by this harness (default: `9001`). The runner uses curl with `--aws-sigv4` to create the alternate user and assign its policy there. It verifies the user with ListBuckets on the S3 endpoint.
-- `RUSTFS_ADMIN_ENDPOINT`: Trusted HTTP or HTTPS management origin for `DEPLOY_MODE=existing`. Omit it only for older servers that accept management calls on the S3 endpoint. With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, an existing service requires this setting. A failed write is never retried against another endpoint.
-- `RUSTFS_ADMIN_LEGACY_ON_S3`: Set to `true` when running an older binary that only supports provisioning on the data endpoint.
+- `RUSTFS_ADMIN_ENDPOINT`: Required trusted Admin V5 origin for `DEPLOY_MODE=existing`. The harness never retries a management write on the data endpoint.
+
+The harness creates the alternate user with the direct `readwrite` policy. It uses atomic initial grants when advertised. Otherwise it checks the newly created user generation and applies a conditional grant. On repeated runs, use an enabled account with the same direct policy and secret. The harness does not reset existing accounts. Check the printed request ID before retrying an uncertain write. Only the reference parity lane provisions its pinned pre-V5 binary through the old protocol.
 
 ### Test Parameters
 
@@ -227,16 +228,16 @@ DEPLOY_MODE=docker XDIST=4 ./scripts/s3-tests/run.sh
 
 ```bash
 # Connect to locally running service (default: 127.0.0.1:9000)
-DEPLOY_MODE=existing ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing RUSTFS_ADMIN_ENDPOINT=http://127.0.0.1:9001 ./scripts/s3-tests/run.sh
 
 # Connect to remote service
-DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=https://admin.example.com ./scripts/s3-tests/run.sh
 
 # Test specific features (custom marker expression)
-DEPLOY_MODE=existing MARKEXPR="not lifecycle and not versioning" ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing RUSTFS_ADMIN_ENDPOINT=http://127.0.0.1:9001 MARKEXPR="not lifecycle and not versioning" ./scripts/s3-tests/run.sh
 
 # Use custom credentials
-DEPLOY_MODE=existing \
+DEPLOY_MODE=existing RUSTFS_ADMIN_ENDPOINT=http://127.0.0.1:9001 \
   S3_ACCESS_KEY=myaccesskey \
   S3_SECRET_KEY=mysecretkey \
   ./scripts/s3-tests/run.sh

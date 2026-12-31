@@ -18,10 +18,11 @@ use crate::admin::handlers::admin_v5::read_json_body_with_validated_query;
 use crate::admin::handlers::bucket_settings_v5::{named_fields, present_value};
 use crate::admin::handlers::operation_claims_v5::caller_digest;
 use crate::admin::handlers::pagination_v5::valid_escapes;
+use crate::admin::handlers::site_replication::{reject_site_replicator_on_public_admin, validate_site_replication_admin_request};
 use crate::admin::handlers::upload_v5::request_id;
 use crate::storage::storage_api::{ECStore, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
 use percent_encoding::percent_decode_str;
-use rustfs_s3_types::s3_error;
+use rustfs_s3_types::{S3Error, S3ErrorCode, s3_error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -50,6 +51,8 @@ fn optional_fields<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decode
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
+    bind_site: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
     name: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
@@ -65,7 +68,11 @@ struct Input {
 impl Input {
     fn destination(self, bucket: &str, arn: Option<String>, mask: Option<&str>) -> S3Result<Destination> {
         let invalid = || s3_error!(InvalidArgument, "the target name, etag and updateMask must match the request");
+        if self.bind_site.is_some() && (arn.is_none() || self.source.is_none() || self.credentials.is_none()) {
+            return Err(invalid());
+        }
         let Self {
+            bind_site: _,
             name,
             etag,
             source,
@@ -154,6 +161,7 @@ async fn write_target(mut req: AdminRequest, params: Params<'_, '_>, arn: Option
         .map(|id| receipt::Attempt::new(store.id, &caller, id, arn.is_some(), &bucket, &input))
         .transpose()?;
     let change = Change {
+        bind_site: input.bind_site.clone(),
         destination: input.destination(&bucket, arn, query.update_mask.as_deref())?,
         bucket,
         caller,
@@ -171,6 +179,7 @@ async fn write_target(mut req: AdminRequest, params: Params<'_, '_>, arn: Option
 }
 
 struct Change {
+    bind_site: Option<String>,
     destination: Destination,
     bucket: String,
     caller: [u8; 32],
@@ -185,6 +194,89 @@ async fn reauthorize(req: &mut AdminRequest, store: &Arc<ECStore>, bucket: &str,
     authorize_admin(req, AdminResourceScope::bucket(bucket), AdminAction::SetBucketTargetAction).await
 }
 
+fn managed_target_error() -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::Custom("SiteManagedReplicationTarget".into()),
+        "site replication targets are managed by the site topology",
+    );
+    error.set_status_code(StatusCode::BAD_REQUEST);
+    error
+}
+
+async fn authorize_binding(req: &AdminRequest) -> S3Result<()> {
+    let caller = validate_site_replication_admin_request(req, AdminAction::SiteReplicationOperationAction).await?;
+    reject_site_replicator_on_public_admin(&caller)
+}
+
+// Only an explicit handoff of an ordinary target may enter a site's control.
+// Recheck the exact peer and both origins under the site removal admission.
+async fn check_ownership(
+    row: &BucketMetadata,
+    target: &BucketTarget,
+    binding: Option<&str>,
+    local: Uuid,
+) -> S3Result<Option<(u64, String)>> {
+    let targets = row.bucket_target_config.as_ref();
+    let Some(resource) = binding else {
+        return check_target_not_owned_by_site(targets, target).await.map(|()| None);
+    };
+    let previous = targets
+        .and_then(|list| list.targets.iter().find(|item| item.arn == target.arn))
+        .ok_or_else(settings_etag_mismatch)?;
+    let state = crate::site_replication::load_site_replication_state().await?;
+    if !state.enabled() || state.removal_pending() || state.pending_endpoint_refresh.is_some() || state.pending_rotation.is_some()
+    {
+        return Err(s3_error!(PreconditionFailed));
+    }
+    let peer = state
+        .peers
+        .get(&target.deployment_id)
+        .ok_or_else(|| s3_error!(PreconditionFailed))?;
+    let registration = crate::admin::handlers::site_replication::target_peer_registration(&peer.deployment_id).await?;
+    let connection = registration.admin_connection(peer)?;
+    let binding = target
+        .replica_repair_endpoint
+        .as_ref()
+        .ok_or_else(|| s3_error!(PreconditionFailed))?;
+    let endpoint = rustfs_site_replication::bucket_target_endpoint_parts(target.secure, &target.endpoint);
+    if local.is_nil()
+        || peer.deployment_id == local.to_string()
+        || resource != format!("replicationSites/{}", peer.deployment_id)
+        || peer.deployment_id != target.deployment_id
+        || rustfs_site_replication::identity::canonical_endpoint(&peer.endpoint) != endpoint
+        || registration.admin_origin() != binding.origin
+        || binding.deployment_id != Some(registration.deployment_id())
+        || previous.target_bucket != target.target_bucket
+    {
+        return Err(s3_error!(PreconditionFailed));
+    }
+    if [previous, target].iter().any(|item| {
+        item.credentials
+            .as_ref()
+            .is_none_or(|credentials| credentials.access_key == state.service_account_access_key)
+    }) {
+        return Err(managed_target_error());
+    }
+    // An operator target can be re-bound after a peer address change only
+    // with new credentials and only to the same registered deployment.
+    if previous.deployment_id == target.deployment_id {
+        return Ok(Some((registration.revision(), connection.ca_cert_pem)));
+    }
+    if !previous.deployment_id.trim().is_empty()
+        || state.peers.values().any(|item| {
+            [false, true].iter().any(|secure| {
+                rustfs_site_replication::identity::same_identity_endpoint(
+                    &item.endpoint,
+                    &rustfs_site_replication::bucket_target_endpoint_parts(*secure, &previous.endpoint),
+                )
+            })
+        })
+    {
+        return Err(managed_target_error());
+    }
+    Ok(Some((registration.revision(), connection.ca_cert_pem)))
+}
+
 impl Change {
     async fn apply(
         self,
@@ -193,6 +285,9 @@ impl Change {
         attempt: Option<(&receipt::Attempt, &WriteCommitGuard)>,
     ) -> S3Result<AdminResponse> {
         let bucket = &self.bucket;
+        if self.bind_site.is_some() {
+            authorize_binding(req).await?;
+        }
         let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket)
             .await
@@ -211,8 +306,29 @@ impl Change {
         {
             return owned_json_response(StatusCode::OK, &target(row, saved));
         }
+        let binding = self
+            .bind_site
+            .as_deref()
+            .map(|value| {
+                value
+                    .strip_prefix("replicationSites/")
+                    .filter(|id| Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil()))
+                    .ok_or_else(|| s3_error!(InvalidArgument))
+            })
+            .transpose()?;
+        if binding.is_none()
+            && let Destination::Update { target_arn, etag, .. } = &self.destination
+            && super::target_etag(row, target_arn) == *etag
+            && row.bucket_target_config.as_ref().is_some_and(|list| {
+                list.targets
+                    .iter()
+                    .any(|item| item.arn == *target_arn && !item.deployment_id.trim().is_empty())
+            })
+        {
+            return Err(managed_target_error());
+        }
         let updating = matches!(self.destination, Destination::Update { .. });
-        let mut plan = self.destination.prepare(row, None)?;
+        let mut plan = self.destination.prepare_destination(row, None, binding)?;
         let PreparedDestination::Replace { targets, index } = &mut plan else {
             return Err(s3_error!(ServiceUnavailable));
         };
@@ -220,19 +336,41 @@ impl Change {
         if !updating && let Some(record) = &prior {
             candidate.arn.clone_from(&record.arn);
         }
+        if let Some(id) = binding {
+            let registered = crate::admin::handlers::site_replication::target_peer_registration(id).await?;
+            let mut repair =
+                super::ReplicaRepairEndpoint::parse(registered.admin_origin()).map_err(|_| s3_error!(PreconditionFailed))?;
+            if candidate.replica_repair_endpoint.as_ref().is_some_and(|existing| {
+                existing.origin != repair.origin && existing.deployment_id != Some(registered.deployment_id())
+            }) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+            // validate_target_change checks both listeners against this ID
+            // before the candidate or its receipt can be persisted.
+            repair.deployment_id = Some(registered.deployment_id());
+            candidate.replica_repair_endpoint = Some(repair);
+            candidate.deployment_id = id.to_owned();
+        }
         check_unique(row, candidate, updating)?;
-        check_target_not_owned_by_site(row.bucket_target_config.as_ref(), candidate).await?;
-        plan.validate_target_change(bucket).await?;
+        let registration = check_ownership(row, candidate, self.bind_site.as_deref(), store.id).await?;
+        let revision = registration.as_ref().map(|(revision, _)| *revision);
+        plan.validate_target_change(bucket, registration.map(|(_, ca)| ca)).await?;
         let PreparedDestination::Replace { targets, index } = plan else {
             return Err(s3_error!(ServiceUnavailable));
         };
         let candidate = &targets.targets[index];
         reauthorize(req, store, bucket, &self.caller).await?;
+        if self.bind_site.is_some() {
+            authorize_binding(req).await?;
+        }
         if self.validate_only {
             return owned_json_response(StatusCode::OK, &target(row, candidate));
         }
         let admission = acquire_site_removal_read_admission(store.clone()).await?;
-        check_target_not_owned_by_site(row.bucket_target_config.as_ref(), candidate).await?;
+        let current = check_ownership(row, candidate, self.bind_site.as_deref(), store.id).await?;
+        if current.map(|(revision, _)| revision) != revision {
+            return Err(s3_error!(PreconditionFailed));
+        }
         if let Some((request, guard)) = attempt {
             request.admit(store, row, candidate, prior.as_ref(), guard).await?;
         }

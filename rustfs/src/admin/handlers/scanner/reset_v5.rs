@@ -17,12 +17,11 @@ use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, objec
 use crate::admin::utils::owned_json_response;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
-    ECStore, StorageObjectOptions, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard,
-    with_config_object_write_lock,
+    ECStore, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard, with_config_object_write_lock,
 };
 use http::{Method, StatusCode};
 use matchit::Params;
-use receipt::{Key, Receipt};
+use receipt::{Key, Outcome, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, list_ids, usage_intent, visible};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
@@ -177,10 +176,10 @@ impl Reset {
         } else {
             match self.kind {
                 Kind::Cycle => match permit.reset_cycle().await {
-                    Ok(()) => current_scanner_status(&app, true).await,
+                    Ok(()) => current_scanner_status(&app, true).await.map(Outcome::cycle),
                     Err(_) => Err(unavailable()),
                 },
-                Kind::Usage => permit.reset_usage().await.map(|_| Value::Null).map_err(|_| unavailable()),
+                Kind::Usage => permit.reset_usage().await.map(Outcome::UsageReset).map_err(|_| unavailable()),
             }
         };
         receipt.finish(result);

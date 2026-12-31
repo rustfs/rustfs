@@ -45,8 +45,10 @@ def binary_receipt(binary, receipt):
     return value
 
 
-def operation_snapshot(client):
-    _, body = client.request("GET", "rustfs/admin/v3/storageinfo", expected=200)
+def operation_snapshot(client, *, legacy_baseline=False):
+    # Only an explicitly selected historical baseline predates the admin listener.
+    path = "rustfs/admin/v3/storageinfo" if legacy_baseline else "rustfs/admin/v5/storage?view=DETAIL"
+    _, body = client.request("GET", path, expected=200)
     found = []
 
     def visit(value):
@@ -94,6 +96,9 @@ def drift_percent(first, second):
 def measure(cluster, case, count, size, batch, repeat):
     client = cluster.clients[0]
     admin = cluster.admin_client()
+    legacy_baseline = admin is client
+    if legacy_baseline and cluster.binary_by_node.get(0, cluster.binary) != "baseline":
+        raise ValueError("the candidate requires a dedicated admin listener")
     bucket = f"delete-perf-{case}-{repeat}"
     payload = random.Random(2849 + size).randbytes(size)
     keys = [f"object-{index:04d}" for index in range(count)]
@@ -116,7 +121,7 @@ def measure(cluster, case, count, size, batch, repeat):
     ready_seconds = time.perf_counter() - restart_started
     deadline = time.monotonic() + 90
     while True:
-        startup_operations, completed = operation_snapshot(admin)
+        startup_operations, completed = operation_snapshot(admin, legacy_baseline=legacy_baseline)
         if all(count >= 1 for count in completed):
             break
         if time.monotonic() >= deadline:
@@ -136,7 +141,7 @@ def measure(cluster, case, count, size, batch, repeat):
     # Compare DELETE at the same process age. A faster startup must not move
     # only the candidate into earlier periodic maintenance phases.
     time.sleep(max(0, 35 - (time.perf_counter() - restart_started)))
-    before, _ = operation_snapshot(admin)
+    before, _ = operation_snapshot(admin, legacy_baseline=legacy_baseline)
     latencies = []
     started = time.perf_counter()
     if batch:
@@ -147,7 +152,7 @@ def measure(cluster, case, count, size, batch, repeat):
             client.delete(bucket, key)
             latencies.append(time.perf_counter() - tick)
     elapsed = time.perf_counter() - started
-    after, _ = operation_snapshot(admin)
+    after, _ = operation_snapshot(admin, legacy_baseline=legacy_baseline)
     if time.perf_counter() - restart_started >= 59:
         raise ValueError("the process-age bound no longer protects the rolling operation window")
     assert client.list(bucket) == []
@@ -198,8 +203,11 @@ def main():
     parser.add_argument("--memory", default="4g")
     parser.add_argument("--port", type=int, default=19640, help="S3 localhost port")
     parser.add_argument("--admin-port", type=int, default=19740, help="Dedicated admin localhost port")
-    parser.add_argument("--baseline-dedicated-admin", action="store_true",
-                        help="Use the admin port for a baseline built with a dedicated admin listener")
+    baseline_admin = parser.add_mutually_exclusive_group()
+    baseline_admin.add_argument("--baseline-dedicated-admin", action="store_true", default=True,
+                                help="Use the dedicated V5 admin listener for the baseline (default)")
+    baseline_admin.add_argument("--baseline-legacy-admin", action="store_false", dest="baseline_dedicated_admin",
+                                help="Only for a historical baseline that requires V3 on its S3 listener")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--drift-limit-percent", type=float, default=10)
     args = parser.parse_args()

@@ -99,7 +99,7 @@ fn ensure_private_state_root(path: &Path) -> Result<(), StoreError> {
     })?;
     if metadata.file_type().is_symlink()
         || !metadata.is_dir()
-        || metadata.uid() != process_uid()
+        || metadata.uid() != crate::process_uid()
         || metadata.permissions().mode() & 0o7777 != 0o700
     {
         return Err(StoreError::Io {
@@ -111,13 +111,6 @@ fn ensure_private_state_root(path: &Path) -> Result<(), StoreError> {
         });
     }
     Ok(())
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(all(test, unix))]

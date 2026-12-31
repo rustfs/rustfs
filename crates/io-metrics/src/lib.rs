@@ -401,6 +401,17 @@ pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT: &str = "set_disk_r
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST: &str =
     "set_disk_rename_remote_client_canonical_body_digest";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC: &str = "set_disk_rename_remote_client_rpc";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SUBMIT: &str = "set_disk_rename_stream_submit";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_CREDIT_WAIT: &str = "set_disk_rename_stream_credit_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_PEER_WAIT: &str = "set_disk_rename_stream_peer_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_PROCESS_WAIT: &str = "set_disk_rename_stream_process_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_ORDER_HELD: &str = "set_disk_rename_stream_order_held";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SIGN: &str = "set_disk_rename_stream_sign";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_ORDER_WAIT: &str = "set_disk_rename_stream_order_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SEND_QUEUE: &str = "set_disk_rename_stream_send_queue";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_DISPATCH_QUEUE: &str = "set_disk_rename_stream_dispatch_queue";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_FIRST_READY: &str = "set_disk_rename_stream_first_ready";
+pub const PUT_STAGE_SET_DISK_RENAME_BATCH_RPC_OPEN: &str = "set_disk_rename_batch_rpc_open";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT: &str = "set_disk_rename_remote_client_rpc_await";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_POLL_PENDING_COUNT: &str =
     "set_disk_rename_remote_client_rpc_await_poll_pending_count";
@@ -934,22 +945,37 @@ pub fn record_get_object_request_start(concurrent_requests: usize) {
     gauge!("rustfs_io_get_object_concurrent_requests").set(concurrent_requests as f64);
 }
 
-/// Record one timeout-wrapped GetObject storage operation start.
-#[inline(always)]
-pub fn record_get_object_timeout_operation_start() {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_timeout_operations_total").increment(1);
+// Each parameter name is a wire label, in order. A trailing `by` argument supplies the
+// increment for a measured quantity instead of counting individual events.
+macro_rules! get_object_counters {
+    ($(
+        $(#[$doc:meta])*
+        $recorder:ident($($label:ident),*) $(by $amount:ident)? => $metric:literal;
+    )+) => {
+        $(
+            $(#[$doc])*
+            #[inline(always)]
+            pub fn $recorder($($label: &'static str,)* $($amount: u64)?) {
+                if !get_stage_metrics_enabled() {
+                    return;
+                }
+                counter!($metric $(, stringify!($label) => $label)*)
+                    .increment(get_object_counters!(@amount $($amount)?));
+            }
+        )+
+    };
+    (@amount) => { 1 };
+    (@amount $amount:ident) => { $amount };
 }
 
-/// Record a GetObject request start without concurrency context.
-#[inline(always)]
-pub fn record_get_object_request_started() {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_requests_total").increment(1);
+get_object_counters! {
+    /// Record one timeout-wrapped GetObject storage operation start.
+    record_get_object_timeout_operation_start()
+        => "rustfs_io_get_object_timeout_operations_total";
+
+    /// Record a GetObject request start without concurrency context.
+    record_get_object_request_started()
+        => "rustfs_io_get_object_requests_total";
 }
 
 /// Record GetObject request result.
@@ -1323,119 +1349,33 @@ pub fn record_get_object_quantized_range_request(
     .increment(requested_bytes);
 }
 
-/// Record one q-aligned segment planned for a quantized Range request.
-#[inline(always)]
-pub fn record_get_object_quantized_range_segment(
-    path: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-    quantum: &'static str,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_quantized_range_segments_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket,
-        "quantum" => quantum
-    )
-    .increment(1);
-}
+get_object_counters! {
+    /// Record one q-aligned segment planned for a quantized Range request.
+    record_get_object_quantized_range_segment(path, object_class, size_bucket, quantum)
+        => "rustfs_io_get_object_quantized_range_segments_total";
 
-/// Record one reader setup performed for a quantized Range segment.
-#[inline(always)]
-pub fn record_get_object_quantized_range_reader_setup(
-    path: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-    quantum: &'static str,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_quantized_range_reader_setups_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket,
-        "quantum" => quantum
-    )
-    .increment(1);
-}
+    /// Record one reader setup performed for a quantized Range segment.
+    record_get_object_quantized_range_reader_setup(path, object_class, size_bucket, quantum)
+        => "rustfs_io_get_object_quantized_range_reader_setups_total";
 
-/// Record the q-window bytes made available by one quantized Range setup.
-#[inline(always)]
-pub fn record_get_object_quantized_range_quorum_window_bytes(
-    path: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-    quantum: &'static str,
-    bytes: u64,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_quantized_range_quorum_window_bytes_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket,
-        "quantum" => quantum
-    )
-    .increment(bytes);
-}
+    /// Record the q-window bytes made available by one quantized Range setup.
+    record_get_object_quantized_range_quorum_window_bytes(path, object_class, size_bucket, quantum) by bytes
+        => "rustfs_io_get_object_quantized_range_quorum_window_bytes_total";
 
-/// Record authenticated bitrot frames consumed by one quantized Range decode.
-///
-/// This is a program-visible read-shape counter. It does not represent physical
-/// disk I/O, network RPCs, or the number of returned bytes.
-#[inline(always)]
-pub fn record_get_object_quantized_range_frames(
-    path: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-    quantum: &'static str,
-    frames: u64,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_quantized_range_frames_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket,
-        "quantum" => quantum
-    )
-    .increment(frames);
-}
+    /// Record authenticated bitrot frames consumed by one quantized Range decode.
+    ///
+    /// This is a program-visible read-shape counter. It does not represent physical
+    /// disk I/O, network RPCs, or the number of returned bytes.
+    record_get_object_quantized_range_frames(path, object_class, size_bucket, quantum) by frames
+        => "rustfs_io_get_object_quantized_range_frames_total";
 
-/// Record underlying AsyncRead dispatches used by one quantized Range decode.
-///
-/// A dispatch is one call into the shard reader. It is intentionally separate
-/// from frames because a partial reader can require multiple dispatches, while
-/// an in-memory/chunk handoff can require none.
-#[inline(always)]
-pub fn record_get_object_quantized_range_read_dispatches(
-    path: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-    quantum: &'static str,
-    dispatches: u64,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_quantized_range_read_dispatches_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket,
-        "quantum" => quantum
-    )
-    .increment(dispatches);
+    /// Record underlying AsyncRead dispatches used by one quantized Range decode.
+    ///
+    /// A dispatch is one call into the shard reader. It is intentionally separate
+    /// from frames because a partial reader can require multiple dispatches, while
+    /// an in-memory/chunk handoff can require none.
+    record_get_object_quantized_range_read_dispatches(path, object_class, size_bucket, quantum) by dispatches
+        => "rustfs_io_get_object_quantized_range_read_dispatches_total";
 }
 
 /// Record GetObject metadata fanout duration.
@@ -1468,32 +1408,18 @@ pub fn record_get_object_quorum_reached_latency(path: &'static str, duration_sec
     record_get_object_stage_duration(path, "quorum_reached", duration_secs);
 }
 
-/// Record one bounded metadata response outcome.
-#[inline(always)]
-pub fn record_get_object_metadata_response(path: &'static str, outcome: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_metadata_response_total", "path" => path, "outcome" => outcome).increment(1);
-}
+get_object_counters! {
+    /// Record one bounded metadata response outcome.
+    record_get_object_metadata_response(path, outcome)
+        => "rustfs_io_get_object_metadata_response_total";
 
-/// Record whether metadata resolution selected an object identity at read quorum.
-#[inline(always)]
-pub fn record_get_object_metadata_quorum_result(path: &'static str, outcome: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_metadata_quorum_results_total", "path" => path, "outcome" => outcome).increment(1);
-}
+    /// Record whether metadata resolution selected an object identity at read quorum.
+    record_get_object_metadata_quorum_result(path, outcome)
+        => "rustfs_io_get_object_metadata_quorum_results_total";
 
-/// Record one bounded metadata cache decision.
-#[inline(always)]
-pub fn record_get_object_metadata_cache_decision(path: &'static str, decision: &'static str, reason: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_metadata_cache_total", "path" => path, "decision" => decision, "reason" => reason)
-        .increment(1);
+    /// Record one bounded metadata cache decision.
+    record_get_object_metadata_cache_decision(path, decision, reason)
+        => "rustfs_io_get_object_metadata_cache_total";
 }
 
 /// Record aggregate metadata fanout shape for one GetObject metadata read.
@@ -1581,19 +1507,10 @@ pub fn record_get_object_reconstruct_duration(path: &'static str, duration_secs:
     record_get_object_stage_duration(path, "reconstruct", duration_secs);
 }
 
-/// Record the reconstruction outcome for a GetObject reader path.
-#[inline(always)]
-pub fn record_get_object_reconstruct_outcome(path: &'static str, engine: &'static str, outcome: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_reconstruct_outcome_total",
-        "path" => path,
-        "engine" => engine,
-        "outcome" => outcome
-    )
-    .increment(1);
+get_object_counters! {
+    /// Record the reconstruction outcome for a GetObject reader path.
+    record_get_object_reconstruct_outcome(path, engine, outcome)
+        => "rustfs_io_get_object_reconstruct_outcome_total";
 }
 
 /// Record GetObject emit duration.
@@ -1620,28 +1537,14 @@ pub fn record_get_object_response_handoff_duration(path: &'static str, duration_
     record_get_object_stage_duration(path, "response_handoff", duration_secs);
 }
 
-/// Record the selected GetObject reader path.
-#[inline(always)]
-pub fn record_get_object_reader_path(path: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_reader_path_total", "path" => path).increment(1);
-}
+get_object_counters! {
+    /// Record the selected GetObject reader path.
+    record_get_object_reader_path(path)
+        => "rustfs_io_get_object_reader_path_total";
 
-/// Record the selected GetObject reader path with bounded object class and size labels.
-#[inline(always)]
-pub fn record_get_object_reader_path_by_size(path: &'static str, object_class: &'static str, size_bucket: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_reader_path_by_size_total",
-        "path" => path,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .increment(1);
+    /// Record the selected GetObject reader path with bounded object class and size labels.
+    record_get_object_reader_path_by_size(path, object_class, size_bucket)
+        => "rustfs_io_get_object_reader_path_by_size_total";
 }
 
 /// Record the concrete subpath used by the direct-memory GetObject reader.
@@ -1688,13 +1591,10 @@ pub fn record_get_object_direct_memory_decision(
     .increment(1);
 }
 
-/// Record why the codec streaming reader was not selected.
-#[inline(always)]
-pub fn record_get_object_codec_streaming_fallback(reason: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_codec_streaming_fallback_total", "reason" => reason).increment(1);
+get_object_counters! {
+    /// Record why the codec streaming reader was not selected.
+    record_get_object_codec_streaming_fallback(reason)
+        => "rustfs_io_get_object_codec_streaming_fallback_total";
 }
 
 /// Record the read path chosen for one encrypted Range GET on the Legacy (rio v1) backend
@@ -1710,49 +1610,18 @@ pub fn record_get_encrypted_range_read_amplification(path: &'static str, amplifi
     histogram!("rustfs_io_get_encrypted_range_read_amplification", "path" => path).record(amplification);
 }
 
-/// Record the final codec-streaming rollout decision for a GET request.
-#[inline(always)]
-pub fn record_get_object_codec_streaming_decision(outcome: &'static str, object_class: &'static str, reason: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_codec_streaming_decision_total",
-        "outcome" => outcome,
-        "object_class" => object_class,
-        "reason" => reason
-    )
-    .increment(1);
-}
+get_object_counters! {
+    /// Record the final codec-streaming rollout decision for a GET request.
+    record_get_object_codec_streaming_decision(outcome, object_class, reason)
+        => "rustfs_io_get_object_codec_streaming_decision_total";
 
-/// Record the final codec-streaming rollout decision with bounded size attribution.
-#[inline(always)]
-pub fn record_get_object_codec_streaming_decision_by_size(
-    outcome: &'static str,
-    object_class: &'static str,
-    reason: &'static str,
-    size_bucket: &'static str,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_codec_streaming_decision_by_size_total",
-        "outcome" => outcome,
-        "object_class" => object_class,
-        "reason" => reason,
-        "size_bucket" => size_bucket
-    )
-    .increment(1);
-}
+    /// Record the final codec-streaming rollout decision with bounded size attribution.
+    record_get_object_codec_streaming_decision_by_size(outcome, object_class, reason, size_bucket)
+        => "rustfs_io_get_object_codec_streaming_decision_by_size_total";
 
-/// Record one decoded reader stripe processed by a GetObject read path.
-#[inline(always)]
-pub fn record_get_object_reader_stripe(path: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_reader_stripes_total", "path" => path).increment(1);
+    /// Record one decoded reader stripe processed by a GetObject read path.
+    record_get_object_reader_stripe(path)
+        => "rustfs_io_get_object_reader_stripes_total";
 }
 
 /// Record bytes emitted by a GetObject reader path.
@@ -1820,13 +1689,10 @@ pub fn record_get_object_reader_poll(
     histogram!("rustfs_io_get_object_reader_poll_duration_seconds", "path" => path, "outcome" => outcome).record(duration_secs);
 }
 
-/// Record a bounded prefetch outcome for a GetObject reader path.
-#[inline(always)]
-pub fn record_get_object_reader_prefetch(path: &'static str, outcome: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_reader_prefetch_total", "path" => path, "outcome" => outcome).increment(1);
+get_object_counters! {
+    /// Record a bounded prefetch outcome for a GetObject reader path.
+    record_get_object_reader_prefetch(path, outcome)
+        => "rustfs_io_get_object_reader_prefetch_total";
 }
 
 /// Record how long a GetObject reader spent waiting for a prefetch/fill result.
@@ -1849,31 +1715,18 @@ pub fn record_get_object_fill_queued(path: &'static str, policy: &'static str, q
     histogram!("rustfs_io_get_object_fill_queued", "path" => path, "policy" => policy).record(usize_to_f64(queued));
 }
 
-/// Record that a background fill task was started for a GetObject reader path.
-#[inline(always)]
-pub fn record_get_object_fill_started(path: &'static str, policy: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_fill_started_total", "path" => path, "policy" => policy).increment(1);
-}
+get_object_counters! {
+    /// Record that a background fill task was started for a GetObject reader path.
+    record_get_object_fill_started(path, policy)
+        => "rustfs_io_get_object_fill_started_total";
 
-/// Record that a persistent fill worker was started for a GetObject reader path.
-#[inline(always)]
-pub fn record_get_object_fill_worker_started(path: &'static str, policy: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_fill_worker_started_total", "path" => path, "policy" => policy).increment(1);
-}
+    /// Record that a persistent fill worker was started for a GetObject reader path.
+    record_get_object_fill_worker_started(path, policy)
+        => "rustfs_io_get_object_fill_worker_started_total";
 
-/// Record that a fill completed while the current output buffer still had unread bytes.
-#[inline(always)]
-pub fn record_get_object_fill_completed_before_output_drained(path: &'static str, policy: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_fill_completed_before_output_drained_total", "path" => path, "policy" => policy).increment(1);
+    /// Record that a fill completed while the current output buffer still had unread bytes.
+    record_get_object_fill_completed_before_output_drained(path, policy)
+        => "rustfs_io_get_object_fill_completed_before_output_drained_total";
 }
 
 /// Record how long output polling waited on the fill pipeline.
@@ -1886,13 +1739,10 @@ pub fn record_get_object_fill_waited_by_output(path: &'static str, policy: &'sta
     histogram!("rustfs_io_get_object_fill_waited_by_output_seconds", "path" => path, "policy" => policy).record(duration_secs);
 }
 
-/// Record that a background fill task was cancelled during reader drop.
-#[inline(always)]
-pub fn record_get_object_fill_cancelled_on_drop(path: &'static str, policy: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_fill_cancelled_on_drop_total", "path" => path, "policy" => policy).increment(1);
+get_object_counters! {
+    /// Record that a background fill task was cancelled during reader drop.
+    record_get_object_fill_cancelled_on_drop(path, policy)
+        => "rustfs_io_get_object_fill_cancelled_on_drop_total";
 }
 
 /// Record bytes staged into the prefetch queue.
@@ -2067,13 +1917,10 @@ pub fn record_get_object_shard_locality_policy(
     }
 }
 
-/// Record that the opt-in shard-locality policy stayed disabled for a stripe.
-#[inline(always)]
-pub fn record_get_object_shard_locality_policy_disabled(path: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!("rustfs_io_get_object_shard_locality_policy_disabled_total", "path" => path).increment(1);
+get_object_counters! {
+    /// Record that the opt-in shard-locality policy stayed disabled for a stripe.
+    record_get_object_shard_locality_policy_disabled(path)
+        => "rustfs_io_get_object_shard_locality_policy_disabled_total";
 }
 
 /// Record observe-only shard-locality potential while scheduling remains disabled.
@@ -2170,41 +2017,14 @@ pub fn record_batch_processor_observation(observation: BatchProcessorObservation
     .record(batch_processor_count_to_f64(observation.suggested_concurrency));
 }
 
-/// Record the bitrot reader setup scheduling strategy selected for a GET read.
-#[inline(always)]
-pub fn record_get_object_reader_setup_strategy(strategy: &'static str, mode: &'static str) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_reader_setup_strategy_total",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .increment(1);
-}
+get_object_counters! {
+    /// Record the bitrot reader setup scheduling strategy selected for a GET read.
+    record_get_object_reader_setup_strategy(strategy, mode)
+        => "rustfs_io_get_object_reader_setup_strategy_total";
 
-/// Record the bitrot reader setup scheduling strategy with bounded GET attribution labels.
-#[inline(always)]
-pub fn record_get_object_reader_setup_strategy_by_size(
-    path: &'static str,
-    strategy: &'static str,
-    mode: &'static str,
-    object_class: &'static str,
-    size_bucket: &'static str,
-) {
-    if !get_stage_metrics_enabled() {
-        return;
-    }
-    counter!(
-        "rustfs_io_get_object_reader_setup_strategy_by_size_total",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .increment(1);
+    /// Record the bitrot reader setup scheduling strategy with bounded GET attribution labels.
+    record_get_object_reader_setup_strategy_by_size(path, strategy, mode, object_class, size_bucket)
+        => "rustfs_io_get_object_reader_setup_strategy_by_size_total";
 }
 
 /// Record the final bitrot reader setup fanout shape for a GET read.

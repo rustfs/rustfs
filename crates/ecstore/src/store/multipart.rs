@@ -282,13 +282,7 @@ fn ensure_multipart_bucket_lifecycle_guard_held(
     object: &str,
 ) -> Result<()> {
     if guard.is_some_and(super::BucketIncarnationFenceGuard::is_lock_lost) {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "multipart_bucket_generation",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable("multipart_bucket_generation", bucket, object));
     }
     Ok(())
 }

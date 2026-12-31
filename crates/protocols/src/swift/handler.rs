@@ -461,13 +461,74 @@ async fn handle_tempurl_object_request(
     let headers = parts.headers;
 
     match method {
-        Method::GET => {
-            // TempURL GET request
-            handle_object_get(&account, &container, &object, &headers, &credentials).await
-        }
-        Method::HEAD => {
-            // TempURL HEAD request
-            handle_object_head(&account, &container, &object, &credentials).await
+        Method::GET | Method::HEAD => {
+            // Resolve links within the container covered by the TempURL signature.
+            let (final_account, final_container, final_object, symlink_target) =
+                resolve_symlink_chain_wrapper(&account, &container, &object, &credentials, &container).await?;
+
+            if method == Method::HEAD {
+                let info = object::head_object(&final_account, &final_container, &final_object, &credentials).await?;
+
+                // HEAD must not reveal metadata for manifests whose segments live outside
+                // the container covered by the TempURL signature.
+                let credentials_opt = Some(credentials.clone());
+                if info.user_defined.get("x-swift-slo").is_some_and(|value| value == "true") {
+                    slo::validate_slo_scope_for_container(
+                        &final_account,
+                        &final_container,
+                        &final_object,
+                        &credentials_opt,
+                        &container,
+                    )
+                    .await?;
+                }
+                if let Some(manifest_value) = info.user_defined.get("x-object-manifest") {
+                    ensure_tempurl_dlo_container(manifest_value, &container)?;
+                }
+
+                return ObjectReadHeaders::TempUrl { symlink_target }.head_response(info);
+            }
+
+            let credentials_opt = Some(credentials.clone());
+
+            // Check if object is SLO (via metadata)
+            if slo::is_slo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
+                return slo::handle_slo_get_scoped(
+                    &final_account,
+                    &final_container,
+                    &final_object,
+                    &headers,
+                    &credentials_opt,
+                    &container,
+                )
+                .await;
+            }
+
+            // Check if object is DLO (via x-object-manifest metadata)
+            if let Some(manifest_value) =
+                dlo::is_dlo_object(&final_account, &final_container, &final_object, &credentials_opt).await?
+            {
+                ensure_tempurl_dlo_container(&manifest_value, &container)?;
+                return dlo::handle_dlo_get(
+                    &final_account,
+                    &final_container,
+                    &final_object,
+                    &headers,
+                    &credentials_opt,
+                    manifest_value,
+                )
+                .await;
+            }
+
+            download_regular_object(
+                &final_account,
+                &final_container,
+                &final_object,
+                &credentials,
+                &headers,
+                ObjectReadHeaders::TempUrl { symlink_target },
+            )
+            .await
         }
         Method::PUT => {
             // TempURL PUT request (upload via TempURL)
@@ -877,111 +938,8 @@ async fn handle_authenticated_request(
                         return dlo::handle_dlo_get(&account, &container, &object, &headers, &creds_opt, manifest_value).await;
                     }
 
-                    // Regular object download - parse Range header if present
-                    let range_header = headers.get("range").and_then(|v| v.to_str().ok());
-
-                    // Get object metadata first (needed for Range validation)
-                    // TODO(optimization): GetObjectReader contains object_info, but we need
-                    // metadata BEFORE calling get_object to validate Range headers and return
-                    // 416 errors without opening the object stream. Options:
-                    // 1. Modify get_object API to return (GetObjectReader, ObjectInfo)
-                    // 2. Add a .metadata() method to GetObjectReader
-                    // 3. Accept this extra HEAD call as the cost of proper Range validation
-                    // Currently using option 3 for correctness over performance.
-                    let info = object::head_object(&account, &container, &object, &credentials).await?;
-                    let object_size = info.get_actual_size().unwrap_or(info.size);
-
-                    // Parse and validate Range header against the object size:
-                    // invalid/multi-range headers are ignored (200), unsatisfiable
-                    // byte ranges return 416, satisfied ranges return 206.
-                    let (parsed_range, resolved_range) = if let Some(rh) = range_header {
-                        match object::parse_range_request(rh, u64::try_from(object_size).unwrap_or(0)) {
-                            object::RangeRequest::Satisfied { spec, start, end } => (Some(spec), Some((start, end))),
-                            object::RangeRequest::Ignored => (None, None),
-                            object::RangeRequest::Unsatisfiable => {
-                                // Valid but unsatisfiable range - return 416 Range Not Satisfiable
-                                let trans_id = generate_trans_id();
-                                let mut response = Response::builder()
-                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                                    .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-                                    .header("content-length", "0")
-                                    .header("x-trans-id", trans_id.clone())
-                                    .header("x-openstack-request-id", trans_id)
-                                    .header("accept-ranges", "bytes")
-                                    .header("content-range", format!("bytes */{}", object_size));
-
-                                if let Some(etag) = info.etag {
-                                    response = response.header("etag", etag);
-                                }
-
-                                for (key, value) in info.user_defined.iter() {
-                                    if key != "content-type"
-                                        && let Some(key) = object::swift_response_user_metadata_key(key)
-                                    {
-                                        response = response.header(format!("x-object-meta-{key}"), value.as_str());
-                                    }
-                                }
-
-                                return response
-                                    .body(Body::empty())
-                                    .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)));
-                            }
-                        }
-                    } else {
-                        (None, None)
-                    };
-
-                    // Determine status code based on range presence
-                    let status = if resolved_range.is_some() {
-                        StatusCode::PARTIAL_CONTENT
-                    } else {
-                        StatusCode::OK
-                    };
-
-                    let reader = object::get_object(&account, &container, &object, &credentials, parsed_range).await?;
-
-                    let trans_id = generate_trans_id();
-
-                    let mut response = Response::builder()
-                        .status(status)
-                        .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-                        .header("x-trans-id", trans_id.clone())
-                        .header("x-openstack-request-id", trans_id);
-
-                    // Set Content-Length and range-specific headers
-                    if let Some((start, end)) = resolved_range {
-                        let length = end - start + 1;
-                        response = response
-                            .header("accept-ranges", "bytes")
-                            .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
-                            .header("content-length", length.to_string());
-                    } else {
-                        // For full responses, set full length and advertise range support
-                        response = response
-                            .header("accept-ranges", "bytes")
-                            .header("content-length", object_size.to_string());
-                    }
-
-                    // Add ETag if available
-                    if let Some(etag) = info.etag {
-                        response = response.header("etag", etag);
-                    }
-
-                    // Add custom metadata headers (X-Object-Meta-*)
-                    for (key, value) in info.user_defined.iter() {
-                        if key != "content-type"
-                            && let Some(key) = object::swift_response_user_metadata_key(key)
-                        {
-                            response = response.header(format!("x-object-meta-{key}"), value.as_str());
-                        }
-                    }
-
-                    // Stream the GetObjectReader through a ReaderStream
-                    let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader.stream));
-
-                    response
-                        .body(body)
-                        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+                    download_regular_object(&account, &container, &object, &credentials, &headers, ObjectReadHeaders::Standard)
+                        .await
                 }
                 Method::HEAD => {
                     // Check read ACL
@@ -989,33 +947,7 @@ async fn handle_authenticated_request(
 
                     // Get object metadata
                     let info = object::head_object(&account, &container, &object, &credentials).await?;
-                    let object_size = info.get_actual_size().unwrap_or(info.size);
-
-                    let trans_id = generate_trans_id();
-                    let mut response = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-                        .header("content-length", object_size.to_string())
-                        .header("x-trans-id", trans_id.clone())
-                        .header("x-openstack-request-id", trans_id);
-
-                    // Add ETag if available
-                    if let Some(etag) = info.etag {
-                        response = response.header("etag", etag);
-                    }
-
-                    // Add custom metadata headers (X-Object-Meta-*)
-                    for (key, value) in info.user_defined.iter() {
-                        if key != "content-type"
-                            && let Some(key) = object::swift_response_user_metadata_key(key)
-                        {
-                            response = response.header(format!("x-object-meta-{key}"), value.as_str());
-                        }
-                    }
-
-                    response
-                        .body(Body::empty())
-                        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+                    ObjectReadHeaders::Standard.head_response(info)
                 }
                 Method::POST => {
                     // Check write ACL
@@ -1279,102 +1211,112 @@ fn ensure_tempurl_dlo_container(manifest_value: &str, allowed_container: &str) -
     Ok(())
 }
 
-/// Helper function for object GET operations
-async fn handle_object_get(
+enum ObjectReadHeaders {
+    Standard,
+    TempUrl { symlink_target: Option<String> },
+}
+
+impl ObjectReadHeaders {
+    fn add_symlink(&mut self, response: http::response::Builder) -> http::response::Builder {
+        if let Self::TempUrl { symlink_target } = self
+            && let Some(target) = symlink_target.take()
+        {
+            return response.header("x-symlink-target", target);
+        }
+        response
+    }
+
+    fn add_metadata(
+        &self,
+        mut response: http::response::Builder,
+        etag: Option<String>,
+        metadata: &std::collections::HashMap<String, String>,
+    ) -> http::response::Builder {
+        if let Some(etag) = etag {
+            response = response.header("etag", etag);
+        }
+        for (key, value) in metadata {
+            if matches!(self, Self::TempUrl { .. }) && key == "x-delete-at" {
+                response = response.header("x-delete-at", value.as_str());
+            } else if key != "content-type"
+                && let Some(key) = object::swift_response_user_metadata_key(key)
+            {
+                response = response.header(format!("x-object-meta-{key}"), value.as_str());
+            }
+        }
+        response
+    }
+
+    fn head_response(mut self, info: object::SwiftObjectInfo) -> Result<Response<Body>, SwiftError> {
+        let object_size = info.get_actual_size().unwrap_or(info.size);
+        let trans_id = generate_trans_id();
+        let mut response = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
+            .header("content-length", object_size.to_string())
+            .header("x-trans-id", trans_id.clone())
+            .header("x-openstack-request-id", trans_id);
+
+        if matches!(self, Self::TempUrl { .. }) {
+            response = self.add_symlink(response.header("accept-ranges", "bytes"));
+        }
+        self.add_metadata(response, info.etag, &info.user_defined)
+            .body(Body::empty())
+            .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
+    }
+}
+
+async fn download_regular_object(
     account: &str,
     container: &str,
     object: &str,
-    headers: &http::HeaderMap,
     credentials: &Credentials,
+    headers: &http::HeaderMap,
+    mut read_headers: ObjectReadHeaders,
 ) -> Result<Response<Body>, SwiftError> {
-    // Resolve symlinks first (with loop detection), staying within the
-    // container covered by the TempURL signature.
-    let (final_account, final_container, final_object, symlink_target) =
-        resolve_symlink_chain_wrapper(account, container, object, credentials, container).await?;
-
-    let credentials_opt = Some(credentials.clone());
-
-    // Check if object is SLO (via metadata)
-    if slo::is_slo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
-        return slo::handle_slo_get_scoped(&final_account, &final_container, &final_object, headers, &credentials_opt, container)
-            .await;
-    }
-
-    // Check if object is DLO (via x-object-manifest metadata)
-    if let Some(manifest_value) = dlo::is_dlo_object(&final_account, &final_container, &final_object, &credentials_opt).await? {
-        ensure_tempurl_dlo_container(&manifest_value, container)?;
-        return dlo::handle_dlo_get(&final_account, &final_container, &final_object, headers, &credentials_opt, manifest_value)
-            .await;
-    }
-
-    // Regular object download - parse Range header if present
     let range_header = headers.get("range").and_then(|v| v.to_str().ok());
 
-    // Get object metadata first (needed for Range validation)
-    let info = object::head_object(&final_account, &final_container, &final_object, credentials).await?;
+    // Validate ranges before opening a stream so unsatisfiable requests only need HEAD.
+    let info = object::head_object(account, container, object, credentials).await?;
     let object_size = info.get_actual_size().unwrap_or(info.size);
+    let range = range_header
+        .map(|value| object::parse_range_request(value, u64::try_from(object_size).unwrap_or(0)))
+        .unwrap_or(object::RangeRequest::Ignored);
+    let (parsed_range, resolved_range) = match range {
+        object::RangeRequest::Satisfied { spec, start, end } => (Some(spec), Some((start, end))),
+        object::RangeRequest::Ignored => (None, None),
+        object::RangeRequest::Unsatisfiable => {
+            let trans_id = generate_trans_id();
+            let response = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
+                .header("content-length", "0")
+                .header("x-trans-id", trans_id.clone())
+                .header("x-openstack-request-id", trans_id)
+                .header("accept-ranges", "bytes")
+                .header("content-range", format!("bytes */{}", object_size));
 
-    // Parse and validate Range header against the object size.
-    let (parsed_range, resolved_range) = if let Some(rh) = range_header {
-        match object::parse_range_request(rh, u64::try_from(object_size).unwrap_or(0)) {
-            object::RangeRequest::Satisfied { spec, start, end } => (Some(spec), Some((start, end))),
-            object::RangeRequest::Ignored => (None, None),
-            object::RangeRequest::Unsatisfiable => {
-                // Valid but unsatisfiable range - return 416 Range Not Satisfiable
-                let trans_id = generate_trans_id();
-                let mut response = Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-                    .header("content-length", "0")
-                    .header("x-trans-id", trans_id.clone())
-                    .header("x-openstack-request-id", trans_id)
-                    .header("accept-ranges", "bytes")
-                    .header("content-range", format!("bytes */{}", object_size));
-
-                if let Some(etag) = info.etag {
-                    response = response.header("etag", etag);
-                }
-
-                for (key, value) in info.user_defined.iter() {
-                    if key != "content-type"
-                        && let Some(key) = object::swift_response_user_metadata_key(key)
-                    {
-                        response = response.header(format!("x-object-meta-{key}"), value.as_str());
-                    }
-                }
-
-                return response
-                    .body(Body::empty())
-                    .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)));
-            }
+            // Both entry points use standard metadata on 416, without TempURL response headers.
+            return ObjectReadHeaders::Standard
+                .add_metadata(response, info.etag, &info.user_defined)
+                .body(Body::empty())
+                .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)));
         }
-    } else {
-        (None, None)
     };
 
-    // Determine status code based on range presence
     let status = if resolved_range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
-
-    let reader = object::get_object(&final_account, &final_container, &final_object, credentials, parsed_range).await?;
-
+    let reader = object::get_object(account, container, object, credentials, parsed_range).await?;
     let trans_id = generate_trans_id();
-
-    let mut response = Response::builder()
+    let response = Response::builder()
         .status(status)
         .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
         .header("x-trans-id", trans_id.clone())
         .header("x-openstack-request-id", trans_id);
-
-    // Add X-Symlink-Target header if this was a symlink
-    if let Some(target) = symlink_target {
-        response = response.header("x-symlink-target", target);
-    }
-
-    // Set Content-Length and range-specific headers
+    let mut response = read_headers.add_symlink(response);
     if let Some((start, end)) = resolved_range {
         let length = end - start + 1;
         response = response
@@ -1382,92 +1324,20 @@ async fn handle_object_get(
             .header("content-range", format!("bytes {}-{}/{}", start, end, object_size))
             .header("content-length", length.to_string());
     } else {
-        response = response
-            .header("content-length", object_size.to_string())
-            .header("accept-ranges", "bytes");
+        response = match read_headers {
+            ObjectReadHeaders::Standard => response
+                .header("accept-ranges", "bytes")
+                .header("content-length", object_size.to_string()),
+            ObjectReadHeaders::TempUrl { .. } => response
+                .header("content-length", object_size.to_string())
+                .header("accept-ranges", "bytes"),
+        };
     }
 
-    if let Some(etag) = info.etag {
-        response = response.header("etag", etag);
-    }
-
-    for (key, value) in info.user_defined.iter() {
-        if key == "x-delete-at" {
-            // Add X-Delete-At header directly (not as X-Object-Meta-*)
-            response = response.header("x-delete-at", value.as_str());
-        } else if key != "content-type"
-            && let Some(key) = object::swift_response_user_metadata_key(key)
-        {
-            response = response.header(format!("x-object-meta-{key}"), value.as_str());
-        }
-    }
-
-    // Stream the GetObjectReader through a ReaderStream
+    let response = read_headers.add_metadata(response, info.etag, &info.user_defined);
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader.stream));
-
     response
         .body(body)
-        .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
-}
-
-/// Helper function for object HEAD operations
-async fn handle_object_head(
-    account: &str,
-    container: &str,
-    object: &str,
-    credentials: &Credentials,
-) -> Result<Response<Body>, SwiftError> {
-    // Resolve symlinks first (with loop detection), staying within the
-    // container covered by the TempURL signature.
-    let (final_account, final_container, final_object, symlink_target) =
-        resolve_symlink_chain_wrapper(account, container, object, credentials, container).await?;
-
-    let info = object::head_object(&final_account, &final_container, &final_object, credentials).await?;
-
-    // HEAD must not reveal metadata for manifests whose segments live outside
-    // the container covered by the TempURL signature.
-    let credentials_opt = Some(credentials.clone());
-    if info.user_defined.get("x-swift-slo").is_some_and(|value| value == "true") {
-        slo::validate_slo_scope_for_container(&final_account, &final_container, &final_object, &credentials_opt, container)
-            .await?;
-    }
-    if let Some(manifest_value) = info.user_defined.get("x-object-manifest") {
-        ensure_tempurl_dlo_container(manifest_value, container)?;
-    }
-
-    let object_size = info.get_actual_size().unwrap_or(info.size);
-
-    let trans_id = generate_trans_id();
-    let mut response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", info.content_type.as_deref().unwrap_or("application/octet-stream"))
-        .header("content-length", object_size.to_string())
-        .header("x-trans-id", trans_id.clone())
-        .header("x-openstack-request-id", trans_id)
-        .header("accept-ranges", "bytes");
-
-    // Add X-Symlink-Target header if this was a symlink
-    if let Some(target) = symlink_target {
-        response = response.header("x-symlink-target", target);
-    }
-
-    if let Some(etag) = info.etag {
-        response = response.header("etag", etag);
-    }
-
-    for (key, value) in info.user_defined.iter() {
-        if key == "x-delete-at" {
-            // Add X-Delete-At header directly (not as X-Object-Meta-*)
-            response = response.header("x-delete-at", value.as_str());
-        } else if key != "content-type"
-            && let Some(key) = object::swift_response_user_metadata_key(key)
-        {
-            response = response.header(format!("x-object-meta-{key}"), value.as_str());
-        }
-    }
-
-    response
-        .body(Body::empty())
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
 }
 

@@ -80,16 +80,7 @@ pub(super) fn resolve_hoisted_object_lock_authorization<R: AuthorizationRequest 
     Ok((retain_until, legal_hold, retention))
 }
 
-pub(crate) fn authorize_upload_part<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_upload_part_erased(req.as_dyn_mut(), server, bucket, key)
-}
-
-fn authorize_upload_part_erased<'a>(
+pub(crate) fn authorize_upload_part<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -170,16 +161,7 @@ pub(crate) fn authorize_put_object<'a, R: AuthorizationRequest + ?Sized>(
 }
 
 /// The final PostObject check uses the form resource and policy projection.
-pub(crate) fn authorize_post_object<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_post_object_erased(req.as_dyn_mut(), bucket, key, version_id)
-}
-
-fn authorize_post_object_erased<'a>(
+pub(crate) fn authorize_post_object<'a>(
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
     key: &'a str,

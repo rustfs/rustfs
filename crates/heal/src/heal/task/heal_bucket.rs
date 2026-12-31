@@ -250,20 +250,8 @@ impl HealTask {
             "Heal bucket stage entered"
         );
         let heal_opts = HealOpts {
-            recursive: self.options.recursive,
-            dry_run: self.options.dry_run,
-            remove: if self.options.recursive {
-                false
-            } else {
-                self.options.remove_corrupted
-            },
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            remove: !self.options.recursive && self.options.remove_corrupted,
+            ..self.options.to_storage_opts()
         };
 
         let recovery_opts = HealOpts {
@@ -505,15 +493,8 @@ impl HealTask {
     async fn heal_cluster_pool_metadata(&self) -> Result<()> {
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
             remove: false,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
 
         let heal_result = self
@@ -630,15 +611,7 @@ impl HealTask {
 
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
-            remove: self.options.remove_corrupted,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
 
         let erasure_set_scopes = self

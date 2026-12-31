@@ -54,6 +54,12 @@ Revocation prevents future issuance. It does not promise immediate invalidation 
 
 Manual job submission reads the active delegation before calling the Runner. A submission that passed this check is in flight and may be admitted if revocation races with the outbound request; revocation prevents submissions whose authority check occurs afterward, but does not cancel an admitted job. Callers must treat a successful submit receipt as accepted work even if the delegation is revoked later. After an ambiguous timeout or service error, retry the same idempotency key while the delegation remains active; after revocation or expiry, query status instead of retrying submission.
 
+### V5 run management
+
+Use the delegation's `runs` collection on the management listener to submit or list runs. Read an individual run and its `events` by resource name. Cancel and replay act on that run. Replay requires `idempotencyKey` and `deadline`. See the [V5 management schema](../../rustfs/src/admin/openapi.v5.json) for resource names, pagination and request fields.
+
+### Legacy V3 run request shapes
+
 `POST /rustfs/admin/v3/plugin-delegations/{id}/runs/query` accepts `{version:1,run_id}` and requires an ordinary IAM user with `admin:GetPluginRun` who owns the delegation in `{id}`. It reads the immutable owner record without checking expiry or the delegation tombstone, but still requires the same enabled owner epoch, then queries Runner using the record's delegation ID and revision and the authenticated access key. The result can contain only that caller's run status and committed manifest; it does not perform object reads or reauthorize object access. The Runner response must match the requested run ID and the strict status schema before RustFS returns it.
 
 `POST /rustfs/admin/v3/plugin-delegations/{id}/runs/cancel` accepts the same request and requires `admin:CancelPluginRun` plus ownership of `{id}`. Expiry and explicit delegation revocation do not block cancelling an existing run, but an owner epoch change does. Runner scopes the run to that owner; missing and other-owner runs share the same not-found response, while successful and failed runs return conflict. Success returns `{version:1,run_id,state:"CANCELLED",cleanup_pending}` and does not imply that asynchronous cleanup has finished.
@@ -66,7 +72,7 @@ Manual job submission reads the active delegation before calling the Runner. A s
 
 ## Broker profile
 
-`rustfs/src/admin/handlers/plugin_attempt.rs` implements `POST /rustfs/admin/v3/plugin-delegations/{id}/issue-attempt`. The signer must be an ordinary IAM user with `admin:IssuePluginAttempt`, independently listed in `RUSTFS_PLUGIN_BROKERS`:
+V5 brokers use the `issueAttempt` action on an individual delegation. The V3 `issue-attempt` route in `rustfs/src/admin/handlers/plugin_attempt.rs` remains for compatibility. The signer must be an ordinary IAM user with `admin:IssuePluginAttempt`, independently listed in `RUSTFS_PLUGIN_BROKERS`:
 
 ```json
 {"broker-access-key":"deployment-name"}

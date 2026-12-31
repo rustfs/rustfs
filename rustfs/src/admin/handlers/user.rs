@@ -1215,6 +1215,14 @@ impl Operation for ImportIam {
 
             if let Some(file_content) = file_content {
                 let svc_accts: HashMap<String, SRSvcAccCreate> = decode_iam_import_json(&file_content, &file_path)?;
+                for (ak, req) in &svc_accts {
+                    if skipped.service_accounts.contains(ak) {
+                        continue;
+                    }
+                    if let Err(e) = rustfs_iam::sys::validate_strict_policy_claims(&req.claims) {
+                        return Err(s3_error!(InvalidArgument, "invalid service account policy claim for {ak}: {e}"));
+                    }
+                }
                 for (ak, mut req) in svc_accts {
                     if skipped.service_accounts.contains(&ak) {
                         continue;
@@ -2765,6 +2773,126 @@ mod tests {
                 .await
                 .is_none(),
             "rejected STS user policy mapping must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_iam_v3_rejects_null_if_exists_in_service_account_claims() {
+        use crate::admin::operation::test_support::TestRequest;
+        use rustfs_credentials::EMBEDDED_POLICY_TYPE;
+        use rustfs_iam::sys::{FEDERATED_POLICY_BOUNDARY_CLAIM, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED};
+
+        let fixture = import_iam_service_account_fixture(
+            "import-claims-root",
+            "import-claims-root-secret",
+            "import-claims-parent",
+            "existing-svc-account",
+            "existing-svc-secret",
+        )
+        .await;
+
+        let legacy_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"aws:UserAgent":"false"}}}]}"#;
+        let legacy_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(legacy_raw.as_bytes());
+        let valid_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"Null":{"aws:UserAgent":"false"}}}]}"#;
+        let valid_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(valid_raw.as_bytes());
+
+        for (label, target_ak, claims) in [
+            (
+                "sessionPolicy",
+                "smuggled-sa-session",
+                serde_json::json!({ SESSION_POLICY_NAME: legacy_b64 }),
+            ),
+            (
+                "sessionPolicy-extracted",
+                "smuggled-sa-extracted",
+                serde_json::json!({ SESSION_POLICY_NAME_EXTRACTED: legacy_raw }),
+            ),
+            (
+                "federated-boundary",
+                "existing-svc-account",
+                serde_json::json!({ FEDERATED_POLICY_BOUNDARY_CLAIM: legacy_b64 }),
+            ),
+        ] {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                target_ak: {
+                    "parent": "import-claims-parent",
+                    "accessKey": target_ak,
+                    "secretKey": "smuggledSecretKey123",
+                    "groups": [],
+                    "claims": claims,
+                    "sessionPolicy": null,
+                    "status": "on",
+                    "name": "smuggled",
+                    "description": "smuggled",
+                    "expiration": "1970-01-01T00:00:00Z"
+                }
+            }))
+            .expect("serialize svcaccts.json");
+            let archive = build_iam_import_archive(&[("iam-assets/svcaccts.json", payload)]);
+            let request = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+                .credentials("import-claims-root", "import-claims-root-secret", None)
+                .body(archive)
+                .build();
+            let err = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                ImportIam {}.call(request, Params::new()).await
+            })
+            .await
+            .expect_err("ImportIam v3 must reject NullIfExists in service-account claims");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{label}");
+        }
+
+        assert!(fixture.iam.get_service_account("smuggled-sa-session").await.is_err());
+        assert!(fixture.iam.get_service_account("smuggled-sa-extracted").await.is_err());
+        assert!(
+            fixture.iam.get_service_account("existing-svc-account").await.is_ok(),
+            "rejected archive must not delete an existing service account"
+        );
+
+        // Valid non-NullIfExists policy claims remain importable and keep their embedded restriction.
+        let valid_payload = serde_json::to_vec(&serde_json::json!({
+            "valid-claim-sa": {
+                "parent": "import-claims-parent",
+                "accessKey": "valid-claim-sa",
+                "secretKey": "validClaimSecret123",
+                "groups": [],
+                "claims": {
+                    SESSION_POLICY_NAME: valid_b64,
+                    FEDERATED_POLICY_BOUNDARY_CLAIM: valid_b64,
+                },
+                "sessionPolicy": null,
+                "status": "on",
+                "name": "valid",
+                "description": "valid",
+                "expiration": "1970-01-01T00:00:00Z"
+            }
+        }))
+        .expect("serialize valid svcaccts.json");
+        let valid_archive = build_iam_import_archive(&[("iam-assets/svcaccts.json", valid_payload)]);
+        let valid_req = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+            .credentials("import-claims-root", "import-claims-root-secret", None)
+            .body(valid_archive)
+            .build();
+        crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            ImportIam {}.call(valid_req, Params::new()).await
+        })
+        .await
+        .expect("valid non-NullIfExists policy claims must import cleanly");
+
+        let (_, imported_policy) = fixture
+            .iam
+            .get_service_account("valid-claim-sa")
+            .await
+            .expect("valid-claim-sa created");
+        assert!(imported_policy.is_some(), "embedded restriction from claims must be preserved");
+        let stored_claims = fixture
+            .iam
+            .get_claims_for_svc_acc("valid-claim-sa")
+            .await
+            .expect("valid-claim-sa claims");
+        assert_eq!(
+            stored_claims.get(IAM_POLICY_CLAIM_NAME_SA).and_then(Value::as_str),
+            Some(EMBEDDED_POLICY_TYPE)
         );
     }
 

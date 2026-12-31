@@ -76,18 +76,7 @@ Several settings outside the NIXL variables decide PUT throughput on large hosts
 
 ### Per-bucket ETag algorithm
 
-A bucket's ETag algorithm is stored as a RustFS extension entry (`etag.json`) in its bucket metadata and set through the admin API with `ConfigUpdateAdminAction`:
-
-```bash
-# Use XXH3-128 ETags for objects written to the bucket without Content-MD5
-curl -X PUT "http://<host>/rustfs/admin/v3/bucket-etag/<bucket>" -d '{"algorithm":"xxh3"}'   # md5 | xxh3
-
-# Read it back ("algorithm": null means no setting: MD5 ETags)
-curl "http://<host>/rustfs/admin/v3/bucket-etag/<bucket>"
-
-# Clear it (MD5 ETags again)
-curl -X DELETE "http://<host>/rustfs/admin/v3/bucket-etag/<bucket>"
-```
+The bucket stores the ETag algorithm in `etag.json`. Read the V5 `etagConfig` resource on the management listener. Record `mode`, `inherited` and `etag` before any update. An operator with `ConfigUpdateAdminAction` can select MD5 or XXH3 using the current revision, or reset the override to restore inheritance. Re-read the effective setting before measuring throughput.
 
 - It applies to PutObject and UploadPart; CopyObject, tier restore and internal writes keep MD5.
 - A request that carries Content-MD5 always gets an MD5 ETag and the exact check. Some SDKs add Content-MD5 to every PutObject and UploadPart on their own (boto3 before 1.36, for example), so their objects keep MD5 ETags, and the MD5 cost, even in an XXH3 bucket; the writer that should benefit must not send it.

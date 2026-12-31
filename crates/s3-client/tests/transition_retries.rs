@@ -211,6 +211,22 @@ async fn retries_s3_error_codes_even_with_a_non_retryable_http_status() {
 }
 
 #[tokio::test]
+async fn delete_preserves_only_allowlisted_retry_codes_without_automatic_replay() {
+    for (body, expected) in [
+        ("<Error><Code>Throttling</Code></Error>", "Throttling"),
+        ("<Error><Code>RequestThrottled</Code></Error>", "RequestThrottled"),
+        ("<Error><Code>private-value</Code></Error>", "ResponseInterrupted"),
+    ] {
+        let (result, requests) =
+            run_case(Method::DELETE, &mut empty_metadata(), 3, vec![Reply::Http(StatusCode::BAD_REQUEST, body)]).await;
+        let err = to_error_response(&result.expect_err("the caller owns DELETE retry decisions"));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(err.code.as_str(), expected);
+        assert!(!err.message.contains("private-value"));
+    }
+}
+
+#[tokio::test]
 async fn retries_disconnected_transport_and_interrupted_error_body() {
     for first_reply in [Reply::Disconnect, Reply::Truncated, Reply::StallHeaders] {
         let (result, requests) =

@@ -35,17 +35,7 @@ use rustfs_s3_types::S3Result;
 
 /// GetObjectTagging and DeleteObjectTagging: the plain object shape, with the tagging action
 /// swapped for its version action when the request names a version.
-pub(crate) fn authorize_object_tagging_request<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-    action: S3Action,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_object_tagging_request_erased(req.as_dyn_mut(), bucket, key, version_id, action)
-}
-
-fn authorize_object_tagging_request_erased<'a>(
+pub(crate) fn authorize_object_tagging_request<'a>(
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
     key: &'a str,
@@ -78,17 +68,7 @@ fn authorize_metadata_mutation<'a>(
     })
 }
 
-pub(crate) fn authorize_put_object_acl<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_put_object_acl_erased(req.as_dyn_mut(), server, bucket, key, version_id)
-}
-
-fn authorize_put_object_acl_erased<'a>(
+pub(crate) fn authorize_put_object_acl<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -100,17 +80,7 @@ fn authorize_put_object_acl_erased<'a>(
     })
 }
 
-pub(crate) fn authorize_delete_object_tagging<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_delete_object_tagging_erased(req.as_dyn_mut(), server, bucket, key, version_id)
-}
-
-fn authorize_delete_object_tagging_erased<'a>(
+pub(crate) fn authorize_delete_object_tagging<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -131,18 +101,7 @@ fn authorize_delete_object_tagging_erased<'a>(
 }
 
 /// Authorize the version and tag conditions using the original query and XML tag set.
-pub(crate) fn authorize_put_object_tagging<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-    tags: RequestedObjectTags,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_put_object_tagging_erased(req.as_dyn_mut(), server, bucket, key, version_id, tags)
-}
-
-fn authorize_put_object_tagging_erased<'a>(
+pub(crate) fn authorize_put_object_tagging<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -164,18 +123,7 @@ fn authorize_put_object_tagging_erased<'a>(
     })
 }
 
-pub(crate) fn authorize_replica_tag_repair<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: &'a str,
-    tags: RequestedObjectTags,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_replica_tag_repair_erased(req.as_dyn_mut(), server, bucket, key, version_id, tags)
-}
-
-fn authorize_replica_tag_repair_erased<'a>(
+pub(crate) fn authorize_replica_tag_repair<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -197,17 +145,7 @@ fn authorize_replica_tag_repair_erased<'a>(
     })
 }
 
-pub(crate) fn authorize_replica_checksum_repair<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_replica_checksum_repair_erased(req.as_dyn_mut(), server, bucket, key, version_id)
-}
-
-fn authorize_replica_checksum_repair_erased<'a>(
+pub(crate) fn authorize_replica_checksum_repair<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -228,18 +166,7 @@ fn authorize_replica_checksum_repair_erased<'a>(
 }
 
 /// Authorize the hold from the decoded XML for the exact version the request names.
-pub(crate) fn authorize_put_object_legal_hold<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-    legal_hold: RequestedObjectLegalHold,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_put_object_legal_hold_erased(req.as_dyn_mut(), server, bucket, key, version_id, legal_hold)
-}
-
-fn authorize_put_object_legal_hold_erased<'a>(
+pub(crate) fn authorize_put_object_legal_hold<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -262,18 +189,7 @@ fn authorize_put_object_legal_hold_erased<'a>(
 }
 
 /// Authorize the requested retention, then separately authorize a true governance bypass.
-pub(crate) fn authorize_put_object_retention<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    version_id: Option<&'a str>,
-    retention: RequestedObjectLockRetention,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_put_object_retention_erased(req.as_dyn_mut(), server, bucket, key, version_id, retention)
-}
-
-fn authorize_put_object_retention_erased<'a>(
+pub(crate) fn authorize_put_object_retention<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,

@@ -19,6 +19,9 @@ mod read_path_tests;
 #[cfg(test)]
 use self::commit::lock_rename_commit_directories;
 
+#[cfg(target_os = "linux")]
+use rustfs_cgroup_resources::memory::MemoryPressure;
+
 mod commit;
 mod delete_log;
 #[cfg(all(unix, any(test, feature = "test-util")))]
@@ -806,6 +809,7 @@ fn read_all_data_std(
     std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, metadata.len()), &mut bytes)
         .map_err(|err| ReadAllError::Disk(to_file_error(err).into()))?;
 
+    reclaim_metadata_read(&file, bytes.len());
     let modtime = metadata.modified().ok().map(OffsetDateTime::from);
     Ok((bytes, modtime))
 }
@@ -864,6 +868,8 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
 
 fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
     let mut f = opened.map_err(to_file_error)?;
+    #[cfg(target_os = "linux")]
+    suppress_read_ahead_under_pressure(&f);
     let res = read_metadata_only_from_reader(&mut f, |file| {
         let meta = file.metadata().map_err(to_file_error)?;
         if meta.is_dir() {
@@ -875,7 +881,16 @@ fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec
     if res.is_err() && f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(Error::FileNotFound);
     }
-    Ok((res?, None))
+    let bytes = res?;
+    #[cfg(target_os = "linux")]
+    if MemoryPressure::current() == MemoryPressure::High
+        && let Ok(end) = std::io::Seek::stream_position(&mut f)
+        && let Ok(len) = usize::try_from(end)
+    {
+        // A short envelope can be returned from the first page of an inline file.
+        reclaim_read_range(&f, 0, len);
+    }
+    Ok((bytes, None))
 }
 
 /// Reads the `xl.meta` header/metadata envelope and 5-byte CRC for directory
@@ -887,6 +902,8 @@ fn read_listing_metadata_bytes_std(
     opened: std::io::Result<std::fs::File>,
 ) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
     let mut file = opened.map_err(ReadAllError::Open)?;
+    #[cfg(target_os = "linux")]
+    suppress_read_ahead_under_pressure(&file);
     let mut initial_buf = [0u8; LISTING_META_INITIAL_READ_BYTES];
     let mut n = 0;
     let mut reached_eof = false;
@@ -907,6 +924,7 @@ fn read_listing_metadata_bytes_std(
                     if let Some(want) = (sz as usize).checked_add(header_len).and_then(|v| v.checked_add(crc_len))
                         && want <= n
                     {
+                        reclaim_metadata_read(&file, n);
                         return Ok((initial_buf[..want].to_vec(), None));
                     }
                 }
@@ -954,10 +972,12 @@ fn read_listing_metadata_bytes_std(
             let extra = want - initial_buf.len();
             std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, extra as u64), &mut bytes)
                 .map_err(|err| ReadAllError::Disk(to_file_error(err).into()))?;
+            reclaim_metadata_read(&file, bytes.len());
             return Ok((bytes, None));
         }
     }
 
+    reclaim_metadata_read(&file, n);
     Ok((initial_buf[..n].to_vec(), None))
 }
 
@@ -3087,47 +3107,52 @@ struct DeleteVersionMutation {
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 }
 
-struct DeleteRollbackFailure {
-    stage: &'static str,
-    error: DiskError,
-    namespace_owner: Option<Arc<dyn Send + Sync>>,
+struct DeleteRollback<'a> {
+    object_dir: &'a Path,
+    xl_path: &'a Path,
+    rollback_dir: Option<Uuid>,
+    volume: &'a str,
+    path: &'a str,
+    publication_root: &'a os::PublicationRoot,
+    namespace_owner: Option<&'a Arc<dyn Send + Sync>>,
 }
 
-async fn restore_delete_rollback_after_error(
-    object_dir: &Path,
-    xl_path: &Path,
-    rollback_dir: Option<Uuid>,
-    volume: &str,
-    path: &str,
-    failure: DeleteRollbackFailure,
-    publication_root: &os::PublicationRoot,
-) -> DiskError {
-    let DeleteRollbackFailure {
-        stage,
-        error,
-        namespace_owner,
-    } = failure;
-    let Some(rollback_dir) = rollback_dir else {
-        return error;
-    };
+impl DeleteRollback<'_> {
+    async fn restore(&self, stage: &'static str, error: DiskError, reserved: bool) -> DiskError {
+        let namespace_owner = self.namespace_owner.cloned();
+        let Some(rollback_dir) = self.rollback_dir else {
+            return error;
+        };
 
-    if let Err(restore_err) =
-        restore_delete_rollback_with_namespace_owner(volume, object_dir, xl_path, rollback_dir, publication_root, namespace_owner)
-            .boxed()
-            .await
-    {
-        warn!(
-            volume,
-            path,
-            rollback_dir = %rollback_dir,
-            stage,
-            cause = ?error,
-            error = ?restore_err,
-            "failed to restore delete rollback after local delete error"
-        );
+        // Reserved deletes reconstruct the metadata path from the object directory.
+        // Ordinary rollback reuses the exact path used for the initial read.
+        let reserved_path = reserved.then(|| self.object_dir.join(STORAGE_FORMAT_FILE));
+        let xl_path = reserved_path.as_deref().unwrap_or(self.xl_path);
+        if let Err(restore_err) = restore_delete_rollback_with_namespace_owner(
+            self.volume,
+            self.object_dir,
+            xl_path,
+            rollback_dir,
+            self.publication_root,
+            namespace_owner,
+        )
+        .boxed()
+        .await
+        {
+            let Self { volume, path, .. } = *self;
+            warn!(
+                volume,
+                path,
+                rollback_dir = %rollback_dir,
+                stage,
+                cause = ?error,
+                error = ?restore_err,
+                "failed to restore delete rollback after local delete error"
+            );
+        }
+
+        error
     }
-
-    error
 }
 
 /// Whether a failed `remove_dir` while cleaning up an object path is benign.
@@ -5828,7 +5853,6 @@ struct FileCacheReclaimReader {
     reclaim_offset: u64,
     reclaim_len: usize,
     reclaim_on_drop: bool,
-    reclaimed: bool,
     /// Current read position, advanced by every successful poll.
     pos: u64,
     /// End of the ranged read (`reclaim_offset + reclaim_len`).
@@ -5837,6 +5861,9 @@ struct FileCacheReclaimReader {
     advised_until: u64,
     /// Read-ahead window in bytes; `0` disables.
     read_ahead: u64,
+    /// Created only when a read-ahead job is queued. Jobs outlive the reader.
+    #[cfg(target_os = "linux")]
+    reclaim_pending: Option<Arc<AtomicBool>>,
 }
 
 /// Largest single read a ranged stream hands the blocking pool; one RDMA chunk.
@@ -5915,10 +5942,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for StallTimeoutReader<R> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "reclaim metrics emitter reached only from the Linux-gated reclaim paths (backlog#1823)"
-)]
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, started: std::time::Instant) {
     // Runs per read-stream page-cache reclaim window; skip the whole emission
     // (three metric-key constructions) when general metrics are disabled.
@@ -5933,6 +5957,7 @@ fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, sta
     metrics::histogram!("rustfs_page_cache_reclaim_duration_seconds", "kind" => kind).record(started.elapsed().as_secs_f64());
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_error(kind: &'static str) {
     if !rustfs_io_metrics::metrics_enabled() {
         return;
@@ -6339,8 +6364,20 @@ async fn read_dir_entry_batch_with_walk_stall(
 }
 
 impl FileCacheReclaimReader {
+    /// A full-file verifier can repopulate the cache immediately after a synced
+    /// shard write. Reclaim only the bytes it consumes, without another stat.
+    fn full(file: File) -> FileReader {
+        #[cfg(target_os = "linux")]
+        if MemoryPressure::current() != MemoryPressure::Normal {
+            return Box::new(Self::new(file, 0, 0, false, 0));
+        }
+        Box::new(file)
+    }
+
     fn new(mut inner: File, reclaim_offset: u64, reclaim_len: usize, reclaim_on_drop: bool, read_ahead: usize) -> Self {
         inner.set_max_buf_size(SHARD_FILE_MAX_BUF_SIZE);
+        #[cfg(target_os = "linux")]
+        suppress_read_ahead_under_pressure(&inner);
         #[cfg(target_os = "macos")]
         if reclaim_on_drop {
             let _ = set_fd_nocache(&inner);
@@ -6351,11 +6388,12 @@ impl FileCacheReclaimReader {
             reclaim_offset,
             reclaim_len,
             reclaim_on_drop,
-            reclaimed: false,
             pos: reclaim_offset,
             end: reclaim_offset.saturating_add(reclaim_len as u64),
             advised_until: reclaim_offset,
             read_ahead: read_ahead as u64,
+            #[cfg(target_os = "linux")]
+            reclaim_pending: None,
         };
         reader.advise_read_ahead();
         reader
@@ -6375,6 +6413,9 @@ impl FileCacheReclaimReader {
         let Some((start, stop)) = next_read_ahead_range(self.pos, self.advised_until, self.end, self.read_ahead) else {
             return;
         };
+        if MemoryPressure::current() == MemoryPressure::High {
+            return;
+        }
         let Some(len) = NonZeroU64::new(stop - start) else {
             return;
         };
@@ -6383,29 +6424,24 @@ impl FileCacheReclaimReader {
             return;
         };
         self.advised_until = stop;
+        let reclaim = Arc::clone(self.reclaim_pending.get_or_insert_with(Arc::default));
         tokio::task::spawn_blocking(move || {
-            // Best effort: a refused range only costs the read-ahead.
+            // A queued job can outlive both the reader and the pressure spike.
+            if reclaim.load(Ordering::Acquire) || MemoryPressure::current() == MemoryPressure::High {
+                return;
+            }
             let _ = fadvise(&fd, start, Some(len), Advice::WillNeed);
+            // Drop may have issued DONTNEED while WILLNEED was in flight.
+            if reclaim.load(Ordering::Acquire)
+                && let Ok(bytes) = usize::try_from(len.get())
+            {
+                reclaim_read_range(&fd, start, bytes);
+            }
         });
     }
 
     #[cfg(not(target_os = "linux"))]
     fn advise_read_ahead(&mut self) {}
-
-    #[cfg(target_os = "linux")]
-    fn reclaim_file_cache(&mut self) -> std::io::Result<()> {
-        if !self.reclaim_on_drop || self.reclaimed || self.reclaim_len == 0 {
-            return Ok(());
-        }
-        reclaim_stream_file_cache(&self.inner, self.reclaim_offset, self.reclaim_len, "read")?;
-        self.reclaimed = true;
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn reclaim_file_cache(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -6434,12 +6470,28 @@ fn set_std_fd_nocache(file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for FileCacheReclaimReader {
     fn drop(&mut self) {
-        if let Err(err) = self.reclaim_file_cache() {
-            record_file_cache_reclaim_error("read");
-            debug!(error = ?err, reclaim_offset = self.reclaim_offset, reclaim_len = self.reclaim_len, "failed to reclaim file cache after read");
+        let length = if self.reclaim_on_drop {
+            self.reclaim_len
+        } else {
+            match MemoryPressure::current() {
+                MemoryPressure::Normal => return,
+                MemoryPressure::Cold if self.reclaim_len != 0 => return,
+                _ => {}
+            }
+            // A cancelled read can leave an entire prefetched window behind.
+            let end = self.pos.max(self.advised_until);
+            let Ok(length) = usize::try_from(end.saturating_sub(self.reclaim_offset)) else {
+                return record_file_cache_reclaim_error("read");
+            };
+            length
+        };
+        if let Some(reclaim) = &self.reclaim_pending {
+            reclaim.store(true, Ordering::Release);
         }
+        reclaim_read_range(&self.inner, self.reclaim_offset, length);
     }
 }
 
@@ -6469,7 +6521,11 @@ struct ResourceReadInner {
     filled: usize,
     _resource_unit: ResourceIoUnit,
     #[cfg(target_os = "linux")]
-    reclaim: Option<(u64, usize)>,
+    offset: u64,
+    #[cfg(target_os = "linux")]
+    reclaim_len: Option<usize>,
+    #[cfg(target_os = "linux")]
+    read_bytes: usize,
     #[cfg(test)]
     before_read: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -6477,10 +6533,12 @@ struct ResourceReadInner {
 impl Drop for ResourceReadInner {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some((offset, length)) = self.reclaim
-            && reclaim_stream_file_cache(&self.file, offset, length, "read").is_err()
-        {
-            record_file_cache_reclaim_error("read");
+        if let Some(length) = self.reclaim_len {
+            reclaim_read_range(&self.file, self.offset, length);
+        } else if MemoryPressure::current() != MemoryPressure::Normal {
+            // One hint for the contiguous bytes consumed. Individual bitrot
+            // headers and small reads often span less than one cache page.
+            reclaim_read_range(&self.file, self.offset, self.read_bytes);
         }
     }
 }
@@ -6495,13 +6553,18 @@ struct ResourceFileReader {
 }
 
 impl ResourceFileReader {
-    fn new(file: std::fs::File, resources: ResourceIoUnit, reclaim: Option<(u64, usize)>) -> Self {
+    fn new(file: std::fs::File, resources: ResourceIoUnit, range: Option<(usize, usize)>) -> Self {
+        #[cfg(target_os = "linux")]
+        suppress_read_ahead_under_pressure(&file);
+        let reclaim_len = range
+            .map(|(_, len)| len)
+            .filter(|len| should_reclaim_file_cache_after_read(*len));
         #[cfg(target_os = "macos")]
-        if reclaim.is_some() {
+        if reclaim_len.is_some() {
             let _ = set_std_fd_nocache(&file);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = reclaim;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = reclaim_len;
         Self {
             state: ResourceReadState::Idle(Some(ResourceReadInner {
                 file,
@@ -6510,7 +6573,11 @@ impl ResourceFileReader {
                 filled: 0,
                 _resource_unit: resources,
                 #[cfg(target_os = "linux")]
-                reclaim,
+                offset: range.map_or(0, |(offset, _)| offset as u64),
+                #[cfg(target_os = "linux")]
+                reclaim_len,
+                #[cfg(target_os = "linux")]
+                read_bytes: 0,
                 #[cfg(test)]
                 before_read: None,
             })),
@@ -6565,6 +6632,10 @@ impl AsyncRead for ResourceFileReader {
                             }
                         };
                         if let Ok(read) = result {
+                            #[cfg(target_os = "linux")]
+                            {
+                                inner.read_bytes = inner.read_bytes.saturating_add(read);
+                            }
                             inner.filled = read;
                         }
                         (inner, result)
@@ -6747,10 +6818,8 @@ impl AsyncWrite for ResourceFileWriter {
         std::task::ready!(self.poll_complete(cx))?;
         #[cfg(target_os = "linux")]
         if self.reclaim_on_shutdown {
-            if let ResourceWriteState::Idle(Some(inner)) = &self.state
-                && reclaim_stream_file_cache(&inner.file, 0, self.reclaim_len, "write").is_err()
-            {
-                record_file_cache_reclaim_error("write");
+            if let ResourceWriteState::Idle(Some(inner)) = &self.state {
+                advise_cache_drop(&inner.file, 0, self.reclaim_len, "write");
             }
             self.reclaim_on_shutdown = false;
         }
@@ -6778,26 +6847,72 @@ fn reclaim_stream_file_cache(
 }
 
 #[cfg(target_os = "linux")]
-fn reclaim_std_file_cache(file: &std::fs::File, reclaim_len: usize, reclaim_on_shutdown: bool) {
-    use core::num::NonZeroU64;
-    use rustix::fs::{Advice, fadvise};
+fn advise_cache_drop(file: &impl std::os::fd::AsFd, offset: u64, length: usize, operation: &'static str) {
+    if reclaim_stream_file_cache(file, offset, length, operation).is_err() {
+        record_file_cache_reclaim_error(operation);
+    }
+}
 
-    if !reclaim_on_shutdown || reclaim_len == 0 {
+// Only use this on private descriptors. RANDOM persists for the open file
+// description and would affect unrelated readers on a cached descriptor.
+#[cfg(target_os = "linux")]
+fn suppress_read_ahead_under_pressure(file: &impl std::os::fd::AsFd) {
+    if MemoryPressure::current() == MemoryPressure::High {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Random);
+    }
+}
+
+/// Linux ignores partial pages for DONTNEED. Cover both edges of a bitrot
+/// window, including reads shorter than one page, without touching adjacent pages.
+#[cfg(target_os = "linux")]
+fn reclaim_read_range(file: &impl std::os::fd::AsFd, offset: u64, length: usize) {
+    if length == 0 {
         return;
     }
-    let started = std::time::Instant::now();
-    if let Some(len) = u64::try_from(reclaim_len).ok().and_then(NonZeroU64::new) {
-        if let Err(err) = fadvise(file, 0, Some(len), Advice::DontNeed) {
-            record_file_cache_reclaim_error("write");
-            debug!(error = ?err, reclaim_len, "failed to reclaim file cache after write");
-        } else {
-            record_file_cache_reclaim_success("write", reclaim_len, started);
-        }
+    let Ok(page) = mmap_page_size() else {
+        return record_file_cache_reclaim_error("read");
+    };
+    let start = offset - offset % page;
+    let Some(end) = offset
+        .checked_add(length as u64)
+        .and_then(|end| end.checked_next_multiple_of(page))
+    else {
+        return record_file_cache_reclaim_error("read");
+    };
+    let Ok(len) = usize::try_from(end - start) else {
+        return record_file_cache_reclaim_error("read");
+    };
+    advise_cache_drop(file, start, len, "read");
+}
+
+fn reclaim_metadata_read(file: &std::fs::File, length: usize) {
+    #[cfg(target_os = "linux")]
+    if MemoryPressure::current() == MemoryPressure::High {
+        reclaim_read_range(file, 0, length);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, length);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reclaim_synced_file(file: &std::fs::File) {
+    if MemoryPressure::current() != MemoryPressure::Normal
+        && let Ok(meta) = file.metadata()
+        && let Ok(len) = usize::try_from(meta.len())
+    {
+        advise_cache_drop(file, 0, len, "write");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reclaim_std_file_cache(file: &std::fs::File, reclaim_len: usize, reclaim_on_shutdown: bool, synced: bool) {
+    if reclaim_on_shutdown || (synced && MemoryPressure::current() != MemoryPressure::Normal) {
+        advise_cache_drop(file, 0, reclaim_len, "write");
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reclaim_std_file_cache(_file: &std::fs::File, _reclaim_len: usize, _reclaim_on_shutdown: bool) {}
+fn reclaim_std_file_cache(_file: &std::fs::File, _reclaim_len: usize, _reclaim_on_shutdown: bool, _synced: bool) {}
 
 const PRESYNCED_TMP_DATA_DIRS_PER_SHARD: usize = 64;
 const PRESYNCED_TMP_FILES_PER_SHARD: usize = 128;
@@ -7041,7 +7156,7 @@ impl LazyLocalFileWriter {
                 if sync_on_close {
                     file.sync_data().map_err(to_file_error)?;
                 }
-                reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown);
+                reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown, sync_on_close);
                 drop(file);
                 if let Some(ref volume_dir) = volume_dir_for_presync {
                     mark_presynced_after_lazy_write(&file_path, volume_dir, mark_dir_presynced);
@@ -7258,7 +7373,7 @@ impl AsyncWrite for LazyLocalFileWriter {
                                 idx_file.sync_data().map_err(to_file_error)?;
                             }
                         }
-                        reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown);
+                        reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown, sync_on_close);
                         drop(file);
                         if let Some((idx_file, idx_path)) = idx_written {
                             drop(idx_file);
@@ -7629,7 +7744,6 @@ impl StdBackend {
             #[cfg(all(any(test, feature = "test-util"), not(windows)))]
             os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, &path);
             let mut file = std::fs::File::open(&path).map_err(to_file_error)?;
-            let mut reclaim = None;
             if let Some((offset, length)) = range {
                 let end = offset.checked_add(length).ok_or(DiskError::FileCorrupt)?;
                 let metadata = file.metadata()?;
@@ -7651,11 +7765,8 @@ impl StdBackend {
                 if offset > 0 {
                     std::io::Seek::seek(&mut file, SeekFrom::Start(offset as u64))?;
                 }
-                if should_reclaim_file_cache_after_read(length) {
-                    reclaim = Some((offset as u64, length));
-                }
             }
-            Ok(ResourceFileReader::new(file, resources, reclaim))
+            Ok(ResourceFileReader::new(file, resources, range))
         })
         .await
         .map_err(DiskError::from)?
@@ -7916,8 +8027,6 @@ impl StdBackend {
                 let mut mmap_map_fault_delta = MmapPageFaultDelta::default();
                 let mut mmap_copy_fault_delta = MmapPageFaultDelta::default();
                 let mut direct_read_copy_fault_delta = MmapPageFaultDelta::default();
-                let mut _reclaim_offset = offset_u64;
-                let mut _reclaim_len = length;
 
                 #[cfg(target_os = "linux")]
                 let mut direct_io_bytes: Option<Bytes> = None;
@@ -7973,8 +8082,6 @@ impl StdBackend {
                             let map_len = logical_offset
                                 .checked_add(length)
                                 .ok_or_else(|| DiskError::other("mmap length overflow"))?;
-                            _reclaim_offset = aligned_offset;
-                            _reclaim_len = map_len;
 
                             // SAFETY: The file is opened as read-only, and we're mapping a region
                             // that we've already verified exists and is within file bounds. The
@@ -8053,17 +8160,8 @@ impl StdBackend {
                 let bytes = super::io_admission::memory::Reservation::wrap(bytes, result_memory);
 
                 #[cfg(target_os = "linux")]
-                if should_reclaim_after_read && _reclaim_len > 0 {
-                    use core::num::NonZeroU64;
-                    use rustix::fs::{Advice, fadvise};
-
-                    let reclaim_len = NonZeroU64::new(
-                        u64::try_from(_reclaim_len).map_err(|_| DiskError::other("read reclaim length overflow"))?,
-                    )
-                    .ok_or_else(|| DiskError::other("read reclaim length overflow"))?;
-                    fadvise(file, _reclaim_offset, Some(reclaim_len), Advice::DontNeed)
-                        .map_err(std::io::Error::from)
-                        .map_err(DiskError::from)?;
+                if should_reclaim_after_read || (!used_direct_io && MemoryPressure::current() == MemoryPressure::High) {
+                    reclaim_read_range(file, offset_u64, length);
                 }
 
                 let blocking_task_duration = blocking_task_start.map_or(StdDuration::ZERO, |started_at| started_at.elapsed());
@@ -8406,7 +8504,7 @@ impl LocalIoBackend for StdBackend {
 
         let f = self.open_file_read_only(file_path).await?;
 
-        Ok(Box::new(f))
+        Ok(FileCacheReclaimReader::full(f))
     }
 
     async fn open_write(&self, volume: &str, path: &str, mode: WriteMode) -> Result<FileWriter> {
@@ -8636,45 +8734,6 @@ fn rlimit_allows_fd_cache(soft: Option<u64>) -> bool {
 #[cfg(target_os = "linux")]
 fn nofile_limit_label(limit: Option<u64>) -> String {
     limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
-}
-
-/// Drop `offset..offset+length` from the page cache after an io_uring read,
-/// mirroring what `StdBackend::pread_bytes` does for the same range
-/// (backlog#1145).
-///
-/// The reclaim is a deliberate policy — large object reads are usually cold, and
-/// keeping them resident evicts everything else — gated by
-/// `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE` (on by default) above
-/// `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB). It is not an artifact of
-/// how StdBackend happens to read, so enabling io_uring must not silently turn it
-/// off. Errors surface exactly as they do on the StdBackend path.
-#[cfg(target_os = "linux")]
-fn reclaim_read_range(file: &std::fs::File, offset: u64, length: usize) -> Result<()> {
-    use core::num::NonZeroU64;
-    use rustix::fs::{Advice, fadvise};
-
-    let length = u64::try_from(length).map_err(|_| DiskError::other("read reclaim length overflow"))?;
-    if length == 0 {
-        return Ok(());
-    }
-    // Page-align the reclaim window down to the containing page, matching
-    // StdBackend's mmap reclaim `[aligned_offset, offset + length)`
-    // (rustfs/backlog#1173). fadvise(DONTNEED) only drops fully-covered pages, so
-    // reclaiming the raw unaligned range would leave the head partial page
-    // resident that the mmap path drops — divergent residency for the same read
-    // (bitrot shards' 32-byte block headers keep offsets off page boundaries, so
-    // this is the common case, not a corner case).
-    let page = mmap_page_size()?;
-    let aligned_offset = offset - (offset % page);
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| DiskError::other("read reclaim range overflow"))?;
-    let Some(aligned_len) = NonZeroU64::new(end - aligned_offset) else {
-        return Ok(());
-    };
-    fadvise(file, aligned_offset, Some(aligned_len), Advice::DontNeed)
-        .map_err(std::io::Error::from)
-        .map_err(DiskError::from)
 }
 
 /// A cached descriptor is keyed by the open flags too: the O_DIRECT and buffered
@@ -10115,8 +10174,8 @@ impl UringBackend {
         }
         // Same page-cache policy as StdBackend: an io_uring read must not leave a
         // large shard resident just because it took a different code path.
-        if should_reclaim_file_cache_after_read(length) {
-            reclaim_read_range(&file_for_reclaim, offset_u64, length)?;
+        if should_reclaim_file_cache_after_read(length) || MemoryPressure::current() == MemoryPressure::High {
+            reclaim_read_range(&file_for_reclaim, offset_u64, length);
         }
         Ok(bytes)
     }
@@ -10285,7 +10344,7 @@ impl UringBackend {
         // O_DIRECT should leave nothing resident, but a filesystem that quietly
         // buffered the read still has to honour the reclaim policy.
         if should_reclaim_file_cache_after_read(length) {
-            reclaim_read_range(&file_for_reclaim, offset_u64, length)?;
+            reclaim_read_range(&file_for_reclaim, offset_u64, length);
         }
         // The native io_uring + O_DIRECT read completed (rustfs/backlog#1213):
         // record it so callers/tests can distinguish this path from the
@@ -13307,7 +13366,7 @@ impl LocalDisk {
             }
         }
         let cleanup = meta.delete_version_with_cleanup(&fi)?;
-        let mut reserved_version_delete = false;
+        let mut reserved = false;
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -13339,24 +13398,20 @@ impl LocalDisk {
             }
         }
 
+        let rollback = DeleteRollback {
+            object_dir: file_path.as_path(),
+            xl_path: &xl_path,
+            rollback_dir,
+            volume,
+            path,
+            publication_root: &self.publication_root,
+            namespace_owner: namespace_owner.as_ref(),
+        };
         if let Some(removed) = cleanup
             && let Err(err) = removed.remove_inline(&mut meta.data)
         {
             let err: DiskError = err.into();
-            return Err(restore_delete_rollback_after_error(
-                file_path.as_path(),
-                &xl_path,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_version_metadata_update",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_version_metadata_update", err, reserved).await);
         }
         if let Some(uuid) = cleanup.and_then(|removed| removed.data_dir) {
             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
@@ -13370,20 +13425,7 @@ impl LocalDisk {
             #[cfg(not(target_os = "macos"))]
             let old_path_check = check_path_length(old_path.to_string_lossy().as_ref());
             if let Err(err) = old_path_check {
-                return Err(restore_delete_rollback_after_error(
-                    file_path.as_path(),
-                    &xl_path,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_version_data_path",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_version_data_path", err, reserved).await);
             }
 
             if let Some(rollback_dir) = rollback_dir
@@ -13406,45 +13448,19 @@ impl LocalDisk {
                     .await
                     .map_err(|err| to_file_error(err).into());
                 if let Err(err) = mkdir_res {
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_rollback_dir",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_rollback_dir", err, reserved).await);
                 }
-                reserved_version_delete = match self
+                reserved = match self
                     .reserve_version_delete_with_namespace_owner(volume, path, uuid, rollback_dir, namespace_owner.clone())
                     .await
                 {
                     Ok(reserved) => reserved,
                     Err(err) => {
-                        return Err(restore_delete_rollback_after_error(
-                            file_path.as_path(),
-                            &xl_path,
-                            Some(rollback_dir),
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_version_reserve_data",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                            &self.publication_root,
-                        )
-                        .await);
+                        return Err(rollback.restore("delete_version_reserve_data", err, reserved).await);
                     }
                 };
                 let rollback_data_path = rollback_path.join(uuid.to_string());
-                if !reserved_version_delete
+                if !reserved
                     && let Err(err) = os::rename_all_ignore_missing_source_with_owner(
                         &old_path,
                         &rollback_data_path,
@@ -13454,51 +13470,12 @@ impl LocalDisk {
                     )
                     .await
                 {
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_stage_data",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_stage_data", err, reserved).await);
                 }
                 if should_fail_after_delete_data_staged(path) {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                file_path.as_path(),
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_version_test_after_stage",
-                                    error: DiskError::Unexpected,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_test_after_stage",
-                            error: DiskError::Unexpected,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback
+                        .restore("delete_version_test_after_stage", DiskError::Unexpected, reserved)
+                        .await);
                 }
             } else if let Err(err) = self
                 .remove_user_data_dir(volume, &old_path, None, namespace_owner.clone())
@@ -13522,35 +13499,7 @@ impl LocalDisk {
                 Ok(buf) => buf,
                 Err(err) => {
                     let err: DiskError = err.into();
-                    if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                file_path.as_path(),
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_version_metadata_encode",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_metadata_encode",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_metadata_encode", err, reserved).await);
                 }
             };
             self.write_all_meta_with_namespace_owner(
@@ -13568,60 +13517,20 @@ impl LocalDisk {
         };
 
         if let Err(err) = commit_result {
-            if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        file_path.as_path(),
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_commit",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
-            }
-            return Err(restore_delete_rollback_after_error(
-                file_path.as_path(),
-                &xl_path,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_version_commit",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_version_commit", err, reserved).await);
         }
 
         if let Some(transaction) = rollback_dir {
             self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
         }
 
-        if reserved_version_delete
+        if reserved
             && let Some(rollback_dir) = rollback_dir
             && let Err(err) = self
                 .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                 .await
         {
-            return Err(self
-                .abort_reserved_version_delete_with_failure(
-                    file_path.as_path(),
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_version_commit_intent",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                )
-                .await);
+            return Err(rollback.restore("delete_version_commit_intent", err, reserved).await);
         }
 
         if should_fail_after_delete_commit(self.root.as_path(), path) {
@@ -15819,7 +15728,7 @@ impl LocalDisk {
         }
         let data_dirs = fm.delete_versions(fis)?;
         let rollback_dir = opts.old_data_dir;
-        let mut reserved_version_delete = false;
+        let mut any_reserved = false;
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -15851,6 +15760,15 @@ impl LocalDisk {
             }
         }
 
+        let rollback = DeleteRollback {
+            object_dir,
+            xl_path: &xlpath,
+            rollback_dir,
+            volume,
+            path,
+            publication_root: &self.publication_root,
+            namespace_owner: namespace_owner.as_ref(),
+        };
         for dir in data_dirs.into_iter().flatten() {
             #[cfg(target_os = "macos")]
             let dir_path_res = self.io_get_macos_long_data_dir_path(volume, format!("{path}/{dir}").as_str(), None);
@@ -15859,35 +15777,7 @@ impl LocalDisk {
             let dir_path = match dir_path_res {
                 Ok(dir_path) => dir_path,
                 Err(err) => {
-                    if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_data_path",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_data_path",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_data_path", err, any_reserved).await);
                 }
             };
             if let Some(rollback_dir) = rollback_dir
@@ -15912,35 +15802,7 @@ impl LocalDisk {
                     .await
                     .map_err(|err| to_file_error(err).into());
                 if let Err(err) = mkdir_res {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_rollback_dir",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_rollback_dir",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_rollback_dir", err, any_reserved).await);
                 }
                 let reserved = match self
                     .reserve_version_delete_with_namespace_owner(volume, path, dir, rollback_dir, namespace_owner.clone())
@@ -15948,22 +15810,12 @@ impl LocalDisk {
                 {
                     Ok(reserved) => reserved,
                     Err(err) => {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_reserve_data",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
+                        // Batch reservation can fail after earlier directories were reserved.
+                        // Always restore via the reserved path, including on the first failure.
+                        return Err(rollback.restore("delete_versions_reserve_data", err, true).await);
                     }
                 };
-                reserved_version_delete |= reserved;
+                any_reserved |= reserved;
                 let rollback_data_path = rollback_path.join(dir.to_string());
                 if !reserved
                     && let Err(err) = os::rename_all_ignore_missing_source_with_owner(
@@ -15975,51 +15827,12 @@ impl LocalDisk {
                     )
                     .await
                 {
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_stage_data",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_stage_data", err, reserved).await);
                 }
                 if should_fail_after_delete_data_staged(path) {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_test_after_stage",
-                                    error: DiskError::Unexpected,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_test_after_stage",
-                            error: DiskError::Unexpected,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback
+                        .restore("delete_versions_test_after_stage", DiskError::Unexpected, any_reserved)
+                        .await);
                 }
             } else if let Err(err) = self
                 .remove_user_data_dir(volume, &dir_path, None, namespace_owner.clone())
@@ -16046,58 +15859,18 @@ impl LocalDisk {
                 .delete_file_with_namespace_owner(delete_base, &xlpath, true, false, namespace_owner.clone(), None)
                 .await
             {
-                if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                    return Err(self
-                        .abort_reserved_version_delete_with_failure(
-                            object_dir,
-                            rollback_dir,
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_versions_commit_delete",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                        )
-                        .await);
-                }
-                return Err(restore_delete_rollback_after_error(
-                    object_dir,
-                    &xlpath,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_commit_delete",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_versions_commit_delete", err, any_reserved).await);
             }
             if let Some(transaction) = rollback_dir {
                 self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
             }
-            if reserved_version_delete
+            if any_reserved
                 && let Some(rollback_dir) = rollback_dir
                 && let Err(err) = self
                     .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                     .await
             {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        object_dir,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_commit_intent",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
+                return Err(rollback.restore("delete_versions_commit_intent", err, any_reserved).await);
             }
             if should_fail_after_delete_commit(self.root.as_path(), path) {
                 return Err(DiskError::Unexpected);
@@ -16111,35 +15884,7 @@ impl LocalDisk {
             Ok(buf) => buf,
             Err(err) => {
                 let err: DiskError = err.into();
-                if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                    return Err(self
-                        .abort_reserved_version_delete_with_failure(
-                            object_dir,
-                            rollback_dir,
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_versions_metadata_encode",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                        )
-                        .await);
-                }
-                return Err(restore_delete_rollback_after_error(
-                    object_dir,
-                    &xlpath,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_metadata_encode",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_versions_metadata_encode", err, any_reserved).await);
             }
         };
 
@@ -16153,60 +15898,20 @@ impl LocalDisk {
             )
             .await
         {
-            if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        object_dir,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_commit_write",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
-            }
-            return Err(restore_delete_rollback_after_error(
-                object_dir,
-                &xlpath,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_versions_commit_write",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_versions_commit_write", err, any_reserved).await);
         }
 
         if let Some(transaction) = rollback_dir {
             self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
         }
 
-        if reserved_version_delete
+        if any_reserved
             && let Some(rollback_dir) = rollback_dir
             && let Err(err) = self
                 .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                 .await
         {
-            return Err(self
-                .abort_reserved_version_delete_with_failure(
-                    object_dir,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_commit_intent",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                )
-                .await);
+            return Err(rollback.restore("delete_versions_commit_intent", err, any_reserved).await);
         }
 
         if should_fail_after_delete_commit(self.root.as_path(), path) {
@@ -16418,6 +16123,7 @@ impl LocalDisk {
                 std::io::Write::write_all(&mut file, buf.as_ref())?;
                 if sync_file {
                     file.sync_data()?;
+                    reclaim_std_file_cache(&file, buf.len(), false, true);
                 }
                 #[cfg(all(unix, any(test, feature = "test-util"), not(windows)))]
                 let hooks_active = os::prepared_publication_test_hooks::has_any_hooks();
@@ -16600,6 +16306,7 @@ impl LocalDisk {
             })?;
             if sync != SyncMode::None {
                 file.sync_data()?;
+                reclaim_std_file_cache(&file, data.len(), false, true);
                 // FileOnly callers rename the file away, so the tmp
                 // directory entry never needs to become durable.
                 if sync == SyncMode::FileAndDir
@@ -16819,7 +16526,7 @@ impl LocalDisk {
         } else {
             let file = super::fs::open_file(part_path, O_RDONLY).await.map_err(to_file_error)?;
             let meta = file.metadata().await.map_err(to_file_error)?;
-            Ok((Box::new(file), meta))
+            Ok((FileCacheReclaimReader::full(file), meta))
         }
     }
 
@@ -19335,27 +19042,6 @@ impl LocalDisk {
         first_err.map_or(Ok((found, !deferred)), Err)
     }
 
-    async fn abort_reserved_version_delete_with_failure(
-        &self,
-        object_dir: &Path,
-        rollback_dir: Uuid,
-        volume: &str,
-        object: &str,
-        failure: DeleteRollbackFailure,
-    ) -> DiskError {
-        let xl_path = object_dir.join(STORAGE_FORMAT_FILE);
-        restore_delete_rollback_after_error(
-            object_dir,
-            &xl_path,
-            Some(rollback_dir),
-            volume,
-            object,
-            failure,
-            &self.publication_root,
-        )
-        .await
-    }
-
     /// Execute every deferred data-dir deletion pending on `volume` right now,
     /// even while snapshot leases are still held. Bucket deletion requires it:
     /// a streaming reader defers the physical cleanup of an already-deleted
@@ -19527,18 +19213,19 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            // Preload just this window and disable automatic readahead
-                            // on this descriptor. Leave the rest of the shard resident:
-                            // a subsequent range read may need pages warmed by another request.
+                            // Disable speculative reads and only preload this window
+                            // when the cgroup has room for it.
                             #[cfg(target_os = "linux")]
-                            if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
+                            {
                                 let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
-                                let _ = rustix::fs::fadvise(
-                                    &file,
-                                    start,
-                                    std::num::NonZeroU64::new(len),
-                                    rustix::fs::Advice::WillNeed,
-                                );
+                                if MemoryPressure::current() != MemoryPressure::High {
+                                    let _ = rustix::fs::fadvise(
+                                        &file,
+                                        offset as u64,
+                                        std::num::NonZeroU64::new(length as u64),
+                                        rustix::fs::Advice::WillNeed,
+                                    );
+                                }
                             }
                             // `with_capacity` reserves exactly `length` bytes, so each
                             // positioned read fills only the remaining requested span
@@ -19555,11 +19242,10 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                                 }
                                 total += nbytes;
                             }
-                            // `Advice::Random` above already disables kernel
-                            // sequential readahead on this descriptor so a cold
-                            // window read only brings in its own pages without
-                            // evicting subsequent hot stripes of multi-stripe
-                            // objects via `Advice::DontNeed`.
+                            #[cfg(target_os = "linux")]
+                            if MemoryPressure::current() == MemoryPressure::High {
+                                reclaim_read_range(&file, offset as u64, length);
+                            }
                             Ok::<_, DiskError>(())
                         }
                     ))?;
@@ -19830,6 +19516,15 @@ impl DiskAPI for LocalDisk {
     ) -> Result<super::BoundedDeleteRecoveryDiscovery> {
         self.delete_recovery_discover_bounded(volume, object, max_entries).await
     }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<super::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<super::DeleteRecoveryPage> {
+        self.delete_recovery_discover(volume, None, prefix, cursor, limit).await
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -19837,7 +19532,7 @@ impl DiskAPI for LocalDisk {
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<super::DeleteRecoveryPage> {
-        self.delete_recovery_discover(volume, object, cursor, limit).await
+        self.delete_recovery_discover(volume, object, "", cursor, limit).await
     }
     async fn settle_delete_transaction_bounded(
         &self,
@@ -22710,6 +22405,7 @@ impl DiskAPI for LocalDisk {
                         std::io::Write::write_all(&mut tmp_file, &wbuf)?;
                         if sync_file && !wbuf.is_empty() {
                             tmp_file.sync_data()?;
+                            reclaim_std_file_cache(&tmp_file, wbuf.len(), false, true);
                         }
                         drop(tmp_file);
                         os::rename_all_with_precondition_and_parent_sync_std(

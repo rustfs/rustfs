@@ -166,6 +166,7 @@ pub(super) async fn preflight(req: &AdminRequest, ctx: Context, input: Preflight
     }
     ctx.ensure_current(req, &snapshot)?;
     let mut output = validation(&report, &snapshot.etag);
+    output["maintenanceActive"] = window["active"].clone();
     let Some(maintenance_id) = input.maintenance_id else {
         output["valid"] = json!(false);
         output["issues"].as_array_mut().ok_or_else(unavailable)?.push(json!({

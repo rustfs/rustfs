@@ -1125,13 +1125,11 @@ impl DataMovementMultipartAbortGuard {
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "abort_multipart_upload_outer_lock",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "abort_multipart_upload_outer_lock",
+                bucket,
+                object,
+            ));
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         if let Some(write_quorum) = self.write_quorum {
@@ -1153,13 +1151,11 @@ impl DataMovementMultipartAbortGuard {
                 .as_ref()
                 .is_some_and(NamespaceLockFence::is_lock_lost)
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "abort_multipart_upload_outer_lock",
-                    bucket: bucket.to_owned(),
-                    object: object.to_owned(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable(
+                    "abort_multipart_upload_outer_lock",
+                    bucket,
+                    object,
+                ));
             }
             ensure_data_movement_upload_access(original, bucket, object, "", opts)?;
             ensure_multipart_bucket_incarnation(&set.ctx, original, bucket, object, "", opts.expected_bucket_incarnation_id)
@@ -1489,13 +1485,7 @@ fn map_upload_id_metadata_error(bucket: &str, object: &str, upload_id: &str, err
 /// concurrent committer past its fenced commit point.
 fn fence_commit_on_lock_loss(guard: Option<&ObjectLockDiagGuard>, mode: &'static str, lock_path: &str) -> Result<()> {
     if guard.is_some_and(|guard| guard.is_lock_lost()) {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode,
-            bucket: RUSTFS_META_MULTIPART_BUCKET.to_string(),
-            object: lock_path.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(mode, RUSTFS_META_MULTIPART_BUCKET, lock_path));
     }
     Ok(())
 }
@@ -1627,13 +1617,7 @@ fn ensure_multipart_bucket_lifecycle_lock_held(bucket: &str, object: &str, opts:
         return Ok(());
     };
     if fence.is_lock_lost() {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "multipart_bucket_generation",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable("multipart_bucket_generation", bucket, object));
     }
     Ok(())
 }
@@ -5651,13 +5635,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         .as_ref()
                         .is_some_and(NamespaceLockFence::is_lock_lost)
                     {
-                        return Err(StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "put_object_part_outer_lock",
-                            bucket: bucket.to_string(),
-                            object: object.to_string(),
-                            required: 1,
-                            achieved: 0,
-                        });
+                        return Err(StorageError::namespace_lock_unavailable("put_object_part_outer_lock", bucket, object));
                     }
                     ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
 
@@ -5705,13 +5683,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     #[cfg(test)]
                     pause_multipart_commit(bucket, object, MultipartCommitPause::PutPartAfterCapacityAdmission).await;
                     if decommission_capacity_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-                        return Err(StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "put_object_part_decommission_capacity",
-                            bucket: bucket.to_string(),
-                            object: object.to_string(),
-                            required: 1,
-                            achieved: 0,
-                        });
+                        return Err(StorageError::namespace_lock_unavailable("put_object_part_decommission_capacity", bucket, object));
                     }
                     if let Some(store) = opts.decommission_capacity_admission.as_ref()
                         && store.is_pool_rebalancing(commit_set.pool_index).await
@@ -5875,13 +5847,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             .await;
 
         if bucket_lifecycle_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "multipart_bucket_generation",
-                bucket: bucket.to_string(),
-                object: prefix.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("multipart_bucket_generation", bucket, prefix));
         }
 
         result
@@ -6054,26 +6020,18 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         #[cfg(any(test, feature = "test-util"))]
         pause_multipart_commit(bucket, object, MultipartCommitPause::NewUploadBeforeLockLost).await;
         if _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "new_multipart_upload_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("new_multipart_upload_commit", bucket, object));
         }
         if opts
             .namespace_lock_fence
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "new_multipart_upload_outer_lock",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "new_multipart_upload_outer_lock",
+                bucket,
+                object,
+            ));
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         Self::write_unique_file_info(
@@ -7354,35 +7312,29 @@ impl SetDisks {
                             if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                                 || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "complete_multipart_upload_commit",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable(
+                                    "complete_multipart_upload_commit",
+                                    bucket,
+                                    object,
+                                ));
                             }
                             if opts
                                 .namespace_lock_fence
                                 .as_ref()
                                 .is_some_and(NamespaceLockFence::is_lock_lost)
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "complete_multipart_upload_outer_lock",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable(
+                                    "complete_multipart_upload_outer_lock",
+                                    bucket,
+                                    object,
+                                ));
                             }
                             if upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "complete_multipart_upload_commit",
-                                    bucket: RUSTFS_META_MULTIPART_BUCKET.to_string(),
-                                    object: upload_id_path.clone(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable(
+                                    "complete_multipart_upload_commit",
+                                    RUSTFS_META_MULTIPART_BUCKET,
+                                    &upload_id_path,
+                                ));
                             }
                             ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
                             self.require_current_restore_operation_id(
@@ -7500,35 +7452,29 @@ impl SetDisks {
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_commit",
+                bucket,
+                object,
+            ));
         }
         if opts
             .namespace_lock_fence
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_outer_lock",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_outer_lock",
+                bucket,
+                object,
+            ));
         }
         if upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_commit",
-                bucket: RUSTFS_META_MULTIPART_BUCKET.to_string(),
-                object: upload_id_path.clone(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_commit",
+                RUSTFS_META_MULTIPART_BUCKET,
+                &upload_id_path,
+            ));
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
 
@@ -7612,35 +7558,29 @@ impl SetDisks {
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_commit",
+                bucket,
+                object,
+            ));
         }
         if opts
             .namespace_lock_fence
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_outer_lock",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_outer_lock",
+                bucket,
+                object,
+            ));
         }
         if upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "complete_multipart_upload_commit",
-                bucket: RUSTFS_META_MULTIPART_BUCKET.to_string(),
-                object: upload_id_path.clone(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "complete_multipart_upload_commit",
+                RUSTFS_META_MULTIPART_BUCKET,
+                &upload_id_path,
+            ));
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
 
@@ -7770,6 +7710,9 @@ impl SetDisks {
         let commit_version_id = opts.version_id.clone();
         let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
         let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
+        // A detached metadata move must keep its prefix reader until the
+        // last physical rename, even if the caller stops waiting.
+        let commit_lent_fence = opts.bucket_lifecycle_lock_owner.clone();
         let commit_is_versioned = opts.versioned || opts.version_suspended;
         let commit_capacity_scope_token = opts.capacity_scope_token;
         let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
@@ -7830,13 +7773,11 @@ impl SetDisks {
                         .as_ref()
                         .is_some_and(|guard| guard.is_lock_lost())
                 {
-                    return Err(StorageError::NamespaceLockQuorumUnavailable {
-                        mode: "quota_reservation",
-                        bucket: commit_bucket.clone(),
-                        object: commit_object.clone(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(StorageError::namespace_lock_unavailable(
+                        "quota_reservation",
+                        &commit_bucket,
+                        &commit_object,
+                    ));
                 }
                 let restore_opts = ObjectOptions {
                     version_id: commit_version_id.clone(),
@@ -7882,13 +7823,11 @@ impl SetDisks {
                         .as_ref()
                         .is_some_and(|guard| guard.is_lock_lost())
                 {
-                    return Err(StorageError::NamespaceLockQuorumUnavailable {
-                        mode: "quota_reservation",
-                        bucket: commit_bucket.clone(),
-                        object: commit_object.clone(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(StorageError::namespace_lock_unavailable(
+                        "quota_reservation",
+                        &commit_bucket,
+                        &commit_object,
+                    ));
                 }
                 Ok(())
             }
@@ -7934,6 +7873,7 @@ impl SetDisks {
                 crate::set_disk::core::io_primitives::RenameDataFenceOptions::new(write_quorum, None)
                     .with_multipart_proof_authority(commit_set.multipart_proof_verification_context())
                     .with_multipart_commit_owner(multipart_commit_owner)
+                    .with_lent_fence(commit_lent_fence)
                     .with_namespace_commit_guard(
                         (!crate::bucket::utils::is_meta_bucketname(&commit_bucket))
                             .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),

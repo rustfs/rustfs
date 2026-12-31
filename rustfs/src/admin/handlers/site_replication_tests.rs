@@ -8663,6 +8663,13 @@ fn test_iam_policy_mapping_and_group_items_gate_on_incoming_updated_at() {
         dispatch.contains("with_site_replication_state_transaction(move |mut state| async move {"),
         "apply_iam_item must run verdict, write and mark commit in one state transaction"
     );
+    let recovery = dispatch
+        .find("resolve_inbound_iam_removal(&mut state).await?")
+        .expect("pending removal recovery");
+    for apply in ["apply_iam_user_item(", "apply_iam_policy_mapping_item("] {
+        assert!(recovery < dispatch.find(apply).expect("ordered grant evaluation"));
+    }
+    assert!(dispatch.contains("(changed || recovered).then_some(state)"));
     assert!(
         dispatch.contains("record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at)"),
         "apply_iam_item must record the mark of a deletion it committed in the same transaction"
@@ -10583,5 +10590,208 @@ async fn ghsa_v9wq_site_replication_rejects_traversal_policy_names() {
         serde_json::to_value(&reloaded.get("readwrite").expect("readwrite").policy).expect("reloaded"),
         serde_json::to_value(&readwrite_before.policy).expect("before")
     );
+    clear_seeded_state().await;
+}
+
+#[test]
+fn service_account_replication_policy_round_trips_stored_null_if_exists_and_fails_closed_on_malformed() {
+    let legacy_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"aws:SourceIp":"false"}}}]}"#;
+    let updated_at = OffsetDateTime::UNIX_EPOCH;
+
+    // Non-OIDC service account with stored NullIfExists session policy must decode and preserve it.
+    let non_oidc_create = SRSvcAccCreate {
+        parent: "alice".to_string(),
+        access_key: "NONOIDCNULLIFEXISTS1".to_string(),
+        secret_key: "nonOidcNullIfExistsSecret123".to_string(),
+        groups: Vec::new(),
+        claims: HashMap::new(),
+        session_policy: SRSessionPolicy::from_json(legacy_policy).expect("wire policy"),
+        status: "on".to_string(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+    let decoded = decode_service_account_replication_policy(&non_oidc_create, None, Some(updated_at), None)
+        .expect("non-OIDC stored NullIfExists policy must decode")
+        .expect("non-stale");
+    assert!(!decoded.is_envelope);
+    let restored = decoded.policy.expect("stored NullIfExists policy must not be dropped");
+    assert_eq!(
+        serde_json::to_value(restored).expect("serialize restored policy"),
+        serde_json::from_str::<Value>(legacy_policy).expect("parse expected policy")
+    );
+
+    // Non-OIDC malformed session policy must fail closed (never Ok(Some(policy: None))).
+    for bad_policy in [
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NotARealOperator":{"aws:SourceIp":"1.2.3.4"}}}]}"#,
+        r#"{"Version":"bad-version","Statement":[]}"#,
+        r#""not-a-policy-object""#,
+    ] {
+        let bad_create = SRSvcAccCreate {
+            session_policy: SRSessionPolicy::from_json(bad_policy).expect("raw json value"),
+            ..non_oidc_create.clone()
+        };
+        let err = decode_service_account_replication_policy(&bad_create, None, Some(updated_at), None)
+            .expect_err("malformed non-OIDC session policy must fail closed");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest, "for {bad_policy}");
+    }
+
+    // OIDC envelope round-trips stored NullIfExists session policy cleanly.
+    let oidc_claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=legacy-parent".to_string()))]);
+    let (wire_policy, envelope) =
+        encode_service_account_replication_policy(&oidc_claims, Some(legacy_policy)).expect("encode OIDC NullIfExists envelope");
+    let oidc_create = SRSvcAccCreate {
+        parent: "openid=legacy-parent".to_string(),
+        access_key: "OIDCNULLIFEXISTS1".to_string(),
+        secret_key: "oidcNullIfExistsSecret123".to_string(),
+        groups: Vec::new(),
+        claims: oidc_claims,
+        session_policy: wire_policy,
+        status: "on".to_string(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+    let decoded_oidc = decode_service_account_replication_policy(&oidc_create, envelope.as_ref(), Some(updated_at), None)
+        .expect("decode OIDC NullIfExists envelope")
+        .expect("non-stale OIDC envelope");
+    assert!(decoded_oidc.is_envelope);
+    let restored_oidc = decoded_oidc
+        .policy
+        .expect("OIDC stored NullIfExists policy must be preserved");
+    assert_eq!(
+        serde_json::to_value(restored_oidc).expect("serialize restored OIDC policy"),
+        serde_json::from_str::<Value>(legacy_policy).expect("parse expected policy")
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_replicates_stored_null_if_exists_policies_and_fails_closed_on_malformed() {
+    use rustfs_credentials::{EMBEDDED_POLICY_TYPE, IAM_POLICY_CLAIM_NAME_SA};
+
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let t1 = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let t2 = t1 + time::Duration::minutes(10);
+    let t3 = t2 + time::Duration::minutes(10);
+
+    let legacy_policy_str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"aws:UserAgent":"false"}}}]}"#;
+    let legacy_policy_update_str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"ForAnyValue:NullIfExists":{"aws:SourceIp":"false"}}}]}"#;
+    let malformed_policy_str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"UnknownOp":{"aws:SourceIp":"1.2.3.4"}}}]}"#;
+
+    // 1. Canned IAM policy replication preserves stored NullIfExists.
+    let canned_name = "sr-legacy-null-if-exists-policy";
+    let legacy_policy_val: Value = serde_json::from_str(legacy_policy_str).expect("parse legacy policy json");
+    apply_iam_item(sr_policy_item(canned_name, legacy_policy_val.clone(), t1))
+        .await
+        .expect("replicated canned policy with stored NullIfExists must succeed");
+    let stored_doc = iam.get_policy_doc(canned_name).await.expect("stored canned policy");
+    assert_eq!(
+        serde_json::to_value(&stored_doc.policy).expect("serialize stored canned policy"),
+        legacy_policy_val
+    );
+
+    // 2. Service-account create with stored NullIfExists preserves embedded policy (never inherited-policy).
+    let parent = "sr-null-if-exists-parent";
+    iam.create_user(parent, &user_req("parent-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("create parent");
+
+    let sa_key = "sr-svc-null-if-exists";
+    let mut create_item = sr_service_account_create_item(parent, sa_key, "on", t1);
+    create_item
+        .svc_acc_change
+        .as_mut()
+        .and_then(|c| c.create.as_mut())
+        .expect("create")
+        .session_policy = SRSessionPolicy::from_json(legacy_policy_str).expect("wire policy");
+    apply_iam_item(create_item)
+        .await
+        .expect("replicated service-account create with NullIfExists must succeed");
+
+    let (_, stored_sa_policy) = iam.get_service_account(sa_key).await.expect("replicated service account");
+    assert_eq!(
+        serde_json::to_value(stored_sa_policy.expect("embedded policy must be preserved")).expect("serialize sa policy"),
+        legacy_policy_val
+    );
+    let claims = iam.get_claims_for_svc_acc(sa_key).await.expect("service account claims");
+    assert_eq!(
+        claims.get(IAM_POLICY_CLAIM_NAME_SA).and_then(Value::as_str),
+        Some(EMBEDDED_POLICY_TYPE),
+        "replicated service account must stay embedded-policy, never escalate to inherited-policy"
+    );
+
+    // 3. Service-account create with malformed session_policy must fail closed and not mint an account.
+    let bad_sa_key = "sr-svc-malformed-create";
+    let mut bad_create_item = sr_service_account_create_item(parent, bad_sa_key, "on", t1);
+    bad_create_item
+        .svc_acc_change
+        .as_mut()
+        .and_then(|c| c.create.as_mut())
+        .expect("create")
+        .session_policy = SRSessionPolicy::from_json(malformed_policy_str).expect("raw malformed policy");
+    let create_err = apply_iam_item(bad_create_item)
+        .await
+        .expect_err("malformed replicated service-account create policy must fail closed");
+    assert_eq!(*create_err.code(), S3ErrorCode::InvalidRequest);
+    assert!(
+        iam.get_service_account(bad_sa_key).await.is_err(),
+        "rejected create must not mint an inherited-policy service account"
+    );
+
+    // 4. Service-account update with stored NullIfExists succeeds and updates embedded policy.
+    let mut update_item = sr_item("service-account", t2);
+    update_item.svc_acc_change = Some(SRSvcAccChange {
+        update: Some(rustfs_madmin::SRSvcAccUpdate {
+            access_key: sa_key.to_string(),
+            session_policy: SRSessionPolicy::from_json(legacy_policy_update_str).expect("wire update policy"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    apply_iam_item(update_item)
+        .await
+        .expect("replicated service-account update with NullIfExists must succeed");
+    let (_, updated_policy) = iam.get_service_account(sa_key).await.expect("updated service account");
+    let expected_updated: Value = serde_json::from_str(legacy_policy_update_str).expect("parse expected update policy");
+    assert_eq!(
+        serde_json::to_value(updated_policy.expect("updated embedded policy")).expect("serialize updated policy"),
+        expected_updated
+    );
+    let updated_claims = iam.get_claims_for_svc_acc(sa_key).await.expect("updated claims");
+    assert_eq!(
+        updated_claims.get(IAM_POLICY_CLAIM_NAME_SA).and_then(Value::as_str),
+        Some(EMBEDDED_POLICY_TYPE)
+    );
+
+    // 5. Service-account update with malformed session_policy must fail closed and leave prior state intact.
+    let mut bad_update_item = sr_item("service-account", t3);
+    bad_update_item.svc_acc_change = Some(SRSvcAccChange {
+        update: Some(rustfs_madmin::SRSvcAccUpdate {
+            access_key: sa_key.to_string(),
+            secret_key: "should-not-rotate-secret-999".to_string(),
+            session_policy: SRSessionPolicy::from_json(malformed_policy_str).expect("raw malformed update policy"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let update_err = apply_iam_item(bad_update_item)
+        .await
+        .expect_err("malformed replicated service-account update policy must fail closed");
+    assert_eq!(*update_err.code(), S3ErrorCode::InvalidRequest);
+    let (after_bad_cred, after_bad_policy) = iam
+        .get_service_account(sa_key)
+        .await
+        .expect("existing service account preserved");
+    assert_ne!(after_bad_cred.secret_key, "should-not-rotate-secret-999");
+    assert_eq!(
+        serde_json::to_value(after_bad_policy.expect("prior embedded policy preserved")).expect("serialize preserved policy"),
+        expected_updated
+    );
+
     clear_seeded_state().await;
 }

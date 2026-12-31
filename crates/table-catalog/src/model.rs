@@ -2422,14 +2422,39 @@ impl VectorEffectiveEncryptionV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct VectorIndexDefinitionV1 {
-    pub version: u16,
-    pub effective_encryption: VectorEffectiveEncryptionV1,
-    #[serde(deserialize_with = "deserialize_vector_tags")]
-    pub tags: BTreeMap<String, String>,
+// V1 records must be objects. Deriving Deserialize on the public struct
+// would also allow positional sequences. Keep the wire decoders next to
+// their fields and route every record through the map-only visitor.
+macro_rules! vector_index_record {
+    ($name:ident { $($(#[serde(deserialize_with = $decoder:literal)])? $field:ident: $ty:ty,)+ }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct $name {
+            $(pub $field: $ty,)+
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    $($(#[serde(deserialize_with = $decoder)])? $field: $ty,)+
+                }
+
+                let fields: Fields = deserialize_vector_record(deserializer)?;
+                Ok(Self {
+                    $($field: fields.$field,)+
+                })
+            }
+        }
+    };
 }
+
+vector_index_record! { VectorIndexDefinitionV1 {
+    version: u16,
+    effective_encryption: VectorEffectiveEncryptionV1,
+    #[serde(deserialize_with = "deserialize_vector_tags")]
+    tags: BTreeMap<String, String>,
+} }
 
 impl VectorIndexDefinitionV1 {
     pub fn validate(&self) -> TableCatalogStoreResult<()> {
@@ -2633,25 +2658,6 @@ impl<'de> Deserialize<'de> for VectorEffectiveEncryptionV1 {
             }
         }
         deserializer.deserialize_map(EncryptionVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for VectorIndexDefinitionV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            effective_encryption: VectorEffectiveEncryptionV1,
-            #[serde(deserialize_with = "deserialize_vector_tags")]
-            tags: BTreeMap<String, String>,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            effective_encryption: fields.effective_encryption,
-            tags: fields.tags,
-        })
     }
 }
 
@@ -3111,207 +3117,72 @@ impl<'de> Deserialize<'de> for VectorIndexDeletePhase {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateParentV1 {
-    pub bucket_entry_etag: String,
-    pub bucket: VectorBucketBindingV1,
-    pub state: TableCatalogEntryState,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateParentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            bucket_entry_etag: String,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            #[serde(deserialize_with = "deserialize_vector_entry_state")]
-            state: TableCatalogEntryState,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            bucket_entry_etag: fields.bucket_entry_etag,
-            bucket: fields.bucket,
-            state: fields.state,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateNameV1 {
-    pub table_id: String,
-    pub version_token: String,
-    pub generation: u64,
-    pub state: TableCatalogEntryState,
-    pub entry_etag: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateNameV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            table_id: String,
-            version_token: String,
-            generation: u64,
-            #[serde(deserialize_with = "deserialize_vector_entry_state")]
-            state: TableCatalogEntryState,
-            entry_etag: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            table_id: fields.table_id,
-            version_token: fields.version_token,
-            generation: fields.generation,
-            state: fields.state,
-            entry_etag: fields.entry_etag,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateCandidateV1 {
-    pub metadata: CatalogMetadataRefRecordV1,
-    pub descriptor: CatalogFormatDescriptorRecordV1,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateCandidateV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            #[serde(deserialize_with = "deserialize_vector_metadata_record")]
-            metadata: CatalogMetadataRefRecordV1,
-            #[serde(deserialize_with = "deserialize_vector_descriptor_record")]
-            descriptor: CatalogFormatDescriptorRecordV1,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            metadata: fields.metadata,
-            descriptor: fields.descriptor,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateIntentV1 {
-    pub version: u16,
-    pub bucket: VectorBucketBindingV1,
-    pub namespace: String,
-    pub name: String,
-    pub table_id: String,
-    pub create_id: String,
-    pub request_id: String,
-    pub request_sha256: String,
-    pub expected_parent: VectorIndexCreateParentV1,
-    pub expected_name: Option<VectorIndexCreateNameV1>,
-    pub definition: VectorIndexDefinitionV1,
-    pub initialization_payload_base64: String,
-    pub planned_manifest: CatalogMetadataRefRecordV1,
-    pub candidate: Option<VectorIndexCreateCandidateV1>,
-    pub phase: VectorIndexCreatePhase,
-    pub published_head: Option<TableEntry>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateIntentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            namespace: String,
-            name: String,
-            table_id: String,
-            create_id: String,
-            request_id: String,
-            request_sha256: String,
-            expected_parent: VectorIndexCreateParentV1,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            expected_name: Option<VectorIndexCreateNameV1>,
-            definition: VectorIndexDefinitionV1,
-            initialization_payload_base64: String,
-            #[serde(deserialize_with = "deserialize_vector_metadata_record")]
-            planned_manifest: CatalogMetadataRefRecordV1,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            candidate: Option<VectorIndexCreateCandidateV1>,
-            phase: VectorIndexCreatePhase,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            published_head: Option<TableEntry>,
-            created_at: String,
-            updated_at: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            bucket: fields.bucket,
-            namespace: fields.namespace,
-            name: fields.name,
-            table_id: fields.table_id,
-            create_id: fields.create_id,
-            request_id: fields.request_id,
-            request_sha256: fields.request_sha256,
-            expected_parent: fields.expected_parent,
-            expected_name: fields.expected_name,
-            definition: fields.definition,
-            initialization_payload_base64: fields.initialization_payload_base64,
-            planned_manifest: fields.planned_manifest,
-            candidate: fields.candidate,
-            phase: fields.phase,
-            published_head: fields.published_head,
-            created_at: fields.created_at,
-            updated_at: fields.updated_at,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexDeleteIntentV1 {
-    pub version: u16,
-    pub bucket: VectorBucketBindingV1,
-    pub namespace: String,
-    pub name: String,
-    pub table_id: String,
-    pub delete_id: String,
-    pub phase: VectorIndexDeletePhase,
-    pub expected_entry: TableEntry,
-    pub deleted_entry: TableEntry,
-    pub request_sha256: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexDeleteIntentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            namespace: String,
-            name: String,
-            table_id: String,
-            delete_id: String,
-            phase: VectorIndexDeletePhase,
-            expected_entry: TableEntry,
-            deleted_entry: TableEntry,
-            request_sha256: String,
-            created_at: String,
-            updated_at: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            bucket: fields.bucket,
-            namespace: fields.namespace,
-            name: fields.name,
-            table_id: fields.table_id,
-            delete_id: fields.delete_id,
-            phase: fields.phase,
-            expected_entry: fields.expected_entry,
-            deleted_entry: fields.deleted_entry,
-            request_sha256: fields.request_sha256,
-            created_at: fields.created_at,
-            updated_at: fields.updated_at,
-        })
-    }
-}
+
+vector_index_record! { VectorIndexCreateParentV1 {
+    bucket_entry_etag: String,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    #[serde(deserialize_with = "deserialize_vector_entry_state")]
+    state: TableCatalogEntryState,
+} }
+
+vector_index_record! { VectorIndexCreateNameV1 {
+    table_id: String,
+    version_token: String,
+    generation: u64,
+    #[serde(deserialize_with = "deserialize_vector_entry_state")]
+    state: TableCatalogEntryState,
+    entry_etag: String,
+} }
+
+vector_index_record! { VectorIndexCreateCandidateV1 {
+    #[serde(deserialize_with = "deserialize_vector_metadata_record")]
+    metadata: CatalogMetadataRefRecordV1,
+    #[serde(deserialize_with = "deserialize_vector_descriptor_record")]
+    descriptor: CatalogFormatDescriptorRecordV1,
+} }
+
+vector_index_record! { VectorIndexCreateIntentV1 {
+    version: u16,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    namespace: String,
+    name: String,
+    table_id: String,
+    create_id: String,
+    request_id: String,
+    request_sha256: String,
+    expected_parent: VectorIndexCreateParentV1,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    expected_name: Option<VectorIndexCreateNameV1>,
+    definition: VectorIndexDefinitionV1,
+    initialization_payload_base64: String,
+    #[serde(deserialize_with = "deserialize_vector_metadata_record")]
+    planned_manifest: CatalogMetadataRefRecordV1,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    candidate: Option<VectorIndexCreateCandidateV1>,
+    phase: VectorIndexCreatePhase,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    published_head: Option<TableEntry>,
+    created_at: String,
+    updated_at: String,
+} }
+
+vector_index_record! { VectorIndexDeleteIntentV1 {
+    version: u16,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    namespace: String,
+    name: String,
+    table_id: String,
+    delete_id: String,
+    phase: VectorIndexDeletePhase,
+    expected_entry: TableEntry,
+    deleted_entry: TableEntry,
+    request_sha256: String,
+    created_at: String,
+    updated_at: String,
+} }
 fn deserialize_vector_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,

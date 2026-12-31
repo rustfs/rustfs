@@ -18,7 +18,7 @@
 
 use crate::common::{
     AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via,
-    awscurl_delete, awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, parse_assume_role_credentials,
+    awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, parse_assume_role_credentials, remove_iam_fixture,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -90,18 +90,6 @@ async fn admin_attach_policy_to_user(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let admin = env.management_url()?;
     admin_attach_user_policy_via(AdminTransport::Awscurl, &admin, &env.access_key, &env.secret_key, policy_name, username).await
-}
-
-async fn admin_remove_user(env: &RustFSTestEnvironment, username: &str) {
-    let admin_url = env.management_url().expect("missing management listener");
-    let url = format!("{admin_url}/rustfs/admin/v3/remove-user?accessKey={username}");
-    let _ = awscurl_delete(&url, &env.access_key, &env.secret_key).await;
-}
-
-async fn admin_remove_policy(env: &RustFSTestEnvironment, policy_name: &str) {
-    let admin_url = env.management_url().expect("missing management listener");
-    let url = format!("{admin_url}/rustfs/admin/v3/remove-canned-policy?name={policy_name}");
-    let _ = awscurl_delete(&url, &env.access_key, &env.secret_key).await;
 }
 
 async fn put_object_with_tagging_str(
@@ -206,8 +194,7 @@ async fn test_e2e_iam_policy_existing_object_tag_get_object() -> Result<(), Box<
     );
 
     cleanup_bucket_and_object(&admin, &bucket, key).await;
-    admin_remove_user(&env, &user).await;
-    admin_remove_policy(&env, &policy_name).await;
+    remove_iam_fixture(&env, &user, Some(&policy_name), false).await?;
 
     info!("test_e2e_iam_policy_existing_object_tag_get_object passed");
     Ok(())
@@ -278,7 +265,7 @@ async fn test_e2e_bucket_policy_existing_object_tag_get_object() -> Result<(), B
     );
 
     cleanup_bucket_and_object(&admin, &bucket, key).await;
-    admin_remove_user(&env, &user).await;
+    remove_iam_fixture(&env, &user, None, false).await?;
 
     info!("test_e2e_bucket_policy_existing_object_tag_get_object passed");
     Ok(())
@@ -355,8 +342,7 @@ async fn test_e2e_sts_assume_role_session_policy_existing_object_tag() -> Result
     );
 
     cleanup_bucket_and_object(&admin, &bucket, key).await;
-    admin_remove_user(&env, &parent).await;
-    admin_remove_policy(&env, &policy_readwrite).await;
+    remove_iam_fixture(&env, &parent, Some(&policy_readwrite), true).await?;
 
     info!("test_e2e_sts_assume_role_session_policy_existing_object_tag passed");
     Ok(())
@@ -470,8 +456,7 @@ async fn test_e2e_sts_session_policy_delete_objects_object_prefix_only() -> Resu
     let _ = admin.delete_object().bucket(&bucket).key(allowed_key).send().await;
     let _ = admin.delete_object().bucket(&bucket).key(denied_key).send().await;
     let _ = admin.delete_bucket().bucket(&bucket).send().await;
-    admin_remove_user(&env, &parent).await;
-    admin_remove_policy(&env, &policy_readwrite).await;
+    remove_iam_fixture(&env, &parent, Some(&policy_readwrite), true).await?;
 
     info!("test_e2e_sts_session_policy_delete_objects_object_prefix_only passed");
     Ok(())

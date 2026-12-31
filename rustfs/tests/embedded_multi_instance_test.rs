@@ -22,16 +22,15 @@ use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::{Client, Config};
-#[cfg(feature = "e2e-test-hooks")]
 use reqwest::StatusCode;
 #[cfg(feature = "e2e-test-hooks")]
 use rustfs::embedded::pause_embedded_startup_after_http_bind;
 use rustfs::embedded::{RustFSServerBuilder, ServerError, find_available_port};
 
 mod common;
-#[cfg(feature = "e2e-test-hooks")]
+#[path = "embedded_multi_instance_test/server_license.rs"]
+mod server_license;
 use sha2::{Digest, Sha256};
-#[cfg(feature = "e2e-test-hooks")]
 use std::time::Duration;
 
 fn s3_client(endpoint: &str, access_key: &str, secret_key: &str) -> Client {
@@ -46,17 +45,14 @@ fn s3_client(endpoint: &str, access_key: &str, secret_key: &str) -> Client {
     Client::from_conf(config)
 }
 
-#[cfg(feature = "e2e-test-hooks")]
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[cfg(feature = "e2e-test-hooks")]
 fn sha256_hex(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes))
 }
 
-#[cfg(feature = "e2e-test-hooks")]
 fn signed_admin_request(
     client: &reqwest::Client,
     endpoint: &str,

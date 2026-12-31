@@ -639,7 +639,7 @@ def normalize_for_comparison(value: Any, prefix: str) -> Any:
                 out[nk] = "<NEXT_TOKEN>"
             elif k == "encryptionConfiguration" and v == {"sseType": "AES256"}:
                 continue
-            elif k in ("distance", "score", "fused", "vectorDistance") and isinstance(v, (int, float)):
+            elif k in ("distance", "score", "fused", "vectorDistance") and type(v) in (int, float):
                 out[nk] = round(float(v), 6)
             else:
                 out[nk] = normalize_for_comparison(v, prefix)
@@ -669,9 +669,6 @@ class CreatedResources:
         for op, params in requests:
             try:
                 response = self.wire.call(op, params)
-                # Retired local indexes can keep a bucket nonempty until collection.
-                if self.is_rustfs and op == "DeleteVectorBucket" and response.status == 409:
-                    continue
                 if response.status not in (200, 404):
                     failures.append(f"{op} {params} returned {response.status} ({response.error_code})")
             except Exception as exc:
@@ -832,20 +829,136 @@ def _run_operations(driver: Any, owned: CreatedResources, run_prefix: str) -> di
 
     expect_ok("DeleteIndex", {"indexArn": idx_arn})
     owned.indexes.remove((bkt_main, "idx.search"))
-    expect_ok("DeleteVectorBucket", {"vectorBucketName": bkt_sib})
-    owned.buckets.remove(bkt_sib)
-    sib_after = driver.call("GetVectorBucket", {"vectorBucketName": bkt_sib})
-    assert sib_after.status == 404 and sib_after.error_code == "NotFoundException"
+    for bucket in (bkt_sib, bkt_main):
+        selector = {"vectorBucketName": bucket}
+        expect_ok("DeleteVectorBucket", selector)
+        owned.buckets.remove(bucket)
+        after = driver.call("GetVectorBucket", selector)
+        if after.status != 404 or after.error_code != "NotFoundException":
+            raise AssertionError(f"GetVectorBucket after delete returned {after.status} ({after.error_code})")
 
-    main_del = driver.call("DeleteVectorBucket", {"vectorBucketName": bkt_main})
     if owned.is_rustfs:
-        assert main_del.status in (200, 409), f"unexpected local bucket cleanup status {main_del.status}: {main_del.body}"
-    else:
-        assert main_del.status == 200, f"live AWS bucket cleanup failed {main_del.status}: {main_del.body}"
-    owned.buckets.remove(bkt_main)
+        # The previous physical bucket can still be retiring when its name is reused.
+        selector = {"vectorBucketName": bkt_main}
+        recreated = expect_ok("CreateVectorBucket", selector)
+        owned.buckets.append(bkt_main)
+        if recreated.body["vectorBucketArn"] != bkt_arn:
+            raise AssertionError("Recreated bucket changed the public ARN")
+        if expect_ok("ListTagsForResource", {"resourceArn": bkt_arn}).body["tags"] != {}:
+            raise AssertionError("Recreated bucket retained tags from the previous bucket")
+        listing = expect_ok("ListIndexes", selector)
+        if listing.body["indexes"] != [] or "nextToken" in listing.body:
+            raise AssertionError("Recreated bucket must have an empty index listing")
+        expect_ok("DeleteVectorBucket", selector)
+        owned.buckets.remove(bkt_main)
 
     assert executed == set(ACTIVE_OPERATIONS), f"missing operations: {set(ACTIVE_OPERATIONS) - executed}"
     return {"executed_operations": sorted(executed), "normalized_steps": steps, "wire_endpoint": owned.wire.endpoint_url}
+
+
+def _same_json(actual: Any, expected: Any) -> bool:
+    """Accept equivalent JSON numbers while keeping booleans distinct from 0 and 1."""
+    if isinstance(expected, dict):
+        return (
+            isinstance(actual, dict)
+            and actual.keys() == expected.keys()
+            and all(_same_json(actual[k], v) for k, v in expected.items())
+        )
+    if isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(_same_json(a, b) for a, b in zip(actual, expected))
+        )
+    if type(expected) in (int, float):
+        return type(actual) in (int, float) and actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def _list_vectors_sample(
+    wire: SigV4Driver,
+    index_arn: str,
+    by_key: dict[str, Any],
+    dataset: str,
+    projection: str,
+    params: dict[str, Any],
+    is_rustfs: bool,
+) -> dict[str, Any]:
+    label = f"{dataset}/{projection}"
+    pages = []
+    seen_keys: set[str] = set()
+    for segment in range(params.get("segmentCount", 1)):
+        req = {"indexArn": index_arn, **params}
+        if "segmentCount" in params:
+            req["segmentIndex"] = segment
+        seen_tokens: set[str] = set()
+        while True:
+            res = wire.call("ListVectors", req)
+            if res.status != 200:
+                raise AssertionError(f"{label}: ListVectors failed with {res.status} ({res.error_code})")
+            vecs = res.body["vectors"]
+            token = checked_next_token(res.body, seen_tokens, label)
+            if len(vecs) > params["maxResults"] or (is_rustfs and not vecs and ("nextToken" in req or token is not None)):
+                raise AssertionError(f"{label}: invalid page size {len(vecs)}")
+            raw_logical = 0
+            projected = 0
+            for vector in vecs:
+                key = vector["key"]
+                if key not in by_key or key in seen_keys:
+                    raise AssertionError(f"{label}: unexpected or repeated key {key}")
+                seen_keys.add(key)
+                source = by_key[key]
+                for field, flag in (("data", "returnData"), ("metadata", "returnMetadata")):
+                    if params.get(flag, False):
+                        if not _same_json(vector.get(field), source["wire"][field]):
+                            raise AssertionError(f"{label}: incorrect {field} for {key}")
+                    elif field in vector:
+                        raise AssertionError(f"{label}: unexpected {field} for {key}")
+                sizes = source["accounting"]
+                raw_logical += sizes["raw_logical_record_bytes"]
+                item_bytes = sizes["key_utf8_bytes"]
+                if params.get("returnData"):
+                    item_bytes += sizes["raw_vector_f32_bytes"]
+                if params.get("returnMetadata"):
+                    item_bytes += sizes["filterable_metadata_json_bytes"] + sizes["non_filterable_metadata_json_bytes"]
+                if is_rustfs and projected == 0 and "nextToken" in req:
+                    # The generated string payloads fit the decoded memory budget at the byte boundary.
+                    previous = pages[-1]
+                    if (
+                        previous["item_count"] < params["maxResults"]
+                        and previous["projected_raw_column_bytes"] + item_bytes <= SIXTY_MIB_BINARY_BYTES
+                    ):
+                        raise AssertionError(f"{label}: RustFS ended the page early, {key} still fit")
+                projected += item_bytes
+            if is_rustfs and projected > SIXTY_MIB_BINARY_BYTES:
+                raise AssertionError(f"{label}: RustFS page exceeds 60 MiB ({projected} bytes)")
+            pages.append(
+                {
+                    "page_index": len(pages),
+                    "segment_index": req.get("segmentIndex"),
+                    "item_count": len(vecs),
+                    "first_key": vecs[0]["key"] if vecs else None,
+                    "last_key": vecs[-1]["key"] if vecs else None,
+                    "serialized_vectors_json_bytes": sum(len(compact_json_bytes(v)) for v in vecs),
+                    "wire_response_body_bytes": len(res.raw_bytes),
+                    "raw_logical_dataset_bytes": raw_logical,
+                    "projected_raw_column_bytes": projected,
+                    "has_next_token": token is not None,
+                }
+            )
+            if token is None:
+                break
+            req = {**req, "nextToken": token}
+    if seen_keys != by_key.keys():
+        raise AssertionError(f"{label}: missing {len(by_key.keys() - seen_keys)} keys")
+    return {
+        "dataset": dataset,
+        "dimension": next(iter(by_key.values()))["accounting"]["dimension"],
+        "projection": projection,
+        "request": params,
+        "total_items": len(seen_keys),
+        "pages": pages,
+    }
 
 
 def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: str, *, is_rustfs: bool = False) -> list[dict[str, Any]]:
@@ -856,11 +969,11 @@ def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: st
         if created_bucket.status != 200:
             raise AssertionError(f"CreateVectorBucket failed with {created_bucket.status}: {created_bucket.body}")
         owned.buckets.append(bucket)
-        configs: list[tuple[str, int, int, int]] = [("16x96k_1mib", 16, 256, 96_000)]
+        configs = [("16x96k_1mib", 256, (16,))]
         if profile in ("60mb", "all"):
-            configs.append(("642x96k_60mib", 642, 512, 96_000))
+            configs.append(("642x96k_60mib", 512, (611, 612, 642)))
 
-        for label, count, dim, blob_len in configs:
+        for label, dim, checkpoints in configs:
             idx_name = f"lv.{label.replace('_', '-')}"
             created = wire.call(
                 "CreateIndex",
@@ -877,69 +990,47 @@ def collect_list_vectors_samples(wire: SigV4Driver, profile: str, run_prefix: st
                 raise AssertionError(f"CreateIndex failed with {created.status}: {created.body}")
             owned.indexes.append((bucket, idx_name))
             idx_arn = created.body["indexArn"]
-            records = [
-                generate_large_metadata_record(DEFAULT_COMPAT_SEED, i, dim, NON_FILTERABLE_BLOB_KEY, blob_len)
-                for i in range(count)
-            ]
-            by_key = {r["wire"]["key"]: r for r in records}
-            for start in range(0, len(records), 100):
-                chunk = [r["wire"] for r in records[start : start + 100]]
-                put_res = wire.call("PutVectors", {"indexArn": idx_arn, "vectors": chunk})
-                assert put_res.status == 200, put_res.body
+            by_key = {}
+            # Reuse each deterministic prefix when growing the same index across both byte thresholds.
+            for count in checkpoints:
+                for start in range(len(by_key), count, 100):
+                    chunk = []
+                    for i in range(start, min(start + 100, count)):
+                        record = generate_large_metadata_record(DEFAULT_COMPAT_SEED, i, dim, NON_FILTERABLE_BLOB_KEY, 96_000)
+                        by_key[record["wire"]["key"]] = record
+                        chunk.append(record["wire"])
+                    put_res = wire.call("PutVectors", {"indexArn": idx_arn, "vectors": chunk})
+                    if put_res.status != 200:
+                        raise AssertionError(f"PutVectors failed with {put_res.status} ({put_res.error_code})")
 
-            for proj_label, rd, rm in [
-                ("defaults", None, None),
-                ("false-false", False, False),
-                ("true-false", True, False),
-                ("false-true", False, True),
-                ("true-true", True, True),
-            ]:
-                pages = []
-                tok = None
-                seen_keys: set[str] = set()
-                seen_tokens: set[str] = set()
-                while True:
-                    req: dict[str, Any] = {"indexArn": idx_arn, "maxResults": 1000}
-                    if rd is not None:
-                        req["returnData"] = rd
-                    if rm is not None:
-                        req["returnMetadata"] = rm
-                    if tok is not None:
-                        req["nextToken"] = tok
-                    res = wire.call("ListVectors", req)
-                    assert res.status == 200, res.body
-                    vecs = res.body["vectors"]
-                    for vector in vecs:
-                        key = vector["key"]
-                        if key not in by_key or key in seen_keys:
-                            raise AssertionError(f"{label}/{proj_label}: unexpected or repeated key {key}")
-                        seen_keys.add(key)
-                    raw_logical = sum(by_key[v["key"]]["accounting"]["raw_logical_record_bytes"] for v in vecs)
-                    serialized_bytes = sum(len(compact_json_bytes(v)) for v in vecs)
-                    tok = checked_next_token(res.body, seen_tokens, f"{label}/{proj_label}")
-                    pages.append(
-                        {
-                            "page_index": len(pages),
-                            "item_count": len(vecs),
-                            "first_key": vecs[0]["key"] if vecs else None,
-                            "last_key": vecs[-1]["key"] if vecs else None,
-                            "serialized_vectors_json_bytes": serialized_bytes,
-                            "wire_response_body_bytes": len(res.raw_bytes),
-                            "raw_logical_dataset_bytes": raw_logical,
-                            "has_next_token": tok is not None,
-                        }
-                    )
-                    if tok is None:
-                        break
-                if seen_keys != by_key.keys():
-                    raise AssertionError(f"{label}/{proj_label}: missing {len(by_key.keys() - seen_keys)} keys")
-                samples.append({"dataset": label, "projection": proj_label, "total_items": len(seen_keys), "pages": pages})
+                dataset = label if count == checkpoints[-1] else f"{count}x96k_60mb"
+                projections = {"false-false": {"returnData": False, "returnMetadata": False}}
+                if count == checkpoints[-1]:
+                    projections = {
+                        "defaults": {},
+                        **projections,
+                        "true-false": {"returnData": True, "returnMetadata": False},
+                        "false-true": {"returnData": False, "returnMetadata": True},
+                        "true-true": {"returnData": True, "returnMetadata": True},
+                    }
+                    if count == 642:
+                        projections["true-true-16-segments"] = {**projections["true-true"], "segmentCount": 16}
+                for projection, fields in projections.items():
+                    params = {"maxResults": 1000, **fields}
+                    samples.append(_list_vectors_sample(wire, idx_arn, by_key, dataset, projection, params, is_rustfs))
 
             deleted = wire.call("DeleteIndex", {"indexArn": idx_arn})
             if deleted.status != 200:
                 raise AssertionError(f"DeleteIndex failed with {deleted.status}: {deleted.body}")
             owned.indexes.remove((bucket, idx_name))
     return samples
+
+
+def _page_sizes(samples: list[dict[str, Any]]) -> dict[tuple[str, str], list[tuple[int | None, int]]]:
+    return {
+        (sample["dataset"], sample["projection"]): [(p["segment_index"], p["item_count"]) for p in sample["pages"]]
+        for sample in samples
+    }
 
 
 def run_self_test() -> dict[str, Any]:
@@ -1013,7 +1104,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rustfs-secret-key", default=os.environ.get("RUSTFS_SECRET_KEY", "rustfsadmin"))
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", "us-east-1"))
     parser.add_argument("--aws-endpoint", default=os.environ.get("RUSTFS_S3VECTORS_COMPAT_AWS_ENDPOINT_URL"))
-    parser.add_argument("--list-vectors-profile", choices=("none", "1mib", "60mb", "all"), default="1mib")
+    parser.add_argument(
+        "--list-vectors-profile",
+        choices=("none", "1mib", "60mb", "all"),
+        default="1mib",
+        help="Use 60mb or all to include 611, 612 and 642 records and all 16 segments",
+    )
     parser.add_argument("--output-json", help="Optional file path to write JSON compatibility report")
     return parser
 
@@ -1032,6 +1128,8 @@ def main() -> int:
 
     results: dict[str, Any] = {
         "botocore_commit": PINNED_BOTOCORE_COMMIT,
+        "generator_version": DATASET_GENERATOR_VERSION,
+        "default_seed_hex": hex(DEFAULT_COMPAT_SEED),
         "service_api_version": PINNED_SERVICE_API_VERSION,
         "rust_sdk_version": PINNED_RUST_SDK_VERSION,
         "recommended_boto3_version": RECOMMENDED_BOTO3_VERSION,
@@ -1081,17 +1179,21 @@ def main() -> int:
         rfs_steps = results["targets"]["rustfs"]["suite"]["normalized_steps"]
         aws_steps = results["targets"]["aws"]["suite"]["normalized_steps"]
         results["dual_comparison"] = {
-            "matching_steps": rfs_steps == aws_steps,
+            "matching_steps": _same_json(rfs_steps, aws_steps),
             "rustfs_steps": rfs_steps,
             "aws_steps": aws_steps,
         }
-        if rfs_steps != aws_steps:
-            raise AssertionError(f"Dual-target normalized mismatch:\nRustFS={rfs_steps}\nAWS={aws_steps}")
+        if args.list_vectors_profile != "none":
+            rustfs_samples = results["targets"]["rustfs"]["list_vectors_samples"]
+            aws_samples = results["targets"]["aws"]["list_vectors_samples"]
+            results["dual_comparison"]["list_vectors_page_sizes_match"] = _page_sizes(rustfs_samples) == _page_sizes(aws_samples)
 
     rendered = json.dumps(results, indent=2)
     print(rendered)
     if args.output_json:
         Path(args.output_json).write_text(rendered + "\n", encoding="utf-8")
+    if args.target == "dual" and not results["dual_comparison"]["matching_steps"]:
+        raise AssertionError("Dual-target normalized mismatch. See dual_comparison in the JSON report.")
     return 0
 
 

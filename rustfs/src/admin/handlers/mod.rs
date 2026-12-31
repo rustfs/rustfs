@@ -81,6 +81,7 @@ pub mod kms_rekey;
 mod kms_v5;
 pub(crate) mod kv_overview;
 mod kv_verify_v5;
+mod license_v5;
 pub mod mfa;
 pub mod module_switch;
 mod mutation_receipt_v5;

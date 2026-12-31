@@ -25,13 +25,13 @@ on:
   workflow_dispatch:
     inputs:
       rustfs_image:
-        description: "Image with separate management and Console S3/STS configured for http://127.0.0.1:9000 (default: rustfs/rustfs:latest)"
+        description: "Image with separate management and Console S3/STS configured for http://127.0.0.1:9000 (default: separate compatibility and V5 fixtures)"
         required: false
         default: ""
       auto_testing_ref:
         description: "rustfs/auto-testing ref or commit SHA containing console-e2e/"
         required: false
-        default: "b6aed3df4b85e4764b40468f438788aad6de352d"
+        default: "34179e850d8de467d8d1b15f09960ff40f9f2d91"
       console_url:
         description: "External Console URL, optionally including its base path. Requires s3_url and skips local deployment."
         required: false
@@ -61,14 +61,14 @@ jobs:
     if: github.repository == 'rustfs/rustfs'
     name: Console UI E2E (Playwright)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       RUSTFS_ACCESS_KEY: rustfs@test
       RUSTFS_SECRET_KEY: rustfs@test
       CONSOLE_URL: ${{ inputs.console_url || 'http://127.0.0.1:9001' }}
       CONSOLE_BASE_PATH: ${{ inputs.console_base_path }}
-      ADMIN_URL: ${{ inputs.console_url == '' && 'http://127.0.0.1:9001' || inputs.admin_url }}
+      ADMIN_URL: ${{ inputs.console_url == '' && inputs.rustfs_image == '' && 'http://127.0.0.1:19001' || inputs.console_url == '' && 'http://127.0.0.1:9001' || inputs.admin_url }}
       S3_URL: ${{ inputs.console_url == '' && 'http://127.0.0.1:9000' || inputs.s3_url }}
     steps:
       - name: Check external target inputs
@@ -80,25 +80,40 @@ jobs:
           exit 1
 
       - name: Checkout rustfs/rustfs
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Checkout rustfs/auto-testing
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
-          ref: ${{ inputs.auto_testing_ref || 'b6aed3df4b85e4764b40468f438788aad6de352d' }}
+          ref: ${{ inputs.auto_testing_ref || '34179e850d8de467d8d1b15f09960ff40f9f2d91' }}
           path: auto-testing
           persist-credentials: false
+
+      - name: Extract the pinned V5 test server
+        if: inputs.console_url == '' && inputs.rustfs_image == ''
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          digest=a073c1d7715e78b93dfb67571c99f45e433bce9797871c60448d827adda8c9fb
+          curl -fsSL --retry 3 -o rustfs.deb "https://dl.rustfs.com/artifacts/rustfs/packages/nightly/runs/52561222186/1/$digest/rustfs.deb"
+          echo "$digest  rustfs.deb" | sha256sum --check
+          dpkg-deb --extract rustfs.deb bucket-rustfs
 
       - name: Deploy RustFS via docker-compose-simple.yml
         id: deploy
         if: inputs.console_url == ''
         env:
-          RUSTFS_IMAGE: ${{ inputs.rustfs_image || 'rustfs/rustfs:latest' }}
+          RUSTFS_IMAGE: ${{ inputs.rustfs_image }}
         run: |
           set -euo pipefail
+          if [[ -z "$RUSTFS_IMAGE" ]]; then
+            docker compose -f docker-compose-simple.yml -f auto-testing/console-e2e/compose.ci.yml up --wait --wait-timeout 180 -d
+            curl --noproxy '*' -fsS --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/health/ready | jq -e '.ready == true and .status == "ok"'
+            exit 0
+          fi
           docker compose -f docker-compose-simple.yml -f - up -d <<'YAML'
           services:
             rustfs:
@@ -114,9 +129,20 @@ jobs:
         run: python3 scripts/ci/wait_for_console.py
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+
+      - name: Build the pinned V5 UI for current bucket cases
+        if: inputs.console_url == '' && inputs.rustfs_image == ''
+        run: |
+          python3 scripts/release/console_assets.py --destination "$RUNNER_TEMP/console-export" --e2e-port 19000
+          {
+            echo "BUCKET_CONSOLE_URL=http://127.0.0.1:19001"
+            echo "BUCKET_CONSOLE_DIST=$RUNNER_TEMP/console-export/rustfs/console"
+            echo "RUSTFS_CONSOLE_10810=1"
+            echo "RUSTFS_KMS_KEY_DIR=/data/.kms"
+          } >> "$GITHUB_ENV"
 
       - name: Install Playwright and Chromium
         working-directory: auto-testing/console-e2e
@@ -139,7 +165,7 @@ jobs:
 
       - name: Upload Playwright report and traces
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: console-e2e-report-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
@@ -150,4 +176,4 @@ jobs:
 
       - name: Tear down RustFS containers
         if: always() && steps.deploy.outcome != 'skipped'
-        run: docker compose -f docker-compose-simple.yml down -v || true
+        run: docker compose -f docker-compose-simple.yml down -v --remove-orphans || true

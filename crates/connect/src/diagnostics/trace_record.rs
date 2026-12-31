@@ -18,15 +18,10 @@
 //! diagnostic contract. Request paths, bucket/object names, HTTP headers and
 //! arbitrary attributes cannot enter the captured representation.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use rustfs_common::trace_bus::{
     TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, subscribe_telemetry_trace_events,
 };
@@ -36,9 +31,9 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
+use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
 pub const MAX_TELEMETRY_DURATION: Duration = Duration::from_secs(30);
@@ -50,19 +45,11 @@ pub const TELEMETRY_RECORD_CAPABILITY: &str = "telemetry.record@1";
 pub const TELEMETRY_OTLP_CAPABILITY: &str = "telemetry.otlp@1";
 pub const TELEMETRY_REPLAY_CAPABILITY: &str = "telemetry.replay@1";
 
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_BUILD_FEATURES: usize = 64;
 static TELEMETRY_LEASED: AtomicBool = AtomicBool::new(false);
-#[cfg(unix)]
-const OUTPUT_MODE: u32 = 0o600;
 
 pub(super) struct TelemetryLease;
 
@@ -183,77 +170,7 @@ pub struct TelemetryArtifactConsent {
     pub confirmed: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TelemetryProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: TelemetryOsFamily,
-    architecture: TelemetryArchitecture,
-    build_features: Vec<String>,
-}
-
-impl TelemetryProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: TelemetryOsFamily::current(),
-            architecture: TelemetryArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum TelemetryOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl TelemetryOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum TelemetryArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl TelemetryArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(TelemetryProvenance, TelemetryOsFamily, TelemetryArchitecture);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TelemetryArtifactRequest {
@@ -298,55 +215,27 @@ impl TelemetryTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TelemetryOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl TelemetryOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum TelemetryOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TelemetryReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    PermissionDenied,
-    UnsupportedTool,
-    Cancelled,
-    InvalidInput,
-    CollectionFailed,
-    CounterReset,
-}
-
-impl TelemetryReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::Cancelled => "CANCELLED",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-            Self::CounterReset => "COUNTER_RESET",
-        }
+define_diagnostic_codes! {
+    pub enum TelemetryReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        Cancelled => "CANCELLED",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
+        CounterReset => "COUNTER_RESET",
     }
 }
 
@@ -486,12 +375,7 @@ pub struct SignedTelemetryExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedTelemetryExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedTelemetryExport);
 
 #[derive(Clone, Copy, Debug)]
 pub struct TraceRecordLimits {
@@ -558,6 +442,8 @@ pub enum TelemetryArtifactError {
     #[error("telemetry_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+artifact::impl_export_errors!(TelemetryArtifactError);
 
 /// Capture classified spans until the bounded window ends.
 ///
@@ -791,10 +677,7 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
     if result_bytes.is_empty() || result_bytes.len() > MAX_TELEMETRY_RESULT_BYTES {
         return Err(TelemetryArtifactError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = TelemetryEnvelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_bytes, signature_bytes) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -807,33 +690,14 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: TelemetryPayload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_bytes.len() as u64,
-            sha256: hex_lower(&Sha256::digest(&result_bytes)),
-        },
-    };
-    let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| TelemetryArtifactError::Encoding)?;
-    if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(TelemetryArtifactError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let signature_bytes = signature_document(key, &device_key_id, &envelope_bytes)?;
-    let decompressed = result_bytes
-        .len()
-        .checked_add(envelope_bytes.len())
-        .and_then(|size| size.checked_add(signature_bytes.len()))
-        .ok_or(TelemetryArtifactError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(TelemetryArtifactError::LimitExceeded);
-    }
+    .sign(key, &result_bytes, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(TelemetryArtifactError::Expired);
     }
-    let archive_bytes = archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
+    let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(TelemetryArtifactError::LimitExceeded);
     }
@@ -860,46 +724,13 @@ pub fn save_signed_telemetry_export(
     {
         return Err(TelemetryArtifactError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(TelemetryArtifactError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let result = (|| {
-        file.write_all(&export.archive_bytes).map_err(TelemetryArtifactError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(TelemetryArtifactError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(TelemetryArtifactError::DurabilityAfterCommit(error));
-        }
-        #[cfg(unix)]
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            return Err(TelemetryArtifactError::DurabilityAfterCommit(error));
-        }
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedTelemetryExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    })
 }
 
 impl TelemetryArtifactRequest {
@@ -911,27 +742,11 @@ impl TelemetryArtifactRequest {
         if self.schema_version != TELEMETRY_SCHEMA_VERSION {
             return Err(TelemetryArtifactError::UnsupportedVersion);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(TelemetryArtifactError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(TelemetryArtifactError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(TelemetryArtifactError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || self.expires_at_unix <= now_unix
-            || validity > MAX_VALIDITY_SECONDS
-        {
-            return Err(TelemetryArtifactError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, TelemetryArtifactError)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
-            || !resource_names_match(self)
+            || !resource_names_match(&self.organization_name, &self.cluster_name, &self.device_name)
             || !lower_hex(&self.provenance.source_commit, 40)
             || !lower_hex(&self.provenance.executable_sha256, 64)
             || !version(&self.provenance.rustfs_version)
@@ -942,137 +757,6 @@ impl TelemetryArtifactRequest {
         }
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TelemetryEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: TelemetryTool,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: TelemetryPayload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TelemetryPayload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignatureDocument<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, TelemetryArtifactError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| TelemetryArtifactError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| TelemetryArtifactError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&SignatureDocument {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| TelemetryArtifactError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, TelemetryArtifactError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(0o600);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| TelemetryArtifactError::Encoding)?;
-        writer.write_all(bytes).map_err(TelemetryArtifactError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| TelemetryArtifactError::Encoding)
-}
-
-fn resource_names_match(request: &TelemetryArtifactRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn version(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return false;
-    }
-    let (core, suffix) = value
-        .split_once('-')
-        .map_or((value, None), |(core, suffix)| (core, Some(suffix)));
-    if suffix.is_some_and(str::is_empty) {
-        return false;
-    }
-    let mut parts = core.split('.');
-    parts.clone().count() == 3 && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn build_feature(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
 }
 
 fn timestamp(unix: i64) -> Result<String, TelemetryArtifactError> {
@@ -1099,24 +783,4 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), TelemetryArtifactError
 
 fn bounded_duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(30_000)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
-}
-
-fn map_create_error(error: std::io::Error) -> TelemetryArtifactError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TelemetryArtifactError::AlreadyExists
-    } else {
-        TelemetryArtifactError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> TelemetryArtifactError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TelemetryArtifactError::AlreadyExists
-    } else {
-        TelemetryArtifactError::Io(error)
-    }
 }

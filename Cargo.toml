@@ -93,7 +93,6 @@ exclude = [
     "vendor/hyper",
     "vendor/lance-namespace-reqwest-client",
     "vendor/nkeys",
-    "vendor/openidconnect",
     "vendor/rustfs-dst-faults",
     "vendor/rustfs-dst-runtime",
 ]
@@ -193,24 +192,24 @@ rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = fa
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Keep all Gateway crates on the same revision for consistent S3 wire behavior.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.51.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.3.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.51.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.3.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.77.2", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.77.2", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.75.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.2.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "f52fab539277ed2d95235c9f4265fff2e3a61f8e", version = "0.16.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.75.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.2.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "0ec06d213d6ce601bec34ca968627594a0d25cbd", version = "0.16.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
 async_zip = { default-features = false, version = "0.0.19" }
 mysql_async = { default-features = false, version = "0.37.1" }
-async-compression = { version = "0.4.55" }
-async-trait = "0.1.92"
+async-compression = { version = "0.4.57" }
+async-trait = "0.1.95"
 async-nats = { version = "0.53.0", default-features = false }
 axum = "0.8.9"
 futures = "0.3.34"
@@ -223,17 +222,17 @@ lapin = { default-features = false, version = "4.13.1" }
 hyper = { version = "=1.13.1" } # Keep the HTTP/2 Expect backport below active.
 h2 = { version = "0.4.21" }
 hyper-rustls = { default-features = false, version = "0.27.11" }
-hyper-util = { version = "0.1.22" }
+hyper-util = { version = "0.1.23" }
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 memchr = "2.8.4"
 minlz = "1.2.3"
-reqwest = { version = "0.13.5", default-features = false }
+reqwest = { version = "0.13.6", default-features = false }
 rustfs-kafka-async = { version = "1.6.1" }
 slab = { version = "0.4.12" }
 socket2 = { version = "0.6.7" }
-tokio = { version = "1.55.0" }
+tokio = { version = "1.55.1" }
 tokio-rustls = { default-features = false, version = "0.26.6" }
 tokio-stream = { version = "0.1.19" }
 tokio-test = "0.4.6"
@@ -284,8 +283,7 @@ chacha20poly1305 = { version = "0.11.0" }
 crc-fast = "1.10.0"
 hmac = { version = "0.13.0" }
 jsonwebtoken = { version = "12.0.0" }
-# Patched onto rsa 0.10 in vendor/openidconnect until upstream releases that dependency.
-openidconnect = { default-features = false, version = "4.1.0" }
+openidconnect = { default-features = false, version = "4.1.1" }
 pbkdf2 = "0.13.0"
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
@@ -319,13 +317,14 @@ tar-codec = "0.0.22"
 tar-framing = "0.0.22"
 atoi = "3.1.1"
 atomic_enum = "0.3.0"
-aws-config = { version = "1.15.0" }
+aws-config = { version = "1.15.1" }
 aws-credential-types = { version = "1.4.0" }
-aws-sdk-kms = { default-features = false, version = "1.139.0" }
-aws-sdk-s3 = { default-features = false, version = "1.167.0" }
-aws-sdk-sts = { default-features = false, version = "1.135.0" }
+aws-sdk-kms = { default-features = false, version = "1.140.0" }
+aws-sdk-s3 = { default-features = false, version = "1.168.0" }
+aws-sdk-sts = { default-features = false, version = "1.136.0" }
 aws-sdk-s3vectors = { default-features = false, version = "=1.56.0" }
 aws-sdk-s3tables = { default-features = false, version = "=1.86.0" }
+aws-sigv4 = { version = "1.8" }
 aws-smithy-async = { version = "1.3.1" }
 aws-smithy-http-client = { default-features = false, version = "1.6.2" }
 aws-smithy-runtime-api = { version = "1.23.1" }
@@ -343,18 +342,18 @@ crossbeam-utils = "0.8.23"
 datafusion = { default-features = false, version = "=55.3.0" }
 ed25519-dalek = "3.0.0"
 faster-hex = "2.2.0"
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 google-cloud-storage = "1.23.0"
 google-cloud-auth = "1.20.0"
 hashbrown = { version = "0.17.2" }
 # Base32 for RFC 6238 TOTP shared secrets (RFC 4648 unpadded, the alphabet
 # every authenticator app expects). Already in the graph transitively.
-data-encoding = "2.11.1"
+data-encoding = "2.12.0"
 hex-simd = "0.8.0"
 highway = { version = "1.3.0" }
 hostname = "0.4.2"
-ipnetwork = { version = "0.21.1" }
+ipnetwork = { version = "0.22.0" }
 lance = { version = "=15.0.0", default-features = false }
 lance-core = { version = "=15.0.0", default-features = false }
 lance-datafusion = { version = "=15.0.0", default-features = false }
@@ -363,7 +362,7 @@ lance-index = { version = "=15.0.0", default-features = false }
 lance-io = { version = "=15.0.0", default-features = false }
 lance-table = { version = "=15.0.0", default-features = false }
 lance-tokenizer = { version = "=15.0.0", default-features = false }
-stop-words = "0.10.1"
+stop-words = "0.10.2"
 lazy_static = "1.5.1"
 libc = "0.2.192"
 cxx = "1"
@@ -391,17 +390,17 @@ percent-encoding = "2.3.2"
 # Server-side QR rendering for TOTP enrollment, so neither the console nor the
 # CLI needs its own QR encoder. No default features: the image/render backends
 # pull in an image stack this only needs SVG and text output from.
-qrcode-rs = { version = "2.3.1", default-features = false, features = ["std", "svg"] }
+qrcode-rs = { version = "2.4.0", default-features = false, features = ["std", "svg"] }
 pin-project-lite = "0.2.19"
 pretty_assertions = "1.4.1"
 rand = { version = "0.10.5" }
 ratelimit = "2.0.0"
 rayon = "1.12.0"
-rustfs-erasure-codec = { version = "9.2.1" }
+rustfs-erasure-codec = { version = "9.3.0" }
 reed-solomon-simd = "3.1.0"
 regex = { version = "1.13.2" }
 rumqttc = { package = "rumqttc-next", version = "0.35.0" }
-redis = { version = "1.8.5", default-features = false }
+redis = { version = "1.8.6", default-features = false }
 rustify = { version = "0.7", default-features = false }
 rustix = { version = "1.1.7" }
 rust-embed = { version = "8.14.0" }
@@ -412,14 +411,14 @@ siphasher = "1.0.6"
 smallvec = { version = "2.0.0" }
 compact_str = "0.10.0"
 snap = "1.1.2"
-starshard = { version = "2.5.0" }
+starshard = { version = "3.0.0" }
 strum = { version = "0.28.0" }
 sync_wrapper = "1.0.3"
 sysinfo = { version = "0.40.5", default-features = false }
 temp-env = "0.3.6"
 tempfile = "3.27.0"
 test-case = "3.4.1"
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 tracing = { version = "0.1.45" }
 tracing-appender = "0.2.6"
 tracing-core = "0.1.37"
@@ -443,7 +442,7 @@ zstd = "0.14.6"
 # Observability and Metrics
 metrics = "0.25.1"
 metrics-util = "0.21"
-dial9 = { version = "0.5.12", default-features = false }
+dial9 = { version = "0.5.13", default-features = false }
 opentelemetry = { version = "0.33.1" }
 opentelemetry-appender-tracing = { version = "0.33.1" }
 opentelemetry-otlp = { version = "0.33.1" }
@@ -554,7 +553,5 @@ hyper = { path = "vendor/hyper" }
 lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }
 # Remove once async-nats can use a published nkeys release with ed25519-dalek 3 (RUSTSEC-2026-0620).
 nkeys = { path = "vendor/nkeys" }
-# Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).
-openidconnect = { path = "vendor/openidconnect" }
 paste = { path = "crates/paste-compat" }
 zstd = { path = "crates/zstd-compat" }

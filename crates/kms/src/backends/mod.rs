@@ -542,6 +542,22 @@ pub trait KmsBackend: Send + Sync {
         Err(KmsError::unsupported_capability("backend without rotation support", "rotate_key"))
     }
 
+    /// Pair public metadata with the provider version used for deletion planning.
+    async fn deletion_target(&self, _key_id: &str) -> Result<Option<ObservedKey>> {
+        Ok(None)
+    }
+
+    /// Schedule or cancel deletion only if the observed metadata still matches.
+    /// A lost provider compare-and-set must return None without retrying.
+    async fn change_deletion_plan_if_current(
+        &self,
+        _key_id: &str,
+        _expected: &[u8; 32],
+        _edit: KeyStateEdit,
+    ) -> Result<Option<ObservedKey>> {
+        Err(KmsError::unsupported_capability("backend", "conditional deletion planning"))
+    }
+
     /// A single-snapshot key and generation token, only for providers with
     /// conditional rotation. Other backends retain normal metadata revisions.
     async fn rotation_target(&self, _key_id: &str) -> Result<Option<ObservedKey>> {

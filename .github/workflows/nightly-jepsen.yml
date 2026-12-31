@@ -72,7 +72,7 @@ jobs:
       source_sha: ${{ steps.resolve.outputs.source_sha }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -93,9 +93,9 @@ jobs:
     if: >-
       needs.resolve-candidate.outputs.candidate_url != '' &&
       needs.resolve-candidate.outputs.candidate_sha256 != ''
-    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@148bcaf5dfa0dfa45cbe931cfc585679707f56b9
+    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@83ce1795715c06242a3d423d2d0e492d6a73dda9
     with:
-      jepsen_ref: 148bcaf5dfa0dfa45cbe931cfc585679707f56b9
+      jepsen_ref: 83ce1795715c06242a3d423d2d0e492d6a73dda9
       candidate_url: ${{ needs.resolve-candidate.outputs.candidate_url }}
       candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
       candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}
@@ -118,12 +118,12 @@ jobs:
       actions: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Checkout daily report publisher
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
           ref: main
@@ -134,7 +134,7 @@ jobs:
       - name: Download Jepsen expansion evidence
         if: always()
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: jepsen-expansion-evidence
           path: jepsen-evidence
@@ -182,7 +182,7 @@ jobs:
       actions: read
       issues: write
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Open or update failure-tracking issue

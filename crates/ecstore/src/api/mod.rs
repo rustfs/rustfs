@@ -436,6 +436,24 @@ pub mod compression {
 
 pub mod config {
     pub mod com {
+        /// Read bounded metadata under the caller's config object lock, preserving corrupt empty objects.
+        ///
+        /// # Errors
+        /// Returns the storage error on read failure or corruption, including an oversized object.
+        pub async fn read_config_limited_no_lock(
+            api: std::sync::Arc<crate::store::ECStore>,
+            file: &str,
+            max_bytes: usize,
+        ) -> crate::error::Result<Vec<u8>> {
+            let opts = crate::object_api::ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            crate::config::com::read_config_limited_preserve_empty_with_metadata_opts(api, file, &opts, max_bytes)
+                .await
+                .map(|(bytes, _)| bytes)
+        }
+
         /// Preserve empty existing objects so callers can distinguish corruption from absence.
         pub async fn read_config_preserve_empty_with_metadata_opts(
             api: std::sync::Arc<crate::store::ECStore>,
@@ -457,24 +475,11 @@ pub mod config {
             guard: &crate::object_api::WriteCommitGuard,
         ) -> crate::error::Result<uuid::Uuid> {
             use crate::error::Error;
-            use crate::object_api::{ObjectOptions, WriteCompletion};
-            use crate::storage_api_contracts::object::HTTPPreconditions;
-            let condition = match expected_etag {
-                Some(etag) if !etag.trim().is_empty() => HTTPPreconditions {
-                    if_match: Some(etag),
-                    ..Default::default()
-                },
+            use crate::object_api::ObjectOptions;
+            let mut options = match expected_etag {
+                Some(etag) if !etag.trim().is_empty() => ObjectOptions::record_write_if_match(etag),
                 Some(_) => return Err(Error::CorruptedFormat),
-                None => HTTPPreconditions {
-                    if_none_match: Some("*".to_owned()),
-                    ..Default::default()
-                },
-            };
-            let mut options = ObjectOptions {
-                max_parity: true,
-                write_completion: WriteCompletion::TailDrained,
-                http_preconditions: Some(condition),
-                ..Default::default()
+                None => ObjectOptions::record_write_if_absent(),
             };
             options.add_write_commit_guard(guard);
             if guard.is_lock_lost() {
@@ -745,6 +750,7 @@ pub mod object {
         take_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
         with_get_object_read_condition,
     };
+    pub use crate::storage_api_contracts::object::{EcstoreObjectIO, EcstoreObjectOperations};
     pub use crate::store::{
         ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
         SelectObjectSnapshot, SelectObjectSnapshotReadError, SnapshotConsistencyError,
@@ -843,10 +849,10 @@ pub mod rpc {
         tonic_rpc_auth_failure_reason, verify_ns_scanner_capability, verify_ns_scanner_capability_with_checkpoint_coverage,
         verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
         verify_ns_scanner_capability_with_usage_capabilities, verify_ns_scanner_tier_registry_preflight_capability,
-        verify_ns_scanner_usage_watch_capability, verify_put_file_auth_trailer, verify_put_file_capability, verify_rpc_signature,
-        verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response,
-        verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
-        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256,
+        verify_ns_scanner_usage_watch_capability, verify_put_file_auth_trailer, verify_put_file_capability,
+        verify_rename_stream_frame, verify_rpc_signature, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
+        verify_tonic_boot_epoch_response, verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256,
+        verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256,
         verify_tonic_peer_capability_bitset_for_authenticated_epoch, verify_tonic_peer_capability_bitset_response,
         verify_tonic_rpc_response_proof, verify_tonic_rpc_signature, verify_tonic_rpc_signature_with_bootstrap,
         verify_tonic_rpc_signature_with_bootstrap_and_peer,
@@ -866,7 +872,9 @@ pub mod set_disk {
         pub use crate::bucket::quota::reservation::{
             fail_next_quota_ledger_save_for_test, initialize_quota_ledger_for_test, retry_quota_reconciliation_for_test,
         };
+        pub use crate::disk::OverwriteRollbackProof;
         pub use crate::set_disk::ConditionalReadBenchmarkMetadataGuard;
+        pub use crate::set_disk::HEAL_READ_TIMEOUT;
         pub use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause, PutObjectCommitBarrier, PutObjectCommitPause};
 
         /// Keep a namespace commit pending until the returned owner is dropped.

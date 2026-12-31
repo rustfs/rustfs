@@ -279,25 +279,7 @@ impl AzureMetadataFetcher {
             "2603:1100::/40",
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "azure_metadata",
-                    provider = "azure",
-                    operation = "public_ip_ranges",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default Azure ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "azure", operation = "public_ip_ranges", label = "Azure")
     }
 }
 
@@ -401,24 +383,6 @@ impl AzureMetadataFetcher {
             "192.0.0.0/24",   // Azure reserved
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "azure_metadata",
-                    provider = "azure",
-                    operation = "network_cidrs",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default Azure network ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "azure", operation = "network_cidrs", label = "Azure network")
     }
 }

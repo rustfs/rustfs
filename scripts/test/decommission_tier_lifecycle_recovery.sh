@@ -161,32 +161,19 @@ urlencode() {
 admin_request() {
     local method="$1"
     local path="$2"
-    local body_file="${3:-}"
-    local url="${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}"
-
-    if [[ -n "$body_file" ]]; then
-        local body
-        body="$(<"$body_file")"
-        awscurl \
-            --fail-with-body \
-            --service s3 \
-            --region us-east-1 \
-            --access_key "$ACCESS_KEY" \
-            --secret_key "$SECRET_KEY" \
-            -H "Content-Type: application/json" \
-            -X "$method" \
-            -d "$body" \
-            "$url"
-    else
-        awscurl \
-            --fail-with-body \
-            --service s3 \
-            --region us-east-1 \
-            --access_key "$ACCESS_KEY" \
-            --secret_key "$SECRET_KEY" \
-            -X "$method" \
-            "$url"
+    local response
+    local args=(--request "$method")
+    if [[ -n "${3:-}" ]]; then
+        args+=(-H 'Content-Type: application/json' --data-binary "$3")
     fi
+    response="$(curl --disable --globoff --silent --show-error --connect-timeout 5 --max-time 30 \
+        --aws-sigv4 'aws:amz:us-east-1:s3' --user "${ACCESS_KEY}:${SECRET_KEY}" \
+        "${args[@]}" --write-out '%{http_code}' "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v5${path}")" || return
+    if [[ "${response: -3}" != 2[0-9][0-9] ]]; then
+        echo "RustFS admin request failed with HTTP ${response: -3}" >&2
+        return 22
+    fi
+    printf '%s\n' "${response%???}"
 }
 
 wait_container_ready() {
@@ -263,22 +250,18 @@ reset() {
     echo "tier lifecycle decommission environment reset"
 }
 
-write_tier_config() {
-    local file="$1"
-    cat >"$file" <<EOF
-{
-  "type": "minio",
-  "minio": {
-    "name": "${TIER_NAME}",
-    "endpoint": "${TIER_ENDPOINT_FROM_RUSTFS}",
-    "accessKey": "${TIER_ACCESS_KEY}",
-    "secretKey": "${TIER_SECRET_KEY}",
-    "bucket": "${TIER_BUCKET}",
-    "prefix": "${TIER_PREFIX}/${RUN_ID}",
-    "region": "us-east-1"
-  }
-}
-EOF
+create_tier() {
+    local body tier request_id
+    tier="$(urlencode "$TIER_NAME")"
+    request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    body="$(jq -cn --arg endpoint "$TIER_ENDPOINT_FROM_RUSTFS" --arg bucket "$TIER_BUCKET" \
+        --arg prefix "$TIER_PREFIX/$RUN_ID" --arg access "$TIER_ACCESS_KEY" --arg secret "$TIER_SECRET_KEY" '
+        {source:{provider:"minio", endpoint:$endpoint, bucket:$bucket, prefix:$prefix, region:"us-east-1"},
+         credentials:{accessKey:$access, secretKey:$secret}, force:true}')"
+    echo "create tier $TIER_NAME requestId=$request_id" >&2
+    admin_request POST "/tiers?tierId=$tier&requestId=$request_id" "$body" |
+        jq -e --arg tier "$TIER_NAME" 'select(.name == ("tiers/" + $tier))'
+    admin_request POST "/tiers/$tier:verify" | jq -e '.valid == true' >/dev/null
 }
 
 apply_lifecycle_config() {
@@ -339,6 +322,9 @@ PY
 prepare() {
     require_bin mc
     require_bin awscurl
+    require_bin curl
+    require_bin jq
+    require_bin python3
     validate_numeric_env
 
     RUN_ID="$(date -u +%Y%m%d%H%M%S)-$$"
@@ -353,15 +339,11 @@ prepare() {
     mkdir -p "$dir"
     write_state
 
-    local tier_config lifecycle_config payload
-    tier_config="${dir}/tier-config.json"
+    local lifecycle_config payload
     lifecycle_config="${dir}/lifecycle-transition.xml"
     payload="${dir}/payload.txt"
 
-    write_tier_config "$tier_config"
-    admin_request DELETE "/tier/$(urlencode "$TIER_NAME")?force=true" >/dev/null 2>&1 || true
-    admin_request PUT "/tier?force=true" "$tier_config"
-    admin_request GET "/tier/$(urlencode "$TIER_NAME")" >/dev/null
+    create_tier
 
     mc mb --ignore-existing "${MC_ALIAS_NAME}/${TEST_BUCKET}"
     apply_lifecycle_config "$lifecycle_config" false
@@ -534,14 +516,14 @@ verify_decommission() {
 }
 
 capture_scanner_status() {
-    require_bin awscurl
+    require_bin curl
     load_state
     local out_dir
     out_dir="$(work_dir)/scanner-status"
     mkdir -p "$out_dir"
 
     for i in $(seq 1 "$SCANNER_SAMPLES"); do
-        admin_request GET "/scanner/status" >"${out_dir}/scanner-status-${i}.json" || true
+        admin_request GET "/scanner?view=DETAIL" >"${out_dir}/scanner-status-${i}.json" || true
         sleep "$SCANNER_INTERVAL_SECONDS"
     done
     echo "scanner status samples: ${out_dir}"
@@ -562,7 +544,7 @@ status() {
     count="$(remote_count)"
     echo "bucket: ${TEST_BUCKET}"
     echo "tier backend objects: ${count}"
-    admin_request GET "/tier-stats?tier=$(urlencode "$TIER_NAME")" || true
+    admin_request GET "/tierStats?tier=$(urlencode "$TIER_NAME")" || true
     echo
     ./scripts/test/decommission_validation.sh status "$MC_ALIAS_NAME" "$POOL_CMDLINE" || true
 }

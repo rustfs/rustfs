@@ -12,36 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::MetricSubsystem;
 use crate::node_identity::SERVER_LABEL;
-use crate::{MetricDescriptor, MetricName, MetricSubsystem, new_gauge_md};
-use std::sync::LazyLock;
 
-/// CPU usage of the RustFS process as a percentage
-pub static PROCESS_CPU_PERCENT_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("cpu_percent".to_string()),
+metric_descriptors! {
+    MetricSubsystem::new("/process");
+
+    /// CPU usage of the RustFS process as a percentage
+    PROCESS_CPU_PERCENT_MD = new_gauge_md(
+        "cpu_percent",
         "CPU usage of the RustFS process as a percentage",
         &[SERVER_LABEL],
-        MetricSubsystem::new("/process"),
-    )
-});
+    );
 
-/// Resident memory usage of the RustFS process in bytes
-pub static PROCESS_MEMORY_BYTES_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("memory_bytes".to_string()),
+    /// Resident memory usage of the RustFS process in bytes
+    PROCESS_MEMORY_BYTES_MD = new_gauge_md(
+        "memory_bytes",
         "Resident memory usage of the RustFS process in bytes",
         &[SERVER_LABEL],
-        MetricSubsystem::new("/process"),
-    )
-});
+    );
 
-/// Uptime of the RustFS process in seconds
-pub static PROCESS_UPTIME_SECONDS_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
-        MetricName::Custom("uptime_seconds".to_string()),
+    /// Uptime of the RustFS process in seconds
+    PROCESS_UPTIME_SECONDS_MD = new_gauge_md(
+        "uptime_seconds",
         "Uptime of the RustFS process in seconds",
         &[SERVER_LABEL],
-        MetricSubsystem::new("/process"),
-    )
-});
+    );
+}

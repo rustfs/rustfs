@@ -19,8 +19,11 @@ import tarfile
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
+sys.path.insert(0, str(Path(SCRIPT_DIR) / "release"))
 
 from ci_gate import workflow_document
+from test_candidate import inputs as candidate_inputs
+from test_manual_main_packages import git_head, output_map, run_git
 from test_security_workflow import named_steps, shell_body, yaml_block
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +78,72 @@ class ReleaseBuildTests(unittest.TestCase):
             self.assertIn('install -y lld', calls.read_text())
             self.assertEqual(output.read_text().strip(),
                              'RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2')
+
+    def test_console_selection_uses_the_build_source_or_frozen_manifest(self):
+        manual = (ROOT / ".github/workflows/manual-main-packages.yml").read_text()
+        build_steps = workflow_document(SOURCE)["jobs"]["prepare-build-inputs"]["steps"]
+        manual_steps = workflow_document(manual)["jobs"]["prepare"]["steps"]
+        build = next(step for step in build_steps if step.get("id") == "inputs")
+        package = next(step for step in manual_steps if step.get("id") == "inputs")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-b", "main")
+            run_git(root, "config", "user.name", "Build Tests")
+            run_git(root, "config", "user.email", "build@example.invalid")
+            run_git(root, "config", "commit.gpgsign", "false")
+            run_git(root, "commit", "--allow-empty", "-m", "pre-lock")
+            legacy = git_head(root)
+            lock = root / ".config/console.lock.json"
+            lock.parent.mkdir()
+            for tag, digest in (("v0.1.51", "a" * 64), ("v0.1.53", "b" * 64)):
+                lock.write_text(json.dumps({"schema": 1, "tag": tag, "asset": f"rustfs-console-{tag}.zip", "sha256": digest}))
+                run_git(root, "add", ".config/console.lock.json")
+                run_git(root, "commit", "-m", tag)
+            source = run_git(root, "rev-parse", "HEAD^").stdout.strip()
+            main = git_head(root)
+
+            recipe = root / "scripts/release/candidate.py"
+            recipe.parent.mkdir(parents=True)
+            recipe.write_bytes((ROOT / "scripts/release/candidate.py").read_bytes())
+            for name, command in (("rustup", "exit 0"), ("rustc", "echo rustc 1.96.0"), ("gh", "touch gh-called; exit 1")):
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{command}\n")
+                stub.chmod(0o755)
+
+            output = root / "github-output"
+            frozen = candidate_inputs()
+            expected = {"tag": "v0.1.51", "name": "rustfs-console-v0.1.51.zip", "sha256": "a" * 64,
+                        "url": "https://github.com/rustfs/console/releases/download/v0.1.51/rustfs-console-v0.1.51.zip"}
+            for case, step, revision, manifest, console in (
+                ("build", build, source, "", expected),
+                ("manual", package, source, "", expected),
+                ("frozen", build, main, json.dumps(frozen), frozen["console"]),
+                ("unlocked build", build, legacy, "", None),
+                ("unlocked manual", package, legacy, "", None),
+            ):
+                with self.subTest(case=case):
+                    output.write_text("")
+                    (root / "gh-called").unlink(missing_ok=True)
+                    env = {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
+                           "GITHUB_SHA": main if step is package else revision}
+                    if step is package:
+                        self.assertEqual(step["env"].get("SOURCE_SHA"), "${{ steps.source.outputs.source_sha }}")
+                        env["SOURCE_SHA"] = revision
+                    else:
+                        self.assertEqual(step["env"].get("CANDIDATE_MANIFEST"), "${{ inputs.candidate_manifest }}")
+                        env["CANDIDATE_MANIFEST"] = manifest
+                    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+                                            cwd=root, env=env, text=True, capture_output=True, timeout=15)
+                    self.assertFalse((root / "gh-called").exists(), "Console selection must not query GitHub")
+                    values = output_map(output.read_text())
+                    if console is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(".config/console.lock.json", result.stderr)
+                        self.assertNotIn("console", values)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(values["console"]), console)
+                        self.assertEqual(values["toolchain"], frozen["toolchain"] if manifest else "1.96.0")
 
     def test_candidate_callers_and_all_nested_build_jobs_stay_read_only(self):
         read_only = {"actions": "read", "contents": "read"}

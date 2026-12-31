@@ -129,6 +129,26 @@ fn add_only_extends_the_verified_topology_and_pins_both_origins() {
 }
 
 #[test]
+fn joining_stays_pending_after_topology_commit_until_finish() {
+    let mut state = SiteReplicationState::default();
+    let mut joining = receipt();
+    joining.service_account_ready = true;
+    joining.joined = joining.remote_count;
+    joining.topology_committed = true;
+    state.additions.insert("join".into(), joining.clone());
+    assert!(has_running_addition(&state));
+
+    joining.completed_at = Some(joining.admitted_at);
+    state.additions.insert("join".into(), joining.clone());
+    assert!(!has_running_addition(&state));
+
+    joining.completed_at = None;
+    joining.process = Uuid::new_v4();
+    state.additions.insert("join".into(), joining);
+    assert!(!has_running_addition(&state));
+}
+
+#[test]
 fn add_receipt_survives_the_join_commit_without_inventing_acknowledgements() {
     let key = Uuid::new_v4().to_string();
     let mut r = receipt();

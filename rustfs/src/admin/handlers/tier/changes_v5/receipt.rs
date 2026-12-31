@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids, write_bounded_operation_record};
-use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use crate::admin::handlers::operation_claims_v5::{
+    TERMINAL_RETENTION, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
+    write_bounded_operation_record,
+};
 use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
@@ -17,17 +19,11 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/tier-change/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "tier-change");
 
 impl Key {
     pub(super) fn new(deployment: Uuid, owner: [u8; 32], id: Uuid) -> Self {
         Self { deployment, owner, id }
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) async fn check_owner(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
@@ -41,29 +37,19 @@ impl Key {
         if store.id.is_nil() || store.id != self.deployment {
             return Err(unavailable());
         }
-        let (raw, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |record: &Record| {
+            if record.version != 1
+                || record.key != self
+                || record
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.finished < record.created)
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(value) => value,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let record: Record = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-        if record.version != 1
-            || record.key != self
-            || record
-                .outcome
-                .as_ref()
-                .is_some_and(|outcome| outcome.finished < record.created)
-        {
-            return Err(unavailable());
-        }
-        Ok(Some((record, info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?)))
     }
 }
 
@@ -72,10 +58,12 @@ enum Failure {
     Missing,
     Stale,
     Invalid,
+    CredentialsRejected,
     Exists,
     InUse,
     Cancelled,
     Unavailable,
+    Stalled,
 }
 
 impl Failure {
@@ -84,9 +72,11 @@ impl Failure {
             "NoSuchKey" => Self::Missing,
             "EtagMismatch" => Self::Stale,
             "InvalidArgument" => Self::Invalid,
+            "TierInvalidCredentials" => Self::CredentialsRejected,
             "TierAlreadyExists" => Self::Exists,
             "TierInUse" => Self::InUse,
             "TierMutationCancelled" => Self::Cancelled,
+            "TierProofStalled" => Self::Stalled,
             _ => Self::Unavailable,
         }
     }
@@ -96,6 +86,8 @@ impl Failure {
             Self::Missing => s3_error!(NoSuchKey),
             Self::Stale => etag_mismatch(),
             Self::Invalid => invalid(),
+            Self::CredentialsRejected => credentials_rejected(),
+            Self::Stalled => proof_stalled(),
             Self::Unavailable => unavailable(),
             Self::Exists => conflict("TierAlreadyExists"),
             Self::InUse => conflict("TierInUse"),
@@ -139,11 +131,7 @@ impl Record {
     }
 
     async fn save(&self, store: &Arc<ECStore>, previous: Option<String>) -> S3Result<String> {
-        let conditions = HTTPPreconditions {
-            if_none_match: previous.is_none().then(|| "*".to_owned()),
-            if_match: previous,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(previous);
         // A lost acknowledgement must not result in a second admission.
         let written = write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECORD_BYTES).await;
         if written.is_err() && self.outcome.is_none() {
@@ -213,15 +201,17 @@ impl Record {
                 Ok(value) => operation["response"] = value.clone(),
                 Err(failure) => {
                     let code = match failure {
+                        Failure::Stalled => 4,
                         Failure::Cancelled => 1,
                         Failure::Missing => 5,
-                        Failure::Invalid => 3,
+                        Failure::Invalid | Failure::CredentialsRejected => 3,
                         Failure::Stale => 10,
                         Failure::InUse => 9,
                         Failure::Exists => 6,
                         Failure::Unavailable => 14,
                     };
                     let message = match failure {
+                        Failure::Stalled => "The tier reference check stopped making progress.",
                         Failure::Cancelled => "The tier mutation was cancelled.",
                         Failure::InUse => "The tier is still in use.",
                         _ => "Tier configuration change was not confirmed.",
@@ -260,21 +250,22 @@ pub(in crate::admin::handlers) async fn visible(
     receipt.render().map(Some)
 }
 
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::admin::handlers::admin_v5::{handler_error, response};
     use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn rejected_credentials_remain_specific_after_replay() {
+        let error = update_error(TierConfigUpdateError::Mutation(ERR_TIER_INVALID_CREDENTIALS.clone()));
+        let replay = Failure::capture(&error).error();
+        let (http, _, body) = response(handler_error(replay)).into_parts();
+        assert_eq!(http, StatusCode::BAD_REQUEST);
+        let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(wire["error"]["details"][0]["reason"], "TIER_INVALID_CREDENTIALS");
+        assert_ne!(Failure::capture(&invalid()).error().code(), error.code());
+    }
 
     #[tokio::test]
     async fn tier_proof_decisions_survive_receipt_replay() {
@@ -318,8 +309,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
+    #[tokio::test]
+    async fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
         for (code, status) in [
             ("TierProofStalled", StatusCode::GATEWAY_TIMEOUT),
             ("TierMutationCleanupPending", StatusCode::SERVICE_UNAVAILABLE),
@@ -327,6 +318,15 @@ mod tests {
             let failure = AdminError::new(code, "private backend diagnostic", status);
             let error = update_error(TierConfigUpdateError::Publish(failure));
             assert_eq!(Failure::capture(&error).error().status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            let replay = Failure::capture(&error).error();
+            let (_, _, body) = response(handler_error(replay)).into_parts();
+            let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+            let reason = if code == "TierProofStalled" {
+                "TIER_PROOF_STALLED"
+            } else {
+                "SERVICE_UNAVAILABLE"
+            };
+            assert_eq!(wire["error"]["details"][0]["reason"], reason);
         }
     }
 }

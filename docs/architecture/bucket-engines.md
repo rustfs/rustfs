@@ -66,7 +66,7 @@ The framework exposes a placement view built from the cluster topology: the orde
 
 ### Observability
 
-Each engine has its own metrics namespace and logging component constants, and appears in the extension catalog (`/rustfs/admin/v4/extensions/catalog`, `rustfs/src/admin/handlers/extensions.rs`) with its name, version, and capabilities.
+Each engine has its own metrics namespace and logging component constants, and appears in the extension catalog (`rc admin diagnostics extensions local`, `rustfs/src/admin/handlers/extensions.rs`) with its name, version, and capabilities.
 
 ## Relationship to existing per-bucket features
 

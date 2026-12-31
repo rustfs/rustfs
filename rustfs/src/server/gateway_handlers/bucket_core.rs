@@ -71,30 +71,23 @@ impl Served for dto::ListBuckets {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            // The decoder fills an omitted `max-buckets` with its wire default, so an
-            // unparameterized listing would otherwise look paginated. Only a parameter
-            // present on the wire may select the parameterized listing shape.
-            let max_buckets_requested = max_buckets_was_requested(request.context().raw_query());
-            let mut input = request.into_input();
-            if !max_buckets_requested {
-                input.max_buckets = None;
-            }
-            // Keep the identity verdict behind the existing ListBuckets IAM decision.
-            let deployment_headers = listing_deployment_headers(envelope.headers(), || {
-                context.as_ref().and_then(|context| context.deployment_id().get())
-            });
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_list_buckets(envelope, input)
-                .await?;
-            Ok(Resp::new(output).with_extra_headers(deployment_headers?))
-        })
-    }
+    execute!(context, envelope, request, {
+        // The decoder fills an omitted `max-buckets` with its wire default, so an
+        // unparameterized listing would otherwise look paginated. Only a parameter
+        // present on the wire may select the parameterized listing shape.
+        let max_buckets_requested = max_buckets_was_requested(request.context().raw_query());
+        let mut input = request.into_input();
+        if !max_buckets_requested {
+            input.max_buckets = None;
+        }
+        // Keep the identity verdict behind the existing ListBuckets IAM decision.
+        let deployment_headers =
+            listing_deployment_headers(envelope.headers(), || context.as_ref().and_then(|context| context.deployment_id().get()));
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_list_buckets(envelope, input)
+            .await?;
+        Ok(Resp::new(output).with_extra_headers(deployment_headers?))
+    });
 }
 
 fn require_signed_list_buckets_deployment(envelope: &RequestEnvelope) -> S3Result<()> {
@@ -127,27 +120,16 @@ fn max_buckets_was_requested(raw_query: &str) -> bool {
 impl Served for dto::HeadBucket {
     const METRIC: S3Operation = S3Operation::HeadBucket;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::ListBucketAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::ListBucketAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::CreateBucket {
@@ -165,57 +147,51 @@ impl Served for dto::CreateBucket {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let express_ep = request.context().express_endpoint().cloned();
-            let input = request.into_input();
-            if super::s3_express::is_directory_create_request(&input) {
-                return super::s3_express::execute_create_directory_bucket(context.as_deref(), express_ep.as_ref(), input).await;
-            }
-            if express_ep.is_some() {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "CreateBucket on an S3 Express endpoint requires a Directory BucketConfiguration"
-                ));
-            }
-            if super::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str())
-                .await
-                .map_err(super::express_err_to_s3_error)?
-            {
-                return Err(s3_error!(
-                    BucketAlreadyExists,
-                    "Bucket name is already owned by an active S3 Express directory bucket"
-                ));
-            }
-            if rustfs_s3express::naming::has_reserved_directory_suffix(input.bucket.as_str()) {
-                return Err(s3_error!(
-                    InvalidBucketName,
-                    "General-purpose bucket names cannot end with reserved S3 Express suffixes '--x-s3' or '--xa-s3'"
-                ));
-            }
-            let served_in_default_region = context.as_ref().is_some_and(|context| {
-                context
-                    .region()
-                    .get()
-                    .is_none_or(|region| region.as_str() == rustfs_config::RUSTFS_REGION)
-            });
-            // RustFS also accepts historical names and additional location constraints.
-            // Only ordinary buckets in us-east-1 have a documented path-only Location.
-            let location = (served_in_default_region
-                && requested_location_constraint(&input).is_none()
-                && rustfs_gateway_types::validate_bucket_name(input.bucket.as_str()).is_ok())
-            .then(|| format!("/{}", input.bucket.as_str()));
-            let mut output = DefaultBucketUsecase::with_context(context)
-                .execute_create_bucket(envelope, input)
-                .await?;
-            output.location = output.location.or(location);
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let express_ep = request.context().express_endpoint().cloned();
+        let input = request.into_input();
+        if super::s3_express::is_directory_create_request(&input) {
+            return super::s3_express::execute_create_directory_bucket(context.as_deref(), express_ep.as_ref(), input).await;
+        }
+        if express_ep.is_some() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "CreateBucket on an S3 Express endpoint requires a Directory BucketConfiguration"
+            ));
+        }
+        if super::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str())
+            .await
+            .map_err(super::express_err_to_s3_error)?
+        {
+            return Err(s3_error!(
+                BucketAlreadyExists,
+                "Bucket name is already owned by an active S3 Express directory bucket"
+            ));
+        }
+        if rustfs_s3express::naming::has_reserved_directory_suffix(input.bucket.as_str()) {
+            return Err(s3_error!(
+                InvalidBucketName,
+                "General-purpose bucket names cannot end with reserved S3 Express suffixes '--x-s3' or '--xa-s3'"
+            ));
+        }
+        let served_in_default_region = context.as_ref().is_some_and(|context| {
+            context
+                .region()
+                .get()
+                .is_none_or(|region| region.as_str() == rustfs_config::RUSTFS_REGION)
+        });
+        // RustFS also accepts historical names and additional location constraints.
+        // Only ordinary buckets in us-east-1 have a documented path-only Location.
+        let location = (served_in_default_region
+            && requested_location_constraint(&input).is_none()
+            && rustfs_gateway_types::validate_bucket_name(input.bucket.as_str()).is_ok())
+        .then(|| format!("/{}", input.bucket.as_str()));
+        let mut output = DefaultBucketUsecase::with_context(context)
+            .execute_create_bucket(envelope, input)
+            .await?;
+        output.location = output.location.or(location);
+        Ok(Resp::new(output))
+    });
 }
 
 /// Returns `true` when `key` is a transport, SDK routing, or presigned-auth query parameter
@@ -271,300 +247,183 @@ impl Served for dto::DeleteBucket {
         Box::pin(async move { authorize_delete_bucket(envelope, request.input().bucket.as_str()).await })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            reject_unsupported_delete_bucket_query(request.context().raw_query())?;
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket(envelope, input)
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        reject_unsupported_delete_bucket_query(request.context().raw_query())?;
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket(envelope, input)
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::GetBucketLocation {
     const METRIC: S3Operation = S3Operation::GetBucketLocation;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketLocationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketLocationAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_location(request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_location(request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::GetBucketAccelerateConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketAccelerateConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketAccelerateConfigurationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketAccelerateConfigurationAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let config = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_accelerate_configuration(request.input().bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::GetBucketAccelerateConfigurationOutput {
-                status: config.status.map(dto::Status::custom),
-                ..Default::default()
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let config = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_accelerate_configuration(request.input().bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::GetBucketAccelerateConfigurationOutput {
+            status: config.status.map(dto::Status::custom),
+            ..Default::default()
+        }))
+    });
 }
 
 impl Served for dto::GetBucketRequestPayment {
     const METRIC: S3Operation = S3Operation::GetBucketRequestPayment;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketRequestPaymentAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketRequestPaymentAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let config = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_request_payment(request.input().bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::GetBucketRequestPaymentOutput {
-                payer: Some(dto::Payer::custom(config.payer)),
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let config = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_request_payment(request.input().bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::GetBucketRequestPaymentOutput {
+            payer: Some(dto::Payer::custom(config.payer)),
+        }))
+    });
 }
 
 impl Served for dto::GetBucketWebsite {
     const METRIC: S3Operation = S3Operation::GetBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketWebsiteAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketWebsiteAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let config = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_website(request.input().bucket.as_str())
-                .await?;
-            let config = dto_values::stored_config(&config, parse_website_dto)?;
-            Ok(Resp::new(dto::GetBucketWebsiteOutput {
-                error_document: config.error_document,
-                index_document: config.index_document,
-                redirect_all_requests_to: config.redirect_all_requests_to,
-                routing_rules: config.routing_rules,
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let config = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_website(request.input().bucket.as_str())
+            .await?;
+        let config = dto_values::stored_config(&config, parse_website_dto)?;
+        Ok(Resp::new(dto::GetBucketWebsiteOutput {
+            error_document: config.error_document,
+            index_document: config.index_document,
+            redirect_all_requests_to: config.redirect_all_requests_to,
+            routing_rules: config.routing_rules,
+        }))
+    });
 }
 
 impl Served for dto::GetBucketLogging {
     const METRIC: S3Operation = S3Operation::GetBucketLogging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketLoggingAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketLoggingAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let config = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_logging(request.input().bucket.as_str())
-                .await?;
-            let config = dto_values::stored_config(&config, parse_bucket_logging_dto)?;
-            Ok(Resp::new(dto::GetBucketLoggingOutput {
-                logging_enabled: config.logging_enabled,
-            }))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let config = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_logging(request.input().bucket.as_str())
+            .await?;
+        let config = dto_values::stored_config(&config, parse_bucket_logging_dto)?;
+        Ok(Resp::new(dto::GetBucketLoggingOutput {
+            logging_enabled: config.logging_enabled,
+        }))
+    });
 }
 
 impl Served for dto::PutBucketLogging {
     const METRIC: S3Operation = S3Operation::PutBucketLogging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketLoggingAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketLoggingAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_logging(envelope, input.bucket.as_str(), || {
-                    serialize_bucket_logging_dto(&input.bucket_logging_status)
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
-                })
-                .await?;
-            Ok(Resp::new(dto::PutBucketLoggingOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_logging(envelope, input.bucket.as_str(), || {
+                serialize_bucket_logging_dto(&input.bucket_logging_status)
+                    .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
+            })
+            .await?;
+        Ok(Resp::new(dto::PutBucketLoggingOutput::default()))
+    });
 }
 
 impl Served for dto::PutBucketAccelerateConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketAccelerateConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketAccelerateConfigurationAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketAccelerateConfigurationAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_accelerate_configuration(envelope, input.bucket.as_str(), || {
-                    let configuration = &input.accelerate_configuration;
-                    validate_accelerate(configuration)
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{}", err.reason()))?;
-                    parse_accelerate(&serialize_accelerate_dto(configuration))
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
-                })
-                .await?;
-            Ok(Resp::new(dto::PutBucketAccelerateConfigurationOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_accelerate_configuration(envelope, input.bucket.as_str(), || {
+                let configuration = &input.accelerate_configuration;
+                validate_accelerate(configuration).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{}", err.reason()))?;
+                parse_accelerate(&serialize_accelerate_dto(configuration))
+                    .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
+            })
+            .await?;
+        Ok(Resp::new(dto::PutBucketAccelerateConfigurationOutput::default()))
+    });
 }
 
 impl Served for dto::PutBucketRequestPayment {
     const METRIC: S3Operation = S3Operation::PutBucketRequestPayment;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketRequestPaymentAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketRequestPaymentAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_request_payment(envelope, input.bucket.as_str(), || {
-                    let configuration = &input.request_payment_configuration;
-                    validate_request_payment(configuration)
-                        .map_err(|err| rustfs_s3_types::s3_error!(InvalidArgument, "{}", err.reason()))?;
-                    parse_request_payment(&serialize_request_payment_dto(configuration))
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
-                })
-                .await?;
-            Ok(Resp::new(dto::PutBucketRequestPaymentOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_request_payment(envelope, input.bucket.as_str(), || {
+                let configuration = &input.request_payment_configuration;
+                validate_request_payment(configuration)
+                    .map_err(|err| rustfs_s3_types::s3_error!(InvalidArgument, "{}", err.reason()))?;
+                parse_request_payment(&serialize_request_payment_dto(configuration))
+                    .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
+            })
+            .await?;
+        Ok(Resp::new(dto::PutBucketRequestPaymentOutput::default()))
+    });
 }
 
 impl Served for dto::PutBucketWebsite {
     const METRIC: S3Operation = S3Operation::PutBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketWebsiteAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketWebsiteAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_website(envelope, input.bucket.as_str(), || {
-                    parse_website(&serialize_website_dto(&input.website_configuration))
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
-                })
-                .await?;
-            Ok(Resp::new(dto::PutBucketWebsiteOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_website(envelope, input.bucket.as_str(), || {
+                parse_website(&serialize_website_dto(&input.website_configuration))
+                    .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))
+            })
+            .await?;
+        Ok(Resp::new(dto::PutBucketWebsiteOutput::default()))
+    });
 }
 
 impl Served for dto::DeleteBucketWebsite {
     const METRIC: S3Operation = S3Operation::DeleteBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketWebsiteAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketWebsiteAction);
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_website(envelope, input.bucket.as_str())
-                .await?;
-            Ok(Resp::new(dto::DeleteBucketWebsiteOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_website(envelope, input.bucket.as_str())
+            .await?;
+        Ok(Resp::new(dto::DeleteBucketWebsiteOutput::default()))
+    });
 }
 
 #[cfg(test)]

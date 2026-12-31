@@ -26,6 +26,7 @@ pub(crate) mod peer_s3_client;
 pub(crate) mod read_version_stream;
 pub(crate) mod remote_disk;
 pub(crate) mod remote_locker;
+pub(crate) mod rename_stream;
 pub(crate) mod runtime_sources;
 
 pub use background_monitor::shutdown_background_monitors;
@@ -57,12 +58,12 @@ pub use http_auth::{
     verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_capability_with_durable_progress,
     verify_ns_scanner_capability_with_tier_registry_generation, verify_ns_scanner_capability_with_usage_capabilities,
     verify_ns_scanner_tier_registry_preflight_capability, verify_ns_scanner_usage_watch_capability, verify_put_file_auth_trailer,
-    verify_put_file_capability, verify_rpc_signature, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
-    verify_tonic_boot_epoch_response, verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256,
-    verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256,
-    verify_tonic_peer_capability_bitset_for_authenticated_epoch, verify_tonic_peer_capability_bitset_response,
-    verify_tonic_rpc_response_proof, verify_tonic_rpc_signature, verify_tonic_rpc_signature_with_bootstrap,
-    verify_tonic_rpc_signature_with_bootstrap_and_peer,
+    verify_put_file_capability, verify_rename_stream_frame, verify_rpc_signature, verify_stream_auth_data_frame,
+    verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_canonical_body_digest,
+    verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+    verify_tonic_mutation_body_sha256, verify_tonic_peer_capability_bitset_for_authenticated_epoch,
+    verify_tonic_peer_capability_bitset_response, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature,
+    verify_tonic_rpc_signature_with_bootstrap, verify_tonic_rpc_signature_with_bootstrap_and_peer,
 };
 #[cfg(test)]
 pub(crate) use internode_data_transport::TcpHttpInternodeDataTransport;

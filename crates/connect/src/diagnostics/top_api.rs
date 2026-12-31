@@ -14,7 +14,6 @@
 
 //! Shared bounded result/export contract and the `top.api` producer.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write as _};
 use std::path::Path;
 use std::time::Duration;
@@ -34,9 +33,12 @@ use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
+#[cfg(test)]
+use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, PublishError};
+use super::validation::{build_feature, lower_hex, uuid7};
 use crate::identity::DeviceIdentity;
 
 pub const TOP_SCHEMA_VERSION: u8 = 1;
@@ -130,53 +132,26 @@ pub struct TopCaptureRequest {
     pub export_validity: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TopOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl TopOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum TopOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TopReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    UnsupportedTool,
-    UnsupportedPlatform,
-    Cancelled,
-    CounterReset,
-    CollectionFailed,
-}
-
-impl TopReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::Cancelled => "CANCELLED",
-            Self::CounterReset => "COUNTER_RESET",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum TopReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
+        Cancelled => "CANCELLED",
+        CounterReset => "COUNTER_RESET",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -246,12 +221,7 @@ pub struct SignedTopExport {
     pub result_sha256: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedTopExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedTopExport);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TopCaptureError {
@@ -287,6 +257,18 @@ pub enum TopCaptureError {
     Io(std::io::ErrorKind),
     #[error("connect_top_export_durability_failed_after_commit: {0:?}")]
     DurabilityAfterCommit(std::io::ErrorKind),
+}
+
+impl From<PublishError> for TopCaptureError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::InvalidRequest => Self::Scope,
+            PublishError::AlreadyExists(_) => Self::AlreadyExists,
+            PublishError::Cancelled => Self::Cancelled,
+            PublishError::Io(error) => Self::Io(error.kind()),
+            PublishError::DurabilityAfterCommit(error) => Self::DurabilityAfterCommit(error.kind()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -651,7 +633,7 @@ pub fn save_top_archive(
     if cancel.is_cancelled() {
         return Err(TopCaptureError::Cancelled);
     }
-    if !is_uuid_v7(artifact_uid) {
+    if !uuid7(artifact_uid) {
         return Err(TopCaptureError::Scope);
     }
     if archive_bytes.is_empty()
@@ -660,47 +642,13 @@ pub fn save_top_archive(
     {
         return Err(TopCaptureError::Result);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(TopCaptureError::Scope)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let result = (|| {
-        file.write_all(archive_bytes).map_err(io_error)?;
-        if cancel.is_cancelled() {
-            return Err(TopCaptureError::Cancelled);
-        }
-        file.sync_all().map_err(io_error)?;
-        if cancel.is_cancelled() {
-            return Err(TopCaptureError::Cancelled);
-        }
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(TopCaptureError::DurabilityAfterCommit(error.kind()));
-        }
-        #[cfg(unix)]
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            return Err(TopCaptureError::DurabilityAfterCommit(error.kind()));
-        }
+    artifact::publish(output, artifact_uid, archive_bytes, cancel, || {
         Ok(SavedTopExport {
             artifact_uid: artifact_uid.to_owned(),
             archive_size_bytes: archive_bytes.len() as u64,
             archive_sha256: archive_sha256.to_owned(),
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    })
 }
 
 impl TopCaptureRequest {
@@ -884,7 +832,7 @@ fn validate_resource_scope(scope: &TopCaptureScope) -> Result<(), TopCaptureErro
             scope.consent.uid.as_str(),
         ]
         .into_iter()
-        .all(is_uuid_v7)
+        .all(uuid7)
     {
         return Err(TopCaptureError::Scope);
     }
@@ -917,14 +865,7 @@ fn validate_limits(limits: TopCaptureLimits) -> Result<(), TopCaptureError> {
 fn validate_provenance(scope: &TopCaptureScope) -> Result<(), TopCaptureError> {
     if !lower_hex(&scope.executable_sha256, 64)
         || scope.build_features.len() > 64
-        || scope.build_features.iter().any(|feature| {
-            feature.is_empty()
-                || feature.len() > 64
-                || !feature.as_bytes()[0].is_ascii_lowercase()
-                || !feature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-')
-        })
+        || scope.build_features.iter().any(|feature| !build_feature(feature))
     {
         return Err(TopCaptureError::Provenance);
     }
@@ -977,41 +918,12 @@ fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, 
         .map_err(|_| TopCaptureError::Serialization)
 }
 
-fn map_create_error(error: std::io::Error) -> TopCaptureError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TopCaptureError::AlreadyExists
-    } else {
-        io_error(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> TopCaptureError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        TopCaptureError::AlreadyExists
-    } else {
-        io_error(error)
-    }
-}
-
 fn io_error(error: std::io::Error) -> TopCaptureError {
     TopCaptureError::Io(error.kind())
 }
 
 fn unix_now() -> Result<i64, TopCaptureError> {
     Ok(OffsetDateTime::now_utc().unix_timestamp())
-}
-
-fn is_uuid_v7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

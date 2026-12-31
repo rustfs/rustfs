@@ -265,6 +265,23 @@ pub struct CompleteMultipartUpload {
 }
 
 impl CompleteMultipartUpload {
+    pub(crate) fn from_parts(uploaded: &[ObjectPart]) -> Self {
+        let mut parts: Vec<_> = uploaded
+            .iter()
+            .map(|part| CompletePart {
+                part_num: part.part_num,
+                etag: part.etag.clone(),
+                checksum_crc32: part.checksum_crc32.clone(),
+                checksum_crc32c: part.checksum_crc32c.clone(),
+                checksum_sha1: part.checksum_sha1.clone(),
+                checksum_sha256: part.checksum_sha256.clone(),
+                checksum_crc64nvme: part.checksum_crc64nvme.clone(),
+            })
+            .collect();
+        parts.sort();
+        Self { parts }
+    }
+
     pub fn marshal_msg(&self) -> Result<String, std::io::Error> {
         //let buf = serde_json::to_string(self)?;
         let buf = match quick_xml::se::to_string(self) {

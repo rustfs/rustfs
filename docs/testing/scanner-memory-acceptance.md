@@ -1,7 +1,7 @@
 # Scanner memory acceptance
 
 **Use this when:** validating scanner memory with large S3 namespaces, a memory-limited Linux process, interrupted scans, or a separate scanner-disabled request burst.
-**Source of truth:** `scripts/scanner_memory_acceptance.py`; scanner status and usage contracts in `rustfs/src/admin/handlers/scanner.rs`, `rustfs/src/admin/handlers/account_info.rs`, and `crates/scanner-metrics/src/metrics.rs`.
+**Source of truth:** `scripts/scanner_memory_acceptance.py`; scanner status and usage contracts in `rustfs/src/admin/handlers/scanner.rs`, `rustfs/src/admin/handlers/usage_v5.rs`, and `crates/scanner-metrics/src/metrics.rs`.
 
 This is an operator-run acceptance harness, not a CI gate or a throughput benchmark. It creates real S3 objects and preserves raw observations in a private run directory. It never starts, restarts, stops, or removes a service, container, volume, bucket, or base fixture object. Service lifecycle belongs to the operator. The only deletes are copies created under the current run's uniquely named burst prefix.
 
@@ -23,7 +23,7 @@ Docker containers need `sh`, `cat`, `stat`, `readlink`, `sha256sum`, `df`, and `
 
 `prepare` creates a new mode-0700 run directory and immutable manifest. It prints a generated run ID, bucket name and required label. The bucket is never selected by a user-supplied name. On every writing batch, the runner verifies its exact ownership marker and requires versioning to remain disabled. Resume markers bind to the manifest digest. Reusing an existing unmarked bucket, a foreign container, or a foreign volume fails closed.
 
-Before any workload write and on every live sample, the runner reads authenticated `/rustfs/admin/v3/storageinfo` from the serving process. Credentials need permission for this route as well as scanner status. The inventory must be fresh, complete against `DrivesPerSet`/`TotalSets`, healthy and local to one node; missing, cached, remote or incomplete observations fail closed. Every effective disk path must resolve inside the manifest's bind/named-volume mount or native `data_root`, on that same filesystem. Symlink escapes, nested mounts and a different process mount namespace/root are rejected. The inventory reflects expanded server configuration, including positional CLI arguments that override `RUSTFS_VOLUMES`; an unused owned mount cannot authorize a foreign write directory. Storage bindings are hashed into phase identity. Resolved disk paths and raw storage-info responses stay out of samples.
+Before any workload write and on every live sample, the runner reads authenticated `/rustfs/admin/v5/storage?view=DETAIL` from the serving process. The same service must own the S3 and management sockets. Grant access to storage, scanner details and usage for the measured bucket. The probe reads exact per-bucket counts and convergence from a single `/rustfs/admin/v5/dataUsage?view=DETAIL` snapshot. The inventory must be fresh, complete against `DrivesPerSet`/`TotalSets`, healthy and local to one node; missing, cached, remote or incomplete observations fail closed. Every effective disk path must resolve inside the manifest's bind/named-volume mount or native `data_root`, on that same filesystem. Symlink escapes, nested mounts and a different process mount namespace/root are rejected. The inventory reflects expanded server configuration, including positional CLI arguments that override `RUSTFS_VOLUMES`; an unused owned mount cannot authorize a foreign write directory. Storage bindings are hashed into phase identity. Resolved disk paths and raw storage-info responses stay out of samples.
 
 The storage reserve is one GiB plus 1.2 times remaining payload and 16 KiB per-object metadata allowance. Bind/native modes check host free space at preparation. Named-volume mode defers the capacity check until the labelled container is running, and checks `df` inside the mounted volume before the first PUT. Batches recheck the sampled free-space allowance. This is a guard against an undersized test volume, not a promise about every filesystem's physical overhead.
 
@@ -33,14 +33,14 @@ Use a new absolute output path. Values below are placeholders; source and binary
 
 ```sh
 python3 scripts/scanner_memory_acceptance.py prepare /tmp/scanner-memory-wide-pilot \
-  --endpoint http://127.0.0.1:19000 \
+  --endpoint http://127.0.0.1:19000 --admin-endpoint http://127.0.0.1:19001 \
   --source-sha SOURCE_COMMIT_SHA \
   --binary-sha256 BINARY_SHA256 \
   --layout wide --objects 4096 --root-prefixes 256 --object-bytes 51200 \
   --data-volume scanner-memory-wide-pilot
 ```
 
-Create that **new** named volume and the disposable service container with the printed `rustfs.scanner-memory.run-id=UUID` label. Start with `RUSTFS_SCANNER_ENABLED=false`, healing disabled, the chosen binary and the manifest's four-GiB limit. Publish the S3 port directly to the supplied loopback endpoint. Alternatively use `--data-root /absolute/owned/data` at preparation and bind that exact directory.
+Create that **new** named volume and the disposable service container with the printed `rustfs.scanner-memory.run-id=UUID` label. Start with `RUSTFS_SCANNER_ENABLED=false`, healing disabled, the chosen binary and the manifest's four-GiB limit. Publish the S3 and management ports directly to the specified loopback addresses. Supply `--admin-endpoint` on each live phase of a run prepared before this field was recorded. Leave the original manifest intact. Alternatively use `--data-root /absolute/owned/data` at preparation and bind that exact directory.
 
 ```sh
 python3 scripts/scanner_memory_acceptance.py load /tmp/scanner-memory-wide-pilot \

@@ -28,14 +28,14 @@ use crate::backends::{
 use crate::config::{KmsConfig, VaultTransitConfig};
 use crate::encryption::{DataKeyEnvelope, generate_key_material};
 use crate::error::{KmsError, Result};
-use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
+use crate::persisted_observability::UnknownFieldSummary;
 use crate::policy::{self, AttemptError, OpClass, OwnWrite, OwnWrites, RetryPolicy};
 use crate::types::*;
 use async_trait::async_trait;
 use base64_simd::STANDARD as BASE64;
 use jiff::ZonedDateTime;
 use moka::future::Cache;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
@@ -201,143 +201,20 @@ impl UnknownFieldSummary {
     }
 }
 
-impl<'de> Deserialize<'de> for TransitKeyMetadataPersisted {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
-        use std::fmt;
-
-        enum Field {
-            KeyUsage,
-            Description,
-            Tags,
-            KeyState,
-            CreatedAt,
-            DeletionDate,
-            Origin,
-            CreatedBy,
-            CurrentVersion,
-            Unknown(BoundedUnknownFieldName),
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a Vault Transit key metadata field name")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match value {
-                            "key_usage" => Field::KeyUsage,
-                            "description" => Field::Description,
-                            "tags" => Field::Tags,
-                            "key_state" => Field::KeyState,
-                            "created_at" => Field::CreatedAt,
-                            "deletion_date" => Field::DeletionDate,
-                            "origin" => Field::Origin,
-                            "created_by" => Field::CreatedBy,
-                            "current_version" => Field::CurrentVersion,
-                            _ => Field::Unknown(BoundedUnknownFieldName::new(value)),
-                        })
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        struct TransitKeyMetadataPersistedVisitor;
-
-        impl<'de> Visitor<'de> for TransitKeyMetadataPersistedVisitor {
-            type Value = TransitKeyMetadataPersisted;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a Vault Transit key metadata record")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                macro_rules! read_field {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                let mut key_usage = None;
-                let mut description = None;
-                let mut tags = None;
-                let mut key_state = None;
-                let mut created_at = None;
-                let mut deletion_date = None;
-                let mut origin = None;
-                let mut created_by = None;
-                let mut current_version = None;
-                let mut unknown_fields = UnknownFieldSummary::default();
-
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::KeyUsage => read_field!(key_usage, "key_usage"),
-                        Field::Description => read_field!(description, "description"),
-                        Field::Tags => read_field!(tags, "tags"),
-                        Field::KeyState => read_field!(key_state, "key_state"),
-                        Field::CreatedAt => read_field!(created_at, "created_at"),
-                        Field::DeletionDate => read_field!(deletion_date, "deletion_date"),
-                        Field::Origin => read_field!(origin, "origin"),
-                        Field::CreatedBy => read_field!(created_by, "created_by"),
-                        Field::CurrentVersion => read_field!(current_version, "current_version"),
-                        Field::Unknown(field) => {
-                            let _: IgnoredAny = map.next_value()?;
-                            unknown_fields.observe(field);
-                        }
-                    }
-                }
-
-                let metadata = TransitKeyMetadataPersisted {
-                    key_usage: key_usage.ok_or_else(|| de::Error::missing_field("key_usage"))?,
-                    description: description.unwrap_or(None),
-                    tags: tags.ok_or_else(|| de::Error::missing_field("tags"))?,
-                    key_state: key_state.ok_or_else(|| de::Error::missing_field("key_state"))?,
-                    created_at: created_at.ok_or_else(|| de::Error::missing_field("created_at"))?,
-                    deletion_date: deletion_date.unwrap_or(None),
-                    origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
-                    created_by: created_by.unwrap_or(None),
-                    current_version: current_version.ok_or_else(|| de::Error::missing_field("current_version"))?,
-                };
-                unknown_fields.record_for_transit_key_metadata();
-                Ok(metadata)
-            }
-        }
-
-        const FIELDS: &[&str] = &[
-            "key_usage",
-            "description",
-            "tags",
-            "key_state",
-            "created_at",
-            "deletion_date",
-            "origin",
-            "created_by",
-            "current_version",
-        ];
-        deserializer.deserialize_struct("TransitKeyMetadataPersisted", FIELDS, TransitKeyMetadataPersistedVisitor)
+crate::persisted_record::deserialize_record! {
+    TransitKeyMetadataPersisted,
+    "a Vault Transit key metadata record",
+    "a Vault Transit key metadata field name",
+    record_for_transit_key_metadata {
+        KeyUsage => key_usage,
+        Description => description = None,
+        Tags => tags,
+        KeyState => key_state,
+        CreatedAt => created_at,
+        DeletionDate => deletion_date = None,
+        Origin => origin,
+        CreatedBy => created_by = None,
+        CurrentVersion => current_version,
     }
 }
 
@@ -1033,9 +910,25 @@ impl VaultTransitKmsClient {
 
     async fn key_metadata_response(&self, key_id: &str) -> Result<KeyMetadata> {
         self.read_transit_key(key_id).await?;
-        let metadata = self.get_key_metadata(key_id).await?;
+        Ok(Self::public_metadata(key_id, self.get_key_metadata(key_id).await?))
+    }
 
-        Ok(KeyMetadata {
+    fn deletion_target(key_id: &str, record: TransitKeyMetadata, version: u32) -> Result<ObservedKey> {
+        use sha2::{Digest, Sha256};
+        let metadata = Self::public_metadata(key_id, record);
+        // Returning to Enabled or rotating the key can leave every projected
+        // field unchanged. Bind the edit token to the persisted KV generation.
+        let revision = Sha256::new()
+            .chain_update(b"vault-transit:deletion:v1")
+            .chain_update(version.to_be_bytes())
+            .chain_update(metadata.revision()?)
+            .finalize()
+            .into();
+        Ok(ObservedKey { metadata, revision })
+    }
+
+    fn public_metadata(key_id: &str, metadata: TransitKeyMetadata) -> KeyMetadata {
+        KeyMetadata {
             key_id: key_id.to_string(),
             key_state: metadata.key_state,
             key_usage: metadata.key_usage,
@@ -1045,7 +938,7 @@ impl VaultTransitKmsClient {
             origin: metadata.origin,
             key_manager: "VAULT_TRANSIT".to_string(),
             tags: metadata.tags,
-        })
+        }
     }
 
     async fn ensure_key_state_allows(&self, key_id: &str, operation: StateGatedOperation) -> Result<TransitKeyMetadata> {
@@ -1834,6 +1727,73 @@ impl KmsBackend for VaultTransitKmsBackend {
             plaintext_key,
             ciphertext_blob: std::mem::take(&mut data_key.ciphertext),
         })
+    }
+
+    async fn deletion_target(&self, key_id: &str) -> Result<Option<ObservedKey>> {
+        validate_key_id_segment(key_id)?;
+        self.client.read_transit_key(key_id).await?;
+        let (version, record) = match self.client.read_metadata_from_kv_versioned(key_id).await? {
+            Some(snapshot) => snapshot,
+            None => {
+                // Older Transit keys may have no KV metadata yet. Materialize
+                // it through the existing create-only path, then read the
+                // winning version even when a concurrent writer got there first.
+                self.client.metadata_cache.invalidate(key_id).await;
+                self.client.get_key_metadata(key_id).await?;
+                self.client
+                    .read_metadata_from_kv_versioned(key_id)
+                    .await?
+                    .ok_or_else(|| VaultTransitKmsClient::metadata_cas_conflict(key_id))?
+            }
+        };
+        VaultTransitKmsClient::deletion_target(key_id, record, version).map(Some)
+    }
+
+    async fn change_deletion_plan_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+    ) -> Result<Option<ObservedKey>> {
+        validate_key_id_segment(key_id)?;
+        // Use the version paired with the authoritative KV record, never a
+        // cached or synthesized observation. A conflict needs a fresh request.
+        self.client.read_transit_key(key_id).await?;
+        let Some((cas, mut record)) = self.client.read_metadata_from_kv_versioned(key_id).await? else {
+            self.client.metadata_cache.invalidate(key_id).await;
+            return Ok(None);
+        };
+        if VaultTransitKmsClient::deletion_target(key_id, record.clone(), cas)?.revision != *expected {
+            self.client.metadata_cache.invalidate(key_id).await;
+            return Ok(None);
+        }
+        match edit {
+            KeyStateEdit::ScheduleDeletion(days) => {
+                if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&days) {
+                    return Err(KmsError::invalid_parameter("invalid pending deletion window"));
+                }
+                ensure_key_state_permits(key_id, &record.key_state, StateGatedOperation::ScheduleDeletion)?;
+                record.key_state = KeyState::PendingDeletion;
+                record.deletion_date = Some(ZonedDateTime::now() + Duration::from_secs(u64::from(days) * 86400));
+            }
+            KeyStateEdit::CancelDeletion => {
+                if record.key_state != KeyState::PendingDeletion {
+                    return Err(KmsError::invalid_key_state("key is not pending deletion"));
+                }
+                record.key_state = KeyState::Enabled;
+                record.deletion_date = None;
+            }
+            _ => return Err(KmsError::unsupported_capability("Vault Transit", "conditional enable or disable")),
+        }
+        let next = cas
+            .checked_add(1)
+            .ok_or_else(|| KmsError::invalid_operation("Vault KV version exhausted"))?;
+        let committed = self.client.cas_write_metadata_to_kv(key_id, &record, cas).await;
+        self.client.metadata_cache.invalidate(key_id).await;
+        if !committed? {
+            return Ok(None);
+        }
+        VaultTransitKmsClient::deletion_target(key_id, record, next).map(Some)
     }
 
     async fn describe_key(&self, request: DescribeKeyRequest) -> Result<DescribeKeyResponse> {
@@ -2887,6 +2847,61 @@ mod tests {
 
     const METADATA_PATH: &str = "/v1/secret/data/rustfs/kms/transit-metadata/wired-key";
     const METADATA_VERSION_PATH: &str = "/v1/secret/metadata/rustfs/kms/transit-metadata/wired-key";
+
+    #[tokio::test]
+    async fn first_deletion_target_for_a_legacy_key_uses_the_persisted_version() {
+        let enabled = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::error(404, "no value found"),
+            ScriptedResponse::error(404, "no value found"),
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_write_ack()),
+            ScriptedResponse::ok(kv2_metadata_read_data(1)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_metadata_read_data(1)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::ok(kv2_write_ack()),
+        ])
+        .await;
+        let backend = VaultTransitKmsBackend { client };
+        let seen = backend
+            .deletion_target("wired-key")
+            .await
+            .expect("observe")
+            .expect("persisted");
+        let result = backend
+            .change_deletion_plan_if_current("wired-key", &seen.revision, KeyStateEdit::ScheduleDeletion(7))
+            .await
+            .expect("schedule")
+            .expect("current revision");
+        assert_eq!(result.metadata.key_state, KeyState::PendingDeletion);
+        assert_ne!(result.revision, seen.revision);
+        assert_eq!(vault.requests().len(), 11);
+    }
+
+    #[tokio::test]
+    async fn conditional_deletion_does_not_retry_a_lost_compare_and_set() {
+        let enabled = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_metadata_read_data(8)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::error(400, CAS_CONFLICT_MESSAGE),
+        ])
+        .await;
+        let backend = VaultTransitKmsBackend { client };
+        let expected = VaultTransitKmsClient::deletion_target("wired-key", enabled, 8).expect("revision");
+        assert!(
+            backend
+                .change_deletion_plan_if_current("wired-key", &expected.revision, KeyStateEdit::ScheduleDeletion(7))
+                .await
+                .expect("stale")
+                .is_none()
+        );
+        assert_eq!(vault.requests().len(), 4);
+    }
 
     #[tokio::test]
     async fn wired_disable_retries_past_a_cas_conflict_with_a_fresh_read() {
