@@ -21,8 +21,11 @@ pub fn streaming_unsigned_v4<B>(
     _data_len: i64,
     req_time: OffsetDateTime,
 ) -> request::Request<B> {
-    let headers = req.headers_mut();
+    apply_unsigned_headers(req.headers_mut(), session_token, req_time);
+    req
+}
 
+pub(super) fn apply_unsigned_headers(headers: &mut http::HeaderMap, session_token: &str, req_time: OffsetDateTime) {
     let chunked_value = HeaderValue::from_static("aws-chunked");
     headers.insert(http::header::TRANSFER_ENCODING, chunked_value);
     if !session_token.is_empty()
@@ -38,8 +41,6 @@ pub fn streaming_unsigned_v4<B>(
         headers.insert("X-Amz-Date", date_value);
     }
     //req.content_length = 100；
-
-    req
 }
 
 #[cfg(test)]

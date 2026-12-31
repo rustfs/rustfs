@@ -21,7 +21,7 @@ use time::{OffsetDateTime, macros::format_description};
 use tracing::warn;
 
 use super::constants::UNSIGNED_PAYLOAD;
-use super::request_signature_streaming_unsigned_trailer::streaming_unsigned_v4;
+use super::request_signature_streaming_unsigned_trailer::apply_unsigned_headers;
 use super::utils::{HostAddrError, sign_v4_trim_all, try_get_host_addr};
 use rustfs_utils::crypto::{hex, hex_sha256, hmac_sha256};
 
@@ -58,14 +58,6 @@ pub enum SignV4Error {
 
 pub type SignResult<T> = std::result::Result<T, SignV4Error>;
 
-#[derive(Debug)]
-struct SignFailure<B> {
-    request: request::Request<B>,
-    error: SignV4Error,
-}
-
-type SignOutcome<B> = std::result::Result<request::Request<B>, Box<SignFailure<B>>>;
-
 static V4_IGNORED_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     let mut s = HashSet::new();
     s.insert("accept-encoding");
@@ -74,8 +66,22 @@ static V4_IGNORED_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     s
 });
 
-fn fail<B>(request: request::Request<B>, error: SignV4Error) -> SignOutcome<B> {
-    Err(Box::new(SignFailure { request, error }))
+pub(super) fn parse_header(name: &str, value: &str) -> SignResult<http::HeaderValue> {
+    http::HeaderValue::from_str(value).map_err(|err| SignV4Error::HeaderValueParse {
+        name: name.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+fn set_query(uri: &mut Uri, query: &str) -> SignResult<()> {
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(
+        format!("{}?{query}", uri.path())
+            .parse::<http::uri::PathAndQuery>()
+            .map_err(|err| SignV4Error::InvalidUri { reason: err.to_string() })?,
+    );
+    *uri = Uri::from_parts(parts).map_err(|err| SignV4Error::InvalidUriParts { reason: err.to_string() })?;
+    Ok(())
 }
 
 #[inline]
@@ -355,20 +361,20 @@ fn try_get_string_to_sign_v4(
 }
 
 fn pre_sign_v4_inner<B>(
-    req: request::Request<B>,
+    req: &mut request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     expires: i64,
     t: OffsetDateTime,
-) -> SignOutcome<B> {
+) -> SignResult<()> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
-        return Ok(req);
+        return Ok(());
     }
 
     let credential = get_credential(access_key_id, location, t, SERVICE_TYPE_S3);
-    let signed_headers = get_signed_headers(&req, &V4_IGNORED_HEADERS);
+    let signed_headers = get_signed_headers(req, &V4_IGNORED_HEADERS);
 
     let mut query = <Vec<(String, String)>>::new();
     if let Some(q) = req.uri().query() {
@@ -376,10 +382,7 @@ fn pre_sign_v4_inner<B>(
         query = result.unwrap_or_default();
     }
     query.push(("X-Amz-Algorithm".to_string(), SIGN_V4_ALGORITHM.to_string()));
-    let amz_date = match format_amz_datetime(t) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
+    let amz_date = format_amz_datetime(t)?;
     query.push(("X-Amz-Date".to_string(), amz_date));
     query.push(("X-Amz-Expires".to_string(), format!("{expires:010}")));
     query.push(("X-Amz-SignedHeaders".to_string(), signed_headers));
@@ -388,72 +391,25 @@ fn pre_sign_v4_inner<B>(
         query.push(("X-Amz-Security-Token".to_string(), session_token.to_string()));
     }
 
-    let uri = req.uri().clone();
-    let mut parts = req.uri().clone().into_parts();
-    let query_str = match serde_urlencoded::to_string(&query) {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::QueryEncode { reason: err.to_string() });
-        }
-    };
-    parts.path_and_query = Some(match format!("{}?{}", uri.path(), query_str).parse() {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::InvalidUri { reason: err.to_string() });
-        }
-    });
-    let mut req = req;
-    *req.uri_mut() = match Uri::from_parts(parts) {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::InvalidUriParts { reason: err.to_string() });
-        }
-    };
+    let mut query_str =
+        serde_urlencoded::to_string(&query).map_err(|err| SignV4Error::QueryEncode { reason: err.to_string() })?;
+    set_query(req.uri_mut(), &query_str)?;
 
-    let hashed_payload = match try_get_hashed_payload(&req) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
-    let canonical_request = match try_get_canonical_request(&req, &V4_IGNORED_HEADERS, &hashed_payload) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
-    let string_to_sign = match try_get_string_to_sign_v4(t, location, &canonical_request, SERVICE_TYPE_S3) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
+    let hashed_payload = try_get_hashed_payload(req)?;
+    let canonical_request = try_get_canonical_request(req, &V4_IGNORED_HEADERS, &hashed_payload)?;
+    let string_to_sign = try_get_string_to_sign_v4(t, location, &canonical_request, SERVICE_TYPE_S3)?;
     //println!("canonical_request: \n{}\n", canonical_request);
     //println!("string_to_sign: \n{}\n", string_to_sign);
     let signing_key = get_signing_key(secret_access_key, location, t, SERVICE_TYPE_S3);
     let signature = get_signature(signing_key, &string_to_sign);
 
-    let uri = req.uri().clone();
-    let mut parts = req.uri().clone().into_parts();
-    let query_str = match serde_urlencoded::to_string(&query) {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::QueryEncode { reason: err.to_string() });
-        }
-    };
-    parts.path_and_query = Some(match format!("{}?{}&X-Amz-Signature={}", uri.path(), query_str, signature).parse() {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::InvalidUri { reason: err.to_string() });
-        }
-    });
-
-    *req.uri_mut() = match Uri::from_parts(parts) {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(req, SignV4Error::InvalidUriParts { reason: err.to_string() });
-        }
-    };
-
-    Ok(req)
+    query_str.push_str("&X-Amz-Signature=");
+    query_str.push_str(&signature);
+    set_query(req.uri_mut(), &query_str)
 }
 
 pub fn try_pre_sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
@@ -461,11 +417,12 @@ pub fn try_pre_sign_v4<B>(
     expires: i64,
     t: OffsetDateTime,
 ) -> SignResult<request::Request<B>> {
-    pre_sign_v4_inner(req, access_key_id, secret_access_key, session_token, location, expires, t).map_err(|f| f.error)
+    pre_sign_v4_inner(&mut req, access_key_id, secret_access_key, session_token, location, expires, t)?;
+    Ok(req)
 }
 
 pub fn pre_sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
@@ -473,13 +430,10 @@ pub fn pre_sign_v4<B>(
     expires: i64,
     t: OffsetDateTime,
 ) -> request::Request<B> {
-    match pre_sign_v4_inner(req, access_key_id, secret_access_key, session_token, location, expires, t) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to presign v4 request");
-            failure.request
-        }
+    if let Err(error) = pre_sign_v4_inner(&mut req, access_key_id, secret_access_key, session_token, location, expires, t) {
+        warn!(error = %error, "failed to presign v4 request");
     }
+    req
 }
 
 fn _post_pre_sign_signature_v4(policy_base64: &str, t: OffsetDateTime, secret_access_key: &str, location: &str) -> String {
@@ -489,23 +443,29 @@ fn _post_pre_sign_signature_v4(policy_base64: &str, t: OffsetDateTime, secret_ac
 }
 
 fn _sign_v4_sts<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     location: &str,
 ) -> request::Request<B> {
-    match sign_v4_inner(req, 0, access_key_id, secret_access_key, "", location, SERVICE_TYPE_STS, HeaderMap::new()) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to sign v4 sts request");
-            failure.request
-        }
+    if let Err(error) = sign_v4_inner(
+        &mut req,
+        0,
+        access_key_id,
+        secret_access_key,
+        "",
+        location,
+        SERVICE_TYPE_STS,
+        HeaderMap::new(),
+    ) {
+        warn!(error = %error, "failed to sign v4 sts request");
     }
+    req
 }
 
 #[allow(clippy::too_many_arguments)]
 fn sign_v4_inner<B>(
-    mut req: request::Request<B>,
+    req: &mut request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
@@ -513,94 +473,32 @@ fn sign_v4_inner<B>(
     location: &str,
     service_type: &str,
     trailer: HeaderMap,
-) -> SignOutcome<B> {
+) -> SignResult<()> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
-        return Ok(req);
+        return Ok(());
     }
 
     let t = OffsetDateTime::now_utc();
-    let t2 = match time::Time::from_hms(0, 0, 0) {
-        Ok(midnight) => t.replace_time(midnight),
-        Err(err) => {
-            return fail(req, SignV4Error::TimeComponent { reason: err.to_string() });
-        }
-    };
+    let midnight = time::Time::from_hms(0, 0, 0).map_err(|err| SignV4Error::TimeComponent { reason: err.to_string() })?;
+    let t2 = t.replace_time(midnight);
 
-    let amz_date = match format_amz_datetime(t) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
-    let amz_date_value = match amz_date.parse::<http::HeaderValue>() {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(
-                req,
-                SignV4Error::HeaderValueParse {
-                    name: "X-Amz-Date".to_string(),
-                    reason: err.to_string(),
-                },
-            );
-        }
-    };
+    let amz_date = format_amz_datetime(t)?;
+    let amz_date_value = parse_header("X-Amz-Date", &amz_date)?;
     req.headers_mut().insert("X-Amz-Date", amz_date_value);
 
     if !session_token.is_empty() {
-        let token_value = match session_token.parse::<http::HeaderValue>() {
-            Ok(value) => value,
-            Err(err) => {
-                return fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "X-Amz-Security-Token".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
+        let token_value = parse_header("X-Amz-Security-Token", session_token)?;
         req.headers_mut().insert("X-Amz-Security-Token", token_value);
     }
 
     if !trailer.is_empty() {
         let mut trailer_values = Vec::new();
         for (k, _) in &trailer {
-            let parsed = match k.as_str().to_lowercase().parse::<http::HeaderValue>() {
-                Ok(value) => value,
-                Err(err) => {
-                    return fail(
-                        req,
-                        SignV4Error::HeaderValueParse {
-                            name: "X-Amz-Trailer".to_string(),
-                            reason: err.to_string(),
-                        },
-                    );
-                }
-            };
+            let parsed = parse_header("X-Amz-Trailer", &k.as_str().to_lowercase())?;
             trailer_values.push(parsed);
         }
-        let content_encoding = match "aws-chunked".parse::<http::HeaderValue>() {
-            Ok(value) => value,
-            Err(err) => {
-                return fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "Content-Encoding".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
-        let decoded_len = match format!("{content_len:010}").parse::<http::HeaderValue>() {
-            Ok(value) => value,
-            Err(err) => {
-                return fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "x-amz-decoded-content-length".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
+        let content_encoding = parse_header("Content-Encoding", "aws-chunked")?;
+        let decoded_len = parse_header("x-amz-decoded-content-length", &format!("{content_len:010}"))?;
         let headers = req.headers_mut();
         for value in trailer_values {
             headers.append("X-Amz-Trailer", value);
@@ -614,39 +512,19 @@ fn sign_v4_inner<B>(
         req.headers_mut().remove("X-Amz-Content-Sha256");
     }
 
-    let hashed_payload = match try_get_hashed_payload(&req) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
-    let canonical_request = match try_get_canonical_request(&req, &V4_IGNORED_HEADERS, &hashed_payload) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
-    let string_to_sign = match try_get_string_to_sign_v4(t, location, &canonical_request, service_type) {
-        Ok(value) => value,
-        Err(err) => return fail(req, err),
-    };
+    let hashed_payload = try_get_hashed_payload(req)?;
+    let canonical_request = try_get_canonical_request(req, &V4_IGNORED_HEADERS, &hashed_payload)?;
+    let string_to_sign = try_get_string_to_sign_v4(t, location, &canonical_request, service_type)?;
     let signing_key = get_signing_key(secret_access_key, location, t, service_type);
     let credential = get_credential(access_key_id, location, t2, service_type);
-    let signed_headers = get_signed_headers(&req, &V4_IGNORED_HEADERS);
+    let signed_headers = get_signed_headers(req, &V4_IGNORED_HEADERS);
     let signature = get_signature(signing_key, &string_to_sign);
     //debug!("\n\ncanonical_request: \n{}\nstring_to_sign: \n{}\nsignature: \n{}\n\n", &canonical_request, &string_to_sign, &signature);
 
     let headers = req.headers_mut();
 
     let auth = format!("{SIGN_V4_ALGORITHM} Credential={credential}, SignedHeaders={signed_headers}, Signature={signature}");
-    let auth_value = match auth.parse::<http::HeaderValue>() {
-        Ok(value) => value,
-        Err(err) => {
-            return fail(
-                req,
-                SignV4Error::HeaderValueParse {
-                    name: "Authorization".to_string(),
-                    reason: err.to_string(),
-                },
-            );
-        }
-    };
+    let auth_value = parse_header("Authorization", &auth)?;
     headers.insert("Authorization", auth_value);
 
     if !trailer.is_empty() {
@@ -654,21 +532,21 @@ fn sign_v4_inner<B>(
         for (_, v) in &trailer {
             headers.append(http::header::TRAILER, v.clone());
         }
-        return Ok(streaming_unsigned_v4(req, session_token, content_len, t));
+        apply_unsigned_headers(headers, session_token, t);
     }
-    Ok(req)
+    Ok(())
 }
 
 pub fn sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
 ) -> request::Request<B> {
-    match sign_v4_inner(
-        req,
+    if let Err(error) = sign_v4_inner(
+        &mut req,
         content_len,
         access_key_id,
         secret_access_key,
@@ -677,16 +555,13 @@ pub fn sign_v4<B>(
         SERVICE_TYPE_S3,
         HeaderMap::new(),
     ) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to sign v4 request");
-            failure.request
-        }
+        warn!(error = %error, "failed to sign v4 request");
     }
+    req
 }
 
 pub fn try_sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
@@ -694,7 +569,7 @@ pub fn try_sign_v4<B>(
     location: &str,
 ) -> SignResult<request::Request<B>> {
     sign_v4_inner(
-        req,
+        &mut req,
         content_len,
         access_key_id,
         secret_access_key,
@@ -702,8 +577,8 @@ pub fn try_sign_v4<B>(
         location,
         SERVICE_TYPE_S3,
         HeaderMap::new(),
-    )
-    .map_err(|failure| failure.error)
+    )?;
+    Ok(req)
 }
 
 pub fn try_sign_v4_headers(
@@ -720,15 +595,15 @@ pub fn try_sign_v4_headers(
 }
 
 pub fn sign_v4_trailer<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
     location: &str,
     trailer: HeaderMap,
 ) -> request::Request<B> {
-    match sign_v4_inner(
-        req,
+    if let Err(error) = sign_v4_inner(
+        &mut req,
         0,
         access_key_id,
         secret_access_key,
@@ -737,16 +612,13 @@ pub fn sign_v4_trailer<B>(
         SERVICE_TYPE_S3,
         trailer,
     ) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to sign v4 trailer request");
-            failure.request
-        }
+        warn!(error = %error, "failed to sign v4 trailer request");
     }
+    req
 }
 
 pub fn try_sign_v4_trailer<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
@@ -754,7 +626,7 @@ pub fn try_sign_v4_trailer<B>(
     trailer: HeaderMap,
 ) -> SignResult<request::Request<B>> {
     sign_v4_inner(
-        req,
+        &mut req,
         0,
         access_key_id,
         secret_access_key,
@@ -762,8 +634,8 @@ pub fn try_sign_v4_trailer<B>(
         location,
         SERVICE_TYPE_S3,
         trailer,
-    )
-    .map_err(|failure| failure.error)
+    )?;
+    Ok(req)
 }
 
 #[cfg(test)]
