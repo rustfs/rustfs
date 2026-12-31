@@ -379,6 +379,64 @@ async fn registration_cache_rejects_delayed_table_write_after_publication_lease_
 }
 
 #[tokio::test]
+async fn index_backfill_holds_publication_until_the_ready_write_finishes() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    store
+        .put_table_bucket(test_bucket_entry("analytics"))
+        .await
+        .expect("active bucket");
+    let index = TableCatalogObjectPaths::default().warehouse_index_state_path("analytics");
+    let pause = backend.pause_next_put(store.catalog_bucket(), &index).await;
+    let task = tokio::spawn(async move { store.backfill_table_warehouse_index("analytics").await });
+    tokio::time::timeout(Duration::from_secs(5), pause.wait_started())
+        .await
+        .expect("index publication");
+    let publication = default_table_bucket_publication_lock_path();
+    let mut disable = std::pin::pin!(backend.acquire_write_lock("analytics", &publication));
+    assert!(futures::poll!(&mut disable).is_pending(), "disable must wait for backfill");
+    pause.release();
+    task.await.expect("backfill task").expect("publish ready state");
+    tokio::time::timeout(Duration::from_secs(5), disable)
+        .await
+        .expect("lease released")
+        .expect("disable lease");
+}
+
+#[tokio::test]
+async fn enabling_table_bucket_allows_lookup_without_publishing_an_index() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry).await.expect("begin enablement");
+    let index = TableCatalogObjectPaths::default().warehouse_index_state_path("analytics");
+    assert!(
+        store
+            .resolve_table_data_plane_resource("analytics", "ordinary")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        !backend
+            .object_exists(store.catalog_bucket(), &index)
+            .await
+            .expect("check automatic backfill")
+    );
+    assert!(matches!(
+        store.backfill_table_warehouse_index("analytics").await,
+        Err(TableCatalogStoreError::NotFound(_))
+    ));
+    assert!(
+        !backend
+            .object_exists(store.catalog_bucket(), &index)
+            .await
+            .expect("check manual backfill")
+    );
+}
+
+#[tokio::test]
 async fn enabling_table_bucket_reuses_held_backup_permits() {
     let backend = TestCatalogObjectBackend::default();
     let store = ObjectTableCatalogStore::new(backend.clone());

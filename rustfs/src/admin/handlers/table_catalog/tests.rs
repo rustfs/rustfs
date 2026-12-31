@@ -1942,6 +1942,28 @@ async fn private_backup_transfer_body(response: AdminResponse) -> Bytes {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn catalog_backup_transfer_rejects_enabling_table_bucket_before_staging() {
+    let bucket = format!("pending-transfer-{}", Uuid::new_v4().simple());
+    let target = BackupTransferHandlerFixture::new(&bucket).await;
+    let mut entry = table_bucket_entry_from_metadata_marker(&bucket);
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    target.catalog.put_table_bucket(entry).await.expect("pending target");
+    let before = target.inventory().await;
+    for operation in ["import", "prepare"] {
+        let request = target.operator_request(TABLE_CATALOG_PREFIX, operation, Vec::new());
+        let result = if operation == "import" {
+            call_catalog_backup_import_handler(request).await
+        } else {
+            call_catalog_backup_prepare_handler(request).await
+        };
+        let error = result.expect_err("pending target must be rejected before parsing the body");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(target.inventory().await, before);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn catalog_backup_transfer_handlers_preserve_artifact_bytes_and_do_not_publish_catalogs() {
     temp_env::async_with_vars(
         [(
@@ -2613,6 +2635,30 @@ async fn catalog_restore_handler_forwards_restore_id_and_replays_without_writes(
             .expect_err("reuse with different request options must conflict");
             assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
             assert_eq!(inventory().await, before, "request identity conflict mutated objects");
+
+            // Restore may repair damaged catalog bytes through the same ETag CAS.
+            let path = crate::table_catalog::TableCatalogObjectPaths::default().table_bucket_entry_path(&bucket);
+            backend
+                .put_object(
+                    crate::admin::storage_api::RUSTFS_META_BUCKET,
+                    &path,
+                    b"damaged-target".to_vec(),
+                    crate::table_catalog::TableCatalogPutPrecondition::Any,
+                )
+                .await
+                .expect("damage the restore target");
+            let repaired = call_catalog_restore_handler(request(serde_json::json!({
+                "backup-id": backup.backup_id,
+                "restore-id": "repair",
+                "allow-replace": true
+            })))
+            .await
+            .expect("repair a damaged entry");
+            assert_eq!(repaired.into_parts().0, StatusCode::OK);
+            assert_eq!(
+                catalog.get_table_bucket(&bucket).await.expect("load repaired catalog"),
+                Some(table_bucket_entry_from_metadata_marker(&bucket))
+            );
         },
     )
     .await;

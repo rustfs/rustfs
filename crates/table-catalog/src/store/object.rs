@@ -2247,7 +2247,10 @@ where
         })
     }
 
-    fn table_data_plane_read_version<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<String>> {
+    fn table_data_plane_read_version<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(String, TableCatalogEntryState)>> {
         Box::pin(async move {
             let Some((entry, etag)) = self.table_rename_read_snapshot(table_bucket).await? else {
                 return Err(TableCatalogStoreError::Internal(format!(
@@ -2261,7 +2264,7 @@ where
                     "table-enabled bucket {table_bucket} has an inactive object-backed catalog entry"
                 )));
             }
-            Ok(etag)
+            Ok((etag, entry.state))
         })
     }
 
@@ -2826,6 +2829,7 @@ where
     fn write_warehouse_index_state_unlocked<'a>(
         &'a self,
         table_bucket: &'a str,
+        fence: &'a TableCatalogObjectMutationFence,
         write_guards: Vec<WriteCommitGuard>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
@@ -2834,12 +2838,13 @@ where
                 table_bucket: table_bucket.to_string(),
                 state: TableCatalogEntryState::Active,
             };
-            self.write_entry_unlocked(
+            self.write_entry_unlocked_with_fence(
                 self.catalog_bucket(),
                 &self.paths.warehouse_index_state_path(table_bucket),
                 &state,
                 TableCatalogPutPrecondition::Any,
                 write_guards,
+                Some(fence),
             )
             .await
         })
@@ -3462,32 +3467,38 @@ where
                 return Ok(None);
             }
             self.with_catalog_restore_read(table_bucket, async {
-                let read_version = self.table_data_plane_read_version(table_bucket).await?;
-                let resource = if self.read_warehouse_index_state(table_bucket).await? {
-                    self.resolve_table_data_plane_resource_with_scan(table_bucket, object, false)
-                        .await
-                } else {
-                    let indexed = self
-                        .resolve_table_data_plane_resource_from_index(table_bucket, object, false)
-                        .await?;
-                    let scanned = self
-                        .scan_table_data_plane_resource_for_index_miss(table_bucket, object, false)
-                        .await?;
-                    match indexed {
-                        TableWarehouseIndexResolution::Active(resource) if scanned.as_ref() != Some(&resource) => {
-                            Err(TableCatalogStoreError::Unavailable(
-                                "warehouse index changed during authorization lookup".to_string(),
-                            ))
-                        }
-                        TableWarehouseIndexResolution::Deleted(tombstone) => Ok(scanned.or(Some(tombstone))),
-                        _ => Ok(scanned),
-                    }
-                }?;
+                let (read_version, _) = self.table_data_plane_read_version(table_bucket).await?;
+                let resource = self.lookup_table_resource_read_only(table_bucket, object).await?;
                 self.finish_table_rename_read(table_bucket, Some(&read_version)).await?;
                 Ok(resource)
             })
             .await
         })
+    }
+
+    async fn lookup_table_resource_read_only(
+        &self,
+        table_bucket: &str,
+        object: &str,
+    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
+        if self.read_warehouse_index_state(table_bucket).await? {
+            self.resolve_table_data_plane_resource_with_scan(table_bucket, object, false)
+                .await
+        } else {
+            let indexed = self
+                .resolve_table_data_plane_resource_from_index(table_bucket, object, false)
+                .await?;
+            let scanned = self
+                .scan_table_data_plane_resource_for_index_miss(table_bucket, object, false)
+                .await?;
+            match indexed {
+                TableWarehouseIndexResolution::Active(resource) if scanned.as_ref() != Some(&resource) => Err(
+                    TableCatalogStoreError::Unavailable("warehouse index changed during authorization lookup".to_string()),
+                ),
+                TableWarehouseIndexResolution::Deleted(tombstone) => Ok(scanned.or(Some(tombstone))),
+                _ => Ok(scanned),
+            }
+        }
     }
 
     fn resolve_table_data_plane_resource_with_scan<'a>(
@@ -3623,7 +3634,31 @@ where
         mode: TableWarehouseIndexBackfillMode,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            // Take the migration permit before the bucket guard and the index lock.
+            // A data-plane caller may already hold publication, even exclusively.
+            // Pin the entry itself on that path so retirement still waits for us.
+            let migration = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            let bucket_guard = match mode {
+                TableWarehouseIndexBackfillMode::ScanAllTables => {
+                    let guard = self.acquire_table_maintenance_publication_permit(table_bucket).await?;
+                    self.require_table_bucket(table_bucket).await?;
+                    guard
+                }
+                TableWarehouseIndexBackfillMode::InitializeIfNeeded => {
+                    let path = self.paths.table_bucket_entry_path(table_bucket);
+                    let guard = self.backend.acquire_read_lock(self.catalog_bucket(), &path).await?;
+                    if self
+                        .read_table_bucket_with_etag_unlocked(table_bucket)
+                        .await?
+                        .is_none_or(|(entry, _)| entry.state != TableCatalogEntryState::Active)
+                    {
+                        return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
+                    }
+                    guard
+                }
+            };
+            let fence =
+                TableCatalogObjectMutationFence::from_signals([migration.lock_lost_signal(), bucket_guard.lock_lost_signal()]);
             let state_object = self.paths.warehouse_index_state_path(table_bucket);
             let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &state_object).await?;
             let index_ready = self.read_warehouse_index_state_unlocked(table_bucket).await?;
@@ -3666,7 +3701,7 @@ where
                 )
                 .await?;
             }
-            self.write_warehouse_index_state_unlocked(table_bucket, _guard.write_commit_guards())
+            self.write_warehouse_index_state_unlocked(table_bucket, &fence, _guard.write_commit_guards())
                 .await
         })
     }
@@ -6385,9 +6420,11 @@ where
             return Ok(None);
         }
         self.with_catalog_restore_read(table_bucket, async {
-            let read_version = self.table_data_plane_read_version(table_bucket).await?;
+            let (read_version, state) = self.table_data_plane_read_version(table_bucket).await?;
 
-            let resource = if self.read_warehouse_index_state(table_bucket).await? {
+            let resource = if state == TableCatalogEntryState::Enabling {
+                self.lookup_table_resource_read_only(table_bucket, object).await
+            } else if self.read_warehouse_index_state(table_bucket).await? {
                 self.resolve_table_data_plane_resource_with_scan(table_bucket, object, true)
                     .await
             } else {
@@ -6423,7 +6460,7 @@ where
             return Ok(None);
         }
         self.with_catalog_restore_read(table_bucket, async {
-            let read_version = self.table_data_plane_read_version(table_bucket).await?;
+            let (read_version, _) = self.table_data_plane_read_version(table_bucket).await?;
             let entries = self.list_all_table_entries(table_bucket).await?;
             let resource = table_metadata_data_plane_resource_from_entries(&entries, table_bucket, object)?;
             self.finish_table_rename_read(table_bucket, Some(&read_version)).await?;

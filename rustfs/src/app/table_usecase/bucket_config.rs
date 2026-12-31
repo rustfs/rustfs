@@ -480,11 +480,11 @@ fn table_bucket_response_from_entry(
     enabled: bool,
     entry: Option<crate::table_catalog::TableBucketEntry>,
 ) -> TableBucketResponse {
-    // A marker without an entry is an enablement whose entry write has not happened yet.
+    // A marked bucket is not ready until missing or retired entries have also recovered.
     let enablement_pending = enabled
         && entry
             .as_ref()
-            .is_none_or(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling);
+            .is_none_or(|entry| entry.state != crate::table_catalog::TableCatalogEntryState::Active);
     let (catalog_type, warehouse_location, properties, catalog_entry_present) = match entry {
         Some(entry) => (entry.catalog_type, entry.warehouse_root, entry.properties, true),
         None => (
@@ -529,15 +529,38 @@ pub(super) async fn enabled_table_bucket_response<S: crate::table_catalog::Table
     Ok(table_bucket_response_from_entry(bucket, true, entry))
 }
 
-/// Buckets, by deployment, with a running enablement completer on this node.
-static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(Uuid, String)>>> =
+// Instance identity survives a pool reload but changes across embedded server
+// restarts, even when the two runtimes share a deployment ID.
+static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(usize, String)>>> =
     std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct EnablementRegistration((usize, String));
+
+impl EnablementRegistration {
+    fn key(store: &ECStore, bucket: &str) -> (usize, String) {
+        (store.weak_instance_ctx().as_ptr().addr(), bucket.to_owned())
+    }
+
+    fn acquire(store: &ECStore, bucket: &str) -> Option<Self> {
+        let key = Self::key(store, bucket);
+        TABLE_BUCKET_ENABLEMENT_COMPLETERS
+            .lock()
+            .insert(key.clone())
+            .then(|| Self(key))
+    }
+}
+
+impl Drop for EnablementRegistration {
+    fn drop(&mut self) {
+        TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&self.0);
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn has_enablement_completer(store: &ECStore, bucket: &str) -> bool {
     TABLE_BUCKET_ENABLEMENT_COMPLETERS
         .lock()
-        .contains(&(store.id, bucket.to_owned()))
+        .contains(&EnablementRegistration::key(store, bucket))
 }
 
 /// Pending attempts between warnings for one enablement.
@@ -553,12 +576,9 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
     let Some(mut object_store) = context.object_store.clone() else {
         return;
     };
-    if !TABLE_BUCKET_ENABLEMENT_COMPLETERS
-        .lock()
-        .insert((object_store.id, bucket.clone()))
-    {
+    let Some(mut registration) = EnablementRegistration::acquire(&object_store, &bucket) else {
         return;
-    }
+    };
     tokio::spawn(async move {
         let shutdown = object_store.background_cancel_token().unwrap_or_default();
         let mut delay = std::time::Duration::from_secs(1);
@@ -596,39 +616,40 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
                     delay = (delay * 2).min(std::time::Duration::from_secs(30));
                 }
                 TableBucketEnablement::Active | TableBucketEnablement::Inactive => {
-                    if stop_table_bucket_enablement_completer(&object_store, &store, &bucket).await {
+                    drop(registration);
+                    let Some(next) = reclaim_pending_enablement(&object_store, &store, &bucket).await else {
                         return;
-                    }
+                    };
+                    registration = next;
                 }
             }
         }
-        TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&(object_store.id, bucket));
     });
 }
 
-/// Deregisters the completer of `bucket` and returns whether it stops. It goes on for an
-/// enablement that started before it deregistered, which got no completer of its own. An
-/// `Enabling` entry without its marker, which a cancelled or failed enable leaves, has nothing to
-/// finish.
-pub(crate) async fn stop_table_bucket_enablement_completer<S>(
-    object_store: &crate::storage::storage_api::ECStore,
+/// After deregistration, take over a new enablement that was suppressed by the
+/// old registration, unless another task already claimed it.
+pub(crate) async fn reclaim_pending_enablement<S>(
+    object_store: &ECStore,
     store: &S,
     bucket: &str,
-) -> bool
+) -> Option<EnablementRegistration>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let key = (object_store.id, bucket.to_string());
-    TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&key);
     // A read failure counts as still enabling, so the completer keeps trying.
     let enabling = store.get_table_bucket(bucket).await.map_or(true, |entry| {
         entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
     }) && table_bucket_marker_persisted(object_store, bucket).await.unwrap_or(true);
-    !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key)
+    if enabling {
+        EnablementRegistration::acquire(object_store, bucket)
+    } else {
+        None
+    }
 }
 
 /// Starts a completer for every table bucket whose enablement was pending when this node
-/// stopped. A failed read or listing is retried with backoff, up to ten times in a row, before an
+/// stopped, including interrupted deletes that left the marker set. Retry reads up to ten times before an
 /// unreadable entry is skipped or the scan stops; a catalog request into a pending bucket also
 /// starts its completer.
 pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketEnablementContext) {
@@ -638,13 +659,24 @@ pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketE
     let shutdown = object_store.background_cancel_token().unwrap_or_default();
     tokio::spawn(shutdown.run_until_cancelled_owned(async move {
         let store = crate::table_catalog::ObjectTableCatalogStore::new(
-            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
+            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store.clone()),
         );
         let mut cursor = None;
         loop {
             match next_table_bucket_for_resume(&store, &mut cursor).await {
                 Ok(Some(entry)) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {
                     spawn_table_bucket_enablement_completer(context.clone(), entry.table_bucket);
+                }
+                Ok(Some(entry)) if entry.state == crate::table_catalog::TableCatalogEntryState::Deleted => {
+                    // Skip completed disables and deletes without taking a distributed lock.
+                    // The restore retries failed reads and rechecks both facts under a fresh
+                    // publication fence before returning the bucket to Enabling.
+                    if table_bucket_marker_persisted(&object_store, &entry.table_bucket)
+                        .await
+                        .unwrap_or(true)
+                    {
+                        spawn_table_bucket_restore(context.clone(), entry.table_bucket);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return,

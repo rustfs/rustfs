@@ -226,7 +226,8 @@ pub(crate) async fn delete_table_bucket(
     let lock_store = object_store.clone();
 
     // Serialize the delete with site-replication's bucket namespace mutations
-    // and with same-name creates.
+    // and with same-name creates. The config transaction owns the delete and
+    // rollback even when the request stops waiting for its result.
     crate::site_replication::with_site_replication_bucket_mutation_lock(lock_store, name, move || async move {
         delete_table_bucket_locked(object_store, backend, app_context, request_context, name_owned).await
     })
@@ -281,9 +282,19 @@ async fn delete_table_bucket_locked(
 
     // The marker stays until the bucket is gone, so data-plane authorization
     // never has an off window.
-    let was_active = retire_table_bucket_entry_for_delete(&store, &publication, object_store.as_ref(), &name)
-        .await
-        .map_err(table_bucket_error_from_s3)?;
+    let was_active = match retire_table_bucket_entry_for_delete(&store, &publication, object_store.as_ref(), &name).await {
+        Ok(active) => active,
+        Err(error) => {
+            // Retirement may have committed before the lease was lost. Recovery
+            // rechecks the marker and retired state under a fresh fence.
+            if !crate::table_catalog::TableCommitPublication::holds_table_bucket(&publication, &name) {
+                drop(fence);
+                let context = TableBucketEnablementContext::for_request(object_store, app_context.as_deref());
+                crate::app::table_usecase::bucket_config::spawn_table_bucket_restore(context, name);
+            }
+            return Err(table_bucket_error_from_s3(error));
+        }
+    };
     let delete_result = object_store
         .delete_bucket_with_notification_under_publication_lock(&name, false)
         .await;

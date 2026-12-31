@@ -934,7 +934,11 @@ async fn enablement_for_a_deleted_bucket_stops_after_reload_failure() {
         enablement::complete_table_bucket_enablement(&context, &catalog, &bucket).await,
         enablement::TableBucketEnablement::Inactive
     ));
-    assert!(enablement::stop_table_bucket_enablement_completer(&store, &catalog, &bucket).await);
+    assert!(
+        enablement::reclaim_pending_enablement(&store, &catalog, &bucket)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -991,22 +995,30 @@ async fn a_stopping_completer_takes_over_an_enablement_that_started_meanwhile() 
     let store = crate::app::gating_test_env::shared_gating_ecstore().await;
     let bucket = anonymous_writable_bucket(&store, "enable-handoff").await;
     let (catalog, publication) = table_catalog_for(&store);
-    let stops = || enablement::stop_table_bucket_enablement_completer(&store, &catalog, &bucket);
-    assert!(stops().await, "no entry");
+    let reclaim = || enablement::reclaim_pending_enablement(&store, &catalog, &bucket);
+    assert!(reclaim().await.is_none(), "no entry");
     let entry = crate::table_catalog::TableBucketEntry {
         state: Enabling,
         ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
     };
     catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
-    assert!(stops().await, "an entry without its marker has nothing to finish");
+    assert!(reclaim().await.is_none(), "an entry without its marker has nothing to finish");
     enablement::enable_table_bucket_marker(store.as_ref(), &bucket)
         .await
         .expect("publish the table marker");
-    assert!(!stops().await, "the re-enablement has no other completer");
+    let registration = reclaim().await.expect("the re-enablement has no other completer");
+    assert!(reclaim().await.is_none(), "a replacement owns the slot");
+    let task = tokio::spawn(async move {
+        let _registration = registration;
+        std::future::pending::<()>().await;
+    });
+    task.abort();
+    assert!(task.await.expect_err("aborted completer").is_cancelled());
+    assert!(reclaim().await.is_some(), "task drop must release the registration");
     enablement::disable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
         .await
         .expect("disable cancels the enablement");
-    assert!(stops().await, "a cancelled enablement has nothing to finish");
+    assert!(reclaim().await.is_none(), "a cancelled enablement has nothing to finish");
 }
 
 /// A publication whose fence is lost after `checks` more checks that it is still held.
@@ -1191,6 +1203,41 @@ async fn completion_before_the_marker_does_not_activate() {
 }
 
 /// A failed delete that also lost its fence leaves the marker with a retired entry.
+#[tokio::test]
+#[serial]
+async fn startup_recovers_only_retired_table_buckets_with_a_persisted_marker() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let server_ctx = server_context(Arc::clone(&store));
+    let context = TableBucketEnablementContext::for_test(Arc::clone(&store), false);
+    let (catalog, _) = table_catalog_for(&store);
+    let disabled = anonymous_writable_bucket(&store, "disabled").await;
+    let interrupted = anonymous_writable_bucket(&store, "interrupted-delete").await;
+    let _fleet = crate::storage::authorization::ordinary_bucket_write_gate_for_test(true);
+    let (inflight, admitted) = admit_write(&server_ctx, &interrupted, "object").await;
+    admitted.expect("ordinary write");
+    enablement::enable_table_bucket_marker(&store, &interrupted)
+        .await
+        .expect("publish marker");
+    for bucket in [&disabled, &interrupted] {
+        catalog.put_table_bucket(retired_entry(bucket)).await.expect("retire");
+    }
+
+    assert!(
+        enablement::table_bucket_response(&catalog, &interrupted, true)
+            .await
+            .expect("read configuration")
+            .enablement_pending
+    );
+    enablement::spawn_pending_table_bucket_enablement_resume(context);
+    wait_for_entry_state(&catalog, &interrupted, Enabling).await;
+    drop(inflight);
+    wait_for_entry_state(&catalog, &interrupted, Active).await;
+    assert_eq!(
+        entry_state(&catalog, &disabled).await,
+        Some(crate::table_catalog::TableCatalogEntryState::Deleted)
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn failed_delete_restore_is_repeated_under_a_new_fence() {
