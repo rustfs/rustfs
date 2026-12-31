@@ -70,6 +70,11 @@ pub type StorageError = EcstoreStorageError;
 pub trait ManagedBucketStorage: Send + Sync {
     async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>, StorageError>;
 
+    /// Only a durable record for the exact, no longer live incarnation proves deletion.
+    async fn managed_bucket_retired(&self, _bucket: &str, _incarnation: uuid::Uuid) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     async fn acquire_managed_bucket_fence(
         &self,
         bucket: &str,
@@ -92,6 +97,10 @@ pub trait ManagedBucketStorage: Send + Sync {
 impl ManagedBucketStorage for EcstoreStore {
     async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>, StorageError> {
         self.get_bucket_metadata_from_disk(bucket).await
+    }
+
+    async fn managed_bucket_retired(&self, bucket: &str, incarnation: uuid::Uuid) -> Result<bool, StorageError> {
+        self.is_bucket_incarnation_retired(bucket, incarnation).await
     }
 
     async fn acquire_managed_bucket_fence(
@@ -130,8 +139,8 @@ pub(crate) mod table {
     pub(crate) mod managed {
         pub(crate) use super::super::BucketIncarnationFenceGuard;
         pub(crate) use super::super::storage_contracts::bucket::{
-            AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind, BucketPublicName,
-            ManagedTableId, StorageBucketId,
+            AccountNamespaceId, BUCKET_LIFECYCLE_LOCK_OBJECT, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind,
+            BucketPublicName, ManagedTableId, StorageBucketId,
         };
     }
 

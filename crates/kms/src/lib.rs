@@ -79,6 +79,7 @@ mod error;
 pub mod key_impact;
 pub mod manager;
 mod persisted_observability;
+mod persisted_record;
 mod policy;
 pub mod probe;
 pub mod service;

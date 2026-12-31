@@ -17,6 +17,8 @@ pub mod headers;
 pub mod ip;
 pub mod metadata_compat;
 pub mod object_encryption_keys;
+#[cfg(feature = "smithy")]
+pub mod smithy;
 pub use header_compat::*;
 pub use headers::*;
 pub use ip::*;

@@ -33,6 +33,7 @@ use crate::storage::{get_bucket_website_config_for_store, validate_website_confi
 use futures::FutureExt as _;
 use http::header::{CONTENT_TYPE, HOST, HeaderName};
 use http::{Extensions, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use rustfs_gateway_stream::Body;
 use rustfs_gateway_types::TimestampFormat;
 use rustfs_gateway_types::persistence::{PersistedErrorDocument, PersistedRoutingRule as RoutingRule};
@@ -419,7 +420,7 @@ fn answer(status: StatusCode, headers: HeaderMap, body: Body) -> WebsiteResponse
 
 fn insert_website_header(headers: &mut HeaderMap, name: HeaderName, value: Option<&str>) -> S3Result<()> {
     if let Some(value) = value {
-        headers.insert(name, HeaderValue::from_str(value).map_err(S3Error::internal_error)?);
+        headers.insert(name, HeaderValue::from_bytes(value.as_bytes()).map_err(S3Error::internal_error)?);
     }
     Ok(())
 }
@@ -468,6 +469,19 @@ fn website_not_modified(error: &S3Error) -> WebsiteResponse {
 }
 
 fn website_location(location: String, status: StatusCode) -> S3Result<WebsiteResponse> {
+    // Keep URI delimiters and existing escapes. Leave controls for HeaderValue to reject.
+    const ESCAPES: &AsciiSet = &AsciiSet::EMPTY
+        .add(b' ')
+        .add(b'"')
+        .add(b'<')
+        .add(b'>')
+        .add(b'\\')
+        .add(b'^')
+        .add(b'`')
+        .add(b'{')
+        .add(b'|')
+        .add(b'}');
+    let location = utf8_percent_encode(&location, ESCAPES).to_string();
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::LOCATION,

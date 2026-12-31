@@ -182,6 +182,7 @@ pub(super) async fn authorize(
             | ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME
             | ops::get_v5_tls_certificate::NAME
             | ops::get_v5_tls_diagnostics::NAME
+            | ops::get_v5_top_locks::NAME
             | ops::get_v5_trace_entries::NAME
             | ops::get_v5_transition_jobs_by_job::NAME
             | ops::get_v5_transition_state::NAME
@@ -832,6 +833,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
         ops::get_v5_tls_diagnostics::NAME => Some((ops::get_v5_tls_diagnostics::AUTH, Some(AdminAction::ProfilingAdminAction))),
+        ops::get_v5_top_locks::NAME => Some((ops::get_v5_top_locks::AUTH, Some(AdminAction::TopLocksAdminAction))),
         ops::get_v5_trace_entries::NAME => Some((ops::get_v5_trace_entries::AUTH, Some(AdminAction::TraceAdminAction))),
         ops::get_v5_transition_jobs_by_job::NAME => {
             Some((ops::get_v5_transition_jobs_by_job::AUTH, Some(AdminAction::SetTierAction)))
@@ -2758,6 +2760,11 @@ mod tests {
                 Some(AdminAction::HealAdminAction),
             ),
             (ops::get_v5_locks::NAME, ops::get_v5_locks::AUTH, Some(AdminAction::TopLocksAdminAction)),
+            (
+                ops::get_v5_top_locks::NAME,
+                ops::get_v5_top_locks::AUTH,
+                Some(AdminAction::TopLocksAdminAction),
+            ),
             (
                 ops::post_v5_locks_by_lock_force_unlock::NAME,
                 ops::post_v5_locks_by_lock_force_unlock::AUTH,

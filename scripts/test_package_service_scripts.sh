@@ -37,7 +37,10 @@ cat > "${test_tmp}/bin/systemctl" <<'SCRIPT'
 printf 'systemctl %s\n' "$*" >> "$PACKAGE_SCRIPT_LOG"
 case "$1" in
     is-active) exit "${SYSTEMCTL_ACTIVE_EXIT:-0}" ;;
-    show) printf '%s\n' "${SYSTEMCTL_NEED_RELOAD:-no}" ;;
+    show)
+        if [ "${SYSTEMCTL_SHOW_EXIT:-0}" -ne 0 ]; then exit "$SYSTEMCTL_SHOW_EXIT"; fi
+        printf '%s\n' "${SYSTEMCTL_NEED_RELOAD:-no}"
+        ;;
     daemon-reload) exit "${SYSTEMCTL_RELOAD_EXIT:-0}" ;;
 esac
 SCRIPT
@@ -45,6 +48,16 @@ cat > "${test_tmp}/bin/deb-systemd-invoke" <<'SCRIPT'
 #!/bin/sh
 printf 'deb-systemd-invoke %s\n' "$*" >> "$PACKAGE_SCRIPT_LOG"
 SCRIPT
+if [[ $(uname -s) == Darwin ]]; then
+  cat > "${test_tmp}/bin/ln" <<'SCRIPT'
+#!/bin/sh
+if [ "$1" = -T ]; then
+    shift
+    if [ -d "$2" ]; then exit 1; fi
+fi
+exec /bin/ln "$@"
+SCRIPT
+fi
 chmod +x "${test_tmp}/bin/"*
 
 export PATH="${test_tmp}/bin:${PATH}"
@@ -353,13 +366,10 @@ diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_VOLUMES="/mnt/disk{0a...0f} /mnt/pad{1...04} \
 /mnt/zpad{01...04} /mnt/upper{0A...0F} /srv/continued"
-RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
-RUSTFS_VOLUMES=/mnt/escaped\{1...2\}
 RUSTFS_TARGET_STORE_DIR="/srv/My State"
 RUSTFS_TLS_PUBLISH_DIR=/srv/tls-publish
 RUSTFS_KMS_BACKUP_DIR=/srv/kms-backup
 RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR=/srv/dial9
-MINIO_VOLUMES=/srv/minio-vol
 MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/minio-audit
 MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/minio-webhook
 MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
@@ -374,8 +384,6 @@ ReadWritePaths=-/mnt/disk0c
 ReadWritePaths=-/mnt/disk0d
 ReadWritePaths=-/mnt/disk0e
 ReadWritePaths=-/mnt/disk0f
-ReadWritePaths=-/mnt/escaped1
-ReadWritePaths=-/mnt/escaped2
 ReadWritePaths=-/mnt/pad1
 ReadWritePaths=-/mnt/pad2
 ReadWritePaths=-/mnt/pad3
@@ -396,13 +404,44 @@ ReadWritePaths=-/srv/dial9
 ReadWritePaths=-/srv/kms-backup
 ReadWritePaths=-/srv/minio-audit
 ReadWritePaths=-/srv/minio-mqtt
-ReadWritePaths=-/srv/minio-vol
 ReadWritePaths=-/srv/minio-webhook
 ReadWritePaths=-/srv/tls-publish
-ReadWritePaths=-/srv/word-a
-ReadWritePaths=-/srv/word-b
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Adjacent quoted volume tokens and escaped range braces remain valid on upgrade.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/word-a' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/word-b' "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES=/mnt/escaped\{1...2\}' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/mnt/escaped1' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/mnt/escaped2' "$dropin_file"
+printf '%s\n' 'MINIO_VOLUMES=/srv/minio-vol' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/minio-vol' "$dropin_file"
+
+# Canonical RUSTFS_* keys override the matching MINIO_* aliases, including queue dirs.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-vol
+RUSTFS_VOLUMES=/srv/new-vol
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/legacy-queue
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/new-queue
+MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/legacy-audit
+RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR=""
+MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-vol' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/minio-mqtt' "$dropin_file"
+if grep -Eq '/srv/legacy-vol|/srv/legacy-queue|/srv/legacy-audit' "$dropin_file"; then
+  echo "FAIL: after-install retained an overridden MINIO_* alias path" >&2
+  exit 1
+fi
 
 # Hex range padding follows RustFS: leading-zero starts keep the end width,
 # unprefixed starts do not gain a leading zero, and letter case follows the range.
@@ -528,8 +567,7 @@ fi
 # Overlapping ranges are deduplicated before consuming budget, so the final
 # unique paths still fit even when the token expands past the remaining budget.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_VOLUMES="/srv/a{1...9995}"
-RUSTFS_VOLUMES="/srv/a{9991...10000}"
+RUSTFS_VOLUMES="/srv/a{1...9995} /srv/a{9991...10000}"
 ENVEOF
 run_script after-install configure 1.0.1
 grep -Fxq -- 'ReadWritePaths=-/srv/a9996' "$dropin_file"
@@ -746,5 +784,487 @@ mv "${test_tmp}/etc/systemd/system/rustfs.service.d" "${test_tmp}/real-dropin-di
 ln -s "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
 run_script after-install configure 1.0.1
 [[ ! -e "${test_tmp}/real-dropin-dir/10-rustfs-package-paths.conf" ]]
+
+# Refresh a configuration written after installation and then replace stale paths.
+rm "${test_tmp}/etc/systemd/system/rustfs.service.d"
+mv "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
+cat > "${test_tmp}/bin/id" <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' "${TEST_ID:-0}"
+SCRIPT
+/bin/chmod +x "${test_tmp}/bin/id"
+cat > "${test_tmp}/bin/flock" <<'SCRIPT'
+#!/bin/sh
+if [ -n "${TEST_FLOCK_SIGNAL:-}" ]; then
+    : > "$TEST_FLOCK_SIGNAL"
+fi
+if [ "${TEST_FLOCK_FAIL:-0}" -eq 1 ]; then exit 1; fi
+if [ -x /usr/bin/flock ]; then exec /usr/bin/flock "$@"; fi
+exec python3 -c '
+import fcntl
+import sys
+
+fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_SH)
+' "$@"
+SCRIPT
+/bin/chmod +x "${test_tmp}/bin/flock"
+
+# Help and invalid arguments must not require privileges or change systemd state.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/argument-test' > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+for arg in -h --help; do
+  TEST_ID=1000 run_script refresh-paths "$arg" > "${test_tmp}/help"
+  grep -Fq 'Usage:' "${test_tmp}/help"
+done
+for arg in --dry-run --unknown unexpected; do
+  status=0
+  run_script refresh-paths "$arg" > "${test_tmp}/failure" 2>&1 || status=$?
+  if [[ $status -ne 2 ]]; then
+    echo "FAIL: refresh accepted invalid argument $arg (status $status)" >&2
+    exit 1
+  fi
+done
+status=0
+run_script refresh-paths --help extra > "${test_tmp}/failure" 2>&1 || status=$?
+[[ $status -eq 2 ]]
+[[ ! -e $dropin_file && ! -e $unit_state && ! -s $PACKAGE_SCRIPT_LOG ]]
+: > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure
+[[ ! -e $dropin_file ]]
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/data/rustfs{1...4}/mnmd"
+ENVEOF
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/data/rustfs1/mnmd
+ReadWritePaths=-/data/rustfs2/mnmd
+ReadWritePaths=-/data/rustfs3/mnmd
+ReadWritePaths=-/data/rustfs4/mnmd
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+assert_log 'systemctl daemon-reload'
+
+# An unchanged refresh must not reload or restart the service.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+assert_log 'systemctl show -p NeedDaemonReload --value rustfs.service'
+if SYSTEMCTL_SHOW_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed systemd state query" >&2
+  exit 1
+fi
+
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/data/rustfs1/mnmd' "$dropin_file"; then
+  echo "FAIL: refresh retained a removed configured volume" >&2
+  exit 1
+fi
+assert_log 'systemctl daemon-reload'
+
+# Refuse unprivileged refreshes and preserve the prior drop-in on parse errors.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+if TEST_ID=1000 run_script refresh-paths; then
+  echo "FAIL: unprivileged refresh succeeded" >&2
+  exit 1
+fi
+printf '%s\n' 'RUSTFS_VOLUMES="/srv/unfinished' > "${test_tmp}/etc/default/rustfs"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted an incomplete configuration" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+
+# An unsafe drop-in location or missing configuration must fail.
+rm "$dropin_file"
+ln -s "${test_tmp}/dropin-target" "$dropin_file"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted a symlinked drop-in" >&2
+  exit 1
+fi
+[[ "$(cat "${test_tmp}/dropin-target")" == "keep" ]]
+rm "$dropin_file"
+mv "${test_tmp}/etc/default/rustfs" "${test_tmp}/saved-config"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted a missing configuration" >&2
+  exit 1
+fi
+mv "${test_tmp}/saved-config" "${test_tmp}/etc/default/rustfs"
+cp "${test_tmp}/refresh-before" "$dropin_file"
+
+# Failed reloads remain retryable without another configuration change.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/retry-volume' > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+if SYSTEMCTL_RELOAD_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed systemd reload" >&2
+  exit 1
+fi
+[[ -f $unit_state ]]
+run_script refresh-paths
+[[ ! -e $unit_state ]]
+assert_log $'systemctl daemon-reload\nsystemctl daemon-reload'
+
+# Clearing configured paths removes the managed drop-in.
+: > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+
+# A repeated assignment replaces the previously authorized volume.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES=/srv/old-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained a superseded assignment" >&2
+  exit 1
+fi
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+if [[ ! -L /var ]]; then
+  printf '%s\n' 'RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs' 'RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs' \
+    >> "${test_tmp}/etc/default/rustfs"
+fi
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained the overridden MINIO_VOLUMES alias" >&2
+  exit 1
+fi
+
+# Empty canonical values override the legacy alias, matching runtime precedence.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-volume
+RUSTFS_VOLUMES=""
+ENVEOF
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+
+# An overridden MINIO queue alias must not grant a path or fail refresh.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/var/lib/legacy-queue
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/new-queue
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+if grep -Fq '/var/lib/legacy-queue' "$dropin_file"; then
+  echo "FAIL: refresh retained an overridden MINIO queue alias" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+if grep -Fq '/var/lib/legacy-queue' "$dropin_file"; then
+  echo "FAIL: package upgrade retained an overridden MINIO queue alias" >&2
+  exit 1
+fi
+
+# A later package upgrade must keep the last-assignment drop-in written by refresh.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained the overridden MINIO_VOLUMES alias" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: package upgrade restored a revoked MINIO_VOLUMES path" >&2
+  exit 1
+fi
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES=/srv/old-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained a superseded assignment" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: package upgrade restored a superseded assignment" >&2
+  exit 1
+fi
+cp "$dropin_file" "${test_tmp}/refresh-before"
+printf '%s\n' 'RUSTFS_VOLUMES="/srv/unfinished' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+
+# Relative volumes resolve under the unit's writable working directory.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/previous-volume' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+printf '%s\n' 'RUSTFS_VOLUMES="srv/disk{1...4}"' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+
+# Existing symlinks under the unit's writable working directory must fail closed.
+/bin/mkdir -p "${test_tmp}/writable-base/real"
+ln -s "${test_tmp}/writable-base/real" "${test_tmp}/writable-base/link"
+python3 - "${test_tmp}/refresh-paths" "${test_tmp}/refresh-test-base" "${test_tmp}/writable-base" <<'PYTHON'
+from pathlib import Path
+import sys
+
+source, target, base = map(Path, sys.argv[1:])
+script = source.read_text()
+script = script.replace(r"opt\/rustfs", str(base).lstrip("/").replace("/", r"\/"))
+script = script.replace("/opt/rustfs", str(base))
+target.write_text(script)
+target.chmod(0o755)
+PYTHON
+cp "$dropin_file" "${test_tmp}/refresh-before"
+for value in "${test_tmp}/writable-base/link" link link/sub; do
+  printf 'RUSTFS_VOLUMES=%s\n' "$value" > "${test_tmp}/etc/default/rustfs"
+  : > "$PACKAGE_SCRIPT_LOG"
+  if "${test_tmp}/refresh-test-base"; then
+    echo "FAIL: refresh accepted a symlink under the writable base: $value" >&2
+    exit 1
+  fi
+  cmp "${test_tmp}/refresh-before" "$dropin_file"
+  [[ ! -s $PACKAGE_SCRIPT_LOG ]]
+done
+printf '%s\n' 'RUSTFS_VOLUMES="./real real{1...2}"' > "${test_tmp}/etc/default/rustfs"
+"${test_tmp}/refresh-test-base"
+[[ ! -e $dropin_file ]]
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+
+# Unsupported paths must not discard the current managed drop-in.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+for value in '/var/lib/tenant-disks' '/srv/../etc' 'http://node'; do
+  printf 'RUSTFS_VOLUMES=%s\n' "$value" > "${test_tmp}/etc/default/rustfs"
+  if run_script refresh-paths; then
+    echo "FAIL: refresh accepted an unsupported volume: $value" >&2
+    exit 1
+  fi
+  cmp "${test_tmp}/refresh-before" "$dropin_file"
+done
+/bin/mkdir -p "${test_tmp}/unsafe-stat-bin"
+cat > "${test_tmp}/unsafe-stat-bin/stat" <<'SCRIPT'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+if [ "$path" = /opt ]; then
+    printf '1000 775\n'
+else
+    exec /usr/bin/stat "$@"
+fi
+SCRIPT
+/bin/chmod +x "${test_tmp}/unsafe-stat-bin/stat"
+printf '%s\n' 'RUSTFS_VOLUMES=/opt/unsafe/volume' > "${test_tmp}/etc/default/rustfs"
+if PATH="${test_tmp}/unsafe-stat-bin:${PATH}" run_script refresh-paths; then
+  echo "FAIL: refresh accepted a path below an unsafe ancestor" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES="/data/rustfs/vol{1...4} /opt/rustfs/a"' \
+  > "${test_tmp}/etc/default/rustfs"
+if [[ ! -L /var ]]; then
+  printf '%s\n' 'RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs' 'RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs' \
+    >> "${test_tmp}/etc/default/rustfs"
+fi
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+
+# A stale transaction marker must not suppress a required daemon reload.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+sha256sum "$unit" > "$unit_state"
+: > "$PACKAGE_SCRIPT_LOG"
+SYSTEMCTL_NEED_RELOAD=yes run_script refresh-paths
+assert_log 'systemctl daemon-reload'
+sha256sum "$unit" > "$unit_state"
+: > "$PACKAGE_SCRIPT_LOG"
+if SYSTEMCTL_RELOAD_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed reload with a stale marker" >&2
+  exit 1
+fi
+[[ -f $unit_state ]]
+run_script refresh-paths
+[[ ! -e $unit_state ]]
+assert_log $'systemctl daemon-reload\nsystemctl daemon-reload'
+
+# A failed lock leaves the managed drop-in intact.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+if TEST_FLOCK_FAIL=1 run_script refresh-paths; then
+  echo "FAIL: refresh succeeded without acquiring the configuration lock" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+
+# An in-place writer holding flock must finish before the helper snapshots it.
+python3 - "${test_tmp}" <<'PYTHON'
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+config = root / "etc/default/rustfs"
+signal = root / "lock-attempted"
+with config.open("r+") as writer:
+    fcntl.flock(writer, fcntl.LOCK_EX)
+    env = dict(os.environ, TEST_FLOCK_SIGNAL=str(signal))
+    child = subprocess.Popen([str(root / "refresh-paths")], env=env)
+    try:
+        deadline = time.monotonic() + 10
+        while not signal.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not signal.exists() or child.poll() is not None:
+            raise RuntimeError("refresh did not wait for the configuration lock")
+        writer.seek(0)
+        writer.write("RUSTFS_VOLUMES=/srv/locked-new\n")
+        writer.truncate()
+        writer.flush()
+        fcntl.flock(writer, fcntl.LOCK_UN)
+        if child.wait(timeout=10) != 0:
+            raise RuntimeError("refresh failed after the writer released the lock")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+dropin = (root / "etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf").read_text()
+if "ReadWritePaths=-/srv/locked-new\n" not in dropin or "/srv/new-volume" in dropin:
+    raise RuntimeError("refresh did not publish the completed writer's configuration")
+PYTHON
+
+# The package-owned location must not overwrite an administrator's file.
+printf '%s\n' '[Service]' 'Environment=ADMIN_SETTING=preserve' > "$dropin_file"
+cp "$dropin_file" "${test_tmp}/unmanaged-before"
+if run_script refresh-paths; then
+  echo "FAIL: refresh replaced an unmanaged drop-in" >&2
+  exit 1
+fi
+cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+
+# A marker anywhere except the first line does not confer ownership.
+printf '%s\n' '[Service]' '# Managed by rustfs package postinst for existing configuration paths.' > "$dropin_file"
+cp "$dropin_file" "${test_tmp}/unmanaged-before"
+sha256sum "$unit" > "$unit_state"
+: > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+for arg in remove purge 0; do
+  sha256sum "$unit" > "$unit_state"
+  : > "$PACKAGE_SCRIPT_LOG"
+  run_script after-remove "$arg"
+  cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+  [[ ! -s $PACKAGE_SCRIPT_LOG ]]
+done
+
+# An unmanaged file created concurrently at an absent destination is not replaced.
+rm "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/original' > "${test_tmp}/etc/default/rustfs"
+/bin/mkdir -p "${test_tmp}/race-ln"
+cat > "${test_tmp}/race-ln/ln" <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' '[Service]' 'Environment=ADMIN_SETTING=concurrent' > "$3"
+exit 1
+SCRIPT
+/bin/chmod +x "${test_tmp}/race-ln/ln"
+if PATH="${test_tmp}/race-ln:${PATH}" run_script after-install configure 1.0.1; then
+  echo "FAIL: post-install replaced a concurrently created unmanaged drop-in" >&2
+  exit 1
+fi
+grep -Fxq 'Environment=ADMIN_SETTING=concurrent' "$dropin_file"
+if compgen -G "${dropin_file%/*}/.10-rustfs-package-paths.conf.*" > /dev/null; then
+  echo "FAIL: post-install left a temporary drop-in after a creation race" >&2
+  exit 1
+fi
+rm "$dropin_file"
+/bin/mkdir "$dropin_file"
+if run_script after-install configure 1.0.1; then
+  echo "FAIL: post-install accepted a directory as the drop-in" >&2
+  exit 1
+fi
+[[ -z $(ls -A "$dropin_file") ]]
+/bin/rmdir "$dropin_file"
+
+# A failed publication must remove its temporary file and preserve the original.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/original' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+cp "$dropin_file" "${test_tmp}/refresh-before"
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/replacement' > "${test_tmp}/etc/default/rustfs"
+/bin/mkdir -p "${test_tmp}/fail-mv"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "${test_tmp}/fail-mv/mv"
+/bin/chmod +x "${test_tmp}/fail-mv/mv"
+if PATH="${test_tmp}/fail-mv:${PATH}" run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed drop-in publication" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+if compgen -G "${dropin_file%/*}/.10-rustfs-package-paths.conf.*" > /dev/null; then
+  echo "FAIL: refresh left a temporary drop-in after publication failed" >&2
+  exit 1
+fi
+
+# Execute the actual workflow generation blocks with old and failing generators.
+python3 - "$repo_root" "$test_tmp" <<'PYTHON'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+repo, root = map(Path, sys.argv[1:])
+workflows = (
+    "nightly-gnu.yml",
+    "nightly-rdma.yml",
+    "rustfs-validation-package.yml",
+)
+blocks = []
+for name in workflows:
+    lines = (repo / ".github/workflows" / name).read_text().splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("          helper="):
+            end = next(i for i in range(index, len(lines)) if lines[i].strip() == 'rm -f "$helper_error"')
+            blocks.append("\n".join(line[10:] for line in lines[index:end + 1]))
+if len(blocks) != 4:
+    raise RuntimeError(f"expected four workflow helper generation blocks, found {len(blocks)}")
+
+work = root / "workflow-compat"
+(work / "scripts/release").mkdir(parents=True)
+(work / "pkg/usr/lib/rustfs").mkdir(parents=True)
+(work / "tmp-pkg/usr/lib/rustfs").mkdir(parents=True)
+generator = work / "scripts/release/package_service_scripts.sh"
+env = dict(os.environ, PKG_DIR=str(work / "pkg"), package_dir=str(work / "pkg"))
+cases = (
+    ("printf '#!/bin/sh\\n'\n", 0, True),
+    ("echo 'usage: generator {before-install|after-install|before-remove|after-remove}' >&2\nexit 2\n", 0, False),
+    ("echo 'usage: generator {before-install|after-install|refresh-paths|before-remove}' >&2\nexit 2\n", 2, False),
+    ("echo 'unexpected generator failure' >&2\nexit 5\n", 5, False),
+)
+for block in blocks:
+    helper = work / ("tmp-pkg/usr/lib/rustfs/refresh-systemd-paths" if "helper=./tmp-pkg/" in block
+                     else "pkg/usr/lib/rustfs/refresh-systemd-paths")
+    for script, expected, exists in cases:
+        generator.write_text("#!/bin/sh\n" + script)
+        generator.chmod(0o755)
+        result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], cwd=work, env=env, capture_output=True)
+        if result.returncode != expected or helper.exists() != exists:
+            raise RuntimeError(f"workflow helper handling failed: {result.returncode}, expected {expected}: {result.stderr!r}")
+        helper.unlink(missing_ok=True)
+PYTHON
 
 echo "PASS package service script contract"

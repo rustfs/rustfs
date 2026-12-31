@@ -96,8 +96,8 @@ async fn oidc_backchannel_logout_reaches_the_form_handler_without_sigv4() {
         Arc::new(router),
     )
     .unwrap();
-    for prefix in ["/rustfs/admin", "/minio/admin"] {
-        let path = format!("{prefix}/v3/oidc/backchannel-logout/default");
+    for prefix in ["/rustfs/admin/v3", "/minio/admin/v3", "/rustfs/admin/auth/v5"] {
+        let path = format!("{prefix}/oidc/backchannel-logout/default");
         for (mime, payload) in [
             ("application/json", "logout_token=invalid".to_string()),
             (
@@ -799,6 +799,12 @@ const TYPED_ADMIN_ALLOWED_BUCKET: &str = "typed-etag-allowed";
 const TYPED_ADMIN_DENIED_BUCKET: &str = "typed-etag-denied";
 
 async fn build_typed_admin_fixture() -> (rustfs_test_utils::TestECStoreEnv, GatewayStack) {
+    let (env, stack, _) = Box::pin(build_typed_admin_fixture_with_context()).await;
+    (env, stack)
+}
+
+async fn build_typed_admin_fixture_with_context()
+-> (rustfs_test_utils::TestECStoreEnv, GatewayStack, Arc<crate::runtime_sources::AppContext>) {
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
     use crate::runtime_sources::{AppContext, publish_test_app_context};
     use rustfs_iam::store::object::{IAM_CONFIG_PREFIX, ObjectStore};
@@ -895,10 +901,10 @@ async fn build_typed_admin_fixture() -> (rustfs_test_utils::TestECStoreEnv, Gate
     .expect("create site replicator service account");
 
     let assembly = assembly();
-    assert!(assembly.server_ctx.install(context));
+    assert!(assembly.server_ctx.install(Arc::clone(&context)));
     let router = crate::admin::make_admin_router(false, assembly.server_ctx.clone()).expect("production router");
     let stack = GatewayStack::assemble_control_plane(assembly, Arc::new(router)).expect("control-plane stack");
-    (env, stack)
+    (env, stack, context)
 }
 
 const SERVER_LICENSE: &str = "/rustfs/admin/v5/serverLicense";
@@ -1516,4 +1522,97 @@ async fn pre_install_assembled_admin_and_control_plane_answer_503_not_500() {
         StatusCode::SERVICE_UNAVAILABLE,
         "pre-install admin info request must return 503 ServiceUnavailable instead of 500: {admin_body}"
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn object_lambda_conditional_304_preserves_utf8_stored_headers() {
+    let handle = std::thread::Builder::new()
+        .name("object-lambda-304-utf8".to_string())
+        .stack_size(8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("object lambda 304 test runtime");
+            runtime.block_on(object_lambda_conditional_304_preserves_utf8_stored_headers_case());
+        })
+        .expect("object lambda 304 test thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn object_lambda_conditional_304_preserves_utf8_stored_headers_case() {
+    use crate::app::storage_api::test::contract::object::ObjectIO as _;
+    use crate::app::storage_api::test::{StorageObjectOptions, StoragePutObjReader};
+    use std::collections::HashMap;
+
+    let (env, stack_without_console, context) = Box::pin(build_typed_admin_fixture_with_context()).await;
+    let cache_control = r#"max-age=60, ext="café""#;
+    let content_location = "/été/doc.txt";
+    env.ecstore
+        .put_object(
+            TYPED_ADMIN_ALLOWED_BUCKET,
+            "utf8-conditional",
+            &mut StoragePutObjReader::from_vec(b"payload".to_vec()),
+            &StorageObjectOptions {
+                user_defined: HashMap::from([
+                    ("cache-control".to_owned(), cache_control.to_owned()),
+                    ("content-location".to_owned(), content_location.to_owned()),
+                    ("expires".to_owned(), "2030-01-01T00:00:00Z".to_owned()),
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("store object with UTF-8 headers");
+
+    let console_assembly = assembly();
+    assert!(console_assembly.server_ctx.install(context));
+    let mut console_router = S3Router::new(true);
+    console_router.set_server_ctx(Arc::clone(&console_assembly.server_ctx));
+    let stack_with_console =
+        GatewayStack::assemble_control_plane(console_assembly, Arc::new(console_router)).expect("console control-plane stack");
+
+    let _license = cfg!(feature = "license").then(crate::license::appauth_for_test);
+    let path = format!("/{TYPED_ADMIN_ALLOWED_BUCKET}/utf8-conditional");
+    let query = "lambdaArn=arn%3Aacme%3As3-object-lambda%3A%3Atransformer%3Awebhook";
+
+    for (console_enabled, stack) in [(false, &stack_without_console), (true, &stack_with_console)] {
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(http::header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+        let req =
+            signed_request_with_headers(Signed::Header, Method::GET, &path, query, ROOT_ACCESS_KEY, ROOT_SECRET_KEY, req_headers);
+        let (status, headers, body) = Box::pin(answer_request(stack, req)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "console_enabled={console_enabled}: {body}");
+        assert!(body.is_empty(), "console_enabled={console_enabled}: {body}");
+        assert_eq!(
+            headers.get(http::header::CACHE_CONTROL).map(http::HeaderValue::as_bytes),
+            Some(cache_control.as_bytes()),
+            "console_enabled={console_enabled}"
+        );
+        assert_eq!(
+            headers.get(http::header::EXPIRES).and_then(|v| v.to_str().ok()),
+            Some("Tue, 01 Jan 2030 00:00:00 GMT"),
+            "console_enabled={console_enabled}"
+        );
+        if console_enabled {
+            assert_eq!(
+                headers
+                    .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert!(headers.contains_key(http::header::CONTENT_SECURITY_POLICY));
+            assert!(!headers.contains_key(http::header::CONTENT_TYPE));
+            assert!(!headers.contains_key(http::header::CONTENT_LOCATION));
+        } else {
+            assert_eq!(
+                headers.get(http::header::CONTENT_LOCATION).map(http::HeaderValue::as_bytes),
+                Some(content_location.as_bytes()),
+                "console_enabled={console_enabled}"
+            );
+        }
+    }
 }

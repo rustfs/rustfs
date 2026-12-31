@@ -12,6 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Each collector owns one independent flag. CPU, memory and thread profiling
+// deliberately share the lease declared in profile_cpu.
+macro_rules! define_collector_lease {
+    ($vis:vis $guard:ident, $active:ident, $error:ident) => {
+        static $active: AtomicBool = AtomicBool::new(false);
+
+        $vis struct $guard;
+
+        impl $guard {
+            $vis fn acquire() -> Result<Self, $error> {
+                $active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .map(|_| Self)
+                    .map_err(|_| $error::Busy)
+            }
+        }
+
+        impl Drop for $guard {
+            fn drop(&mut self) {
+                $active.store(false, Ordering::Release);
+            }
+        }
+    };
+}
+
+mod artifact;
 mod health;
 mod inspect;
 mod job;
@@ -22,9 +48,11 @@ mod perf_drive;
 mod perf_network;
 mod perf_object;
 mod perf_site_replication;
+mod performance;
 mod profile_cpu;
 mod profile_memory;
 mod profile_threads;
+mod provenance;
 mod receipt_delivery;
 mod schedule;
 mod top_api;
@@ -38,6 +66,7 @@ mod trace_record;
 mod trace_replay;
 #[cfg(unix)]
 mod trace_runtime;
+mod validation;
 
 /// Signed diagnostic producers available through the CLI or authenticated service jobs.
 pub const CONNECT_DIAGNOSTIC_CAPABILITIES: &[&str] = &[

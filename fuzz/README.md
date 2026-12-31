@@ -48,6 +48,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_admin_inputs`
   - Exercises admin quota JSON, rebalance metadata and stop-propagation decoders, storage-class parsing, bucket naming/tagging validation, data-usage snapshot projection, IAM/bucket policy parsers, and raw XML conditional `DeleteObjects` (`ETag`, `LastModifiedTime`, `Size`) differential decoding across `RustFs` and `Tree` readers.
 - `heal_admission`
+  - The `heal` feature (included in `core`) compares the production partial-write replay selector against healthy-first ordering across pools, occupied cooling sets, unknown ownership, and bounded batch sizes. Selection must preserve every durable entry (#11068).
   - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease. The core harness also mutates durable replacement generation records and checks that only an exact legacy timeout with matching scope and exhausted rebuild budget is eligible for a guarded retry.
 - `local_metadata`
   - Exercises `rustfs-filemeta` decoding, `rustfs-utils` block decompression, and bucket configuration clears across a metadata round trip. Clearing one field must preserve the other field and the bucket incarnation.

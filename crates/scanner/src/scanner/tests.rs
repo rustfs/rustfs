@@ -3801,7 +3801,10 @@ async fn scanner_usage_floor_rejects_noncanonical_non_empty_incomplete_fences() 
         let err = persisted_usage_floor_for_startup(store.clone(), true)
             .await
             .expect_err("noncanonical incomplete usage must remain fail-closed");
-        assert!(err.to_string().contains("usage-state/reset"), "unexpected error for {case}: {err}");
+        assert!(
+            err.to_string().contains("POST /rustfs/admin/v5/scanner:resetUsage"),
+            "unexpected error for {case}: {err}"
+        );
         assert_eq!(
             read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
                 .await
@@ -3865,11 +3868,31 @@ async fn scanner_usage_floor_rejects_duplicate_legacy_fields() {
         ("top-level field", duplicate_top_level.into_bytes(), "duplicate field"),
         ("bucket field", duplicate_bucket.into_bytes(), "duplicate field"),
         ("replication target field", duplicate_target_field.into_bytes(), "duplicate field"),
-        ("bucket map key", duplicate_bucket_key.into_bytes(), "usage-state/reset"),
-        ("bucket size map key", duplicate_bucket_size_key.into_bytes(), "usage-state/reset"),
-        ("histogram map key", duplicate_histogram_key.into_bytes(), "usage-state/reset"),
-        ("replication target map key", duplicate_target_key.into_bytes(), "usage-state/reset"),
-        ("tier map key", duplicate_tier_key.into_bytes(), "usage-state/reset"),
+        (
+            "bucket map key",
+            duplicate_bucket_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "bucket size map key",
+            duplicate_bucket_size_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "histogram map key",
+            duplicate_histogram_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "replication target map key",
+            duplicate_target_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "tier map key",
+            duplicate_tier_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
     ] {
         let store = Arc::new(MemoryConfigStore::default());
         let primary_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBJ_NAME_PATH.as_str());
@@ -3919,7 +3942,10 @@ async fn scanner_usage_floor_rejects_current_schema_incomplete_snapshot() {
     let err = persisted_usage_floor_for_startup(store.clone(), true)
         .await
         .expect_err("current schema incomplete usage must remain fail-closed");
-    assert!(err.to_string().contains("usage-state/reset"), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("POST /rustfs/admin/v5/scanner:resetUsage"),
+        "unexpected error: {err}"
+    );
     assert_eq!(
         read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
             .await

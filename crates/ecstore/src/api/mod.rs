@@ -475,24 +475,11 @@ pub mod config {
             guard: &crate::object_api::WriteCommitGuard,
         ) -> crate::error::Result<uuid::Uuid> {
             use crate::error::Error;
-            use crate::object_api::{ObjectOptions, WriteCompletion};
-            use crate::storage_api_contracts::object::HTTPPreconditions;
-            let condition = match expected_etag {
-                Some(etag) if !etag.trim().is_empty() => HTTPPreconditions {
-                    if_match: Some(etag),
-                    ..Default::default()
-                },
+            use crate::object_api::ObjectOptions;
+            let mut options = match expected_etag {
+                Some(etag) if !etag.trim().is_empty() => ObjectOptions::record_write_if_match(etag),
                 Some(_) => return Err(Error::CorruptedFormat),
-                None => HTTPPreconditions {
-                    if_none_match: Some("*".to_owned()),
-                    ..Default::default()
-                },
-            };
-            let mut options = ObjectOptions {
-                max_parity: true,
-                write_completion: WriteCompletion::TailDrained,
-                http_preconditions: Some(condition),
-                ..Default::default()
+                None => ObjectOptions::record_write_if_absent(),
             };
             options.add_write_commit_guard(guard);
             if guard.is_lock_lost() {
@@ -884,7 +871,9 @@ pub mod set_disk {
         pub use crate::bucket::quota::reservation::{
             fail_next_quota_ledger_save_for_test, initialize_quota_ledger_for_test, retry_quota_reconciliation_for_test,
         };
+        pub use crate::disk::OverwriteRollbackProof;
         pub use crate::set_disk::ConditionalReadBenchmarkMetadataGuard;
+        pub use crate::set_disk::HEAL_READ_TIMEOUT;
         pub use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause, PutObjectCommitBarrier, PutObjectCommitPause};
 
         /// Keep a namespace commit pending until the returned owner is dropped.

@@ -419,7 +419,6 @@ If you have any questions or need assistance:
 
 - [Documentation](https://docs.rustfs.com) - The manual you should read
 - [Changelog](https://github.com/rustfs/rustfs/releases) - What we broke and fixed
-- [GitHub Discussions](https://github.com/rustfs/rustfs/discussions) - Where the community lives
 - [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA) - Chat with the RustFS community
 
 ## Contact
@@ -427,7 +426,7 @@ If you have any questions or need assistance:
 - **Bugs**: [GitHub Issues](https://github.com/rustfs/rustfs/issues)
 - **Business**: [hello@rustfs.com](mailto:hello@rustfs.com)
 - **Jobs**: [jobs@rustfs.com](mailto:jobs@rustfs.com)
-- **General Discussion**: [GitHub Discussions](https://github.com/rustfs/rustfs/discussions)
+- **Slack channel**: [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA)
 - **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Contributors

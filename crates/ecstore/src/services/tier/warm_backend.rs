@@ -531,6 +531,121 @@ pub(crate) fn optimal_part_size(object_size: i64, min_part_size: i64) -> Result<
     Ok(part_size)
 }
 
+pub(super) async fn put_s3_compatible_with_meta(
+    s3: &WarmBackendS3,
+    object: &str,
+    r: ReaderImpl,
+    length: i64,
+    meta: HashMap<String, String>,
+) -> Result<String, std::io::Error> {
+    const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
+    let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
+    let client = s3.client.clone();
+    let res = client
+        .put_object(&s3.bucket, &s3.get_dest(object), r, length, &{
+            let mut opts = build_transition_put_options(s3.storage_class.clone(), meta);
+            opts.part_size = part_size.cast_unsigned();
+            opts.disable_content_sha256 = true;
+            opts
+        })
+        .await?;
+    Ok(res.version_id)
+}
+
+/// Opt in only when both the upload policy and the standard S3 candidate probe match.
+/// Native S3 keeps the client's part size and SHA-256 defaults. Legacy Azure
+/// explicitly checks the raw version header during candidate probes.
+///
+/// Generates concrete `WarmBackend` impls instead of a blanket `impl<T: ...> WarmBackend for T`
+/// because `WarmBackend` is publicly re-exported and a blanket impl over a local trait blocks
+/// future `#[fundamental]` wrapper/blanket impls inside `rustfs-ecstore` and leaks the private
+/// trait into downstream diagnostics.
+macro_rules! impl_s3_compatible_warm_backend {
+    ($ty:ty, $config:ty, $provider:literal, $bucket_lookup:expr, $endpoint_policy:expr $(,)?) => {
+        impl $ty {
+            pub async fn new(conf: &$config, _tier: &str) -> Result<Self, std::io::Error> {
+                use $crate::services::tier::warm_backend::{S3CompatibleWarmBackendParams, new_s3_compatible_warm_backend};
+
+                Ok(Self(
+                    new_s3_compatible_warm_backend(S3CompatibleWarmBackendParams {
+                        endpoint: &conf.endpoint,
+                        access_key: &conf.access_key,
+                        secret_key: &conf.secret_key,
+                        bucket: &conf.bucket,
+                        prefix: &conf.prefix,
+                        region: &conf.region,
+                        bucket_lookup: $bucket_lookup,
+                        provider_tag: $provider,
+                        endpoint_policy: $endpoint_policy,
+                    })
+                    .await?,
+                ))
+            }
+        }
+
+        impl_s3_compatible_warm_backend!($ty);
+    };
+    ($ty:ty) => {
+        #[async_trait::async_trait]
+        impl $crate::services::tier::warm_backend::WarmBackend for $ty {
+            async fn put_with_meta(
+                &self,
+                object: &str,
+                r: rustfs_s3_client::transition_api::ReaderImpl,
+                length: i64,
+                meta: std::collections::HashMap<String, String>,
+            ) -> Result<String, std::io::Error> {
+                $crate::services::tier::warm_backend::put_s3_compatible_with_meta(&self.0, object, r, length, meta).await
+            }
+
+            async fn put(
+                &self,
+                object: &str,
+                r: rustfs_s3_client::transition_api::ReaderImpl,
+                length: i64,
+            ) -> Result<String, std::io::Error> {
+                $crate::services::tier::warm_backend::put_s3_compatible_with_meta(
+                    &self.0,
+                    object,
+                    r,
+                    length,
+                    std::collections::HashMap::new(),
+                )
+                .await
+            }
+
+            async fn get(
+                &self,
+                object: &str,
+                rv: &str,
+                opts: $crate::services::tier::warm_backend::WarmBackendGetOpts,
+            ) -> Result<rustfs_s3_client::transition_api::ReadCloser, std::io::Error> {
+                use $crate::services::tier::warm_backend::WarmBackend as _;
+                self.0.get(object, rv, opts).await
+            }
+
+            async fn remove(&self, object: &str, rv: &str) -> Result<(), std::io::Error> {
+                use $crate::services::tier::warm_backend::WarmBackend as _;
+                self.0.remove(object, rv).await
+            }
+
+            async fn probe_transition_candidate(
+                &self,
+                object: &str,
+            ) -> Result<$crate::services::tier::warm_backend::TransitionCandidateProbe, std::io::Error> {
+                use $crate::services::tier::warm_backend::WarmBackend as _;
+                self.0.probe_transition_candidate(object).await
+            }
+
+            async fn in_use(&self) -> Result<bool, std::io::Error> {
+                use $crate::services::tier::warm_backend::WarmBackend as _;
+                self.0.in_use().await
+            }
+        }
+    };
+}
+pub(super) use impl_s3_compatible_warm_backend;
+
 /// Counts every remote-tier request exactly once, whatever backend performs it.
 ///
 /// The counters are the only production update path for the `tier` request

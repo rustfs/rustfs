@@ -67,11 +67,6 @@ impl<P: Provider + Default> Credentials<P> {
         Ok(self.creds.clone())
     }
 
-    #[allow(dead_code, reason = "manual credential refresh trigger (backlog#1823)")]
-    fn expire(&mut self) {
-        self.force_refresh = true;
-    }
-
     pub fn is_expired(&self) -> bool {
         self.force_refresh || self.provider.is_expired()
     }
@@ -155,15 +150,26 @@ pub struct ErrorResponse {
 
 impl Display for ErrorResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.error())
+        if self.sts_error.message.is_empty() {
+            write!(f, "Error response code {}.", self.sts_error.code)
+        } else {
+            f.write_str(&self.sts_error.message)
+        }
     }
 }
 
-impl ErrorResponse {
-    fn error(&self) -> String {
-        if self.sts_error.message == "" {
-            return format!("Error response code {}.", self.sts_error.code);
-        }
-        return self.sts_error.message.clone();
-    }
+// Unsupported operations and incomplete pagination responses share the
+// legacy STS payload, but callers distinguish their I/O error kinds.
+pub(crate) fn not_implemented_error(kind: ErrorKind, message: impl Into<String>) -> Error {
+    Error::new(
+        kind,
+        ErrorResponse {
+            sts_error: STSError {
+                code: "NotImplemented".to_string(),
+                message: message.into(),
+                ..Default::default()
+            },
+            request_id: String::new(),
+        },
+    )
 }

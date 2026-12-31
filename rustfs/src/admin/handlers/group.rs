@@ -44,36 +44,15 @@ const LOG_SUBSYSTEM_GROUP: &str = "group";
 const EVENT_ADMIN_GROUP_STATE: &str = "admin_group_state";
 
 pub fn register_group_management_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/groups").as_str(),
-        AdminOperation(&ListGroups {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/group").as_str(),
-        AdminOperation(&GetGroup {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/group/{group}").as_str(),
-        AdminOperation(&DeleteGroup {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-group-status").as_str(),
-        AdminOperation(&SetGroupStatus {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/update-group-members").as_str(),
-        AdminOperation(&UpdateGroupMembers {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/groups", AdminOperation(&ListGroups {})),
+        (Method::GET, "/v3/group", AdminOperation(&GetGroup {})),
+        (Method::DELETE, "/v3/group/{group}", AdminOperation(&DeleteGroup {})),
+        (Method::PUT, "/v3/set-group-status", AdminOperation(&SetGroupStatus {})),
+        (Method::PUT, "/v3/update-group-members", AdminOperation(&UpdateGroupMembers {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

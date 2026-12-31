@@ -14,26 +14,22 @@
 
 //! Consent-bound inter-node network performance results.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact;
+use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
 pub const NETWORK_SCHEMA_VERSION: u16 = 1;
@@ -53,13 +49,8 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
 const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
-const OUTPUT_MODE: u32 = 0o600;
 
-static NETWORK_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -126,77 +117,7 @@ pub enum PeerReasonCode {
     Cancelled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: NetworkOsFamily,
-    architecture: NetworkArchitecture,
-    build_features: Vec<String>,
-}
-
-impl NetworkProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: NetworkOsFamily::current(),
-            architecture: NetworkArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum NetworkOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl NetworkOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum NetworkArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl NetworkArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(NetworkProvenance, NetworkOsFamily, NetworkArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalNetworkConsent {
@@ -234,40 +155,16 @@ pub struct NetworkPerformanceData {
     pub peer_count: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    provenance: NetworkProvenance,
-    coverage: NetworkCoverage,
-    data: Option<NetworkPerformanceData>,
-}
-
-impl NetworkDiagnosticResult {
-    pub fn outcome(&self) -> NetworkOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> NetworkReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&NetworkPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    NetworkDiagnosticResult(request: &NetworkPerformanceRequest) {
+        schema_version: NETWORK_SCHEMA_VERSION,
+        tool_id: NETWORK_TOOL_ID,
+        capability: NETWORK_CAPABILITY,
+        outcome: NetworkOutcome,
+        reason_code: NetworkReasonCode,
+        provenance: NetworkProvenance,
+        coverage: pub NetworkCoverage { requested_units: request.peer_aliases.len() as u32, unit: "OPERATION" },
+        data: NetworkPerformanceData,
     }
 }
 
@@ -359,6 +256,8 @@ pub enum NetworkPerformanceError {
     #[error("network_performance_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+artifact::impl_export_errors!(NetworkPerformanceError);
 
 /// Return the current native capability state without generating test traffic.
 pub fn measure_network<'a>(
@@ -535,7 +434,7 @@ pub fn sign_network_export(
     }
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
     let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = NetworkEnvelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -552,8 +451,8 @@ pub fn sign_network_export(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: NetworkPayload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: result_json.len() as u64,
             sha256: &result_sha256,
@@ -563,7 +462,7 @@ pub fn sign_network_export(
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(NetworkPerformanceError::LimitExceeded);
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
     let decompressed = result_json
         .len()
         .checked_add(envelope_json.len())
@@ -576,7 +475,7 @@ pub fn sign_network_export(
     if unix_now()? >= request.expires_at_unix {
         return Err(NetworkPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(NetworkPerformanceError::LimitExceeded);
     }
@@ -602,44 +501,13 @@ pub fn save_signed_network_export(
     if !uuid7(&export.artifact_uid) {
         return Err(NetworkPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(NetworkPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(NetworkPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(NetworkPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(NetworkPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(NetworkPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedNetworkExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl NetworkPerformanceRequest {
@@ -694,7 +562,7 @@ impl NetworkPerformanceRequest {
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
-            || !resource_names_match(self)
+            || !resource_names_match(&self.organization_name, &self.cluster_name, &self.device_name)
             || !lower_hex(&self.provenance.source_commit, 40)
             || !lower_hex(&self.provenance.executable_sha256, 64)
             || !version(&self.provenance.rustfs_version)
@@ -705,23 +573,6 @@ impl NetworkPerformanceRequest {
             return Err(NetworkPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, NetworkPerformanceError> {
-        NETWORK_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| NetworkPerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        NETWORK_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -755,32 +606,6 @@ fn cancelled_measurement(
     }
 }
 
-fn result(
-    request: &NetworkPerformanceRequest,
-    outcome: NetworkOutcome,
-    reason_code: NetworkReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<NetworkPerformanceData>,
-) -> NetworkDiagnosticResult {
-    NetworkDiagnosticResult {
-        schema_version: NETWORK_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: NETWORK_TOOL_ID,
-        capability: NETWORK_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: NetworkCoverage {
-            requested_units: request.peer_aliases.len() as u32,
-            completed_units,
-            unit: "OPERATION",
-        },
-        data,
-    }
-}
-
 fn failed_peer(alias: &str, reason_code: PeerReasonCode, duration_millis: u64) -> NetworkPeerResult {
     NetworkPeerResult {
         peer_alias: alias.to_owned(),
@@ -801,141 +626,11 @@ fn peer_reason(error: PeerProbeError) -> PeerReasonCode {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NetworkEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: NetworkPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NetworkPayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NetworkSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, NetworkPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| NetworkPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| NetworkPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&NetworkSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| NetworkPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, NetworkPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| NetworkPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(NetworkPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| NetworkPerformanceError::Encoding)
-}
-
-fn resource_names_match(request: &NetworkPerformanceRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
 fn valid_peer_aliases(aliases: &[String]) -> bool {
     aliases
         .iter()
         .enumerate()
         .all(|(index, alias)| alias == &format!("peer-{}", index + 1))
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn build_feature(value: &str) -> bool {
-    value.len() <= 64
-        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
-}
-
-fn version(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return false;
-    }
-    let (core, suffix) = value
-        .split_once('-')
-        .map_or((value, None), |(core, suffix)| (core, Some(suffix)));
-    if suffix.is_some_and(str::is_empty) {
-        return false;
-    }
-    let mut parts = core.split('.');
-    parts.clone().count() == 3 && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn timestamp(unix: i64) -> Result<String, NetworkPerformanceError> {
@@ -975,20 +670,4 @@ fn hex_lower(bytes: &[u8]) -> String {
         write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
     }
     value
-}
-
-fn map_create_error(error: std::io::Error) -> NetworkPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        NetworkPerformanceError::AlreadyExists
-    } else {
-        NetworkPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> NetworkPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        NetworkPerformanceError::AlreadyExists
-    } else {
-        NetworkPerformanceError::Io(error)
-    }
 }

@@ -5,9 +5,9 @@
 //! recovery-intent discovery must not enqueue a second, unconditional reset.
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, write_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    write_operation_record,
 };
-use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_config::com};
 use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
@@ -76,30 +76,28 @@ impl Key {
         if store.id != self.deployment || store.id.is_nil() {
             return Err(unavailable());
         }
-        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let row: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        row.validate(self)?;
-        Ok(Some((row, info.etag.filter(|v| !v.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |row: &Receipt| row.validate(self))
+            .await
     }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-enum Outcome {
+pub(super) enum Outcome {
     Cycle { state: String, etag: String },
+    // Version 1 recorded only the fact that the rebuild completed.
     Usage,
+    UsageReset(rustfs_scanner::scanner::ScannerUsageStateResetResult),
     Failed,
+}
+
+impl Outcome {
+    pub(super) fn cycle(status: Value) -> Self {
+        Self::Cycle {
+            state: status["state"].as_str().unwrap_or_default().into(),
+            etag: status["etag"].as_str().unwrap_or_default().into(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -127,7 +125,7 @@ impl Receipt {
         }
     }
 
-    fn validate(&self, key: Key) -> S3Result<()> {
+    pub(super) fn validate(&self, key: Key) -> S3Result<()> {
         let valid = match &self.outcome {
             Some(Outcome::Cycle { state, etag }) => {
                 self.kind == Kind::Cycle
@@ -135,9 +133,15 @@ impl Receipt {
                     && matches!(state.as_str(), "DISABLED" | "UNAVAILABLE" | "RUNNING" | "IDLE")
             }
             Some(Outcome::Usage) => self.kind == Kind::Usage,
+            Some(Outcome::UsageReset(reset)) => self.kind == Kind::Usage && reset.is_valid_completion(),
             Some(Outcome::Failed) | None => true,
         };
-        if self.version != 1 || self.key != key || !valid || self.outcome.is_some() != self.finished.is_some() {
+        let expected_version = if matches!(self.outcome, Some(Outcome::UsageReset(_))) {
+            2
+        } else {
+            1
+        };
+        if self.version != expected_version || self.key != key || !valid || self.outcome.is_some() != self.finished.is_some() {
             return Err(unavailable());
         }
         Ok(())
@@ -148,11 +152,7 @@ impl Receipt {
             return Err(unavailable());
         }
         self.validate(self.key)?;
-        let conditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(revision);
         write_operation_record(store.clone(), &self.key.path(), self, conditions)
             .await
             .map_err(|_| unavailable())?;
@@ -163,15 +163,12 @@ impl Receipt {
         Ok(etag)
     }
 
-    pub(super) fn finish(&mut self, result: S3Result<Value>) {
-        self.outcome = Some(match (self.kind, result) {
-            (Kind::Cycle, Ok(status)) => Outcome::Cycle {
-                state: status["state"].as_str().unwrap_or_default().into(),
-                etag: status["etag"].as_str().unwrap_or_default().into(),
-            },
-            (Kind::Usage, Ok(_)) => Outcome::Usage,
-            (_, Err(_)) => Outcome::Failed,
-        });
+    pub(super) fn finish(&mut self, result: S3Result<Outcome>) {
+        let outcome = result.unwrap_or(Outcome::Failed);
+        if matches!(outcome, Outcome::UsageReset(_)) {
+            self.version = 2;
+        }
+        self.outcome = Some(outcome);
         self.finished = Some(OffsetDateTime::now_utc());
     }
 
@@ -184,11 +181,15 @@ impl Receipt {
 
     fn intent(&self) -> Value {
         let state = match self.outcome {
-            Some(Outcome::Usage) => "COMPLETED",
+            Some(Outcome::Usage | Outcome::UsageReset(_)) => "COMPLETED",
             Some(_) => "FAILED",
             None => "ACCEPTED",
         };
-        json!({"name":format!("usageRecoveryIntents/{}",self.key.intent(false)),"state":state})
+        let mut intent = json!({"name":format!("usageRecoveryIntents/{}",self.key.intent(false)),"state":state});
+        if let Some(Outcome::UsageReset(reset)) = &self.outcome {
+            intent["reset"] = json!(reset);
+        }
+        intent
     }
 
     pub(super) fn preview(&self) -> S3Result<Value> {
@@ -221,7 +222,7 @@ impl Receipt {
         }
         match &self.outcome {
             Some(Outcome::Cycle { state, etag }) => result["response"] = json!({"name":"scanner","state":state,"etag":etag}),
-            Some(Outcome::Usage) => result["response"] = self.intent(),
+            Some(Outcome::Usage | Outcome::UsageReset(_)) => result["response"] = self.intent(),
             Some(Outcome::Failed) => {
                 result["error"] = json!({"code":14,"message":"Scanner reset could not be confirmed.","details":[]})
             }

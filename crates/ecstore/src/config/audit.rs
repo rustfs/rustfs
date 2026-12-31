@@ -12,9 +12,10 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
+use super::kv;
 use super::target_defaults::{amqp_kvs, kafka_kvs, mysql_kvs, nats_kvs, postgres_kvs, pulsar_kvs, redis_kvs};
 use rustfs_config::audit::AUDIT_REDIS_DEFAULT_CHANNEL;
-use rustfs_config::server_config::{KV, KVS};
+use rustfs_config::server_config::KVS;
 use rustfs_config::{
     COMMENT_KEY, DEFAULT_LIMIT, ENABLE_KEY, EVENT_DEFAULT_DIR, EnableState, MQTT_BROKER, MQTT_KEEP_ALIVE_INTERVAL, MQTT_PASSWORD,
     MQTT_QOS, MQTT_QUEUE_DIR, MQTT_QUEUE_LIMIT, MQTT_RECONNECT_INTERVAL, MQTT_TLS_CA, MQTT_TLS_CLIENT_CERT, MQTT_TLS_CLIENT_KEY,
@@ -35,76 +36,20 @@ use std::sync::LazyLock;
 /// Its audit defaults are also `"1"`/`"0"`/`"3s"`/`"5s"` (backlog#2054).
 pub static DEFAULT_AUDIT_WEBHOOK_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
-        KV {
-            key: ENABLE_KEY.to_owned(),
-            value: EnableState::Off.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_ENDPOINT.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_AUTH_TOKEN.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true, // Sensitive field; matches notify's webhook auth_token (backlog#2054)
-        },
-        KV {
-            key: WEBHOOK_CLIENT_CERT.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_CLIENT_KEY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_CLIENT_CA.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_SKIP_TLS_VERIFY.to_owned(),
-            value: EnableState::Off.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_BATCH_SIZE.to_owned(),
-            value: "1".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_QUEUE_LIMIT.to_owned(),
-            value: DEFAULT_LIMIT.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_QUEUE_DIR.to_owned(),
-            value: EVENT_DEFAULT_DIR.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_MAX_RETRY.to_owned(),
-            value: "0".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_RETRY_INTERVAL.to_owned(),
-            value: "3s".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: WEBHOOK_HTTP_TIMEOUT.to_owned(),
-            value: "5s".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: COMMENT_KEY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
+        kv(ENABLE_KEY, EnableState::Off.to_string(), false),
+        kv(WEBHOOK_ENDPOINT, "", false),
+        kv(WEBHOOK_AUTH_TOKEN, "", true), // Sensitive field; matches notify's webhook auth_token (backlog#2054)
+        kv(WEBHOOK_CLIENT_CERT, "", false),
+        kv(WEBHOOK_CLIENT_KEY, "", false),
+        kv(WEBHOOK_CLIENT_CA, "", false),
+        kv(WEBHOOK_SKIP_TLS_VERIFY, EnableState::Off.to_string(), false),
+        kv(WEBHOOK_BATCH_SIZE, "1", false),
+        kv(WEBHOOK_QUEUE_LIMIT, DEFAULT_LIMIT.to_string(), false),
+        kv(WEBHOOK_QUEUE_DIR, EVENT_DEFAULT_DIR, false),
+        kv(WEBHOOK_MAX_RETRY, "0", false),
+        kv(WEBHOOK_RETRY_INTERVAL, "3s", false),
+        kv(WEBHOOK_HTTP_TIMEOUT, "5s", false),
+        kv(COMMENT_KEY, "", false),
     ])
 });
 
@@ -121,91 +66,23 @@ pub static DEFAULT_AUDIT_WEBHOOK_KVS: LazyLock<KVS> = LazyLock::new(|| {
 /// copy/paste gap (backlog#2054).
 pub static DEFAULT_AUDIT_MQTT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
-        KV {
-            key: ENABLE_KEY.to_owned(),
-            value: EnableState::Off.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_BROKER.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_TOPIC.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_USERNAME.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_PASSWORD.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true, // Sensitive field
-        },
-        KV {
-            key: MQTT_QOS.to_owned(),
-            value: "1".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_KEEP_ALIVE_INTERVAL.to_owned(),
-            value: "60s".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_RECONNECT_INTERVAL.to_owned(),
-            value: "5s".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_QUEUE_DIR.to_owned(),
-            value: EVENT_DEFAULT_DIR.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_QUEUE_LIMIT.to_owned(),
-            value: DEFAULT_LIMIT.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: MQTT_TLS_POLICY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: MQTT_TLS_CA.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: MQTT_TLS_CLIENT_CERT.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: MQTT_TLS_CLIENT_KEY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: MQTT_TLS_TRUST_LEAF_AS_CA.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: MQTT_WS_PATH_ALLOWLIST.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: COMMENT_KEY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
+        kv(ENABLE_KEY, EnableState::Off.to_string(), false),
+        kv(MQTT_BROKER, "", false),
+        kv(MQTT_TOPIC, "", false),
+        kv(MQTT_USERNAME, "", false),
+        kv(MQTT_PASSWORD, "", true), // Sensitive field
+        kv(MQTT_QOS, "1", false),
+        kv(MQTT_KEEP_ALIVE_INTERVAL, "60s", false),
+        kv(MQTT_RECONNECT_INTERVAL, "5s", false),
+        kv(MQTT_QUEUE_DIR, EVENT_DEFAULT_DIR, false),
+        kv(MQTT_QUEUE_LIMIT, DEFAULT_LIMIT.to_string(), false),
+        kv(MQTT_TLS_POLICY, "", true),
+        kv(MQTT_TLS_CA, "", true),
+        kv(MQTT_TLS_CLIENT_CERT, "", true),
+        kv(MQTT_TLS_CLIENT_KEY, "", true),
+        kv(MQTT_TLS_TRUST_LEAF_AS_CA, "", true),
+        kv(MQTT_WS_PATH_ALLOWLIST, "", true),
+        kv(COMMENT_KEY, "", false),
     ])
 });
 

@@ -17,17 +17,17 @@
 //! This module defines metric descriptors for GPU monitoring,
 //! including GPU memory usage metrics.
 
-use crate::{MetricDescriptor, MetricName, new_gauge_md, subsystems};
-use std::sync::LazyLock;
+use crate::{MetricName, subsystems};
 
-/// Process GPU memory usage metric descriptor.
-///
-/// Records the amount of physical GPU memory in use by the process.
-pub static PROCESS_GPU_MEMORY_USAGE_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_gauge_md(
+metric_descriptors! {
+    subsystems::SYSTEM_GPU;
+
+    /// Process GPU memory usage metric descriptor.
+    ///
+    /// Records the amount of physical GPU memory in use by the process.
+    PROCESS_GPU_MEMORY_USAGE_MD = new_gauge_md(
         MetricName::ProcessGpuMemoryUsage,
         "The amount of physical GPU memory in use",
         &[],
-        subsystems::SYSTEM_GPU,
-    )
-});
+    );
+}

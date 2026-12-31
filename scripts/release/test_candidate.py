@@ -121,6 +121,19 @@ class TransportTests(unittest.TestCase):
 
 
 class FreezeRepositoryTests(unittest.TestCase):
+    def test_repository_console_pin_is_valid(self):
+        candidate.console_from_lock(candidate.read_json(candidate.ROOT / candidate.CONSOLE_LOCK))
+
+    def test_source_pin_rejects_invalid_or_ambiguous_fields(self):
+        valid = {"schema": 1, "tag": "v0.1.41", "asset": "rustfs-console-v0.1.41.zip", "sha256": "f" * 64}
+        for change in ({"schema": True}, {"schema": 2}, {"tag": "latest"}, {"asset": "../console.zip"},
+                       {"asset": "rustfs-console-v0.1.42.zip"}, {"sha256": "f" * 63}, {"url": "other"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                candidate.console_from_lock(dict(valid, **change))
+        with patch.object(candidate, "git_file", return_value=b'{"tag":"v0.1.41","tag":"v0.1.42"}'):
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                candidate.pinned_console("a" * 40)
+
     def test_freeze_reads_real_commit_and_rejects_recipe_or_version_drift(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -135,11 +148,14 @@ class FreezeRepositoryTests(unittest.TestCase):
             env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid", GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
             def git(*args):
                 return subprocess.check_output(["git", *args], cwd=root, env=env, stderr=subprocess.DEVNULL, text=True).strip()
+            script = root / "scripts/release/candidate.py"
+            script.write_bytes(Path(candidate.__file__).read_bytes())
+            console_lock = root / candidate.CONSOLE_LOCK
+            console_lock.write_text(json.dumps({"schema": 1, "tag": "v0.1.41", "asset": "rustfs-console-v0.1.41.zip",
+                                                "sha256": "f" * 64}))
             git("init", "-q"); git("add", "."); git("commit", "-qm", "fixture")
             original = git("rev-parse", "HEAD")
             value = inputs()
-            console = {"draft": False, "prerelease": False, "tag_name": value["console"]["tag"],
-                       "assets": [{"name": value["console"]["name"], "browser_download_url": value["console"]["url"], "digest": "sha256:" + value["console"]["sha256"]}]}
             cli = {"draft": False, "prerelease": False, "tag_name": "v0.1.0", "assets": []}
             for arch in ("amd64", "arm64"):
                 for abi in ("", "-gnu"):
@@ -147,12 +163,25 @@ class FreezeRepositoryTests(unittest.TestCase):
                     cli["assets"].append({"name": name, "browser_download_url": f"https://github.com/rustfs/cli/releases/download/v0.1.0/{name}", "digest": "sha256:" + "f" * 64})
             previous = {"draft": False, "prerelease": False, "tag_name": "1.2.2", "assets": [{"name": value["previous"]["name"], "browser_download_url": value["previous"]["url"], "digest": "sha256:" + value["previous"]["sha256"]}]}
             def freeze(source, workflow, version="1.2.3"):
-                return candidate.freeze(version, source, workflow, "1.92.0", console, 70, 7, cli, previous, {"run_id": 60, "run_attempt": 1}, root)
+                return candidate.freeze(version, source, workflow, "1.92.0", 70, 7, cli, previous, {"run_id": 60, "run_attempt": 1}, root)
             frozen = freeze(original, original)
-            (root / "unrelated.txt").write_text("main may advance\n")
-            git("add", "."); git("commit", "-qm", "unrelated")
+            self.assertEqual(frozen["console"], value["console"])
+            manifest = root / "inputs.json"
+            validate = [sys.executable, str(script), "validate-inputs", "--inputs", str(manifest), "--check-checkout"]
+            candidate.write_json(manifest, frozen)
+            subprocess.run(validate, check=True, capture_output=True)
+            changed = dict(frozen, console=dict(frozen["console"], sha256="0" * 64))
+            manifest.write_text(json.dumps(changed))
+            rejected = subprocess.run(validate, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Console lock differs", rejected.stderr)
+            manifest.unlink()
+            console_lock.write_text(json.dumps({"schema": 1, "tag": "v0.1.42", "asset": "rustfs-console-v0.1.42.zip",
+                                                "sha256": "e" * 64}))
+            git("add", "."); git("commit", "-qm", "upgrade the Console on main")
             advanced = git("rev-parse", "HEAD")
-            self.assertEqual(freeze(original, advanced)["recipe_sha256"], frozen["recipe_sha256"])
+            self.assertEqual(freeze(original, advanced), dict(frozen, workflow_sha=advanced))
+            self.assertEqual(freeze(advanced, advanced)["console"]["tag"], "v0.1.42")
             (root / ".github/workflows/build.yml").write_text("different recipe\n")
             git("add", "."); git("commit", "-qm", "recipe change")
             with self.assertRaisesRegex(ValueError, "recipe"):

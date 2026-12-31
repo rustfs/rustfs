@@ -268,6 +268,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         PublicRouteKind::OidcBootstrap,
         RouteRiskLevel::Sensitive,
     ),
+    public(
+        HttpMethod::Post,
+        "/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/media/v5/replicaRepair",
+        REPLICATION_DIFF,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/media/v5/replicaRepair",
+        REPAIR_REPLICATION_METADATA,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
@@ -727,6 +745,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HEAL,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/topLocks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Post,

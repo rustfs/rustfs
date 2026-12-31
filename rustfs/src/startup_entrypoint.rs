@@ -330,6 +330,40 @@ fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTra
     .boxed()
 }
 
+/// A Ctrl-C requests cancellation but the task still owns the final
+/// outcome. Allow it to clean up or report a completed publication.
+async fn await_connect_completion<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+    cancel: &CancellationToken,
+) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(Error::other)?;
+            cancel.cancel();
+            future.await.map_err(Error::other)
+        }
+        result = future.as_mut() => result.map_err(Error::other),
+    }
+}
+
+async fn run_connect_worker<T, E>(
+    cancel: &CancellationToken,
+    run: impl FnOnce(&CancellationToken) -> std::result::Result<T, E> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let worker_cancel = cancel.clone();
+    let worker = tokio::task::spawn_blocking(move || run(&worker_cancel));
+    await_connect_completion(worker, cancel).await?.map_err(Error::other)
+}
+
 fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::IdentityStore;
@@ -386,18 +420,8 @@ fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'stat
             ),
         };
         let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
         let worker_request = request.clone();
-        let mut worker = tokio::task::spawn_blocking(move || export_inspect_summary(&worker_request, &identity, &worker_cancel));
-        let run = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                worker.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut worker => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let run = run_connect_worker(&cancel, move |cancel| export_inspect_summary(&worker_request, &identity, cancel)).await?;
         match run {
             InspectRun::Terminal(result) => {
                 println!("result={}", serde_json::to_string(&result).map_err(Error::other)?);
@@ -405,18 +429,8 @@ fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'stat
             }
             InspectRun::Signed(export) => {
                 let output = options.output;
-                let writer_cancel = cancel.clone();
-                let mut writer =
-                    tokio::task::spawn_blocking(move || save_signed_inspect_export(&output, &export, &writer_cancel));
-                let receipt = tokio::select! {
-                    biased;
-                    signal = tokio::signal::ctrl_c() => {
-                        signal.map_err(Error::other)?;
-                        cancel.cancel();
-                        writer.await.map_err(Error::other)?.map_err(Error::other)?
-                    }
-                    result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-                };
+                let receipt =
+                    run_connect_worker(&cancel, move |cancel| save_signed_inspect_export(&output, &export, cancel)).await?;
                 println!(
                     "artifact={} bytes={} sha256={}",
                     receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -584,17 +598,7 @@ fn execute_connect_logs(options: ConnectLogsOpts) -> BoxFuture<'static, Result<(
             }
         };
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_log_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_log_export(&output, &export, cancel)).await?;
 
         println!("tool=logs.capture outcome=SUCCEEDED reason=COMPLETE");
         println!(
@@ -899,24 +903,16 @@ fn execute_connect_top(command: ConnectTopCommands) -> BoxFuture<'static, Result
                 }
                 result = &mut capture => result.map_err(Error::other)?,
             };
-            let writer_cancel = cancel.clone();
-            let mut writer = tokio::task::spawn_blocking(move || {
+            let receipt = run_connect_worker(&cancel, move |cancel| {
                 crate::connect::diagnostics::save_top_archive(
                     &options.output,
                     &export.artifact_uid,
                     &export.archive_bytes,
                     &export.archive_sha256,
-                    &writer_cancel,
+                    cancel,
                 )
-            });
-            let receipt = tokio::select! {
-                biased;
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(Error::other)?; cancel.cancel();
-                    writer.await.map_err(Error::other)?.map_err(Error::other)?
-                }
-                result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-            };
+            })
+            .await?;
             println!(
                 "artifact={} bytes={} sha256={}",
                 receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -957,30 +953,13 @@ fn execute_connect_top(command: ConnectTopCommands) -> BoxFuture<'static, Result
         let cancel = CancellationToken::new();
         match tool_id {
             "top.net" => {
-                let result = await_top_capture(capture_top_net(&request, &cancel), &cancel).await?;
+                let result = await_connect_completion(capture_top_net(&request, &cancel), &cancel).await?;
                 finish_top_capture(&request, result, &identity, options.output, &cancel).await
             }
             _ => unreachable!("closed top command"),
         }
     }
     .boxed()
-}
-
-async fn await_top_capture<T, F>(future: F, cancel: &CancellationToken) -> Result<crate::connect::TopResult<T>>
-where
-    T: serde::Serialize,
-    F: std::future::Future<Output = std::result::Result<crate::connect::TopResult<T>, crate::connect::TopCaptureError>>,
-{
-    tokio::pin!(future);
-    tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => {
-            signal.map_err(Error::other)?;
-            cancel.cancel();
-            future.await.map_err(Error::other)
-        }
-        result = future.as_mut() => result.map_err(Error::other),
-    }
 }
 
 fn finish_top_capture<'a, T: serde::Serialize + Send + 'a>(
@@ -1004,17 +983,7 @@ fn finish_top_capture<'a, T: serde::Serialize + Send + 'a>(
         }
 
         let export = sign_top_export(request, &result, identity, cancel).map_err(Error::other)?;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_top_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(cancel, move |cancel| save_signed_top_export(&output, &export, cancel)).await?;
         println!(
             "artifact={} bytes={} sha256={}",
             receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -1116,15 +1085,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
         let cancel = CancellationToken::new();
         let measurement = measure_client(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.client outcome={} reason={}",
@@ -1143,17 +1104,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
 
         let export = sign_client_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_client_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_client_export(&output, &export, cancel)).await?;
         println!(
             "artifact={} bytes={} sha256={}",
             receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -1252,15 +1203,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
         let cancel = CancellationToken::new();
         let measurement = measure_object(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.object outcome={} reason={}",
@@ -1278,17 +1221,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
 
         let export = sign_object_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_object_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_object_export(&output, &export, cancel)).await?;
         println!(
             "artifact={} bytes={} sha256={}",
             receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -1413,15 +1346,7 @@ fn execute_connect_site_replication_performance(
         let cancel = CancellationToken::new();
         let measurement = measure_site_replication(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.siteReplication outcome={} reason={}",
@@ -1537,15 +1462,7 @@ fn execute_connect_drive_performance(options: ConnectDrivePerformanceOpts) -> Bo
         let cancel = CancellationToken::new();
         let measurement = measure_drive(&request, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.drive outcome={} reason={}",
@@ -1563,17 +1480,7 @@ fn execute_connect_drive_performance(options: ConnectDrivePerformanceOpts) -> Bo
 
         let export = sign_drive_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_drive_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_drive_export(&output, &export, cancel)).await?;
         println!(
             "artifact={} bytes={} sha256={}",
             receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
@@ -1616,25 +1523,16 @@ fn execute_connect_network_performance(options: ConnectNetworkPerformanceOpts) -
             }
             result = &mut capture => result.map_err(Error::other)?,
         };
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || {
+        let receipt = run_connect_worker(&cancel, move |cancel| {
             crate::connect::diagnostics::save_top_archive(
                 &options.output,
                 &archive.artifact_uid,
                 &archive.archive_bytes,
                 &archive.archive_sha256,
-                &writer_cancel,
+                cancel,
             )
-        });
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        })
+        .await?;
         println!("tool=performance.network");
         println!(
             "artifact={} bytes={} sha256={}",
@@ -1845,17 +1743,7 @@ fn execute_connect_profile(options: ConnectProfileOpts) -> BoxFuture<'static, Re
         let outcome = export.outcome;
         let reason_code = export.reason_code;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_profile_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_profile_export(&output, &export, cancel)).await?;
 
         println!("tool={} outcome={} reason={}", tool.id(), outcome.as_str(), reason_code.as_str());
         println!(

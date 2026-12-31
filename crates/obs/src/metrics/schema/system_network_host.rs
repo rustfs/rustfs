@@ -13,31 +13,28 @@
 // limitations under the License.
 
 use crate::node_identity::SERVER_LABEL;
-use crate::{MetricDescriptor, MetricName, new_counter_md, subsystems};
-use std::sync::LazyLock;
+use crate::{MetricName, subsystems};
 
 pub const DIRECTION_LABEL: &str = "direction";
 pub const INTERFACE_LABEL: &str = "interface";
 
-/// Host network I/O bytes collected from system network interfaces.
-pub static HOST_NETWORK_IO_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+metric_descriptors! {
+    subsystems::SYSTEM_NETWORK_HOST;
+
+    /// Host network I/O bytes collected from system network interfaces.
+    HOST_NETWORK_IO_MD = new_counter_md(
         MetricName::HostNetworkIO,
         "Network bytes transferred across system network interfaces",
         &[SERVER_LABEL, DIRECTION_LABEL],
-        subsystems::SYSTEM_NETWORK_HOST,
-    )
-});
+    );
 
-/// Host network I/O bytes collected from system network interfaces, grouped per interface.
-pub static HOST_NETWORK_IO_PER_INTERFACE_MD: LazyLock<MetricDescriptor> = LazyLock::new(|| {
-    new_counter_md(
+    /// Host network I/O bytes collected from system network interfaces, grouped per interface.
+    HOST_NETWORK_IO_PER_INTERFACE_MD = new_counter_md(
         MetricName::HostNetworkIOPerInterface,
         "Network bytes transferred across system network interfaces (per interface)",
         &[SERVER_LABEL, INTERFACE_LABEL, DIRECTION_LABEL],
-        subsystems::SYSTEM_NETWORK_HOST,
-    )
-});
+    );
+}
 
 #[cfg(test)]
 mod tests {

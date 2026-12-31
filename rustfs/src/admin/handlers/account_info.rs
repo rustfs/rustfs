@@ -313,23 +313,22 @@ pub(super) fn effective_account_info_owner(owner: bool, cred: &Credentials, admi
 }
 
 fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::AccountInfo, view: AdminUsageSnapshot) {
-    let AdminUsageSnapshot {
-        usage,
-        observed_buckets,
-        mut initial_scan_progress,
-        ..
-    } = view;
-    account_info.usage_snapshot_converged = usage.usage_snapshot_converged;
+    account_info.usage_snapshot_converged = view.usage.usage_snapshot_converged;
+    let mut view = view;
     for bucket in &mut account_info.buckets {
-        let measured = usage.buckets_usage.contains_key(&bucket.name);
-        apply_usage_to_bucket_access_info(bucket, usage.buckets_usage.get(&bucket.name));
-        let observed = observed_buckets.get(&bucket.name);
-        bucket.observed_usage = observed.and_then(bucket_observed_usage_response);
-        let (scan_progress, initial_scan) =
-            snapshot_bucket_scan_progress(initial_scan_progress.remove(&bucket.name), measured, observed);
-        bucket.scan_progress = scan_progress.map(bucket_scan_progress_response);
-        bucket.initial_scan = Some(initial_scan);
+        apply_bucket_snapshot(bucket, &mut view);
     }
+}
+
+pub(super) fn apply_bucket_snapshot(bucket: &mut rustfs_madmin::BucketAccessInfo, view: &mut AdminUsageSnapshot) {
+    let measured = view.usage.buckets_usage.get(&bucket.name);
+    apply_usage_to_bucket_access_info(bucket, measured);
+    let observed = view.observed_buckets.get(&bucket.name);
+    bucket.observed_usage = observed.and_then(bucket_observed_usage_response);
+    let (scan_progress, initial_scan) =
+        snapshot_bucket_scan_progress(view.initial_scan_progress.remove(&bucket.name), measured.is_some(), observed);
+    bucket.scan_progress = scan_progress.map(bucket_scan_progress_response);
+    bucket.initial_scan = Some(initial_scan);
 }
 
 fn bucket_scan_progress_response(progress: rustfs_data_usage::BucketScanProgress) -> rustfs_madmin::BucketScanProgress {

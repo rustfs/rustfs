@@ -125,6 +125,9 @@ pub enum VectorMaintenanceResourceGcStage {
 
 #[async_trait::async_trait]
 pub trait VectorMaintenanceSource: Send + Sync {
+    /// Release saved discovery state for this exact bucket incarnation.
+    fn on_bucket_retired(&self, _bucket: &BucketHandle) {}
+
     /// Recheck the current descriptor after the worker acquires its batch lock.
     fn text_build_checkpoint(&self, _head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(Uuid, u64)>> {
         Ok(None)
@@ -1383,8 +1386,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .with_include_optimizations(include_optimizations);
                             context.source.check_admission(&context.identity).await?;
+                            let next = context.source.next_resource_target(&target.resource, stage, &budget).await;
                             let Some((next_target, next_stage)) =
-                                context.source.next_resource_target(&target.resource, stage, &budget).await?
+                                finish_discovery_read(&backend, context.source.as_ref(), &target.resource, next).await?
                             else {
                                 deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
@@ -1408,13 +1412,11 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             });
                         }
                         let store_started = std::time::Instant::now();
-                        let store = match async {
-                            let handle = target.resource.bucket().to_handle()?;
-                            ObjectTableCatalogStore::for_vector_scope(backend, handle).await
-                        }
-                        .await
-                        {
-                            Ok(store) => store,
+                        let store = match open_maintenance_catalog(backend, context.source.as_ref(), &target.resource).await {
+                            Ok(Some(store)) => store,
+                            Ok(None) => {
+                                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
+                            }
                             Err(store_err) => {
                                 let exec_err = VectorMaintenanceExecutionError::from(store_err);
                                 let target_kind = target.kind();
@@ -1735,6 +1737,33 @@ fn default_target_continuation(
     }
 }
 
+// Only pre-execution reads can become obsolete. Admission, writes and worker
+// execution keep their own error handling even if retirement follows them.
+async fn finish_discovery_read<B: TableCatalogObjectBackend, T>(
+    backend: &B,
+    source: &dyn VectorMaintenanceSource,
+    resource: &VectorMaintenanceResourceV1,
+    result: TableCatalogStoreResult<Option<T>>,
+) -> TableCatalogStoreResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            ObjectTableCatalogStore::confirm_retired_vector_discovery(backend, resource, error).await?;
+            source.on_bucket_retired(&resource.bucket().to_handle()?);
+            Ok(None)
+        }
+    }
+}
+
+async fn open_maintenance_catalog<B: TableCatalogObjectBackend>(
+    backend: B,
+    source: &dyn VectorMaintenanceSource,
+    resource: &VectorMaintenanceResourceV1,
+) -> TableCatalogStoreResult<Option<ObjectTableCatalogStore<B>>> {
+    let store = ObjectTableCatalogStore::for_vector_scope(backend.clone(), resource.bucket().to_handle()?).await;
+    finish_discovery_read(&backend, source, resource, store.map(Some)).await
+}
+
 fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
     backend: B,
     source: &'a dyn VectorMaintenanceSource,
@@ -1849,18 +1878,34 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
         if !budget.try_start_call() {
             return Ok(None);
         }
-        let store = ObjectTableCatalogStore::for_vector_scope(backend, resource.bucket().to_handle()?).await?;
+        let Some(store) = open_maintenance_catalog(backend, source, &resource).await? else {
+            return Ok(None);
+        };
         let snapshot = if let Some(spec) = spec {
             source.check_admission(identity).await?;
             if !budget.try_start_call() {
                 return Ok(None);
             }
-            store.create_vector_maintenance_job(spec).await?
+            match store
+                .create_vector_maintenance_job(spec)
+                .await
+                .map_err(|e| store.scheduled_input_error(e))
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let Some(bucket) = error.retired_maintenance_bucket() else {
+                        return Err(error);
+                    };
+                    source.on_bucket_retired(bucket);
+                    return Ok(None);
+                }
+            }
         } else {
             if !budget.try_start_call() {
                 return Ok(None);
             }
-            let Some(snapshot) = store.read_vector_maintenance_job(&resource.identity()?, job_id).await? else {
+            let job = store.read_vector_maintenance_job(&resource.identity()?, job_id).await;
+            let Some(snapshot) = finish_discovery_read(store.backend(), source, &resource, job).await? else {
                 return Ok(None);
             };
             snapshot
@@ -1896,9 +1941,12 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
                     Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
                 let name =
                     CatalogName::parse(resource.name().clone()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
-                let observed = store
+                let head = store
                     .read_vector_maintenance_resource(&resource.identity()?, &namespace, &name)
-                    .await?;
+                    .await;
+                let Some(observed) = finish_discovery_read(store.backend(), source, &resource, head.map(Some)).await? else {
+                    return Ok(None);
+                };
                 observed.head() != Some(expected)
             } else {
                 false
@@ -2109,6 +2157,196 @@ mod vector_queue_tests {
     }
     fn execution_identity() -> VectorMaintenanceExecutionIdentityV1 {
         VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [7; 16]).unwrap()
+    }
+
+    impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
+        pub(crate) fn with_queued_gc_job(backend: B, resource: VectorMaintenanceResourceV1, job_id: Uuid) -> Self {
+            let scheduler = Self::new(
+                enabled_config(),
+                backend,
+                Arc::new(ControlledSource),
+                Arc::new(NoExecution),
+                execution_identity(),
+                None,
+            )
+            .expect("create scheduler");
+            let target = VectorMaintenanceQueuedTarget::new(
+                resource,
+                VectorMaintenanceQueuedAction::Job {
+                    job_id,
+                    kind: VectorMaintenanceKind::HistoryGc,
+                    not_before: None,
+                },
+            );
+            assert!(scheduler.queue.push(target).expect("queue GC job"));
+            scheduler
+        }
+    }
+
+    async fn retired_vector_scheduler(
+        source: Arc<dyn VectorMaintenanceSource>,
+    ) -> (
+        VectorMaintenanceScheduler<crate::test_support::TestCatalogObjectBackend>,
+        VectorMaintenanceQueuedTarget,
+    ) {
+        let (backend, bucket) = crate::test_support::TestCatalogObjectBackend::with_retired_vector_bucket().await;
+        let scheduler =
+            VectorMaintenanceScheduler::new(enabled_config(), backend, source, Arc::new(NoExecution), execution_identity(), None)
+                .expect("create scheduler");
+        let mut target = job(1, VectorMaintenanceKind::HistoryGc);
+        target.resource.bucket = bucket;
+        (scheduler, target)
+    }
+
+    #[tokio::test]
+    async fn retired_vector_job_stops_during_target_preparation() {
+        let (scheduler, queued) = retired_vector_scheduler(Arc::new(ControlledSource)).await;
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            CancellationToken::new(),
+            Instant::now() + StdDuration::from_secs(30),
+            NonZeroUsize::MIN,
+        );
+        let target = VectorMaintenanceTarget::ExistingJob {
+            resource: queued.resource,
+            job_id: Uuid::new_v4(),
+        };
+        let prepared = scheduler.prepare_target(target, &budget).await.expect("retired target");
+        assert!(prepared.is_none());
+        assert_eq!(budget.remaining_calls(), 0);
+        assert_eq!(scheduler.backend.read_call_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_vector_claim_stops_instead_of_retrying_a_changed_resource() {
+        let (store, spec) = crate::test_support::TestCatalogObjectBackend::with_retiring_vector_job().await;
+        let result = execute_vector_maintenance_job(
+            store,
+            spec.resource().clone(),
+            spec.job_id(),
+            VectorMaintenanceWorker::try_new("retired-claim".into(), Uuid::new_v4(), execution_identity()).unwrap(),
+            VectorMaintenanceExecutionContext {
+                identity: execution_identity(),
+                source: Arc::new(ControlledSource),
+                executor: Arc::new(NoExecution),
+            },
+            VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                Instant::now() + StdDuration::from_secs(30),
+                VectorMaintenanceBudgets::new(&enabled_config(), None).unwrap(),
+            ),
+        )
+        .await
+        .expect("skip retired job");
+        assert!(matches!(
+            result,
+            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retired_vector_worker_preserves_missing_job_without_retirement_evidence() {
+        let backend = crate::test_support::TestCatalogObjectBackend::default();
+        let target = job(1, VectorMaintenanceKind::HistoryGc);
+        let bucket = target.resource.bucket().to_handle().unwrap();
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(bucket.storage_bucket_id().as_str().to_owned(), bucket);
+        let mut scheduler = VectorMaintenanceScheduler::with_queued_gc_job(backend, target.resource, Uuid::from_u128(1));
+        assert_eq!(scheduler.start_ready(&CancellationToken::new()).await.unwrap(), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed), (0, 1));
+        assert!(matches!(
+            scheduler.take_failure().expect("retained missing job").task_failure,
+            Some(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::NotFound(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn retired_vector_worker_skips_a_replaced_bucket_without_retaining_failure() {
+        let (mut scheduler, target) = retired_vector_scheduler(Arc::new(ControlledSource)).await;
+        let budgets = scheduler.budgets().clone();
+        let empty_queue = budgets.reserved_memory_bytes();
+        assert!(scheduler.queue.push(target).expect("queue old job"));
+        assert!(budgets.reserved_memory_bytes() > empty_queue);
+        assert_eq!(scheduler.start_ready(&CancellationToken::new()).await.expect("start worker"), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed, report.completed), (1, 0, 0));
+        assert!(!scheduler.has_failure());
+        assert_eq!(scheduler.backend.read_call_count().await, 1);
+        assert_eq!(budgets.reserved_memory_bytes(), empty_queue);
+        drop(scheduler);
+        assert_eq!(budgets.reserved_memory_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn retired_vector_worker_keeps_a_conflict_without_matching_authority() {
+        let (mut scheduler, mut target) = retired_vector_scheduler(Arc::new(ControlledSource)).await;
+        target.resource.bucket.bucket_incarnation = Uuid::new_v4();
+        assert!(scheduler.queue.push(target).expect("queue different incarnation"));
+        assert_eq!(scheduler.start_ready(&CancellationToken::new()).await.expect("start worker"), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed), (0, 1));
+        assert!(matches!(
+            scheduler.take_failure().expect("retain conflict").task_failure,
+            Some(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn retired_vector_discovery_checks_ownership_after_shutdown_during_a_lock_wait() {
+        struct ShutdownDuringRead(CancellationToken);
+
+        #[async_trait::async_trait]
+        impl VectorMaintenanceSource for ShutdownDuringRead {
+            async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn authorize_preparation(
+                &self,
+                _: &VectorMaintenanceExecutionIdentityV1,
+                _: &VectorMaintenanceResourceV1,
+            ) -> TableCatalogStoreResult<()> {
+                panic!("retired job cannot enter preparation")
+            }
+            async fn next_targets(
+                &self,
+                _: Option<&VectorMaintenanceDiscoveryCursor>,
+                _: NonZeroUsize,
+                _: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                panic!("only targeted discovery is expected")
+            }
+            async fn next_resource_target(
+                &self,
+                resource: &VectorMaintenanceResourceV1,
+                _: VectorMaintenanceResourceGcStage,
+                budget: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<Option<(VectorMaintenanceTarget, VectorMaintenanceResourceGcStage)>> {
+                assert!(budget.try_start_call());
+                self.0.cancel();
+                assert!(budget.stopped() && budget.remaining_calls() > 0);
+                let key = rustfs_lock::ObjectKey::new(
+                    resource.bucket().storage_bucket_id.as_str(),
+                    crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT,
+                );
+                Err(crate::store::catalog_lock_acquisition_error(
+                    "read managed bucket",
+                    rustfs_lock::LockError::timeout(key.to_string(), StdDuration::from_secs(5)),
+                ))
+            }
+        }
+        let shutdown = CancellationToken::new();
+        let (mut scheduler, mut target) = retired_vector_scheduler(Arc::new(ShutdownDuringRead(shutdown.clone()))).await;
+        target.action = VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History);
+        assert!(scheduler.queue.push(target).expect("queue discovery"));
+        assert_eq!(scheduler.start_ready(&shutdown).await.expect("start discovery"), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed, report.completed), (1, 0, 0));
+        assert!(!scheduler.has_failure());
+        assert_eq!(scheduler.backend.read_call_count().await, 1);
     }
 
     #[tokio::test]

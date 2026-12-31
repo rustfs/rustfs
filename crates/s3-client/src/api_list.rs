@@ -24,29 +24,20 @@ use crate::{
         ListBucketResult, ListBucketV2Result, ListMultipartUploadsResult, ListObjectPartsResult, ListVersionsResult, ObjectPart,
     },
     credentials,
-    transition_api::{ReaderImpl, RequestMetadata, TransitionClient, collect_response_body},
+    transition_api::{RequestMetadata, TransitionClient, collect_response_body},
 };
 use http::{HeaderMap, StatusCode};
 use hyper::body::Body;
-use hyper::body::Bytes;
 use rustfs_config::MAX_S3_CLIENT_RESPONSE_SIZE;
 use rustfs_storage_api::BucketInfo;
-use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     pub fn list_buckets(&self) -> Result<Vec<BucketInfo>, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: "The list_buckets API is not implemented in this build.".to_string(),
-                },
-                request_id: "".to_string(),
-            },
+            "The list_buckets API is not implemented in this build.",
         ))
     }
 
@@ -90,22 +81,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::GET,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: "".to_string(),
-                    query_values: url_values,
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: headers,
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", url_values, headers),
             )
             .await?;
 
@@ -135,14 +111,10 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         //println!("list_bucket_result: {:?}", list_bucket_result);
 
         if list_bucket_result.is_truncated && list_bucket_result.next_continuation_token == "" {
-            return Err(std::io::Error::other(credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: "Truncated response should have continuation token set".to_string(),
-                },
-                request_id: "".to_string(),
-            }));
+            return Err(credentials::not_implemented_error(
+                ErrorKind::Other,
+                "Truncated response should have continuation token set",
+            ));
         }
 
         for (i, obj) in list_bucket_result.contents.iter_mut().enumerate() {
@@ -187,22 +159,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let mut resp = self
             .execute_method(
                 http::Method::GET,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: "".to_string(),
-                    query_values: url_values,
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: opts.headers.clone(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", url_values, opts.headers.clone()),
             )
             .await?;
 
@@ -237,14 +194,10 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         }
 
         if versions.is_truncated && versions.next_key_marker.is_empty() {
-            return Err(std::io::Error::other(credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: "Truncated ListObjectVersions response should have next key marker set".to_string(),
-                },
-                request_id: "".to_string(),
-            }));
+            return Err(credentials::not_implemented_error(
+                ErrorKind::Other,
+                "Truncated ListObjectVersions response should have next key marker set",
+            ));
         }
 
         Ok(versions)
@@ -259,16 +212,9 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         max_keys: i64,
         headers: HeaderMap,
     ) -> Result<ListBucketResult, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!("list_objects_query is not implemented for bucket {bucket_name}"),
-                },
-                request_id: "".to_string(),
-            },
+            format!("list_objects_query is not implemented for bucket {bucket_name}"),
         ))
     }
 
@@ -281,16 +227,9 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         delimiter: &str,
         max_uploads: i64,
     ) -> Result<ListMultipartUploadsResult, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!("list_multipart_uploads_query is not implemented for bucket {bucket_name}"),
-                },
-                request_id: "".to_string(),
-            },
+            format!("list_multipart_uploads_query is not implemented for bucket {bucket_name}"),
         ))
     }
 
@@ -300,32 +239,16 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         object_name: &str,
         upload_id: &str,
     ) -> Result<HashMap<i64, ObjectPart>, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!(
-                        "list_object_parts is not implemented for bucket {bucket_name}, object {object_name}, upload_id {upload_id}"
-                    ),
-                },
-                request_id: "".to_string(),
-            },
+            format!("list_object_parts is not implemented for bucket {bucket_name}, object {object_name}, upload_id {upload_id}"),
         ))
     }
 
     pub fn find_upload_ids(&self, bucket_name: &str, object_name: &str) -> Result<Vec<String>, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!("find_upload_ids is not implemented for bucket {bucket_name}, object {object_name}"),
-                },
-                request_id: "".to_string(),
-            },
+            format!("find_upload_ids is not implemented for bucket {bucket_name}, object {object_name}"),
         ))
     }
 
@@ -337,18 +260,11 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         part_number_marker: i64,
         max_parts: i64,
     ) -> Result<ListObjectPartsResult, std::io::Error> {
-        Err(std::io::Error::new(
+        Err(credentials::not_implemented_error(
             ErrorKind::Unsupported,
-            credentials::ErrorResponse {
-                sts_error: credentials::STSError {
-                    r#type: "".to_string(),
-                    code: "NotImplemented".to_string(),
-                    message: format!(
-                        "list_object_parts_query is not implemented for bucket {bucket_name}, object {object_name}, upload_id {upload_id}"
-                    ),
-                },
-                request_id: "".to_string(),
-            },
+            format!(
+                "list_object_parts_query is not implemented for bucket {bucket_name}, object {object_name}, upload_id {upload_id}"
+            ),
         ))
     }
 }

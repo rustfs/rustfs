@@ -20,7 +20,7 @@
 
 use crate::constants::{X_AMZ_BYPASS_GOVERNANCE_RETENTION, X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
 use crate::remote_error_code::RemoteErrorCode;
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::body::Body;
 use hyper::body::Bytes;
 use rustfs_gateway_types::dto::ReplicationStatus;
@@ -42,7 +42,6 @@ use crate::{
     api_s3_datatypes::{DeleteMultiObjects, DeleteObject},
     transition_api::{ReaderImpl, RequestMetadata, TransitionClient},
 };
-use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 
 pub struct RemoveBucketOptions {
     _forced_delete: bool,
@@ -80,59 +79,15 @@ pub struct RemoveObjectOptions {
 }
 
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
-    pub async fn remove_bucket_with_options(&self, bucket_name: &str, opts: &RemoveBucketOptions) -> Result<(), std::io::Error> {
-        let headers = HeaderMap::new();
-
-        let resp = self
-            .execute_method(
-                Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: headers,
-                    object_name: "".to_string(),
-                    query_values: Default::default(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
-            )
-            .await?;
-
-        {
-            if let Ok(mut bucket_loc_cache) = self.bucket_loc_cache.lock() {
-                bucket_loc_cache.delete(bucket_name);
-            }
-        }
-        Ok(())
+    pub async fn remove_bucket_with_options(&self, bucket_name: &str, _opts: &RemoveBucketOptions) -> Result<(), std::io::Error> {
+        self.remove_bucket(bucket_name).await
     }
 
     pub async fn remove_bucket(&self, bucket_name: &str) -> Result<(), std::io::Error> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: Default::default(),
-                    object_name: "".to_string(),
-                    query_values: Default::default(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", HashMap::new(), HeaderMap::new()),
             )
             .await?;
 
@@ -170,22 +125,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    query_values: url_values,
-                    custom_header: headers,
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, url_values, headers),
             )
             .await?;
 
@@ -228,18 +168,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     ) -> Receiver<RemoveObjectError> {
         let (error_tx, error_rx) = mpsc::channel(1);
 
-        let self_clone = Arc::clone(&self);
-        let bucket_name_owned = bucket_name.to_string();
-
-        let (result_tx, mut result_rx) = mpsc::channel(1);
-        tokio::spawn(
-            async move {
-                self_clone
-                    .remove_objects_inner(&bucket_name_owned, objects_rx, &result_tx, opts)
-                    .await;
-            }
-            .instrument(tracing::Span::current()),
-        );
+        let mut result_rx = self.remove_objects_with_result(bucket_name, objects_rx, opts).await;
         tokio::spawn(
             async move {
                 while let Some(res) = result_rx.recv().await {
@@ -251,7 +180,6 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
                             object_name: res.object_name,
                             version_id: res.object_version_id,
                             err: res.err,
-                            ..Default::default()
                         })
                         .await;
                 }
@@ -385,22 +313,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    query_values: url_values,
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: HeaderMap::new(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, url_values, HeaderMap::new()),
             )
             .await?;
 
@@ -483,6 +396,24 @@ pub struct RemoveObjectResult {
     pub err: Option<std::io::Error>,
 }
 
+impl RemoveObjectResult {
+    fn failure(bucket_name: &str, key: String, version: String, code: RemoteErrorCode, message: String) -> Self {
+        Self {
+            object_name: key.clone(),
+            object_version_id: version,
+            err: Some(std::io::Error::other(ErrorResponse {
+                code,
+                message,
+                bucket_name: bucket_name.to_string(),
+                key,
+                status_code: StatusCode::OK,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+}
+
 impl Clone for RemoveObjectResult {
     fn clone(&self) -> Self {
         Self {
@@ -549,42 +480,25 @@ pub async fn process_remove_multi_objects_response(
     objects: &[ObjectInfo],
     result_tx: Sender<RemoveObjectResult>,
 ) {
-    let mut body_vec = Vec::new();
-    match body {
-        ReaderImpl::Body(content_body) => {
-            body_vec = content_body.to_vec();
-        }
+    let body_vec = match body {
+        ReaderImpl::Body(content_body) => content_body.to_vec(),
         ReaderImpl::ObjectBody(mut object_body) => match object_body.read_all().await {
-            Ok(content) => {
-                body_vec = content;
-            }
+            Ok(content) => content,
             Err(err) => {
                 for object in objects {
-                    let version_id = object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
-                    let _ = result_tx
-                        .send(RemoveObjectResult {
-                            object_name: object.name.clone(),
-                            object_version_id: version_id,
-                            err: Some(std::io::Error::other(ErrorResponse {
-                                code: RemoteErrorCode::custom("ReadDeleteResponseFailed"),
-                                message: format!("read multi remove response failed: {err}"),
-                                bucket_name: bucket_name.to_string(),
-                                key: object.name.clone(),
-                                resource: "".to_string(),
-                                request_id: "".to_string(),
-                                host_id: "".to_string(),
-                                region: "".to_string(),
-                                server: "".to_string(),
-                                status_code: StatusCode::OK,
-                            })),
-                            ..Default::default()
-                        })
-                        .await;
+                    let failure = RemoveObjectResult::failure(
+                        bucket_name,
+                        object.name.clone(),
+                        object.version_id.map(|id| id.to_string()).unwrap_or_default(),
+                        RemoteErrorCode::custom("ReadDeleteResponseFailed"),
+                        format!("read multi remove response failed: {err}"),
+                    );
+                    let _ = result_tx.send(failure).await;
                 }
                 return;
             }
         },
-    }
+    };
 
     #[derive(Debug, Deserialize)]
     #[serde(rename = "DeleteResult")]
@@ -619,43 +533,29 @@ pub async fn process_remove_multi_objects_response(
         message: String,
     }
 
-    let mut pending = HashSet::with_capacity(objects.len());
-    for object in objects {
-        pending.insert((object.name.clone(), object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default()));
-    }
-
-    let body = String::from_utf8_lossy(&body_vec).into_owned();
+    let body = String::from_utf8_lossy(&body_vec);
     let parsed: Deleted = match quick_xml::de::from_str(&body) {
         Ok(parsed) => parsed,
         Err(err) => {
+            let preview: String = body.chars().take(DELETE_RESPONSE_PREVIEW_LEN).collect();
             for object in objects {
-                let version_id = object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
-                let _ = result_tx
-                    .send(RemoveObjectResult {
-                        object_name: object.name.clone(),
-                        object_version_id: version_id,
-                        err: Some(std::io::Error::other(ErrorResponse {
-                            code: RemoteErrorCode::custom("UnmarshalDeleteResponseFailed"),
-                            message: format!(
-                                "unmarshal multi remove response failed: {err}; response_body={}",
-                                body.chars().take(DELETE_RESPONSE_PREVIEW_LEN).collect::<String>()
-                            ),
-                            bucket_name: bucket_name.to_string(),
-                            key: object.name.clone(),
-                            resource: "".to_string(),
-                            request_id: "".to_string(),
-                            host_id: "".to_string(),
-                            region: "".to_string(),
-                            server: "".to_string(),
-                            status_code: StatusCode::OK,
-                        })),
-                        ..Default::default()
-                    })
-                    .await;
+                let failure = RemoveObjectResult::failure(
+                    bucket_name,
+                    object.name.clone(),
+                    object.version_id.map(|id| id.to_string()).unwrap_or_default(),
+                    RemoteErrorCode::custom("UnmarshalDeleteResponseFailed"),
+                    format!("unmarshal multi remove response failed: {err}; response_body={preview}"),
+                );
+                let _ = result_tx.send(failure).await;
             }
             return;
         }
     };
+
+    let mut pending = HashSet::with_capacity(objects.len());
+    for object in objects {
+        pending.insert((object.name.clone(), object.version_id.map(|id| id.to_string()).unwrap_or_default()));
+    }
 
     for deleted in parsed.deleted {
         if !pending.remove(&(deleted.key.clone(), deleted.version_id.clone())) {
@@ -678,55 +578,26 @@ pub async fn process_remove_multi_objects_response(
             continue;
         }
 
-        let _ = result_tx
-            .send(RemoveObjectResult {
-                object_name: removed.key.clone(),
-                object_version_id: removed.version_id,
-                err: Some(std::io::Error::other(ErrorResponse {
-                    code: RemoteErrorCode::custom(removed.code),
-                    message: removed.message,
-                    bucket_name: "".to_string(),
-                    key: removed.key,
-                    resource: "".to_string(),
-                    request_id: "".to_string(),
-                    host_id: "".to_string(),
-                    region: "".to_string(),
-                    server: "".to_string(),
-                    status_code: StatusCode::OK,
-                })),
-                ..Default::default()
-            })
-            .await;
+        let failure = RemoveObjectResult::failure(
+            "",
+            removed.key,
+            removed.version_id,
+            RemoteErrorCode::custom(removed.code),
+            removed.message,
+        );
+        let _ = result_tx.send(failure).await;
     }
 
-    for (object_name, object_version_id) in pending {
-        let bucket_name = bucket_name.to_string();
-        let object_name = object_name;
-        let object_version_id = object_version_id;
-        let error_message = format!(
-            "remove response did not contain an entry for object {} with version {}",
-            object_name, object_version_id
+    for (key, version) in pending {
+        let message = format!("remove response did not contain an entry for object {key} with version {version}");
+        let failure = RemoveObjectResult::failure(
+            bucket_name,
+            key,
+            version,
+            RemoteErrorCode::custom("UnmatchedDeleteResponseEntry"),
+            message,
         );
-
-        let _ = result_tx
-            .send(RemoveObjectResult {
-                object_name: object_name.clone(),
-                object_version_id: object_version_id.clone(),
-                err: Some(std::io::Error::other(ErrorResponse {
-                    code: RemoteErrorCode::custom("UnmatchedDeleteResponseEntry"),
-                    message: error_message,
-                    bucket_name,
-                    key: object_name,
-                    resource: "".to_string(),
-                    request_id: "".to_string(),
-                    host_id: "".to_string(),
-                    region: "".to_string(),
-                    server: "".to_string(),
-                    status_code: StatusCode::OK,
-                })),
-                ..Default::default()
-            })
-            .await;
+        let _ = result_tx.send(failure).await;
     }
 }
 

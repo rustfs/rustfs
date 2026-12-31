@@ -28,14 +28,14 @@ use crate::backends::{
 use crate::config::{KmsConfig, VaultTransitConfig};
 use crate::encryption::{DataKeyEnvelope, generate_key_material};
 use crate::error::{KmsError, Result};
-use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
+use crate::persisted_observability::UnknownFieldSummary;
 use crate::policy::{self, AttemptError, OpClass, OwnWrite, OwnWrites, RetryPolicy};
 use crate::types::*;
 use async_trait::async_trait;
 use base64_simd::STANDARD as BASE64;
 use jiff::ZonedDateTime;
 use moka::future::Cache;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
@@ -201,143 +201,20 @@ impl UnknownFieldSummary {
     }
 }
 
-impl<'de> Deserialize<'de> for TransitKeyMetadataPersisted {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
-        use std::fmt;
-
-        enum Field {
-            KeyUsage,
-            Description,
-            Tags,
-            KeyState,
-            CreatedAt,
-            DeletionDate,
-            Origin,
-            CreatedBy,
-            CurrentVersion,
-            Unknown(BoundedUnknownFieldName),
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a Vault Transit key metadata field name")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match value {
-                            "key_usage" => Field::KeyUsage,
-                            "description" => Field::Description,
-                            "tags" => Field::Tags,
-                            "key_state" => Field::KeyState,
-                            "created_at" => Field::CreatedAt,
-                            "deletion_date" => Field::DeletionDate,
-                            "origin" => Field::Origin,
-                            "created_by" => Field::CreatedBy,
-                            "current_version" => Field::CurrentVersion,
-                            _ => Field::Unknown(BoundedUnknownFieldName::new(value)),
-                        })
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        struct TransitKeyMetadataPersistedVisitor;
-
-        impl<'de> Visitor<'de> for TransitKeyMetadataPersistedVisitor {
-            type Value = TransitKeyMetadataPersisted;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a Vault Transit key metadata record")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                macro_rules! read_field {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                let mut key_usage = None;
-                let mut description = None;
-                let mut tags = None;
-                let mut key_state = None;
-                let mut created_at = None;
-                let mut deletion_date = None;
-                let mut origin = None;
-                let mut created_by = None;
-                let mut current_version = None;
-                let mut unknown_fields = UnknownFieldSummary::default();
-
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::KeyUsage => read_field!(key_usage, "key_usage"),
-                        Field::Description => read_field!(description, "description"),
-                        Field::Tags => read_field!(tags, "tags"),
-                        Field::KeyState => read_field!(key_state, "key_state"),
-                        Field::CreatedAt => read_field!(created_at, "created_at"),
-                        Field::DeletionDate => read_field!(deletion_date, "deletion_date"),
-                        Field::Origin => read_field!(origin, "origin"),
-                        Field::CreatedBy => read_field!(created_by, "created_by"),
-                        Field::CurrentVersion => read_field!(current_version, "current_version"),
-                        Field::Unknown(field) => {
-                            let _: IgnoredAny = map.next_value()?;
-                            unknown_fields.observe(field);
-                        }
-                    }
-                }
-
-                let metadata = TransitKeyMetadataPersisted {
-                    key_usage: key_usage.ok_or_else(|| de::Error::missing_field("key_usage"))?,
-                    description: description.unwrap_or(None),
-                    tags: tags.ok_or_else(|| de::Error::missing_field("tags"))?,
-                    key_state: key_state.ok_or_else(|| de::Error::missing_field("key_state"))?,
-                    created_at: created_at.ok_or_else(|| de::Error::missing_field("created_at"))?,
-                    deletion_date: deletion_date.unwrap_or(None),
-                    origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
-                    created_by: created_by.unwrap_or(None),
-                    current_version: current_version.ok_or_else(|| de::Error::missing_field("current_version"))?,
-                };
-                unknown_fields.record_for_transit_key_metadata();
-                Ok(metadata)
-            }
-        }
-
-        const FIELDS: &[&str] = &[
-            "key_usage",
-            "description",
-            "tags",
-            "key_state",
-            "created_at",
-            "deletion_date",
-            "origin",
-            "created_by",
-            "current_version",
-        ];
-        deserializer.deserialize_struct("TransitKeyMetadataPersisted", FIELDS, TransitKeyMetadataPersistedVisitor)
+crate::persisted_record::deserialize_record! {
+    TransitKeyMetadataPersisted,
+    "a Vault Transit key metadata record",
+    "a Vault Transit key metadata field name",
+    record_for_transit_key_metadata {
+        KeyUsage => key_usage,
+        Description => description = None,
+        Tags => tags,
+        KeyState => key_state,
+        CreatedAt => created_at,
+        DeletionDate => deletion_date = None,
+        Origin => origin,
+        CreatedBy => created_by = None,
+        CurrentVersion => current_version,
     }
 }
 

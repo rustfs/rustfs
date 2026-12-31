@@ -28,6 +28,7 @@ use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::validation::lower_hex;
 use super::{
     DiagnosticJobEnvelope, DiagnosticJobExecution, DiagnosticJobTarget, ProfileProvenance, TrustedDiagnosticJobSigner,
     execute_diagnostic_job,
@@ -486,14 +487,8 @@ fn failed_execution(job_id: &str, reason: &'static str) -> DiagnosticJobExecutio
     } else {
         "COLLECTION_FAILED"
     };
-    DiagnosticJobExecution {
-        job_id: job_id.to_owned(),
-        outcome: if reason == "CANCELLED" { "CANCELLED" } else { "FAILED" }.to_owned(),
-        reason: reason.to_owned(),
-        artifact_uid: None,
-        artifact_sha256: None,
-        artifact_bytes: None,
-    }
+    let outcome = if reason == "CANCELLED" { "CANCELLED" } else { "FAILED" };
+    DiagnosticJobExecution::without_artifact(job_id.to_owned(), outcome, reason)
 }
 
 fn prepare_result<'a>(
@@ -647,13 +642,6 @@ fn valid_terminal_fields(outcome: &str, reason: &str) -> bool {
         && reason
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn valid_execution(result: &DiagnosticJobExecution, job_id: &str) -> bool {

@@ -101,7 +101,7 @@ class PackageIntegrationTests(unittest.TestCase):
                 self.assertEqual(subprocess.check_output(["dpkg-deb", "-f", deb, "Architecture"], text=True).strip(),
                                  "amd64" if arch == "x86_64" else "arm64")
                 depends = subprocess.check_output(["dpkg-deb", "-f", deb, "Depends"], text=True).strip()
-                self.assertEqual(depends, "libc6 (>= 2.31)" if libc == "gnu" else "")
+                self.assertEqual(depends, "libc6 (>= 2.31), util-linux" if libc == "gnu" else "util-linux")
                 unpacked = root / "deb"
                 subprocess.run(["dpkg-deb", "--extract", str(deb), str(unpacked)], check=True)
                 self.assertEqual(hashlib.sha256((unpacked / "usr/bin/rustfs").read_bytes()).hexdigest(), expected_hash)

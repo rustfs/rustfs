@@ -298,11 +298,12 @@ impl MaintenanceExecutor {
                     &budget,
                 )
                 .await?;
+            // Building the full reference graph holds the bucket lifecycle read lock.
+            // Only do that work if at least one object can pass the retention check.
+            let has_candidate =
+                page.has_retirement_candidate(&retention, OffsetDateTime::now_utc(), bucket_committed_for_retirement)?;
             let (mut objects, next_key) = page.into_parts();
-            let (history, expired_manifests) = bound
-                .read_vector_gc_history_with_guard(&guard, &mut objects, &retention)
-                .await?;
-            if objects.is_empty() {
+            let finish_empty_page = |resource, expected_head, next_key| {
                 self.save_gc_continuation(
                     current_scan.as_ref(),
                     continuation.as_ref(),
@@ -315,7 +316,20 @@ impl MaintenanceExecutor {
                 if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
                     self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
                 }
-                return Ok(());
+                Ok(())
+            };
+            if !has_candidate {
+                guard.check_held()?;
+                if !objects.is_empty() {
+                    control.check_admission()?;
+                }
+                return finish_empty_page(resource, expected_head, next_key);
+            }
+            let (history, expired_manifests) = bound
+                .read_vector_gc_history_with_guard(&guard, &mut objects, &retention)
+                .await?;
+            if objects.is_empty() {
+                return finish_empty_page(resource, expected_head, next_key);
             }
             let mut history_refs = BTreeMap::new();
             let mut protected_map = BTreeMap::new();
@@ -411,19 +425,7 @@ impl MaintenanceExecutor {
                 }
             }
             if targets.is_empty() {
-                self.save_gc_continuation(
-                    current_scan.as_ref(),
-                    continuation.as_ref(),
-                    resource,
-                    kind,
-                    expected_head,
-                    next_key,
-                    &control,
-                )?;
-                if reclaimed_failed_commits > 0 && bucket_committed_for_retirement {
-                    self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
-                }
-                return Ok(());
+                return finish_empty_page(resource, expected_head, next_key);
             }
             let source = match snapshot.source_intent() {
                 Some(reference) => Some(

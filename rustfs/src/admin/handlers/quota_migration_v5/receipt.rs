@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids, write_bounded_operation_record};
-use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_config::com};
+use crate::admin::handlers::operation_claims_v5::{
+    TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    write_bounded_operation_record,
+};
 use time::format_description::well_known::Rfc3339;
 
 pub(super) const MAX_RECEIPT: usize = 512 * 1024;
@@ -30,21 +32,8 @@ impl Key {
     }
 
     pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
-        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECEIPT,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        receipt.validate(self)?;
-        Ok(Some((receipt, info.etag.filter(|v| !v.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECEIPT, unavailable, |receipt: &Receipt| receipt.validate(self))
+            .await
     }
 }
 
@@ -105,11 +94,7 @@ impl Receipt {
         if lock.is_lock_lost() || self.key.deployment != store.id {
             return Err(unavailable());
         }
-        let conditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(revision);
         write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECEIPT)
             .await
             .map_err(|_| unavailable())?;
