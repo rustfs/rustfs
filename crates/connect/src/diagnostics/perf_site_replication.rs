@@ -61,45 +61,22 @@ const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 define_collector_lease!(ActiveGuard, SITE_REPLICATION_COLLECTOR_ACTIVE, SiteReplicationPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-    Unsupported,
-}
-
-impl SiteReplicationOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-            Self::Unsupported => "UNSUPPORTED",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
+        Unsupported => "UNSUPPORTED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SiteReplicationReasonCode {
-    Complete,
-    CollectionFailed,
-    PermissionDenied,
-    Cancelled,
-    UnsupportedTool,
-}
-
-impl SiteReplicationReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-        }
+define_diagnostic_codes! {
+    pub enum SiteReplicationReasonCode {
+        Complete => "COMPLETE",
+        CollectionFailed => "COLLECTION_FAILED",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
     }
 }
 

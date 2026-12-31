@@ -52,57 +52,28 @@ const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
 define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NetworkOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl NetworkOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum NetworkOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NetworkReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    PermissionDenied,
-    UnsupportedTool,
-    UnsupportedVersion,
-    UnsupportedPlatform,
-    Cancelled,
-    InvalidInput,
-    CollectionFailed,
-}
-
-impl NetworkReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::UnsupportedVersion => "UNSUPPORTED_VERSION",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::Cancelled => "CANCELLED",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum NetworkReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        UnsupportedVersion => "UNSUPPORTED_VERSION",
+        UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
+        Cancelled => "CANCELLED",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 

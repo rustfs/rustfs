@@ -112,37 +112,19 @@ pub struct HealthSourceObservation {
     pub coarse_flags: Option<Vec<String>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum HealthOutcome {
-    Partial,
-}
-
-impl HealthOutcome {
-    pub const fn as_str(self) -> &'static str {
-        "PARTIAL"
+define_diagnostic_codes! {
+    pub enum HealthOutcome {
+        Partial => "PARTIAL",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum HealthResultReason {
-    CatalogPartial,
-    EvidenceIncomplete,
-    EvidenceStale,
-    EvidenceFreshnessUnknown,
-    ClockSkew,
-}
-
-impl HealthResultReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CatalogPartial => "CATALOG_PARTIAL",
-            Self::EvidenceIncomplete => "EVIDENCE_INCOMPLETE",
-            Self::EvidenceStale => "EVIDENCE_STALE",
-            Self::EvidenceFreshnessUnknown => "EVIDENCE_FRESHNESS_UNKNOWN",
-            Self::ClockSkew => "CLOCK_SKEW",
-        }
+define_diagnostic_codes! {
+    pub enum HealthResultReason {
+        CatalogPartial => "CATALOG_PARTIAL",
+        EvidenceIncomplete => "EVIDENCE_INCOMPLETE",
+        EvidenceStale => "EVIDENCE_STALE",
+        EvidenceFreshnessUnknown => "EVIDENCE_FRESHNESS_UNKNOWN",
+        ClockSkew => "CLOCK_SKEW",
     }
 }
 

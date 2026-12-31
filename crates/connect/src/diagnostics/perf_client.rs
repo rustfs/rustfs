@@ -61,59 +61,28 @@ const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
 
 define_collector_lease!(ActiveGuard, CLIENT_COLLECTOR_ACTIVE, ClientPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOperation {
-    GetObject,
-    PutObject,
-}
-
-impl ClientOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetObject => "GET_OBJECT",
-            Self::PutObject => "PUT_OBJECT",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOperation {
+        GetObject => "GET_OBJECT",
+        PutObject => "PUT_OBJECT",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl ClientOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientReasonCode {
-    Complete,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl ClientReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientReasonCode {
+        Complete => "COMPLETE",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
