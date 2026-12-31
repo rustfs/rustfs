@@ -68,7 +68,7 @@ pub(crate) const MAX_MULTIPART_PUT_OBJECT_SIZE: i64 = 1024 * 1024 * 1024 * 1024 
 /// Part-count ceiling S3-compatible services impose on a multipart upload.
 pub(crate) const MAX_PARTS_COUNT: i64 = 10000;
 pub(crate) const WARM_BACKEND_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const WARM_BACKEND_PROBE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const WARM_BACKEND_PROBE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const EVENT_TIER_PROBE_CLEANUP: &str = "tier_probe_cleanup";
 
 #[derive(Default)]
@@ -183,8 +183,9 @@ pub trait WarmBackend {
         }
     }
 
-    /// Never substitute an unconditional delete when a provider supplied an ETag guard.
-    async fn remove_probe_if_match(&self, _object: &str, _version: &str, _etag: &str) -> std::io::Result<()> {
+    /// Remove a validation probe by immutable version or under its original ETag.
+    /// The backend must reject delete markers and never drop an ETag precondition.
+    async fn remove_guarded_probe(&self, _object: &str, _version: &str, _etag: Option<&str>) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
@@ -755,7 +756,11 @@ impl WarmBackend for MeteredWarmBackend {
     }
 
     async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
-        self.inner.recover_probe_target(object).await
+        let result = self.inner.recover_probe_target(object).await;
+        if matches!(result, Ok(TransitionCandidateProbe::Unsupported)) {
+            return result;
+        }
+        Self::record(TierRequestOperation::Probe, result)
     }
 
     async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> std::io::Result<ValidationProbe> {
@@ -769,11 +774,8 @@ impl WarmBackend for MeteredWarmBackend {
         )
     }
 
-    async fn remove_probe_if_match(&self, object: &str, version: &str, etag: &str) -> std::io::Result<()> {
-        Self::record(
-            TierRequestOperation::Remove,
-            self.inner.remove_probe_if_match(object, version, etag).await,
-        )
+    async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> std::io::Result<()> {
+        Self::record(TierRequestOperation::Remove, self.inner.remove_guarded_probe(object, version, etag).await)
     }
 
     async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
@@ -864,25 +866,12 @@ impl TransitionCandidateReconciler for MeteredTransitionCandidateReconciler {
     }
 }
 
-async fn remove_discovered_probe_candidate(
-    w: &WarmBackendImpl,
-    probe_object: &str,
-    nonce: uuid::Uuid,
-    candidate: TransitionCandidateProbe,
-) -> Result<bool, std::io::Error> {
+fn discovered_probe_version(candidate: &TransitionCandidateProbe) -> std::io::Result<Option<&str>> {
     match candidate {
-        TransitionCandidateProbe::Missing => Ok(false),
-        TransitionCandidateProbe::VersionedPresent(remote_version_id) => {
-            if remote_version_id.is_empty() {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            w.remove_discovered_probe(probe_object, &remote_version_id, nonce).await?;
-            Ok(true)
-        }
-        TransitionCandidateProbe::UnversionedPresent => {
-            w.remove_discovered_probe(probe_object, "", nonce).await?;
-            Ok(true)
-        }
+        TransitionCandidateProbe::Missing => Ok(None),
+        TransitionCandidateProbe::VersionedPresent(version) if version.is_empty() => Err(std::io::ErrorKind::InvalidData.into()),
+        TransitionCandidateProbe::VersionedPresent(version) => Ok(Some(version)),
+        TransitionCandidateProbe::UnversionedPresent => Ok(Some("")),
         TransitionCandidateProbe::Ambiguous => {
             Err(std::io::Error::other("remote tier probe PUT produced multiple possible versions"))
         }
@@ -891,6 +880,35 @@ async fn remove_discovered_probe_candidate(
             "remote tier cannot discover the outcome of a probe PUT",
         )),
     }
+}
+
+// A newer head can hide an exact version or remain present after we remove it.
+// Only the RustFS probe protocol guarantees version-specific reads, including "null".
+async fn probe_cleanup_target(
+    w: &WarmBackendImpl,
+    object: &str,
+    version: &str,
+    guarded: bool,
+) -> std::io::Result<TransitionCandidateProbe> {
+    if guarded && !version.is_empty() {
+        w.probe_transition_version(object, version).await
+    } else {
+        w.probe_transition_candidate(object).await
+    }
+}
+
+pub(super) fn retryable_probe_delete_error(err: &std::io::Error) -> bool {
+    if is_remote_tier_auth_rejection(err) {
+        return false;
+    }
+    if let Some(response) = err.get_ref().and_then(|e| e.downcast_ref::<ErrorResponse>()) {
+        let code = response.code.as_str();
+        return response.status_code != StatusCode::PRECONDITION_FAILED
+            && !matches!(code, "ExpiredToken" | "ExpiredTokenException" | "PreconditionFailed")
+            && (rustfs_utils::retry::is_http_status_retryable(&response.status_code)
+                || rustfs_utils::retry::is_s3code_retryable(code));
+    }
+    rustfs_s3_client::transition_api::is_retryable_transport_error(err)
 }
 
 async fn compensate_uncertain_probe_put(
@@ -912,7 +930,8 @@ async fn compensate_uncertain_probe_put(
     tokio::time::timeout_at(final_deadline, async {
         loop {
             let candidate = w.probe_transition_candidate(probe_object).await?;
-            if remove_discovered_probe_candidate(w, probe_object, nonce, candidate).await? {
+            if let Some(version) = discovered_probe_version(&candidate)? {
+                w.remove_discovered_probe(probe_object, version, nonce).await?;
                 // Keep the two absence checks for a write whose acknowledgement
                 // was lost. Give a delayed commit time to appear between reads.
                 for observation in 0..2 {
@@ -921,11 +940,13 @@ async fn compensate_uncertain_probe_put(
                             // The legacy final lookup has only one confirmation round trip.
                             break;
                         }
-                        if guarded {
-                            tokio::time::sleep(WARM_BACKEND_PROBE_RECONCILE_INTERVAL).await;
-                        }
+                        let next = tokio::time::Instant::now() + WARM_BACKEND_PROBE_RECONCILE_INTERVAL;
+                        tokio::time::sleep_until(next.min(cleanup_deadline)).await;
                     }
-                    if !matches!(w.probe_transition_candidate(probe_object).await?, TransitionCandidateProbe::Missing) {
+                    if !matches!(
+                        probe_cleanup_target(w, probe_object, version, guarded).await?,
+                        TransitionCandidateProbe::Missing
+                    ) {
                         return Err(std::io::Error::other("remote tier probe cleanup could not be confirmed"));
                     }
                 }
@@ -984,19 +1005,19 @@ impl ValidationProbe {
         object: &str,
         observed: Option<TransitionCandidateProbe>,
     ) -> std::io::Result<()> {
-        let mutable = self.version_id.is_empty() && matches!(self.guard, ProbeDeleteGuard::IfMatch(_));
+        if !self.version_id.is_empty() {
+            // Head drift still fails admission, but cannot invalidate the original
+            // cleanup selector. The mutable null slot retains its If-Match guard.
+            return Ok(());
+        }
         let current = match observed {
-            None | Some(TransitionCandidateProbe::Missing) if mutable => w.recover_probe_target(object).await?,
-            Some(TransitionCandidateProbe::Missing) => w.probe_transition_candidate(object).await?,
+            None | Some(TransitionCandidateProbe::Missing) => w.recover_probe_target(object).await?,
             Some(candidate) => candidate,
-            // An acknowledged explicit version already identifies the cleanup target.
-            None => return Ok(()),
         };
         if self.matches(&current) {
             return Ok(());
         }
-        if mutable
-            && let TransitionCandidateProbe::VersionedPresent(version) = current
+        if let TransitionCandidateProbe::VersionedPresent(version) = current
             && version == "null"
         {
             self.version_id = version;
@@ -1032,27 +1053,23 @@ impl ValidationProbe {
 
     async fn remove(&self, w: &WarmBackendImpl, object: &str) -> std::io::Result<()> {
         match &self.guard {
-            ProbeDeleteGuard::IfMatch(etag) => w.remove_probe_if_match(object, &self.version_id, etag).await,
-            _ if self.version_id.is_empty() => w.remove(object, "").await,
-            _ => w.remove_exact(object, &self.version_id).await,
+            ProbeDeleteGuard::IfMatch(etag) => w.remove_guarded_probe(object, &self.version_id, Some(etag)).await,
+            ProbeDeleteGuard::ExactVersion => w.remove_guarded_probe(object, &self.version_id, None).await,
+            ProbeDeleteGuard::SingleAttempt if self.version_id.is_empty() => w.remove(object, "").await,
+            ProbeDeleteGuard::SingleAttempt => w.remove_exact(object, &self.version_id).await,
         }
     }
 
     async fn cleanup(&self, w: &WarmBackendImpl, object: &str) -> Result<(), AdminError> {
+        let guarded = !matches!(self.guard, ProbeDeleteGuard::SingleAttempt);
         if let Err(err) = self.remove(w, object).await {
-            let retryable = err
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<ErrorResponse>())
-                .is_some_and(|r| rustfs_utils::retry::is_http_status_retryable(&r.status_code))
-                || rustfs_s3_client::transition_api::is_retryable_transport_error(&err);
-            if matches!(self.guard, ProbeDeleteGuard::SingleAttempt) || !retryable || is_remote_tier_auth_rejection(&err) {
+            if !guarded || !retryable_probe_delete_error(&err) {
                 return Err(probe_cleanup_error("DELETE", &err));
             }
             // A response can be lost after commit. Never replay a plain DELETE, or infer
             // permission from a missing current key (which could hide a prior version).
             tokio::time::sleep(WARM_BACKEND_PROBE_RECONCILE_INTERVAL).await;
-            let current = w
-                .probe_transition_candidate(object)
+            let current = probe_cleanup_target(w, object, &self.version_id, guarded)
                 .await
                 .map_err(|e| probe_cleanup_error("GET after DELETE error", &e))?;
             if !self.matches(&current) {
@@ -1062,8 +1079,7 @@ impl ValidationProbe {
                 .await
                 .map_err(|e| probe_cleanup_error("guarded DELETE", &e))?;
         }
-        match w
-            .probe_transition_candidate(object)
+        match probe_cleanup_target(w, object, &self.version_id, guarded)
             .await
             .map_err(|e| probe_cleanup_error("GET after DELETE", &e))?
         {
@@ -1516,6 +1532,7 @@ mod tests {
     use super::*;
     use crate::services::tier::test_util::{MockWarmBackend, MockWarmOp};
     use crate::services::tier::tier_config::TierWasabi;
+    use crate::services::tier::warm_backend_rustfs::tests::{scripted_rustfs_probe, version_listing};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1884,6 +1901,19 @@ mod tests {
             Ok(())
         }
 
+        async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> std::io::Result<()> {
+            assert!(etag.is_none());
+            self.remove_exact(object, version).await
+        }
+
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            if version == PROBE_VERSION {
+                self.probe_transition_candidate(object).await
+            } else {
+                Ok(TransitionCandidateProbe::Missing)
+            }
+        }
+
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
             if self.present.load(Ordering::SeqCst) {
                 Ok(TransitionCandidateProbe::VersionedPresent(PROBE_VERSION.to_string()))
@@ -1931,6 +1961,11 @@ mod tests {
             self.present.store(false, Ordering::SeqCst);
             self.removed_versions.lock().await.push(rv.to_string());
             Ok(())
+        }
+
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            assert_eq!(version, PROBE_VERSION);
+            self.probe_transition_candidate(object).await
         }
 
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
@@ -1983,6 +2018,11 @@ mod tests {
             self.removed.store(true, Ordering::SeqCst);
             self.removed_versions.lock().await.push(rv.to_string());
             Ok(())
+        }
+
+        async fn probe_transition_version(&self, object: &str, version: &str) -> std::io::Result<TransitionCandidateProbe> {
+            assert_eq!(version, PROBE_VERSION);
+            self.probe_transition_candidate(object).await
         }
 
         async fn probe_transition_candidate(&self, _object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
@@ -2243,8 +2283,161 @@ mod tests {
         assert_eq!(err.code, ERR_TIER_BACKEND_IN_USE.code);
     }
 
+    const PROBE_MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const PROBE_DELETED: &str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+    const PROBE_V1: &str =
+        "HTTP/1.1 206 Partial Content\r\nx-amz-version-id: v1\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunique-probe-123";
+
     #[tokio::test]
-    async fn a_missing_first_read_must_not_change_the_acknowledged_version() {
+    async fn guarded_probe_rejects_a_delete_marker_instead_of_an_exact_delete() {
+        let marker = "HTTP/1.1 204 No Content\r\nx-amz-delete-marker: true\r\nConnection: close\r\n\r\n";
+        let (backend, requests) = scripted_rustfs_probe(vec![marker.to_owned(), PROBE_MISSING.to_owned()]).await;
+        let upload = ValidationProbe {
+            version_id: "v1".into(),
+            payload: Bytes::from_static(b"unique-probe-123"),
+            guard: ProbeDeleteGuard::ExactVersion,
+        };
+        let err = upload
+            .cleanup(&backend, "probe")
+            .await
+            .expect_err("a marker could hide a live version");
+        assert!(err.message.contains("DELETE"));
+        backend
+            .probe_transition_candidate("probe")
+            .await
+            .expect("read the hidden head");
+        let requests = requests.await.expect("capture marker response");
+        assert!(requests[0].starts_with("DELETE /bucket/probe?versionId=v1 "));
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_cleans_only_the_acknowledged_slot_on_head_drift() {
+        for version in ["v1", "null"] {
+            let put = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"original\"\r\nx-amz-version-id: {version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            for head in [PROBE_V1.replace("v1", "v2"), PROBE_MISSING.to_owned()] {
+                let (backend, requests) =
+                    scripted_rustfs_probe(vec![put.clone(), head, PROBE_DELETED.into(), PROBE_MISSING.into()]).await;
+                let err = check_warm_backend(Some(&backend))
+                    .await
+                    .expect_err("changed head cannot validate a tier");
+                assert_eq!(err.code, ERR_TIER_INVALID_CONFIG.code);
+                let requests = tokio::time::timeout(Duration::from_secs(5), requests)
+                    .await
+                    .expect("cleanup must still run")
+                    .expect("capture drifted probe requests");
+                assert!(requests[0].starts_with("PUT "));
+                assert!(!requests[1].contains("versionId="));
+                for (req, method) in requests[2..].iter().zip(["DELETE ", "GET "]) {
+                    assert!(req.starts_with(method));
+                    assert!(req.contains(&format!("?versionId={version} ")));
+                }
+                assert_eq!(requests[2].to_ascii_lowercase().contains("if-match: \"original\""), version == "null");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_retries_and_confirms_the_exact_version_on_transient_s3_codes() {
+        for (extra, code) in [
+            ("", "RequestTimeout"),
+            ("", "Throttling"),
+            ("x-minio-error-code: SlowDown\r\n", "BadRequest"),
+        ] {
+            let body = format!("<Error><Code>{code}</Code><Message>retry</Message></Error>");
+            let timeout = format!(
+                "HTTP/1.1 400 Bad Request\r\n{extra}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (backend, requests) =
+                scripted_rustfs_probe(vec![timeout, PROBE_V1.into(), PROBE_DELETED.into(), PROBE_MISSING.into()]).await;
+            let upload = ValidationProbe {
+                version_id: "v1".into(),
+                payload: Bytes::from_static(b"unique-probe-123"),
+                guard: ProbeDeleteGuard::ExactVersion,
+            };
+            upload.cleanup(&backend, "probe").await.expect("retry a transient S3 code");
+            let requests = requests.await.expect("capture retry requests");
+            assert_eq!(requests.len(), 4);
+            for (req, method) in requests.iter().zip(["DELETE", "GET", "DELETE", "GET"]) {
+                assert!(req.starts_with(&format!("{method} /bucket/probe?versionId=v1 ")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_rechecks_lost_put_ownership_after_a_transient_delete() {
+        let transient = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (backend, requests) = scripted_rustfs_probe(vec![
+            PROBE_V1.into(),
+            PROBE_V1.into(),
+            version_listing("v1", ""),
+            transient.into(),
+            PROBE_V1.into(),
+            version_listing("v1", ""),
+            PROBE_DELETED.into(),
+            PROBE_MISSING.into(),
+            PROBE_MISSING.into(),
+        ])
+        .await;
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        compensate_uncertain_probe_put(&backend, "probe", nonce, tokio::time::Instant::now() + WARM_BACKEND_PROBE_TIMEOUT)
+            .await
+            .expect("recover a guarded DELETE after the PUT response was lost");
+        let requests = requests.await.expect("capture reconciliation requests");
+        for triplet in requests[1..7].as_chunks::<3>().0 {
+            assert!(triplet[0].starts_with("GET /bucket/probe?versionId=v1 "));
+            assert!(triplet[1].contains("versions="));
+            assert!(triplet[2].starts_with("DELETE /bucket/probe?versionId=v1 "));
+        }
+        assert!(
+            requests[7..]
+                .iter()
+                .all(|req| req.starts_with("GET /bucket/probe?versionId=v1 "))
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_never_retargets_a_lost_put_retry_to_another_value() {
+        let read = "HTTP/1.1 206 Partial Content\r\nETag: \"original\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunique-probe-123";
+        let transient = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        for changed in [
+            read.replace("original", "replaced"),
+            read.replace("unique-probe-123", "replaced-content"),
+            PROBE_V1.to_owned(),
+        ] {
+            let (backend, requests) =
+                scripted_rustfs_probe(vec![read.into(), transient.into(), changed, PROBE_MISSING.into()]).await;
+            let err = backend
+                .remove_discovered_probe("probe", "", nonce)
+                .await
+                .expect_err("changed probe must survive");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            backend
+                .probe_transition_candidate("probe")
+                .await
+                .expect("read after rejection");
+            let requests = requests.await.expect("capture original condition");
+            assert!(requests[1].starts_with("DELETE /bucket/probe "));
+            assert!(requests[1].to_ascii_lowercase().contains("if-match: \"original\""));
+            assert!(requests[2..].iter().all(|req| req.starts_with("GET /bucket/probe ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_probe_recovery_counts_the_remote_probe_once() {
+        let (inner, requests) = scripted_rustfs_probe(vec![PROBE_V1.into()]).await;
+        let backend = MeteredWarmBackend { inner };
+        let before = tier_probe_total();
+        backend.recover_probe_target("probe").await.expect("recover probe version");
+        assert_eq!(tier_probe_total(), before + 1);
+        assert_eq!(requests.await.expect("capture probe").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_first_read_cannot_bind_an_unknown_selector_to_an_immutable_head() {
         let backend: WarmBackendImpl = Box::new(RecordingProbeBackend {
             get_versions: Arc::default(),
             present: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2254,18 +2447,17 @@ mod tests {
             fail_get: false,
             body: ProbeBody::Exact,
         });
-        for version in [PROBE_VERSION, "another-version"] {
-            let mut upload = ValidationProbe {
-                version_id: version.to_owned(),
-                payload: Bytes::from_static(b"RustFS"),
-                guard: ProbeDeleteGuard::ExactVersion,
-            };
-            let res = upload
-                .reconcile_selector(&backend, "key", Some(TransitionCandidateProbe::Missing))
-                .await;
-            assert_eq!(res.is_ok(), version == PROBE_VERSION);
-            assert_eq!(upload.version_id, version);
-        }
+        let mut upload = ValidationProbe {
+            version_id: String::new(),
+            payload: Bytes::from_static(b"unique-probe-123"),
+            guard: ProbeDeleteGuard::IfMatch("original".to_owned()),
+        };
+        let err = upload
+            .reconcile_selector(&backend, "key", Some(TransitionCandidateProbe::Missing))
+            .await
+            .expect_err("a different immutable version cannot authorize a delete");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(upload.version_id.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2340,9 +2532,14 @@ mod tests {
         backend.lose_next_put_response();
         let driver: WarmBackendImpl = Box::new(backend.clone());
 
+        let start = tokio::time::Instant::now();
         let err = check_warm_backend(Some(&driver))
             .await
             .expect_err("a lost probe PUT response must fail after compensation");
+        assert!(
+            start.elapsed() >= WARM_BACKEND_PROBE_RECONCILE_INTERVAL,
+            "unguarded absence checks must be separated"
+        );
 
         assert_eq!(err.code, ERR_TIER_PERM_ERR.code);
         assert_eq!(backend.object_count().await, 0);

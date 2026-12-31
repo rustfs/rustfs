@@ -3112,8 +3112,8 @@ impl WarmBackend for SharedWarmBackendProxy {
         self.0.remove_discovered_probe(object, version, nonce).await
     }
 
-    async fn remove_probe_if_match(&self, object: &str, version: &str, etag: &str) -> io::Result<()> {
-        self.0.remove_probe_if_match(object, version, etag).await
+    async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> io::Result<()> {
+        self.0.remove_guarded_probe(object, version, etag).await
     }
 
     async fn put(&self, object: &str, r: rustfs_s3_client::transition_api::ReaderImpl, length: i64) -> io::Result<String> {

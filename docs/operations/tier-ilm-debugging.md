@@ -210,7 +210,9 @@ A successful probe PUT only proves write access. Validation also reads the probe
 - For HTTP 412 or a changed probe identity, retain the object and compare its current value and versions with the original operation. Never delete by name pattern.
 - For timeouts or HTTP 5xx, check each hop for delayed responses and interrupted connections. Validation has a 30-second deadline. For RustFS targets, cleanup can continue for up to 30 additional seconds. Completing cleanup does not turn a timed-out validation into a successful one.
 
-For a RustFS destination, a transient probe DELETE failure can trigger one more attempt after a fresh read. The retry requires an exact immutable version or the original ETag in `If-Match` for a mutable value. A missing object after a lost DELETE response does not establish delete permission. This retry applies only to validation probes. Existing objects in the prefix still block a normal Add.
+For a RustFS destination, cleanup and its confirmation use the version returned by PUT, including a suspended bucket's `null` version. A changed current version can fail validation while cleanup still removes the original probe. A DELETE response indicating a delete marker fails cleanup. Check the specified version even if a read of the current object reports a missing key.
+
+A transient probe DELETE failure can trigger one more attempt after a fresh read. The retry requires the original immutable version or the original ETag in `If-Match` for a mutable value. A missing object after a lost DELETE response does not establish delete permission. This retry applies only to RustFS validation probes. Existing objects in the prefix still block a normal Add.
 
 If a RustFS PUT response is lost, cleanup checks the probe payload against a per-request random value. For a discovered version, it also needs permission to list versions to exclude a same-content copy. If the PUT omitted a version and repeated reads fail, cleanup may query the bucket versioning state to distinguish a suspended bucket from an unversioned one. Missing evidence leaves the probe in place and validation fails.
 

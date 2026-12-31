@@ -20,8 +20,8 @@ use crate::services::tier::{
     tier_config::TierRustFS,
     warm_backend::{
         ProbeDeleteGuard, S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, ValidationProbe,
-        WarmBackend, WarmBackendGetOpts, impl_s3_compatible_warm_backend, new_s3_compatible_warm_backend,
-        put_s3_compatible_with_meta,
+        WARM_BACKEND_PROBE_RECONCILE_INTERVAL, WarmBackend, WarmBackendGetOpts, impl_s3_compatible_warm_backend,
+        new_s3_compatible_warm_backend, put_s3_compatible_with_meta, retryable_probe_delete_error,
     },
     warm_backend_s3::{RemoteBucketVersioning, WarmBackendS3},
 };
@@ -114,6 +114,38 @@ impl WarmBackendRustFS {
         }
         Ok(())
     }
+
+    async fn discovered_probe_etag(&self, object: &str, version: &str, nonce: uuid::Uuid) -> std::io::Result<Option<String>> {
+        // The object name alone cannot prove that we still own the current value.
+        let (headers, reader) = self
+            .0
+            .get_with_headers(
+                object,
+                version,
+                WarmBackendGetOpts {
+                    start_offset: 0,
+                    length: 17,
+                },
+            )
+            .await?;
+        let mut body = Vec::new();
+        reader.take(17).read_to_end(&mut body).await?;
+        if body.as_slice() != nonce.as_bytes() || self.0.client.raw_version_id(&headers)?.unwrap_or_default() != version {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if !version.is_empty() {
+            self.require_unique_probe_version(object, version).await?;
+        }
+        if matches!(version, "" | "null") {
+            let etag = headers
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(Some(rustfs_utils::path::trim_etag(etag)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl_s3_compatible_warm_backend!(WarmBackendRustFS, {
@@ -153,46 +185,34 @@ impl_s3_compatible_warm_backend!(WarmBackendRustFS, {
     }
 
     async fn remove_discovered_probe(&self, object: &str, version: &str, nonce: uuid::Uuid) -> std::io::Result<()> {
-        // The object name alone cannot prove that we still own the current value.
-        let (headers, reader) = self
-            .0
-            .get_with_headers(
-                object,
-                version,
-                WarmBackendGetOpts {
-                    start_offset: 0,
-                    length: 17,
-                },
-            )
-            .await?;
-        let mut body = Vec::new();
-        reader.take(17).read_to_end(&mut body).await?;
-        if body.as_slice() != nonce.as_bytes() || self.0.client.raw_version_id(&headers)?.unwrap_or_default() != version {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        if !version.is_empty() {
-            self.require_unique_probe_version(object, version).await?;
-        }
-        if matches!(version, "" | "null") {
-            let etag = headers
-                .get(http::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(std::io::ErrorKind::InvalidData)?;
-            self.remove_probe_if_match(object, version, &rustfs_utils::path::trim_etag(etag))
-                .await
-        } else {
-            self.remove_exact(object, version).await
+        let etag = self.discovered_probe_etag(object, version, nonce).await?;
+        match self.remove_guarded_probe(object, version, etag.as_deref()).await {
+            Err(err) if retryable_probe_delete_error(&err) => {
+                // A lost DELETE response cannot authorize a second discovery by key.
+                // Re-prove ownership of the same version and retain the first ETag.
+                tokio::time::sleep(WARM_BACKEND_PROBE_RECONCILE_INTERVAL).await;
+                if self.discovered_probe_etag(object, version, nonce).await? != etag {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                self.remove_guarded_probe(object, version, etag.as_deref()).await
+            }
+            result => result,
         }
     }
 
-    async fn remove_probe_if_match(&self, object: &str, version: &str, etag: &str) -> std::io::Result<()> {
-        let removed = self
-            .0
-            .client
-            .remove_object_if_match(&self.0.bucket, &self.0.get_dest(object), version, etag)
-            .await?;
+    async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> std::io::Result<()> {
+        let removed = match etag {
+            Some(etag) => {
+                self.0
+                    .client
+                    .remove_object_if_match(&self.0.bucket, &self.0.get_dest(object), version, etag)
+                    .await?
+            }
+            None if matches!(version, "" | "null") => return Err(std::io::ErrorKind::InvalidInput.into()),
+            None => self.0.remove_with_result(object, version).await?,
+        };
         if removed.delete_marker {
-            return Err(std::io::Error::other("conditional probe cleanup created a delete marker"));
+            return Err(std::io::Error::other("probe cleanup returned a delete marker"));
         }
         Ok(())
     }
@@ -226,11 +246,21 @@ impl crate::services::tier::warm_backend::TransitionCandidateReconciler for Warm
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use futures::FutureExt;
     use std::panic::AssertUnwindSafe;
 
     use super::*;
+
+    pub(in crate::services::tier) async fn scripted_rustfs_probe(
+        responses: Vec<String>,
+    ) -> (super::super::warm_backend::WarmBackendImpl, tokio::task::JoinHandle<Vec<String>>) {
+        use crate::services::tier::{tier::shared_backend_proxy, warm_backend_s3::tests::scripted_probe_fixture_for_tier};
+        let (inner, requests) = scripted_probe_fixture_for_tier(responses, "rustfs")
+            .await
+            .expect("bind RustFS probe fixture");
+        (shared_backend_proxy(std::sync::Arc::new(WarmBackendRustFS(inner))), requests)
+    }
 
     fn rustfs_tier(endpoint: &str) -> TierRustFS {
         TierRustFS {
@@ -292,7 +322,7 @@ mod tests {
         )
     }
 
-    fn version_listing(version: &str, extra: &str) -> String {
+    pub(in crate::services::tier) fn version_listing(version: &str, extra: &str) -> String {
         xml_reply(&format!(
             "<ListVersionsResult><Version><Key>probe</Key><VersionId>{version}</VersionId><IsLatest>true</IsLatest></Version>{extra}</ListVersionsResult>"
         ))
