@@ -6,7 +6,7 @@ use crate::admin::handlers::{
     diagnostics_v5::cache_view,
     mutation_receipt_v5::{open_record, seal_record},
     operation_claims_v5::{
-        TERMINAL_RETENTION, caller_digest, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+        TERMINAL_RETENTION, caller_digest, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
         write_bounded_operation_record,
     },
     upload_v5::canonical_id,
@@ -28,15 +28,9 @@ pub(super) struct Key {
     pub(super) id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/{METHOD}/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, METHOD);
 
 impl Key {
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
-    }
-
     pub(super) fn lock(self) -> String {
         format!("{}:attempt", self.path())
     }
@@ -212,14 +206,4 @@ pub(in crate::admin::handlers) async fn visible(
     let scope = receipt.scope(root_key(&context)).await?;
     let app = authorize(req, store, owner, &scope).await?;
     receipt.response(req, &app).await.map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }

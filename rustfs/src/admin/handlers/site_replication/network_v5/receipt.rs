@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, list_operation_ids, read_bounded_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, operation_receipt_paths, read_bounded_operation_record,
     write_operation_record,
 };
 use crate::storage::storage_api::contract::object::HTTPPreconditions;
@@ -17,17 +17,11 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/test-site-network/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "test-site-network");
 
 impl Key {
     pub(super) fn new(deployment: Uuid, owner: [u8; 32], id: Uuid) -> Self {
         Self { deployment, owner, id }
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) async fn check_owner(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
@@ -211,14 +205,4 @@ pub(in crate::admin::handlers) async fn visible(
     }
     key.check_owner(req, store).await?;
     receipt.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }

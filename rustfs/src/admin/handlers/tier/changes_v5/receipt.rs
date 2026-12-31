@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    TERMINAL_RETENTION, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
     write_bounded_operation_record,
 };
 use rustfs_s3_types::s3_error;
@@ -19,17 +19,11 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/tier-change/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "tier-change");
 
 impl Key {
     pub(super) fn new(deployment: Uuid, owner: [u8; 32], id: Uuid) -> Self {
         Self { deployment, owner, id }
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) async fn check_owner(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
@@ -246,16 +240,6 @@ pub(in crate::admin::handlers) async fn visible(
     }
     key.check_owner(req, store).await?;
     receipt.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }
 
 #[cfg(test)]
