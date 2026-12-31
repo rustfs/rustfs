@@ -460,7 +460,7 @@ pub(crate) mod startup {
 
         pub(crate) use crate::storage::storage_api::{
             ECStore, Error, Result, get_global_replication_pool, init_background_replication, init_bucket_metadata_sys,
-            reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
+            reconcile_bucket_resync_target_intents_partial, try_migrate_bucket_metadata, try_migrate_iam_config,
         };
     }
 
@@ -620,9 +620,9 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use super::storage_contracts::NamespaceLocking;
-    pub(crate) use crate::storage::storage_api::ecstore_config::com::{
-        read_config, read_config_limited_preserve_empty_with_metadata_opts,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::read_config_limited_preserve_empty_with_metadata_opts;
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
     pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{

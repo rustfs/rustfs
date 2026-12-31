@@ -13318,13 +13318,12 @@ mod tests {
         // - Admin control-plane POST on svc_a unfenced
         // - S3 PUT on svc_b (registered most recently) unfenced
         // - S3 PUT on svc_u (unregistered slot) unfenced
-        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
-
-        let resp_a = svc_a
-            .clone()
-            .oneshot(make_req(Method::PUT, "/bucket/key"))
-            .await
-            .expect("svc_a put");
+        let reconcile = crate::pool_reload::defer_pending_cutover_for_test(&slot_a);
+        let mut put = std::pin::pin!(svc_a.clone().oneshot(make_req(Method::PUT, "/bucket/key")));
+        assert!(futures::poll!(&mut put).is_pending());
+        reconcile();
+        assert!(futures::poll!(&mut put).is_pending());
+        let resp_a = put.await.expect("svc_a put");
         assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp_a.headers().get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
         assert_eq!(

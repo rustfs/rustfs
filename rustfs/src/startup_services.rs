@@ -23,7 +23,7 @@ use crate::{
         InventorySchedule, InventorySnapshot, LocalTraceCaptureRuntime, runtime::heartbeat_failure_reason,
         spawn_heartbeat_runtime, spawn_inventory_runtime, spawn_local_trace_capture_runtime, support_usage,
     },
-    init::{init_buffer_profile_system, init_kms_system},
+    init::{init_buffer_profile_system, init_kms_system_with_cancel},
     server::ServiceStateManager,
     startup_audit::init_audit_runtime,
     startup_auth::init_auth_integrations,
@@ -122,7 +122,7 @@ pub(crate) async fn init_startup_runtime_services(
 ) -> Result<StartupServiceRuntime> {
     async move {
         let maintenance_config = crate::table_catalog::PeriodicMaintenanceConfig::from_env().map_err(std::io::Error::other)?;
-        init_kms_system(config, store.clone()).await?;
+        init_kms_system_with_cancel(config, store.clone(), ctx.clone()).await?;
 
         let optional_runtimes = init_optional_runtime_services(server_ctx.clone()).await?;
         let heartbeat_config = HeartbeatConfig::from_env().map_err(std::io::Error::other)?;

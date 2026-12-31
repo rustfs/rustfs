@@ -91,6 +91,11 @@ pub(crate) async fn start_audit_system_for_context(context: Option<&AppContext>)
     };
     if let Err(err) = refresh_result {
         warn!("Failed to refresh persisted audit module switch from store: {}", err);
+        if std::env::var(rustfs_config::ENV_AUDIT_ENABLE).is_err() {
+            return Err(AuditError::StorageNotAvailable(format!(
+                "failed to refresh persisted audit module switch from store: {err}"
+            )));
+        }
     }
 
     let enabled = refresh_audit_module_enabled();
@@ -99,6 +104,7 @@ pub(crate) async fn start_audit_system_for_context(context: Option<&AppContext>)
             target: "rustfs::main::start_audit_system",
             "Audit module is disabled, audit system initialization is skipped. Enable the audit module first."
         );
+        crate::startup_audit::clear_audit_startup_recovery_pending();
         return Ok(());
     }
 
@@ -129,6 +135,7 @@ pub(crate) async fn start_audit_system_for_context(context: Option<&AppContext>)
             target: "rustfs::main::start_audit_system",
             "Audit subsystem targets are not configured, and audit system initialization is skipped."
         );
+        crate::startup_audit::clear_audit_startup_recovery_pending();
         return Ok(());
     }
 
@@ -144,6 +151,7 @@ pub(crate) async fn start_audit_system_for_context(context: Option<&AppContext>)
             // instead of constructing a second lifecycle path on re-enable.
             match system.reload_config(server_config).await {
                 Ok(()) => {
+                    crate::startup_audit::clear_audit_startup_recovery_pending();
                     info!(
                         target: "rustfs::main::start_audit_system",
                         "Audit system reloaded successfully with time: {}.",
@@ -163,6 +171,7 @@ pub(crate) async fn start_audit_system_for_context(context: Option<&AppContext>)
         }
         AuditSystemState::Stopped | AuditSystemState::Stopping => match system.start(server_config).await {
             Ok(()) => {
+                crate::startup_audit::clear_audit_startup_recovery_pending();
                 info!(
                     target: "rustfs::main::start_audit_system",
                     "Audit system started successfully with time: {}.",
@@ -205,14 +214,18 @@ pub async fn stop_audit_system() -> AuditResult<()> {
 }
 
 pub(crate) async fn apply_audit_module_switch_for_context(context: Option<&AppContext>) -> AuditResult<()> {
-    if refresh_audit_module_enabled() {
+    let result = if refresh_audit_module_enabled() {
         match start_audit_system_for_context(context).await {
             Ok(()) | Err(AuditError::AlreadyInitialized) => Ok(()),
             Err(err) => Err(err),
         }
     } else {
         stop_audit_system().await
+    };
+    if result.is_ok() {
+        crate::startup_audit::clear_audit_startup_recovery_pending();
     }
+    result
 }
 
 #[cfg(test)]
@@ -243,6 +256,20 @@ mod tests {
             || {
                 assert!(!has_any_audit_targets(&Config::new()));
             },
+        );
+    }
+
+    #[tokio::test]
+    async fn start_audit_system_returns_error_when_persisted_switch_refresh_fails_without_env_override() {
+        // Without a store or RUSTFS_AUDIT_ENABLE env override, refresh fails and
+        // start_audit_system must return StorageNotAvailable instead of silently disabling audit.
+        let result = temp_env::async_with_vars([(rustfs_config::ENV_AUDIT_ENABLE, None::<&str>)], async {
+            super::start_audit_system_for_context(None).await
+        })
+        .await;
+        assert!(
+            matches!(result, Err(rustfs_audit::AuditError::StorageNotAvailable(_))),
+            "transient module-switch store refresh failure must propagate error rather than silently returning Ok(()), got {result:?}"
         );
     }
 }
