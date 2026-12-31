@@ -2241,62 +2241,14 @@ impl DataUsageCache {
 
     /// Convert cache to DataUsageInfo for a specific path
     pub fn dui(&self, path: &str, buckets: &[String]) -> DataUsageInfo {
-        let Some(e) = self.cache.get(&hash_path(path).0) else {
+        let flattened = |key: &str| self.cache.get(&hash_path(key).0).map(|entry| self.flatten(entry));
+        let Some(root) = flattened(path) else {
             return DataUsageInfo::default();
         };
-        let flat = self.flatten(e);
-
-        let mut buckets_usage = HashMap::new();
-        for bucket_name in buckets.iter() {
-            let Some(e) = self.cache.get(&hash_path(bucket_name).0) else {
-                continue;
-            };
-            let flat = self.flatten(e);
-            let mut bui = BucketUsageInfo {
-                size: flat.size as u64,
-                versions_count: flat.versions as u64,
-                objects_count: flat.objects as u64,
-                delete_markers_count: flat.delete_markers as u64,
-                object_size_histogram: flat.obj_sizes.to_map(),
-                object_versions_histogram: flat.obj_versions.to_map(),
-                ..Default::default()
-            };
-
-            if let Some(rs) = &flat.replication_stats {
-                bui.replica_size = rs.replica_size;
-                bui.replica_count = rs.replica_count;
-
-                for (arn, stat) in rs.targets.iter() {
-                    bui.replication_info.insert(
-                        clone_cache_value(arn),
-                        BucketTargetUsageInfo {
-                            replication_pending_size: stat.pending_size,
-                            replicated_size: stat.replicated_size,
-                            replication_failed_size: stat.failed_size,
-                            replication_pending_count: stat.pending_count,
-                            replication_failed_count: stat.failed_count,
-                            replicated_count: stat.replicated_count,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            buckets_usage.insert(clone_cache_value(bucket_name), bui);
-        }
-
-        DataUsageInfo {
-            last_update: self.info.last_update,
-            objects_total_count: flat.objects as u64,
-            versions_total_count: flat.versions as u64,
-            delete_markers_total_count: flat.delete_markers as u64,
-            objects_total_size: flat.size as u64,
-            tier_stats: flat.all_tier_stats.filter(|tiers| !tiers.is_empty()),
-            unknown_tier_stats: flat.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-            buckets_count: u64::try_from(buckets.len()).unwrap_or(u64::MAX),
-            buckets_usage,
-            usage_snapshot_complete: self.info.snapshot_complete,
-            ..Default::default()
-        }
+        let mut usage = DataUsageInfo::from_flattened_entries(root, buckets, flattened);
+        usage.last_update = self.info.last_update;
+        usage.usage_snapshot_complete = self.info.snapshot_complete;
+        usage
     }
 
     pub fn unmarshal(buf: &[u8]) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -2400,6 +2352,63 @@ impl DataUsageInfo {
     /// Create a new DataUsageInfo
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Project flattened cache entries without asserting snapshot completeness.
+    /// Requested buckets count even when compaction removed their individual entries.
+    pub fn from_flattened_entries(
+        root: DataUsageEntry,
+        buckets: &[String],
+        lookup: impl Fn(&str) -> Option<DataUsageEntry>,
+    ) -> Self {
+        let mut buckets_usage = HashMap::new();
+        for bucket_name in buckets {
+            let Some(flat) = lookup(bucket_name) else {
+                continue;
+            };
+            let mut usage = BucketUsageInfo {
+                size: flat.size as u64,
+                versions_count: flat.versions as u64,
+                objects_count: flat.objects as u64,
+                delete_markers_count: flat.delete_markers as u64,
+                object_size_histogram: flat.obj_sizes.to_map(),
+                object_versions_histogram: flat.obj_versions.to_map(),
+                ..Default::default()
+            };
+
+            if let Some(stats) = &flat.replication_stats {
+                usage.replica_size = stats.replica_size;
+                usage.replica_count = stats.replica_count;
+
+                for (arn, stat) in stats.targets.iter() {
+                    usage.replication_info.insert(
+                        clone_cache_value(arn),
+                        BucketTargetUsageInfo {
+                            replication_pending_size: stat.pending_size,
+                            replicated_size: stat.replicated_size,
+                            replication_failed_size: stat.failed_size,
+                            replication_pending_count: stat.pending_count,
+                            replication_failed_count: stat.failed_count,
+                            replicated_count: stat.replicated_count,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            buckets_usage.insert(clone_cache_value(bucket_name), usage);
+        }
+
+        Self {
+            objects_total_count: root.objects as u64,
+            versions_total_count: root.versions as u64,
+            delete_markers_total_count: root.delete_markers as u64,
+            objects_total_size: root.size as u64,
+            tier_stats: root.all_tier_stats.filter(|tiers| !tiers.is_empty()),
+            unknown_tier_stats: root.unknown_tier_stats.filter(|stats| !stats.is_empty()),
+            buckets_count: u64::try_from(buckets.len()).unwrap_or(u64::MAX),
+            buckets_usage,
+            ..Default::default()
+        }
     }
 
     /// Whether this snapshot authoritatively covers every reported bucket.
