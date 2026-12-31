@@ -55,22 +55,16 @@ impl Served for dto::GetBucketLifecycleConfiguration {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_get_bucket_lifecycle(context.as_deref(), &target).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_lifecycle_configuration(input)
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_get_bucket_lifecycle(context.as_deref(), &target).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_lifecycle_configuration(input)
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::GetBucketReplication {
@@ -83,18 +77,12 @@ impl Served for dto::GetBucketReplication {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_replication(request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_get_bucket_replication(request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::PutBucketReplication {
@@ -107,27 +95,20 @@ impl Served for dto::PutBucketReplication {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let prepare = prepare_replication_config_edit(&envelope);
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_replication(envelope, input.bucket.as_str(), async move {
-                    let (site_peers, contract) = prepare.await?;
-                    let bytes = serialize_replication_dto(&input.replication_configuration)
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-                    let configuration =
-                        parse_replication(&bytes).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-                    Ok((configuration, site_peers, contract))
-                })
-                .await?;
-            Ok(Resp::new(dto::PutBucketReplicationOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let prepare = prepare_replication_config_edit(&envelope);
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_replication(envelope, input.bucket.as_str(), async move {
+                let (site_peers, contract) = prepare.await?;
+                let bytes = serialize_replication_dto(&input.replication_configuration)
+                    .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+                let configuration = parse_replication(&bytes).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+                Ok((configuration, site_peers, contract))
+            })
+            .await?;
+        Ok(Resp::new(dto::PutBucketReplicationOutput::default()))
+    });
 }
 
 impl Served for dto::DeleteBucketReplication {
@@ -140,19 +121,13 @@ impl Served for dto::DeleteBucketReplication {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let prepare = prepare_replication_config_edit(&envelope);
-            DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_replication(envelope, request.input().bucket.as_str(), prepare)
-                .await?;
-            Ok(Resp::new(dto::DeleteBucketReplicationOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let prepare = prepare_replication_config_edit(&envelope);
+        DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_replication(envelope, request.input().bucket.as_str(), prepare)
+            .await?;
+        Ok(Resp::new(dto::DeleteBucketReplicationOutput::default()))
+    });
 }
 
 impl Served for dto::PutObjectLockConfiguration {
@@ -165,30 +140,24 @@ impl Served for dto::PutObjectLockConfiguration {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            let config = input.object_lock_configuration;
-            let config = PersistedObjectLockConfiguration {
-                object_lock_enabled: config.object_lock_enabled.map(|enabled| enabled.as_str().to_owned()),
-                rule: config.rule.map(|rule| PersistedObjectLockRule {
-                    default_retention: rule.default_retention.map(|retention| PersistedDefaultRetention {
-                        mode: retention.mode.map(|mode| mode.as_str().to_owned()),
-                        days: retention.days,
-                        years: retention.years,
-                    }),
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        let config = input.object_lock_configuration;
+        let config = PersistedObjectLockConfiguration {
+            object_lock_enabled: config.object_lock_enabled.map(|enabled| enabled.as_str().to_owned()),
+            rule: config.rule.map(|rule| PersistedObjectLockRule {
+                default_retention: rule.default_retention.map(|retention| PersistedDefaultRetention {
+                    mode: retention.mode.map(|mode| mode.as_str().to_owned()),
+                    days: retention.days,
+                    years: retention.years,
                 }),
-            };
-            DefaultBucketUsecase::with_context(context)
-                .execute_put_object_lock_configuration(envelope, input.bucket.as_str(), Some(config))
-                .await?;
-            Ok(Resp::new(dto::PutObjectLockConfigurationOutput::default()))
-        })
-    }
+            }),
+        };
+        DefaultBucketUsecase::with_context(context)
+            .execute_put_object_lock_configuration(envelope, input.bucket.as_str(), Some(config))
+            .await?;
+        Ok(Resp::new(dto::PutObjectLockConfigurationOutput::default()))
+    });
 }
 
 impl Served for dto::GetObjectLockConfiguration {
@@ -201,18 +170,12 @@ impl Served for dto::GetObjectLockConfiguration {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_object_lock_configuration(request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, _envelope, request, {
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_get_object_lock_configuration(request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::PutBucketLifecycleConfiguration {
@@ -225,31 +188,25 @@ impl Served for dto::PutBucketLifecycleConfiguration {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let dates = request.context().lifecycle_request_dates().cloned();
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                let cfg = input
-                    .lifecycle_configuration
-                    .ok_or_else(|| rustfs_s3_types::s3_error!(MalformedXML, "PutBucketLifecycleConfiguration requires a body"))?;
-                return super::s3_express::execute_put_bucket_lifecycle(context.as_deref(), &target, cfg).await;
-            }
-            let prepared = prepare_lifecycle_configuration(
-                input.lifecycle_configuration,
-                dates.as_deref(),
-                input.transition_default_minimum_object_size.as_ref(),
-            );
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_put_bucket_lifecycle_configuration(envelope, input.bucket.as_str(), prepared)
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let dates = request.context().lifecycle_request_dates().cloned();
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            let cfg = input
+                .lifecycle_configuration
+                .ok_or_else(|| rustfs_s3_types::s3_error!(MalformedXML, "PutBucketLifecycleConfiguration requires a body"))?;
+            return super::s3_express::execute_put_bucket_lifecycle(context.as_deref(), &target, cfg).await;
+        }
+        let prepared = prepare_lifecycle_configuration(
+            input.lifecycle_configuration,
+            dates.as_deref(),
+            input.transition_default_minimum_object_size.as_ref(),
+        );
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_put_bucket_lifecycle_configuration(envelope, input.bucket.as_str(), prepared)
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::DeleteBucketLifecycle {
@@ -262,20 +219,14 @@ impl Served for dto::DeleteBucketLifecycle {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let bucket = request.input().bucket.as_str();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
-                return super::s3_express::execute_delete_bucket_lifecycle(context.as_deref(), &target).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_lifecycle(envelope, bucket)
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        let bucket = request.input().bucket.as_str();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+            return super::s3_express::execute_delete_bucket_lifecycle(context.as_deref(), &target).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_delete_bucket_lifecycle(envelope, bucket)
+            .await?;
+        Ok(Resp::new(output))
+    });
 }

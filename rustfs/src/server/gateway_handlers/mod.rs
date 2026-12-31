@@ -26,6 +26,20 @@
 //! Every operation has one `ROWS` entry. Standard operations implement `Served`; browser POST
 //! uses the gateway’s two-stage PostObject registration.
 
+// Adapt each operation to Served at the same boxing boundary. Use async move
+// so unused inputs still drop before the caller receives the future.
+macro_rules! execute {
+    ($context:ident, $envelope:ident, $request:ident, $body:block) => {
+        fn execute(
+            $context: Option<Arc<AppContext>>,
+            $envelope: RequestEnvelope,
+            $request: Req<Self>,
+        ) -> futures::future::BoxFuture<'static, S3Result<Resp<Self>>> {
+            Box::pin(async move $body)
+        }
+    };
+}
+
 mod access;
 mod envelope;
 mod error;
