@@ -18,8 +18,6 @@
 //! the existing coarse flag allow-list. Per-drive identity, endpoints, paths,
 //! raw admin responses and object data never enter the result.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -289,6 +287,18 @@ pub enum HealthSaveError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+impl From<artifact::PublishError> for HealthSaveError {
+    fn from(error: artifact::PublishError) -> Self {
+        use artifact::PublishError;
+        match error {
+            PublishError::InvalidRequest => Self::InvalidRequest,
+            PublishError::Cancelled => Self::Cancelled,
+            PublishError::AlreadyExists(error) | PublishError::Io(error) => Self::Io(error),
+            PublishError::DurabilityAfterCommit(error) => Self::DurabilityAfterCommit(error),
+        }
+    }
+}
+
 pub fn collect_runtime_health<'a>(
     request: &'a HealthServiceRequest,
     identity: &'a DeviceIdentity,
@@ -438,41 +448,7 @@ pub fn save_signed_health_export(
     if archive.is_empty() || archive.len() as u64 > MAX_HEALTH_OUTPUT_BYTES {
         return Err(HealthSaveError::LimitExceeded);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(HealthSaveError::InvalidRequest)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{artifact_uid}.partial"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).map_err(HealthSaveError::Io)?;
-    let result = (|| {
-        file.write_all(archive).map_err(HealthSaveError::Io)?;
-        if cancel.is_cancelled() {
-            return Err(HealthSaveError::Cancelled);
-        }
-        file.sync_all().map_err(HealthSaveError::Io)?;
-        if cancel.is_cancelled() {
-            return Err(HealthSaveError::Cancelled);
-        }
-        fs::hard_link(&temporary, output).map_err(HealthSaveError::Io)?;
-        fs::remove_file(&temporary).map_err(HealthSaveError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(HealthSaveError::DurabilityAfterCommit)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    artifact::publish(output, artifact_uid, archive, cancel, || Ok(()))
 }
 
 fn result_reason(freshness: HealthFreshness, observation: &HealthSourceObservation) -> HealthResultReason {
