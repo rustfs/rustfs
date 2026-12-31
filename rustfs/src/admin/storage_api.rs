@@ -891,7 +891,8 @@ pub(crate) static ERR_TIER_RESERVED_NAME: AdminErrorRef = AdminErrorRef(|| &ecst
 
 pub(crate) mod data_usage {
     pub(crate) use crate::storage::storage_api::ecstore_data_usage::{
-        AdminUsageSnapshot, ObservedBucketUsage, load_admin_usage_snapshot, verified_account_bucket_usage,
+        AdminUsageSnapshot, ObservedBucketUsage, load_admin_data_usage_from_backend_cached,
+        load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, verified_account_bucket_usage,
     };
     use std::sync::Arc;
 
@@ -923,22 +924,6 @@ pub(crate) mod data_usage {
         store: Arc<crate::storage::storage_api::ECStore>,
     ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
         Box::pin(async move { crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend(store).await })
-    }
-
-    pub(crate) fn load_admin_data_usage_from_backend_cached(
-        store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_from_backend_cached(store).await
-        })
-    }
-
-    pub(crate) fn load_admin_data_usage_with_memory_overlay(
-        store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
-        })
     }
 }
 
