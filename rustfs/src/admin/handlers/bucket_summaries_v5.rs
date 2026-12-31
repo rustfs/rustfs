@@ -10,11 +10,11 @@ use crate::admin::auth::{
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
-use crate::admin::storage_api::ECStore;
 use crate::admin::storage_api::bucket::metadata::BucketMetadata;
 use crate::admin::storage_api::contract::bucket::{BucketKind, BucketOptions};
 use crate::admin::storage_api::data_usage::AdminUsageSnapshot;
 use crate::admin::storage_api::metadata_sys::{BucketMetadataSys, CachedBucketSummary};
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::bucket_policy_has_unconditional_public_grant;
 use crate::app::vector_usecase::list_vector_buckets_for_admin;
