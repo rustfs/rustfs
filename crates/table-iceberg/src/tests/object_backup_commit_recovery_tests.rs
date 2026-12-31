@@ -385,3 +385,36 @@ fn backup_commit_policy_never_accepts_a_loser_without_intact_winner_and_index_pr
         assert_eq!(objects, before);
     }
 }
+
+#[test]
+fn backup_commit_policy_accepts_timestamp_drift_only_for_proven_active_superseded_losers() {
+    let (store, mut objects, entry) = fixture();
+    let winner = current_commit(&entry);
+    let loser = CommitLogEntry {
+        commit_id: "superseded-drifted".to_string(),
+        idempotency_key: Some("superseded-drifted-request".to_string()),
+        new_version_token: "superseded-drifted-token".to_string(),
+        new_metadata_location: "tables/table-id/metadata/loser-drifted.metadata.json".to_string(),
+        status: CommitLogStatus::Staged,
+        updated_at: Some("2026-01-01T00:00:02Z".to_string()),
+        ..winner.clone()
+    };
+    let mut stale_index = loser.clone();
+    stale_index.updated_at = Some("2026-01-01T00:00:01Z".to_string());
+    publish(&mut objects, &winner);
+    put_record(&mut objects, log_path(&loser), &loser);
+    put_record(&mut objects, index_path(&loser), &stale_index);
+
+    let before = objects.clone();
+    store
+        .validate_backup_commit_recovery("analytics", &objects)
+        .expect("proven active superseded loser with forward timestamp drift must allow backup");
+    assert_eq!(objects, before, "validation must not rewrite drifted loser receipts");
+
+    // Without an active table pointer to prove a superseding winner, drifted receipts must be rejected.
+    objects.retain(|object| !object.object.ends_with(TABLE_ENTRY_FILE) && object.bucket == CATALOG_META_BUCKET);
+    assert_recovery(
+        store.validate_backup_commit_recovery("analytics", &objects),
+        "commit log has no identical idempotency receipt",
+    );
+}

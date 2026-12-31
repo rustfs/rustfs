@@ -231,16 +231,42 @@ pub fn table_commit_recovery_entry_from_history(
 ) -> TableCommitRecoveryEntry {
     let mut entry = table_commit_recovery_entry(table, commit_log, idempotency_commit, history.proves_committed(commit_log));
     if entry.recovery_state == TableCommitRecoveryState::ManualReview
-        && matches!(
+        && (matches!(
             entry.idempotency_index_status,
             TableCommitIdempotencyIndexStatus::NotRequired | TableCommitIdempotencyIndexStatus::Matches
-        )
+        ) || (!history.vector_entry
+            && table.version == TABLE_CATALOG_ENTRY_VERSION
+            && table.vector_head_binding.is_none()
+            && entry.idempotency_index_status == TableCommitIdempotencyIndexStatus::Stale
+            && idempotency_commit.is_some_and(|indexed| staged_idempotency_has_only_timestamp_drift(commit_log, indexed))))
         && let Some(winner) = history.proven_superseding_commit(commit_log)
     {
         entry.recovery_state = TableCommitRecoveryState::Superseded;
         entry.reason = format!("staged request lost CAS to reachable committed successor {}", winner.commit_id);
     }
     entry
+}
+
+pub(crate) fn staged_idempotency_has_only_timestamp_drift(commit_log: &CommitLogEntry, indexed: &CommitLogEntry) -> bool {
+    if commit_log.version != TABLE_CATALOG_ENTRY_VERSION
+        || commit_log.vector_commit_binding.is_some()
+        || commit_log.vector_resource_mutation.is_some()
+        || !matches!(commit_log.status, CommitLogStatus::Staged)
+        || !matches!(indexed.status, CommitLogStatus::Staged)
+        || !commit_logs_share_recovery_payload(indexed, commit_log)
+        || indexed.created_at != commit_log.created_at
+    {
+        return false;
+    }
+    let Some(commit_updated_at) = parse_table_catalog_update_time(commit_log.updated_at.as_deref()) else {
+        return false;
+    };
+    match indexed.updated_at.as_deref() {
+        None => true,
+        Some(raw) => {
+            parse_table_catalog_update_time(Some(raw)).is_some_and(|indexed_updated_at| indexed_updated_at < commit_updated_at)
+        }
+    }
 }
 
 pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitLogEntry) -> bool {

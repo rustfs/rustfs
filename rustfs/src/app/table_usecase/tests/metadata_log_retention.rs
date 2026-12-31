@@ -2269,6 +2269,175 @@ async fn staged_retry_losing_cas_keeps_matching_receipts_and_allows_backup() {
         .expect("matching superseded receipts must allow backup");
 }
 
+#[tokio::test]
+async fn staged_retry_with_timestamp_drift_is_superseded_and_allows_backup() {
+    use crate::table_catalog::{
+        CommitLogStatus, TableCatalogStoreError, TableCommitIdempotencyIndexStatus, TableCommitRecoveryState,
+        parse_table_catalog_update_time,
+    };
+
+    let table = TestTable::new().await;
+    let (entry, mut request) = seed_named_explicit_commit_target(&table, "staged-drift.metadata.json").await;
+    let commit_id = "staged-drift";
+    let idempotency_key = "staged-drift-key";
+    request["commit-id"] = json!(commit_id);
+    request["idempotency-key"] = json!(idempotency_key);
+    let name = IdentifierSegment::parse("events").expect("table name");
+    let table_path = table.store.paths.table_entry_path(BUCKET, &table.namespace, &name);
+    let commit_path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, commit_id);
+    let idempotency_path = table
+        .store
+        .paths
+        .commit_idempotency_entry_path(BUCKET, &entry.table_id, idempotency_key);
+    let catalog_bucket = table.store.catalog_bucket();
+
+    table.backend.fail_next_put(catalog_bucket, &table_path).await;
+    assert_eq!(
+        retry_result(&table, request.clone())
+            .await
+            .expect_err("initial table CAS must fail")
+            .status_code(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    let staged = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read initial staged log")
+        .expect("initial staged log");
+    assert_eq!(staged.status, CommitLogStatus::Staged);
+    assert_eq!(
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read initial staged index"),
+        Some(staged.clone())
+    );
+    let manual_bridge = put_manual_bridge_after_staging(&table, &entry, &staged).await;
+
+    table.backend.fail_next_put(catalog_bucket, &idempotency_path).await;
+    assert_eq!(
+        retry_result(&table, request.clone())
+            .await
+            .expect_err("retry index rewrite must fail")
+            .status_code(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    let advanced = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+        .await
+        .expect("read refreshed staged log")
+        .expect("refreshed staged log");
+    assert!(
+        parse_table_catalog_update_time(advanced.updated_at.as_deref()).expect("refreshed staging timestamp")
+            > parse_table_catalog_update_time(manual_bridge.updated_at.as_deref()).expect("manual bridge timestamp")
+    );
+    let mut expected = staged.clone();
+    expected.updated_at.clone_from(&advanced.updated_at);
+    assert_eq!(advanced, expected, "retry must change only the staged log timestamp");
+    assert_eq!(
+        table
+            .store
+            .get_commit_by_idempotency_key(BUCKET, &entry.table_id, idempotency_key)
+            .await
+            .expect("read stale staged index"),
+        Some(staged.clone())
+    );
+    assert_eq!(
+        table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("read base table"),
+        Some(entry.clone())
+    );
+
+    let receipt_keys = [
+        (catalog_bucket.to_string(), commit_path),
+        (catalog_bucket.to_string(), idempotency_path.clone()),
+    ];
+    let before = {
+        let state = table.backend.state.lock().await;
+        receipt_keys
+            .each_ref()
+            .map(|key| state.objects.get(key).expect("losing receipt").clone())
+    };
+    let winner = table
+        .commit(update_properties("drift-winner", json!({"owner": "winner"})))
+        .await;
+    assert_eq!(winner.generation, entry.generation + 1);
+    let report = table
+        .store
+        .plan_table_commit_recovery(BUCKET, "analytics", "events")
+        .await
+        .expect("recovery report");
+    assert_eq!(report.current_version_token, winner.version_token);
+    let loser = report
+        .commits
+        .iter()
+        .find(|commit| commit.commit_id == commit_id)
+        .expect("loser recovery entry");
+    assert_eq!(loser.recovery_state, TableCommitRecoveryState::Superseded);
+    assert_eq!(loser.idempotency_index_status, TableCommitIdempotencyIndexStatus::Stale);
+    assert_eq!(report.manual_review_count, 0);
+    table
+        .store
+        .create_object_catalog_backup(BUCKET, None)
+        .await
+        .expect("superseded timestamp-only drift must allow backup");
+
+    let recovered = table
+        .store
+        .recover_table_commits(BUCKET, "analytics", "events")
+        .await
+        .expect("recover superseded staged commit");
+    assert_eq!(recovered.manual_review_count, 0);
+    assert_eq!(recovered.finalized_count, 0);
+    assert_eq!(
+        retry_result(&table, request)
+            .await
+            .expect_err("superseded request must still conflict")
+            .status_code(),
+        Some(StatusCode::CONFLICT)
+    );
+    {
+        let state = table.backend.state.lock().await;
+        for (key, original) in receipt_keys.iter().zip(&before) {
+            assert_eq!(state.objects.get(key), Some(original), "losing receipt must not be rewritten");
+        }
+    }
+
+    let mut conflicting = staged;
+    conflicting.new_metadata_location.clone_from(&winner.metadata_location);
+    table
+        .backend
+        .put_json(
+            catalog_bucket,
+            &idempotency_path,
+            serde_json::to_value(conflicting).expect("serialize conflicting index"),
+        )
+        .await;
+    let report = table
+        .store
+        .plan_table_commit_recovery(BUCKET, "analytics", "events")
+        .await
+        .expect("conflicting recovery report");
+    let loser = report
+        .commits
+        .iter()
+        .find(|commit| commit.commit_id == commit_id)
+        .expect("conflicting loser entry");
+    assert_eq!(loser.recovery_state, TableCommitRecoveryState::ManualReview);
+    assert_eq!(loser.idempotency_index_status, TableCommitIdempotencyIndexStatus::Conflicting);
+    assert_eq!(report.manual_review_count, 1);
+    assert!(matches!(
+        table.store.create_object_catalog_backup(BUCKET, None).await,
+        Err(TableCatalogStoreError::Conflict(_))
+    ));
+}
+
 async fn put_manual_bridge_after_staging(
     table: &TestTable,
     entry: &crate::table_catalog::TableEntry,
