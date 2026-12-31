@@ -804,31 +804,15 @@ where
                         &request_id,
                     );
                 }
-                let res = distributed_commit(
-                    &store,
-                    &engine,
+                ExpressUsecase::update_access_point(&store, &engine, account_id, name, |account_id, name| {
                     ZonalCommand::PutAccessPointPolicy {
-                        account_id: account_id.clone(),
-                        name: name.clone(),
+                        account_id,
+                        name,
                         policy_json,
-                    },
-                )
-                .await;
-                if res.is_ok() {
-                    let bump = engine
-                        .state
-                        .read()
-                        .access_points
-                        .get(&(account_id, name))
-                        .map(|ap| (ap.alias.clone(), ap.scope_version));
-                    if let Some((alias, scope_ver)) = bump {
-                        engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                        if let Err(err) = publish_revocation_watermark(&store, &engine).await {
-                            return xml_error_response(&err, &request_id);
-                        }
                     }
-                }
-                res.map(|_| (StatusCode::OK, None))
+                })
+                .await
+                .map(|_| (StatusCode::OK, None))
             }
             Err(e) => Err(e),
         },
@@ -843,59 +827,18 @@ where
             }
         }
         S3ControlRoute::DeleteAccessPointPolicy { name } => {
-            let res = distributed_commit(
-                &store,
-                &engine,
-                ZonalCommand::DeleteAccessPointPolicy {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                },
-            )
-            .await;
-            if res.is_ok() {
-                let bump = engine
-                    .state
-                    .read()
-                    .access_points
-                    .get(&(account_id, name))
-                    .map(|ap| (ap.alias.clone(), ap.scope_version));
-                if let Some((alias, scope_ver)) = bump {
-                    engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                    if let Err(err) = publish_revocation_watermark(&store, &engine).await {
-                        return xml_error_response(&err, &request_id);
-                    }
-                }
-            }
-            res.map(|_| (StatusCode::OK, None))
+            ExpressUsecase::update_access_point(&store, &engine, account_id, name, |account_id, name| {
+                ZonalCommand::DeleteAccessPointPolicy { account_id, name }
+            })
+            .await
+            .map(|_| (StatusCode::OK, None))
         }
         S3ControlRoute::PutAccessPointScope { name } => match parse_access_point_scope_xml(&body_bytes) {
-            Ok(scope) => {
-                let res = distributed_commit(
-                    &store,
-                    &engine,
-                    ZonalCommand::PutAccessPointScope {
-                        account_id: account_id.clone(),
-                        name: name.clone(),
-                        scope,
-                    },
-                )
-                .await;
-                if res.is_ok() {
-                    let bump = engine
-                        .state
-                        .read()
-                        .access_points
-                        .get(&(account_id, name))
-                        .map(|ap| (ap.alias.clone(), ap.scope_version));
-                    if let Some((alias, scope_ver)) = bump {
-                        engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                        if let Err(err) = publish_revocation_watermark(&store, &engine).await {
-                            return xml_error_response(&err, &request_id);
-                        }
-                    }
-                }
-                res.map(|_| (StatusCode::OK, None))
-            }
+            Ok(scope) => ExpressUsecase::update_access_point(&store, &engine, account_id, name, |account_id, name| {
+                ZonalCommand::PutAccessPointScope { account_id, name, scope }
+            })
+            .await
+            .map(|_| (StatusCode::OK, None)),
             Err(e) => Err(e),
         },
         S3ControlRoute::GetAccessPointScope { name } => {
@@ -909,30 +852,11 @@ where
             }
         }
         S3ControlRoute::DeleteAccessPointScope { name } => {
-            let res = distributed_commit(
-                &store,
-                &engine,
-                ZonalCommand::DeleteAccessPointScope {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                },
-            )
-            .await;
-            if res.is_ok() {
-                let bump = engine
-                    .state
-                    .read()
-                    .access_points
-                    .get(&(account_id, name))
-                    .map(|ap| (ap.alias.clone(), ap.scope_version));
-                if let Some((alias, scope_ver)) = bump {
-                    engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                    if let Err(err) = publish_revocation_watermark(&store, &engine).await {
-                        return xml_error_response(&err, &request_id);
-                    }
-                }
-            }
-            res.map(|_| (StatusCode::OK, None))
+            ExpressUsecase::update_access_point(&store, &engine, account_id, name, |account_id, name| {
+                ZonalCommand::DeleteAccessPointScope { account_id, name }
+            })
+            .await
+            .map(|_| (StatusCode::OK, None))
         }
         S3ControlRoute::TagResource { resource_arn } => match parse_tag_resource_xml(&body_bytes) {
             Ok(tags) => distributed_commit(&store, &engine, ZonalCommand::TagResource { resource_arn, tags })
