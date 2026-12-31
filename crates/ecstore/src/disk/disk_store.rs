@@ -603,14 +603,23 @@ impl DiskStoreRenameDataExt for LocalDiskWrapper {
     }
 }
 
+// Direct calls use their method name as the metric label. Keep the operation lazy so
+// admission, stale-disk checks and the I/O permit still precede the backend call.
+macro_rules! tracked_disk_call {
+    ($wrapper:ident, $mutation:ident, $method:ident($($arg:ident),* $(,)?), $timeout:expr $(,)?) => {
+        $wrapper.track_disk_operation(
+            stringify!($method),
+            || async { $wrapper.disk.$method($($arg),*).await },
+            $timeout,
+            TimeoutHealthAction::MarkFailure,
+            DiskMetricMutation::$mutation,
+        )
+    };
+}
+
 impl LocalDiskWrapper {
     pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
-        self.track_disk_health_with_op(
-            "read_all",
-            || async { self.disk.read_all(volume, path).await },
-            get_drive_metadata_timeout(),
-        )
-        .await
+        tracked_disk_call!(self, None, read_all(volume, path), get_drive_metadata_timeout()).await
     }
 
     pub(in crate::disk) async fn delete_version_with_namespace_owner(
@@ -3407,7 +3416,7 @@ impl LocalDiskWrapper {
         } else {
             TimeoutHealthAction::MarkFailure
         };
-        self.track_disk_health_with_op_timeout_action_and_mutation(op, operation, timeout_duration, action, mutation)
+        self.track_disk_operation(op, operation, timeout_duration, action, mutation)
             .await
     }
 
@@ -3422,14 +3431,8 @@ impl LocalDiskWrapper {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.track_disk_health_with_op_timeout_action_and_mutation(
-            op,
-            operation,
-            timeout_duration,
-            TimeoutHealthAction::MarkFailure,
-            mutation,
-        )
-        .await
+        self.track_disk_operation(op, operation, timeout_duration, TimeoutHealthAction::MarkFailure, mutation)
+            .await
     }
 
     pub async fn track_disk_health_with_op<T, F, Fut>(
@@ -3457,17 +3460,11 @@ impl LocalDiskWrapper {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.track_disk_health_with_op_timeout_action_and_mutation(
-            op,
-            operation,
-            timeout_duration,
-            timeout_health_action,
-            DiskMetricMutation::None,
-        )
-        .await
+        self.track_disk_operation(op, operation, timeout_duration, timeout_health_action, DiskMetricMutation::None)
+            .await
     }
 
-    async fn track_disk_health_with_op_timeout_action_and_mutation<T, F, Fut>(
+    async fn track_disk_operation<T, F, Fut>(
         &self,
         op: &'static str,
         operation: F,
@@ -3776,12 +3773,7 @@ impl DiskAPI for LocalDiskWrapper {
         self.delete_versions(volume, versions, opts).await
     }
     async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> Result<bool> {
-        self.track_disk_health_with_op(
-            "has_delete_transaction_evidence",
-            || async { self.disk.has_delete_transaction_evidence(volume, object).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, has_delete_transaction_evidence(volume, object), get_max_timeout_duration()).await
     }
     async fn discover_delete_transactions_bounded(
         &self,
@@ -3878,10 +3870,11 @@ impl DiskAPI for LocalDiskWrapper {
         object: &str,
         transaction: uuid::Uuid,
     ) -> Result<crate::disk::DeleteRecoveryInspection> {
-        self.track_disk_health_with_op(
-            "inspect_delete_transaction",
-            || async { self.disk.inspect_delete_transaction(volume, object, transaction).await },
-            get_max_timeout_duration(),
+        tracked_disk_call!(
+            self,
+            None,
+            inspect_delete_transaction(volume, object, transaction),
+            get_max_timeout_duration()
         )
         .await
     }
@@ -3893,15 +3886,11 @@ impl DiskAPI for LocalDiskWrapper {
         expected_fingerprint: crate::disk::DeleteRecoveryDigest,
         action: crate::disk::DeleteRecoveryAction,
     ) -> Result<crate::disk::DeleteRecoveryInspection> {
-        self.track_disk_health_mutation(
-            "settle_delete_transaction",
-            DiskMetricMutation::Delete,
-            || async {
-                self.disk
-                    .settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
-                    .await
-            },
-            crate::disk::get_delete_recovery_timeout()?,
+        tracked_disk_call!(
+            self,
+            Delete,
+            settle_delete_transaction(volume, object, transaction, expected_fingerprint, action),
+            crate::disk::get_delete_recovery_timeout()?
         )
         .await
     }
@@ -4085,12 +4074,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn bucket_creation_witness(&self, volume: &str) -> Result<Option<super::os::NativeBucketCreationWitness>> {
-        self.track_disk_health_with_op(
-            "bucket_creation_witness",
-            || async { self.disk.bucket_creation_witness(volume).await },
-            Duration::ZERO,
-        )
-        .await
+        tracked_disk_call!(self, None, bucket_creation_witness(volume), Duration::ZERO).await
     }
 
     async fn make_volume(&self, volume: &str) -> Result<()> {
@@ -4100,47 +4084,23 @@ impl DiskAPI for LocalDiskWrapper {
         } else {
             get_max_timeout_duration()
         };
-        self.track_disk_health_mutation(
-            "make_volume",
-            DiskMetricMutation::Write,
-            || async { self.disk.make_volume(volume).await },
-            timeout,
-        )
-        .await
+        tracked_disk_call!(self, Write, make_volume(volume), timeout).await
     }
 
     async fn make_volumes(&self, volumes: Vec<&str>) -> Result<()> {
-        self.track_disk_health_mutation(
-            "make_volumes",
-            DiskMetricMutation::Write,
-            || async { self.disk.make_volumes(volumes).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, Write, make_volumes(volumes), get_max_timeout_duration()).await
     }
 
     async fn list_volumes(&self) -> Result<Vec<VolumeInfo>> {
-        self.track_disk_health_with_op("list_volumes", || async { self.disk.list_volumes().await }, Duration::ZERO)
-            .await
+        tracked_disk_call!(self, None, list_volumes(), Duration::ZERO).await
     }
 
     async fn stat_volume(&self, volume: &str) -> Result<VolumeInfo> {
-        self.track_disk_health_with_op(
-            "stat_volume",
-            || async { self.disk.stat_volume(volume).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, stat_volume(volume), get_max_timeout_duration()).await
     }
 
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
-        self.track_disk_health_mutation(
-            "delete_volume",
-            DiskMetricMutation::Delete,
-            || async { self.disk.delete_volume(volume, force_delete).await },
-            Duration::ZERO,
-        )
-        .await
+        tracked_disk_call!(self, Delete, delete_volume(volume, force_delete), Duration::ZERO).await
     }
 
     async fn walk_dir<W: tokio::io::AsyncWrite + Unpin + Send>(&self, opts: WalkDirOptions, wr: &mut W) -> Result<()> {
@@ -4178,11 +4138,11 @@ impl DiskAPI for LocalDiskWrapper {
         force_del_marker: bool,
         opts: DeleteOptions,
     ) -> Result<()> {
-        self.track_disk_health_mutation(
-            "delete_version",
-            DiskMetricMutation::Delete,
-            || async { self.disk.delete_version(volume, path, fi, force_del_marker, opts).await },
-            get_max_timeout_duration(),
+        tracked_disk_call!(
+            self,
+            Delete,
+            delete_version(volume, path, fi, force_del_marker, opts),
+            get_max_timeout_duration()
         )
         .await
     }
@@ -4196,14 +4156,7 @@ impl DiskAPI for LocalDiskWrapper {
         let observed = self
             .metrics
             .matching_multipart_cleanup("delete_paths", volume, paths.iter().map(String::as_str));
-        let result = self
-            .track_disk_health_mutation(
-                "delete_paths",
-                DiskMetricMutation::Delete,
-                || async { self.disk.delete_paths(volume, paths).await },
-                get_max_timeout_duration(),
-            )
-            .await;
+        let result = tracked_disk_call!(self, Delete, delete_paths(volume, paths), get_max_timeout_duration()).await;
         #[cfg(test)]
         if let Some(scope) = observed {
             scope.delete_paths_returns.fetch_add(1, Ordering::Release);
@@ -4212,12 +4165,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn acquire_snapshot_lease(&self, volume: &str, path: &str) -> Result<SnapshotLeaseToken> {
-        self.track_disk_health_with_op(
-            "acquire_snapshot_lease",
-            || async { self.disk.acquire_snapshot_lease(volume, path).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, acquire_snapshot_lease(volume, path), get_max_timeout_duration()).await
     }
 
     async fn release_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> Result<()> {
@@ -4225,13 +4173,7 @@ impl DiskAPI for LocalDiskWrapper {
         // mutations. Keep its original waiter lifecycle instead of creating
         // detached cleanup tasks for repeated fence-release RPCs.
         if volume == super::RUSTFS_META_BUCKET && super::is_quota_mutation_fence_path(path) {
-            return self
-                .track_disk_health_with_op(
-                    "release_snapshot_lease",
-                    || async { self.disk.release_snapshot_lease(volume, path, token).await },
-                    get_max_timeout_duration(),
-                )
-                .await;
+            return tracked_disk_call!(self, None, release_snapshot_lease(volume, path, token), get_max_timeout_duration()).await;
         }
         self.track_cleanup_mutation(
             "release_snapshot_lease",
@@ -4258,12 +4200,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn renew_snapshot_lease(&self, volume: &str, path: &str, token: SnapshotLeaseToken) -> Result<SnapshotLeaseToken> {
-        self.track_disk_health_with_op(
-            "renew_snapshot_lease",
-            || async { self.disk.renew_snapshot_lease(volume, path, token).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, renew_snapshot_lease(volume, path, token), get_max_timeout_duration()).await
     }
 
     async fn delete_data_dir(&self, volume: &str, path: &str, opts: DeleteOptions) -> Result<DataDirDeleteStatus> {
@@ -4307,23 +4244,11 @@ impl DiskAPI for LocalDiskWrapper {
         } else {
             get_max_timeout_duration()
         };
-        self.track_disk_health_mutation(
-            "write_metadata",
-            DiskMetricMutation::Write,
-            || async { self.disk.write_metadata(org_volume, volume, path, fi).await },
-            timeout,
-        )
-        .await
+        tracked_disk_call!(self, Write, write_metadata(org_volume, volume, path, fi), timeout).await
     }
 
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
-        self.track_disk_health_mutation(
-            "update_metadata",
-            DiskMetricMutation::Write,
-            || async { self.disk.update_metadata(volume, path, fi, opts).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, Write, update_metadata(volume, path, fi, opts), get_max_timeout_duration()).await
     }
 
     #[track_caller]
@@ -4514,12 +4439,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<bytes::Bytes> {
-        self.track_disk_health_with_op(
-            "read_file_mmap_copy",
-            || async { self.disk.read_file_mmap_copy(volume, path, offset, length).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, read_file_mmap_copy(volume, path, offset, length), get_max_timeout_duration()).await
     }
 
     async fn read_file_mmap_copy_with_metrics(
@@ -4530,44 +4450,26 @@ impl DiskAPI for LocalDiskWrapper {
         length: usize,
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<bytes::Bytes> {
-        self.track_disk_health_with_op(
-            "read_file_mmap_copy_with_metrics",
-            || async {
-                self.disk
-                    .read_file_mmap_copy_with_metrics(volume, path, offset, length, metrics)
-                    .await
-            },
-            get_max_timeout_duration(),
+        tracked_disk_call!(
+            self,
+            None,
+            read_file_mmap_copy_with_metrics(volume, path, offset, length, metrics),
+            get_max_timeout_duration()
         )
         .await
     }
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<crate::disk::FileWriter> {
-        let writer = self
-            .track_disk_health_with_op("append_file", || async { self.disk.append_file(volume, path).await }, Duration::ZERO)
-            .await?;
+        let writer = tracked_disk_call!(self, None, append_file(volume, path), Duration::ZERO).await?;
         Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
     }
 
     async fn append_file_synced(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
-        self.track_disk_health_mutation(
-            "append_file_synced",
-            DiskMetricMutation::Write,
-            || async { self.disk.append_file_synced(volume, path, data).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, Write, append_file_synced(volume, path, data), get_max_timeout_duration()).await
     }
 
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<crate::disk::FileWriter> {
-        let writer = self
-            .track_disk_health_mutation(
-                "create_file",
-                DiskMetricMutation::Write,
-                || async { self.disk.create_file(origvolume, volume, path, file_size).await },
-                Duration::ZERO,
-            )
-            .await?;
+        let writer = tracked_disk_call!(self, Write, create_file(origvolume, volume, path, file_size), Duration::ZERO).await?;
         Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
     }
 
@@ -4595,21 +4497,21 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
-        self.track_disk_health_mutation(
-            "rename_file",
-            DiskMetricMutation::Write,
-            || async { self.disk.rename_file(src_volume, src_path, dst_volume, dst_path).await },
-            get_max_timeout_duration(),
+        tracked_disk_call!(
+            self,
+            Write,
+            rename_file(src_volume, src_path, dst_volume, dst_path),
+            get_max_timeout_duration()
         )
         .await
     }
 
     async fn rename_part(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str, meta: Bytes) -> Result<()> {
-        self.track_disk_health_mutation(
-            "rename_part",
-            DiskMetricMutation::Write,
-            || async { self.disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await },
-            get_drive_metadata_timeout(),
+        tracked_disk_call!(
+            self,
+            Write,
+            rename_part(src_volume, src_path, dst_volume, dst_path, meta),
+            get_drive_metadata_timeout()
         )
         .await
     }
@@ -4636,27 +4538,17 @@ impl DiskAPI for LocalDiskWrapper {
         dst_path: &str,
         meta: Bytes,
     ) -> Result<()> {
-        self.track_disk_health_mutation(
-            "prepare_part_transaction",
-            DiskMetricMutation::Write,
-            || async {
-                self.disk
-                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
-                    .await
-            },
-            get_drive_metadata_timeout(),
+        tracked_disk_call!(
+            self,
+            Write,
+            prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta),
+            get_drive_metadata_timeout()
         )
         .await
     }
 
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: crate::disk::PartTransactionAction) -> Result<()> {
-        self.track_disk_health_mutation(
-            "settle_part_transaction",
-            DiskMetricMutation::Write,
-            || async { self.disk.settle_part_transaction(volume, path, action).await },
-            get_drive_metadata_timeout(),
-        )
-        .await
+        tracked_disk_call!(self, Write, settle_part_transaction(volume, path, action), get_drive_metadata_timeout()).await
     }
 
     async fn delete(&self, volume: &str, path: &str, opt: DeleteOptions) -> Result<()> {
@@ -4680,13 +4572,11 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn verify_file(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        self.track_disk_health_with_op("verify_file", || async { self.disk.verify_file(volume, path, fi).await }, Duration::ZERO)
-            .await
+        tracked_disk_call!(self, None, verify_file(volume, path, fi), Duration::ZERO).await
     }
 
     async fn check_parts(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        self.track_disk_health_with_op("check_parts", || async { self.disk.check_parts(volume, path, fi).await }, Duration::ZERO)
-            .await
+        tracked_disk_call!(self, None, check_parts(volume, path, fi), Duration::ZERO).await
     }
 
     async fn read_parts(&self, bucket: &str, paths: &[String]) -> Result<Vec<ObjectPartInfo>> {
@@ -4701,13 +4591,12 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn read_multiple(&self, req: ReadMultipleReq) -> Result<Vec<ReadMultipleResp>> {
-        self.track_disk_health_with_op("read_multiple", || async { self.disk.read_multiple(req).await }, Duration::ZERO)
-            .await
+        tracked_disk_call!(self, None, read_multiple(req), Duration::ZERO).await
     }
 
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
         let cleanup = path.rsplit('/').next() == Some(cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE);
-        self.track_disk_health_with_op_timeout_action_and_mutation(
+        self.track_disk_operation(
             "write_all",
             || async {
                 if !cleanup || !cleanup_runtime::enabled()? {
@@ -4730,13 +4619,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
-        self.track_disk_health_mutation(
-            "write_format_control",
-            DiskMetricMutation::Write,
-            || async { self.disk.write_format_control(path, data).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, Write, write_format_control(path, data), get_max_timeout_duration()).await
     }
 
     async fn compare_and_update_file(
@@ -4772,12 +4655,7 @@ impl DiskAPI for LocalDiskWrapper {
     }
 
     async fn read_all(&self, volume: &str, path: &str) -> Result<Bytes> {
-        self.track_disk_health_with_op(
-            "read_all",
-            || async { self.disk.read_all(volume, path).await },
-            get_max_timeout_duration(),
-        )
-        .await
+        tracked_disk_call!(self, None, read_all(volume, path), get_max_timeout_duration()).await
     }
 }
 
