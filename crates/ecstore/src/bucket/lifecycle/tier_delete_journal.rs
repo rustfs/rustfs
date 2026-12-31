@@ -1769,21 +1769,9 @@ fn save_config_if_none_fenced<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         ensure_durable_write_fence(fences_current, "before If-None-Match save")?;
-        let write = config_boundary::save_config_with_opts(
-            api.clone(),
-            name,
-            data.clone(),
-            &ObjectOptions {
-                max_parity: true,
-                write_completion: crate::object_api::WriteCompletion::TailDrained,
-                http_preconditions: Some(HTTPPreconditions {
-                    if_none_match: Some("*".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .await;
+        let write =
+            config_boundary::save_config_with_opts(api.clone(), name, data.clone(), &ObjectOptions::record_write_if_absent())
+                .await;
         ensure_durable_write_fence(fences_current, "during If-None-Match save")?;
         match write {
             Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
@@ -2010,15 +1998,7 @@ fn save_config_if_match_fenced<'a>(
             api.clone(),
             name,
             data.clone(),
-            &ObjectOptions {
-                max_parity: true,
-                write_completion: crate::object_api::WriteCompletion::TailDrained,
-                http_preconditions: Some(HTTPPreconditions {
-                    if_match: Some(etag.to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            &ObjectOptions::record_write_if_match(etag.to_string()),
         )
         .await;
         ensure_durable_write_fence(fences_current, "during If-Match save")?;
@@ -3925,15 +3905,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_none_match: Some("*".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_absent(),
                 )
                 .await
                 {
@@ -4019,15 +3991,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_match: Some(etag),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_match(etag),
                 )
                 .await
                 {
@@ -4044,15 +4008,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_none_match: Some("*".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_absent(),
                 )
                 .await
                 {
