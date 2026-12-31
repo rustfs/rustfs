@@ -8682,7 +8682,12 @@ async fn disks_with_all_parts(
         }
 
         if disk_op.is_none() {
-            meta_errs[index] = Some(DiskError::DiskNotFound);
+            // A successful metadata read can be excluded by the normal quorum filter.
+            meta_errs[index] = Some(if scan_mode == HealScanMode::Normal {
+                DiskError::FileCorrupt
+            } else {
+                DiskError::DiskNotFound
+            });
             continue;
         }
 
@@ -8921,6 +8926,18 @@ fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
     decoded.try_into().ok()
 }
 
+#[cfg(feature = "test-util")]
+pub static HEAL_READ_TIMEOUT: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-util")]
+pub(crate) fn force_shard_timeout(bucket: &str, slot: usize) -> bool {
+    HEAL_READ_TIMEOUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(target, count)| target == bucket && slot < *count)
+}
+
 async fn verify_deep_unsealed_erasure_parts(
     parts_metadata: &[FileInfo],
     online_disks: &[Option<DiskStore>],
@@ -9063,15 +9080,22 @@ async fn verify_deep_unsealed_erasure_parts(
 
             let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
             for (coding_idx, res) in read_results.into_iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                let res =
+                    if matches!(res, Ok(Some(_))) && coding_to_disk[coding_idx].is_some_and(|i| force_shard_timeout(bucket, i)) {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    } else {
+                        res
+                    };
                 match res {
                     Ok(Some(buf)) => {
                         stripe_shards[coding_idx] = Some(buf);
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
                         readers[coding_idx] = None;
                         if let Some(disk_idx) = coding_to_disk[coding_idx] {
-                            part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            part_status[disk_idx] = crate::io_support::shard_integrity::deep_read_status(&error);
                         }
                     }
                 }
