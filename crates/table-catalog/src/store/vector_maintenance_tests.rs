@@ -2,6 +2,10 @@ use super::*;
 use crate::tests::prepared_commit::{PreparedFixture, prepared_v3_fixture};
 
 async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
+    maintenance_fixture_for(VectorMaintenanceKind::AnnBuild).await
+}
+
+async fn maintenance_fixture_for(kind: VectorMaintenanceKind) -> (PreparedFixture, VectorMaintenanceJobSpec) {
     let mut fixture = prepared_v3_fixture().await;
     let initial = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("v3 entry");
     let head = initial.head();
@@ -21,7 +25,7 @@ async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
         VectorMaintenanceInputV1::try_new(Some(VectorMaintenanceHeadV1::from_entry(&entry).unwrap()), None, None).unwrap();
     let spec = VectorMaintenanceSemanticSpec::try_new(
         resource,
-        VectorMaintenanceKind::AnnBuild,
+        kind,
         VectorMaintenanceOrigin::Periodic,
         input,
         VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [7; 16]).unwrap(),
@@ -30,6 +34,95 @@ async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
     )
     .unwrap();
     (fixture, VectorMaintenanceJobSpec::from_semantic(spec).unwrap())
+}
+
+#[tokio::test]
+async fn vector_maintenance_dispatch_timeout_requires_a_competing_claim() {
+    use rustfs_lock::LockError;
+
+    let (fixture, spec) = maintenance_fixture_for(VectorMaintenanceKind::Compaction).await;
+    let store = &fixture.store;
+    let resource = spec.resource.identity().unwrap();
+    let job_id = spec.job_id;
+    let queued = store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+    let observed = store
+        .read_vector_maintenance_resource(
+            &resource,
+            &Namespace::parse(&spec.resource.namespace).unwrap(),
+            &CatalogName::parse(&spec.resource.name).unwrap(),
+        )
+        .await
+        .unwrap();
+    let condition = VectorMaintenanceClaimCondition::from_snapshot(&queued, observed);
+    let worker = VectorMaintenanceWorker::try_new("contender".into(), Uuid::new_v4(), spec.execution_identity.clone()).unwrap();
+    let lock = store.paths.vector_maintenance_dispatch_path(&resource, job_id).unwrap();
+    let timeout = || LockError::timeout(lock.clone(), std::time::Duration::from_secs(5));
+    let contend = async |lease_id, error| {
+        fixture
+            .backend
+            .fail_next_write_lock(lock.clone(), catalog_lock_acquisition_error("acquire catalog table lock", error))
+            .await;
+        store
+            .claim_vector_maintenance_job(&resource, job_id, condition.clone(), worker.clone(), lease_id)
+            .await
+    };
+    assert!(matches!(
+        contend(Uuid::new_v4(), timeout()).await,
+        Err(TableCatalogStoreError::LockUnavailable { .. })
+    ));
+
+    let owner = VectorMaintenanceWorker::try_new("owner".into(), Uuid::new_v4(), spec.execution_identity).unwrap();
+    let lease_id = Uuid::new_v4();
+    let VectorMaintenanceClaimOutcome::Acquired(work) = store
+        .claim_vector_maintenance_job(&resource, job_id, condition.clone(), owner, lease_id)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the owner to acquire the job")
+    };
+    assert!(matches!(
+        contend(lease_id, timeout()).await,
+        Err(TableCatalogStoreError::LockUnavailable { .. })
+    ));
+    assert!(matches!(
+        contend(
+            Uuid::new_v4(),
+            LockError::network("transport failed", std::io::Error::other("disconnected"))
+        )
+        .await,
+        Err(TableCatalogStoreError::LockUnavailable { .. })
+    ));
+    assert!(matches!(
+        contend(Uuid::new_v4(), timeout()).await.unwrap(),
+        VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned)
+    ));
+    let current = store.read_vector_maintenance_job(&resource, job_id).await.unwrap().unwrap();
+    assert_eq!(current.job(), work.snapshot().job());
+    let expires_at = vector_maintenance_timestamp(&current.job.lease.as_ref().unwrap().expires_at).unwrap();
+    assert_eq!(condition.competing_claim(current.job(), Uuid::new_v4(), expires_at), None);
+
+    let path = store.paths.vector_maintenance_job_path(&resource, job_id).unwrap();
+    let assert_timeout = async || {
+        assert!(matches!(
+            contend(Uuid::new_v4(), timeout()).await,
+            Err(TableCatalogStoreError::LockUnavailable { source, .. }) if matches!(*source, LockError::Timeout { .. })
+        ));
+    };
+    fixture.backend.fail_next_read(RUSTFS_META_BUCKET, &path).await;
+    assert_timeout().await;
+
+    // A mismatched job reads as Conflict, which the worker normally treats as a benign skip.
+    let mut other = queued.job.semantic_spec();
+    other.kind = VectorMaintenanceKind::AnnBuild;
+    let different = store
+        .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(other).unwrap())
+        .await
+        .unwrap();
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, &path, encode_vector_maintenance_record(different.job()).unwrap())
+        .await;
+    assert_timeout().await;
 }
 
 #[tokio::test]
@@ -800,6 +893,11 @@ fn object_maintenance_heartbeat_and_finish_replay_preserve_latest_update() {
             .await
             .unwrap();
         assert_eq!(finished.job.state, VectorMaintenanceJobState::Succeeded);
+        let competing = VectorMaintenanceClaimCondition::from_snapshot(&beat, observed.clone());
+        assert_eq!(
+            competing.competing_claim(finished.job(), Uuid::new_v4(), OffsetDateTime::now_utc()),
+            Some(VectorMaintenanceNotEligible::Terminal)
+        );
         assert_eq!(
             finished,
             store
