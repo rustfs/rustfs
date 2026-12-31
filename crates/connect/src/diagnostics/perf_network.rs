@@ -47,8 +47,6 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
 define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
@@ -518,23 +516,7 @@ impl NetworkPerformanceRequest {
         if self.capability != NETWORK_CAPABILITY {
             return Err(NetworkPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(NetworkPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(NetworkPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(NetworkPerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(NetworkPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, NetworkPerformanceError)?;
         if self.duration.is_zero()
             || self.duration.as_millis() == 0
             || self.duration > MAX_NETWORK_DURATION
