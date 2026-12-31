@@ -1591,6 +1591,176 @@ async fn multipart_preserved_matching_etag_persists_content_digest_and_verifies(
 }
 
 #[tokio::test]
+#[serial(body_cache_hook)]
+async fn rolling_version_multipart_2plus2_completion_reads_and_conflict_fails_closed() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-rolling-digest";
+    make_bucket_on_all(&disks, bucket).await;
+    let opaque = "0123456789abcdef0123456789abcdef";
+    let opts = ObjectOptions {
+        no_lock: true,
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        preserve_etag: Some(opaque.to_owned()),
+        ..Default::default()
+    };
+    let first: Vec<u8> = (0..2 * 1024 * 1024).map(|index| ((index * 13 + 7) % 251) as u8).collect();
+    let second: Vec<u8> = (0..2 * 1024 * 1024).map(|index| ((index * 29 + 11) % 251) as u8).collect();
+    let first_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(&first));
+    let second_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(&second));
+    let stale_digest = "f".repeat(32);
+    let mut payload = first.clone();
+    payload.extend_from_slice(&second);
+
+    async fn rewrite_peer_digests(disk: &DiskStore, upload_path: &str, data_dir: &str, replacements: [Option<String>; 2]) {
+        for (index, replacement) in replacements.into_iter().enumerate() {
+            let path = format!("{upload_path}/{data_dir}/part.{}.meta", index + 1);
+            let mut parts = disk
+                .read_parts(RUSTFS_META_MULTIPART_BUCKET, std::slice::from_ref(&path))
+                .await
+                .expect("read uploaded part metadata");
+            assert_eq!(parts.len(), 1);
+            parts[0].content_digest = replacement;
+            let bytes = parts[0].marshal_msg().expect("marshal uploaded part metadata");
+            disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &path, bytes.into())
+                .await
+                .expect("rewrite uploaded part metadata");
+        }
+    }
+
+    let scenarios = [
+        ("mixed-2-new-2-old", [Some(1), Some(1), None, None], true),
+        ("mixed-stale-minority", [Some(1), Some(1), Some(2), None], true),
+        ("mixed-2-vs-2-split", [Some(1), Some(1), Some(2), Some(2)], false),
+    ];
+    for (object, peer_modes, should_complete) in scenarios {
+        let upload = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("create rolling-version upload");
+        let mut parts = Vec::new();
+        for (number, bytes) in [(1usize, &first), (2usize, &second)] {
+            parts.push(
+                put_test_part_with_opts(
+                    &set,
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    number,
+                    (bytes.as_slice(), i64::try_from(bytes.len()).expect("part size")),
+                    &opts,
+                )
+                .await,
+            );
+        }
+        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
+        let upload_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", &ReadOptions::default())
+            .await
+            .expect("read upload metadata");
+        let data_dir = upload_fi.data_dir.expect("upload data directory").to_string();
+        for (disk, mode) in disks.iter().zip(peer_modes) {
+            let replacements = match mode {
+                Some(1) => [Some(first_digest.clone()), Some(second_digest.clone())],
+                Some(2) => [Some(stale_digest.clone()), Some(stale_digest.clone())],
+                None => [None, None],
+                _ => unreachable!(),
+            };
+            rewrite_peer_digests(disk, &upload_path, &data_dir, replacements).await;
+        }
+        if should_complete {
+            set.clone()
+                .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+                .await
+                .unwrap_or_else(|error| panic!("{object}: completion must elect the strict-majority digest: {error}"));
+        } else {
+            let error = set
+                .clone()
+                .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+                .await
+                .expect_err("a 2-vs-2 digest split must fail closed");
+            assert!(
+                matches!(error, Error::ErasureReadQuorum | Error::InsufficientReadQuorum(..)),
+                "{object}: unexpected conflict error {error:?}"
+            );
+            continue;
+        }
+
+        let mut data_shard_path = None;
+        let mut removed_parity_parts = 0usize;
+        for (dir, disk) in dirs.iter().zip(&disks) {
+            let fi = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read completed mixed-version metadata");
+            for (part, expected) in fi.parts.iter().zip([first_digest.as_str(), second_digest.as_str()]) {
+                assert_eq!(part.etag, opaque);
+                assert_eq!(part.content_digest.as_deref(), Some(expected), "{object}: completed digest");
+            }
+            let data_dir = dir
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(fi.data_dir.expect("completed data directory").to_string());
+            if fi.erasure.index > fi.erasure.data_blocks {
+                for number in [1usize, 2] {
+                    std::fs::remove_file(data_dir.join(format!("part.{number}"))).expect("remove parity part");
+                    removed_parity_parts += 1;
+                }
+            } else if fi.erasure.index == 1 {
+                data_shard_path = Some(data_dir.join("part.2"));
+            }
+        }
+
+        assert!(
+            removed_parity_parts > 0,
+            "{object}: parity part files must be removed to force exact quorum"
+        );
+        let read_opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let mut reader = set
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_opts)
+            .await
+            .expect("open exact-quorum mixed-version GET");
+        let mut body = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut body)
+            .await
+            .expect("mixed-version completion must retain the majority digest for exact-quorum verification");
+        assert_eq!(body, payload, "{object}: object payload");
+        drop(reader);
+
+        // Make the second part's second stripe a valid-bitrot stale copy of
+        // its first stripe. With parity removed, the exact-quorum read must
+        // reject the corrupted tail instead of returning the stale bytes.
+        let data_shard_path = data_shard_path.expect("one data shard path");
+        let mut shard = std::fs::read(&data_shard_path).expect("read data shard for stale copy");
+        let half = shard.len() / 2;
+        shard.copy_within(..half, half);
+        std::fs::write(&data_shard_path, shard).expect("write stale data shard");
+        let mut reader = set
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_opts)
+            .await
+            .expect("open stale exact-quorum mixed-version GET");
+        let mut stale_body = Vec::new();
+        let error = reader
+            .stream
+            .read_to_end(&mut stale_body)
+            .await
+            .expect_err("stale exact-quorum bytes must fail closed");
+        assert!(
+            error.to_string().contains("inconsistent read source shards"),
+            "{object}: unexpected fail-closed error {error}"
+        );
+        assert!(stale_body.len() < payload.len(), "{object}: the failed tail must be withheld");
+    }
+}
+
+#[tokio::test]
 async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() {
     let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-pagination";

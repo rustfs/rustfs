@@ -2040,6 +2040,19 @@ impl LocalDiskWrapper {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot_path_for_tests(&self, volume: &str, key: &str) -> Result<PathBuf> {
+        self.disk.snapshot_path_for_tests(volume, key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_state_for_tests(&self) -> (usize, usize) {
+        (
+            self.io_admission.foreground_active_for_tests(),
+            LOCAL_DISK_MAX_IN_FLIGHT_OPS.saturating_sub(self.in_flight_ops_gate.available_permits()),
+        )
+    }
+
     /// Clone a retained snapshot descriptor, seek to `offset`, and return an
     /// admitted stream limited to `limit` bytes for prefix replay. The clone
     /// and seek run under the wrapper's health/admission/timeout gates, and

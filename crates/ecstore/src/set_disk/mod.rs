@@ -2635,6 +2635,154 @@ mod prepared_get_object_metadata_tests {
         .await;
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_slow_snapshot_capture_falls_back_and_recovers() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use tokio::sync::oneshot;
+
+        let (_dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-snapshot-timeout";
+        let object = "snapshot-timeout-object";
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let payload = vec![0x5a; 64 * 1024 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write object");
+
+        let disks = set.get_disks_internal().await;
+        let fi = disks[0]
+            .as_ref()
+            .expect("fixture disk")
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read object metadata");
+        let shard_key = format!("{object}/{}/part.1", fi.data_dir.expect("data directory"));
+        let shard_path = disks[0]
+            .as_ref()
+            .expect("fixture disk")
+            .local_snapshot_path_for_tests(bucket, &shard_key)
+            .expect("local disk")
+            .expect("snapshot path");
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let _hook = install_at(Stage::SnapshotReadOpen, &shard_path, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        });
+
+        let captures_before = crate::set_disk::read::test_snapshot_replay_file_count();
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                (rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false")),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None::<&str>),
+            ],
+            async {
+                assert!(
+                    !crate::io_support::bitrot::object_mmap_read_enabled(),
+                    "mmap read env override must disable mmap reads"
+                );
+                let setup_started = Instant::now();
+                let mut reader = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    set.get_object_reader(bucket, object, None, HeaderMap::new(), &opts),
+                )
+                .await
+                .expect("snapshot capture budget must return before the outer GET deadline")
+                .expect("slow snapshot capture must fall back to bounded owned replay");
+                let setup_elapsed = setup_started.elapsed();
+                let path_id = test_get_object_reader_path_id();
+                let captures_after = crate::set_disk::read::test_snapshot_replay_file_count();
+                assert!(
+                    setup_elapsed >= Duration::from_millis(400),
+                    "the blocked snapshot open should hit the 500ms capture budget, got {setup_elapsed:?} path_id={path_id} captures_before={captures_before} captures_after={captures_after}"
+                );
+                assert_eq!(path_id, 5, "GET should use codec streaming");
+                tokio::time::timeout(Duration::from_secs(1), entered_rx)
+                    .await
+                    .expect("snapshot hook entry")
+                    .expect("snapshot hook signal");
+                release_tx.send(()).expect("release blocked snapshot open");
+
+                let mut body = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut body)
+                    .await
+                    .expect("fallback GET must complete");
+                assert_eq!(body, payload);
+                drop(reader);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let idle = disks.iter().all(|disk| {
+                        disk.as_ref().is_none_or(|disk| {
+                            disk.local_io_state_for_tests()
+                                .is_none_or(|(foreground, in_flight)| foreground == 0 && in_flight == 0)
+                        })
+                    });
+                    if idle {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed-out snapshot capture leaked disk admission or in-flight slots: {:?}",
+                        disks
+                            .iter()
+                            .map(|disk| disk.as_ref().and_then(|disk| disk.local_io_state_for_tests()))
+                            .collect::<Vec<_>>()
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            crate::set_disk::read::test_snapshot_replay_file_count(),
+            captures_before,
+            "timed-out capture must not install file replay snapshots"
+        );
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                (rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false")),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None::<&str>),
+            ],
+            async {
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("subsequent normal GET after capture timeout");
+                assert!(
+                    crate::set_disk::read::test_snapshot_replay_file_count() >= captures_before + 4,
+                    "subsequent normal GET must capture replay descriptors again"
+                );
+                let mut body = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut body)
+                    .await
+                    .expect("subsequent normal GET must finish");
+                assert_eq!(body, payload);
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn non_inline_two_phase_read_fetches_late_parity_after_two_selected_shards_fail() {

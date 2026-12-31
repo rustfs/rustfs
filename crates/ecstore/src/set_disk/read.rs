@@ -914,6 +914,14 @@ fn record_test_prefix_replay(object: &str) {
         .or_default() += 1;
 }
 
+#[cfg(test)]
+static TEST_SNAPSHOT_REPLAY_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_snapshot_replay_file_count() -> usize {
+    TEST_SNAPSHOT_REPLAY_FILES.load(Ordering::Relaxed)
+}
+
 impl PartReplayVerifier for CodecPartPrefixReplay {
     fn verify_prefix(&self, prefix_len: usize) -> PartReplayDigestFuture {
         let context = self.clone();
@@ -1004,6 +1012,8 @@ async fn capture_prefix_replay_sources(
         for ((idx, disk, _), capture) in pending.into_iter().zip(captures) {
             match capture {
                 Some(Ok(file)) => {
+                    #[cfg(test)]
+                    TEST_SNAPSHOT_REPLAY_FILES.fetch_add(1, Ordering::Relaxed);
                     sources[idx] = Some(PrefixReplaySource::File {
                         file: Arc::new(file),
                         disk,
@@ -1048,65 +1058,48 @@ impl CodecPartPrefixReplay {
             self.checksum_algo.clone(),
         );
 
-        let mut readers: Vec<Option<ObjectBitrotReader>> = Vec::with_capacity(self.sources.len());
-        let mut usable = 0usize;
-        for source in &self.sources {
-            let Some(source) = source else {
-                readers.push(None);
-                continue;
-            };
-            let reader = match source {
-                PrefixReplaySource::Memory { bytes, base_offset } => {
-                    let Some(relative) = physical_offset.checked_sub(*base_offset) else {
-                        readers.push(None);
-                        continue;
-                    };
-                    let Some(end) = relative.checked_add(physical_length) else {
-                        readers.push(None);
-                        continue;
-                    };
-                    if end > bytes.len() {
-                        readers.push(None);
-                        continue;
+        let frame_size = self.frame_size;
+        let skip_verify_bitrot = self.skip_verify_bitrot;
+        // File snapshots clone and seek independently, so build every replay
+        // reader concurrently. Sequential wrapper calls would serialize slow
+        // drive admissions and multiply the degraded-path setup latency.
+        let reader_futures = self.sources.iter().map(|source| {
+            let checksum_algo = self.checksum_algo.clone();
+            async move {
+                let source = source.as_ref()?;
+                match source {
+                    PrefixReplaySource::Memory { bytes, base_offset } => {
+                        let relative = physical_offset.checked_sub(*base_offset)?;
+                        let end = relative.checked_add(physical_length)?;
+                        if end > bytes.len() {
+                            return None;
+                        }
+                        let slice = bytes.slice(relative..end);
+                        Some(coding::BitrotReader::new_with_frame_size(
+                            crate::io_support::bitrot::ShardReader::InMemory(std::io::Cursor::new(slice)),
+                            shard_size,
+                            frame_size,
+                            checksum_algo,
+                            skip_verify_bitrot,
+                        ))
                     }
-                    let slice = bytes.slice(relative..end);
-                    coding::BitrotReader::new_with_frame_size(
-                        crate::io_support::bitrot::ShardReader::InMemory(std::io::Cursor::new(slice)),
-                        shard_size,
-                        self.frame_size,
-                        self.checksum_algo.clone(),
-                        self.skip_verify_bitrot,
-                    )
+                    PrefixReplaySource::File { file, disk } => {
+                        let seek = u64::try_from(physical_offset).ok()?;
+                        let limit = u64::try_from(physical_length).ok()?;
+                        let reader = disk.open_local_snapshot_replay_reader(file, seek, limit).await?.ok()?;
+                        Some(coding::BitrotReader::new_with_frame_size(
+                            crate::io_support::bitrot::ShardReader::Stream(reader),
+                            shard_size,
+                            frame_size,
+                            checksum_algo,
+                            skip_verify_bitrot,
+                        ))
+                    }
                 }
-                PrefixReplaySource::File { file, disk } => {
-                    let Ok(seek) = u64::try_from(physical_offset) else {
-                        readers.push(None);
-                        continue;
-                    };
-                    let Ok(limit) = u64::try_from(physical_length) else {
-                        readers.push(None);
-                        continue;
-                    };
-                    let Some(reader) = disk.open_local_snapshot_replay_reader(file, seek, limit).await else {
-                        readers.push(None);
-                        continue;
-                    };
-                    let Ok(reader) = reader else {
-                        readers.push(None);
-                        continue;
-                    };
-                    coding::BitrotReader::new_with_frame_size(
-                        crate::io_support::bitrot::ShardReader::Stream(reader),
-                        shard_size,
-                        self.frame_size,
-                        self.checksum_algo.clone(),
-                        self.skip_verify_bitrot,
-                    )
-                }
-            };
-            usable += 1;
-            readers.push(Some(reader));
-        }
+            }
+        });
+        let readers: Vec<Option<ObjectBitrotReader>> = futures::future::join_all(reader_futures).await;
+        let usable = readers.iter().flatten().count();
         if usable < self.erasure.data_shards {
             return Err(DiskError::ErasureReadQuorum.into());
         }
@@ -14436,6 +14429,230 @@ mod tests {
                 .expect("replay must reconstruct the late data failure from aligned parity");
             assert_eq!(digest.md5.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&data[..prefix_len]));
         })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn remote_parity_late_degradation_uses_bounded_replay_and_fails_closed() {
+        use crate::cluster::rpc::RemoteDisk;
+        use crate::cluster::rpc::internode_data_transport::{
+            InternodeDataTransport, InternodeDataTransportCapabilities, ReadStreamRequest, WalkDirStreamRequest,
+            WriteStreamRequest,
+        };
+        use crate::disk::endpoint::Endpoint;
+        use crate::disk::{Disk, DiskOption, FileReader, FileWriter};
+        use crate::ecstore_validation_blackbox::make_local_set_disks;
+        use crate::object_api::{PutObjReader, ShardIntegrityWriteMode, WriteCompletion};
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        #[derive(Debug)]
+        struct TruncatedShardTransport {
+            bytes: Bytes,
+            visible_end: usize,
+            opens: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl InternodeDataTransport for TruncatedShardTransport {
+            async fn open_read(&self, request: ReadStreamRequest) -> crate::disk::error::Result<FileReader> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                let start = request.offset.min(self.bytes.len()).min(self.visible_end);
+                let end = start
+                    .saturating_add(request.length)
+                    .min(self.visible_end)
+                    .min(self.bytes.len());
+                let bytes = if start < end {
+                    self.bytes.slice(start..end)
+                } else {
+                    Bytes::new()
+                };
+                Ok(Box::new(Cursor::new(bytes)))
+            }
+
+            async fn open_write(&self, _: WriteStreamRequest) -> crate::disk::error::Result<FileWriter> {
+                Err(DiskError::MethodNotAllowed)
+            }
+
+            async fn open_walk_dir(&self, _: WalkDirStreamRequest) -> crate::disk::error::Result<FileReader> {
+                Err(DiskError::MethodNotAllowed)
+            }
+
+            fn name(&self) -> &'static str {
+                "truncated-shard-test"
+            }
+
+            fn capabilities(&self) -> InternodeDataTransportCapabilities {
+                InternodeDataTransportCapabilities::tcp_http()
+            }
+        }
+
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-remote-late-degradation";
+        let object = "remote-late-degradation-object";
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Legacy),
+            write_completion: WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut payload = vec![0x5a; 64 * 1024 * 1024];
+        payload[32 * 1024 * 1024..].fill(0x6b);
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write object");
+
+        let local_disks = set.get_disks_internal().await;
+        let mut files = Vec::with_capacity(local_disks.len());
+        for disk in &local_disks {
+            files.push(
+                disk.as_ref()
+                    .expect("fixture disk")
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read object metadata"),
+            );
+        }
+        let fi = files
+            .iter()
+            .find(|fi| fi.erasure.index == 1)
+            .expect("first data shard metadata")
+            .clone();
+        assert_eq!(fi.parts.len(), 1);
+        assert_eq!(fi.erasure.data_blocks, 2);
+        assert_eq!(fi.erasure.parity_blocks, 2);
+
+        let mut reader_disks: Vec<Option<DiskStore>> = Vec::with_capacity(local_disks.len());
+        let mut data_shard_path = None;
+        let remote_opens = Arc::new(AtomicUsize::new(0));
+        for index in 0..local_disks.len() {
+            let file = &files[index];
+            let data_dir = file.data_dir.expect("object data directory").to_string();
+            let part_path = dirs[index].path().join(bucket).join(object).join(data_dir).join("part.1");
+            if file.erasure.index > file.erasure.data_blocks {
+                let bytes = Bytes::from(std::fs::read(&part_path).expect("read parity shard"));
+                assert!(bytes.len() % 2 == 0, "64 MiB object must have an even number of full stripes");
+                let endpoint_url = format!("http://remote-parity-{index}.invalid:9000/data");
+                let mut endpoint = Endpoint::try_from(endpoint_url.as_str()).expect("remote endpoint");
+                endpoint.set_pool_index(0);
+                endpoint.set_set_index(0);
+                endpoint.set_disk_index(index);
+                let remote = RemoteDisk::new(
+                    &endpoint,
+                    &DiskOption {
+                        cleanup: false,
+                        health_check: false,
+                    },
+                    Arc::new(TruncatedShardTransport {
+                        visible_end: bytes.len() / 2,
+                        bytes,
+                        opens: Arc::clone(&remote_opens),
+                    }),
+                )
+                .await
+                .expect("construct remote parity disk");
+                reader_disks.push(Some(Arc::new(Disk::Remote(Box::new(remote)))));
+            } else {
+                if file.erasure.index == 2 {
+                    data_shard_path = Some(part_path);
+                }
+                reader_disks.push(local_disks[index].clone());
+            }
+        }
+        assert_eq!(reader_disks.iter().filter(|disk| disk.is_some()).count(), 4);
+        assert_eq!(
+            reader_disks
+                .iter()
+                .filter(|disk| disk.as_ref().is_some_and(|disk| !disk.is_local()))
+                .count(),
+            2
+        );
+        let erasure_cache = Arc::new(ErasureCache::new());
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                (rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false")),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None::<&str>),
+            ],
+            async {
+                let outcome = SetDisks::get_object_decode_reader_with_fileinfo_and_shuffled(
+                    bucket,
+                    object,
+                    Arc::clone(&erasure_cache),
+                    &fi,
+                    &files,
+                    &reader_disks,
+                    None,
+                    0,
+                    0,
+                    false,
+                    true,
+                    crate::set_disk::GET_OBJECT_PATH_CODEC_STREAMING,
+                    "test",
+                    false,
+                )
+                .await
+                .expect("build remote codec reader");
+                let GetCodecStreamingReaderBuildOutcome::Reader(mut stream) = outcome else {
+                    panic!("expected a codec streaming reader");
+                };
+                let mut body = Vec::new();
+                stream
+                    .read_to_end(&mut body)
+                    .await
+                    .expect("remote parity fallback must verify the intact object digest");
+                assert_eq!(body, payload);
+                assert!(remote_opens.load(Ordering::Relaxed) > 0, "remote parity transport must be read");
+                assert_eq!(
+                    crate::set_disk::read::test_prefix_replay_count(object),
+                    0,
+                    "remote readers cannot snapshot, so the bounded owned replay path must run"
+                );
+                drop(stream);
+
+                let shard_path = data_shard_path.expect("data shard 1 path");
+                let mut shard = std::fs::read(&shard_path).expect("read data shard for stale tail");
+                let half = shard.len() / 2;
+                shard.copy_within(..half, half);
+                std::fs::write(&shard_path, shard).expect("install stale valid-bitrot tail");
+
+                let outcome = SetDisks::get_object_decode_reader_with_fileinfo_and_shuffled(
+                    bucket,
+                    object,
+                    erasure_cache,
+                    &fi,
+                    &files,
+                    &reader_disks,
+                    None,
+                    0,
+                    0,
+                    false,
+                    true,
+                    crate::set_disk::GET_OBJECT_PATH_CODEC_STREAMING,
+                    "test",
+                    false,
+                )
+                .await
+                .expect("rebuild remote codec reader for stale tail");
+                let GetCodecStreamingReaderBuildOutcome::Reader(mut stream) = outcome else {
+                    panic!("expected a codec streaming reader for stale tail");
+                };
+                let mut stale_body = Vec::new();
+                let error = stream
+                    .read_to_end(&mut stale_body)
+                    .await
+                    .expect_err("stale exact-quorum bytes must fail closed");
+                assert!(
+                    error.to_string().contains("inconsistent read source shards"),
+                    "unexpected fail-closed error: {error}"
+                );
+                assert!(stale_body.len() < payload.len(), "the failed final stripe must be withheld");
+            },
+        )
         .await;
     }
 }

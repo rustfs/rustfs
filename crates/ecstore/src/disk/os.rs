@@ -379,6 +379,9 @@ pub(crate) mod prepared_publication_test_hooks {
         /// Pause an accepted native read/open before its original syscall.
         #[cfg(not(windows))]
         NativeReadOpen,
+        /// Pause the dedicated snapshot descriptor open used by prefix replay.
+        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        SnapshotReadOpen,
         #[cfg(all(test, not(windows)))]
         ListingReadDir,
         #[cfg(not(windows))]

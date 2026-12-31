@@ -12175,11 +12175,14 @@ impl LocalDisk {
     /// namespace read lock is released. Prefix replay uses this descriptor,
     /// not a later path lookup, so a concurrent overwrite or delete cannot
     /// replace the inode already being streamed.
+    #[cfg(test)]
+    pub(crate) fn snapshot_path_for_tests(&self, volume: &str, key: &str) -> Result<PathBuf> {
+        Ok(self.io_get_checked_read_paths(volume, key)?.1)
+    }
+
     pub(crate) async fn open_read_snapshot_file(&self, volume: &str, key: &str) -> Result<std::fs::File> {
         let (_bucket_path, file_path) = self.io_get_checked_read_paths(volume, key)?;
-        let file = super::fs::open_file(&file_path, super::fs::O_RDONLY)
-            .await
-            .map_err(to_file_error)?;
+        let file = super::fs::open_snapshot_file(&file_path).await.map_err(to_file_error)?;
         Ok(file.into_std().await)
     }
 
