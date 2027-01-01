@@ -10541,7 +10541,32 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_data_files() {
+    temp_env::async_with_vars(
+        [(
+            crate::table_catalog::ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED,
+            Some("true"),
+        )],
+        check_noop_overwrite_snapshot_expiration(true),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn noop_overwrite_snapshot_expiration_preserves_legacy_replay_inputs() {
+    temp_env::async_with_vars(
+        [(
+            crate::table_catalog::ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED,
+            None::<&str>,
+        )],
+        check_noop_overwrite_snapshot_expiration(false),
+    )
+    .await;
+}
+
+async fn check_noop_overwrite_snapshot_expiration(fingerprinted: bool) {
     let backend = TestTableCatalogObjectBackend::content_addressed();
     let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
     let bucket = "warehouse";
@@ -10581,7 +10606,7 @@ async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_da
     .expect("append should commit");
 
     seed_test_manifest_list_entries(&backend, bucket, &snap_11, &[(&manifest_10, 1, 10)]).await;
-    commit_table_response(
+    let overwrite = commit_table_response(
         &store,
         &trusted_table_commit_backend(&backend),
         bucket,
@@ -10639,7 +10664,8 @@ async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_da
     );
 
     // Prune `metadata-log` on the current metadata (as `write.metadata.previous-versions-max` would)
-    // and backdate objects past the safety window so cleanup evaluates Snapshot 11's live graph alone.
+    // and backdate objects past the safety window. A legacy expiration receipt
+    // still protects its input metadata even after the log is pruned.
     let current_entry = store
         .load_table(bucket, "analytics", "events")
         .await
@@ -10697,11 +10723,24 @@ async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_da
     let snap_11_key = test_snapshot_object_key(bucket, &snap_11);
     let manifest_10_key = test_snapshot_object_key(bucket, &manifest_10);
     let data_file_key = test_snapshot_object_key(bucket, &data_file);
-    assert_eq!(cleanup.deletable_object_locations, vec![snap_10_key.clone()]);
-    assert!(
-        !backend.object_exists(bucket, &snap_10_key).await.expect("snap-10 lookup"),
-        "expired parent snapshot's manifest-list should be reclaimed once unreferenced"
-    );
+    if fingerprinted {
+        assert_eq!(cleanup.deletable_object_locations, vec![snap_10_key.clone()]);
+        assert!(
+            !backend.object_exists(bucket, &snap_10_key).await.expect("snap-10 lookup"),
+            "expired parent snapshot's manifest-list should be reclaimed once unreferenced"
+        );
+    } else {
+        let previous_key = test_snapshot_object_key(bucket, &overwrite.metadata_location);
+        assert!(cleanup.retained_metadata_locations.contains(&previous_key));
+        assert!(cleanup.deletable_object_locations.is_empty());
+        assert!(
+            backend
+                .object_exists(bucket, &previous_key)
+                .await
+                .expect("replay metadata lookup")
+        );
+        assert!(backend.object_exists(bucket, &snap_10_key).await.expect("snap-10 lookup"));
+    }
     for retained_key in [&snap_11_key, &manifest_10_key, &data_file_key] {
         assert!(
             backend.object_exists(bucket, retained_key).await.expect("retained lookup"),
