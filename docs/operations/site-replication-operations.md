@@ -310,7 +310,9 @@ validate the authoritative data before deleting anything.
 
 If both sites already had a bucket of the same name, a bucket setting that is older than the bucket on the other site is not taken over there. Compare the settings of such buckets after the join and set the missing ones again.
 
-If a node stops while it sends the other sites the buckets that existed before the join, the sync stays on record. So does the last step of an add, which sends every site the final records of all sites; a site that has missed it reports the sync state `UNKNOWN`. A reconcile pass of the same site takes it up and logs `initial_sync_resumed`. Only one node of a site does such a sync at a time. An add or a join that finds another one running says so in its initial sync error, and a later reconcile pass does its sync. The add still configures all sites; the buckets of the site that waits arrive later.
+If a node stops while it sends the other sites the buckets that existed before the join, the sync stays on record. A reconcile pass of the same site takes it up and logs `initial_sync_resumed`. Only one node of a site does such a sync at a time. An add or a join that finds another one running says so in its initial sync error, and a later reconcile pass does its sync. The add still configures all sites; the buckets of the site that waits arrive later.
+
+The last step of an add sends every site the final records of all sites. A site that has missed it reports the sync state `UNKNOWN`. The site that ran the add keeps the step on record until each site has acknowledged its records, and every reconcile pass sends them to those that have not. This has no limit, so the record stays while a site is away. A site that has acknowledged them gets them only once, because it can have taken a newer edit from another site since.
 
 ## IAM convergence and repair boundary
 

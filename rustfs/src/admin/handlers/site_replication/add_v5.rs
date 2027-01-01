@@ -218,11 +218,11 @@ impl Admission {
 
     pub(super) async fn commit(
         self: Arc<Self>,
-        commit: impl FnOnce(&mut SiteReplicationState) -> S3Result<u64> + Send + 'static,
-    ) -> S3Result<(SiteReplicationState, u64)> {
+        commit: impl FnOnce(&mut SiteReplicationState) -> S3Result<()> + Send + 'static,
+    ) -> S3Result<SiteReplicationState> {
         with_site_replication_state_transaction(move |mut state| async move {
             let (endpoints, _) = self.revalidate(&state).await?;
-            let generation = commit(&mut state)?;
+            commit(&mut state)?;
             if state.peers.len() != self.pins.len() || !self.pins.keys().all(|id| state.peers.contains_key(&id.to_string())) {
                 return Err(s3_error!(PreconditionFailed));
             }
@@ -233,7 +233,7 @@ impl Admission {
             }
             receipt.response = result;
             receipt.topology_committed = true;
-            Ok(((state.clone(), generation), Some(state)))
+            Ok((state.clone(), Some(state)))
         })
         .await
     }

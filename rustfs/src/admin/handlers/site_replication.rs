@@ -449,7 +449,7 @@ struct SRPeerJoinEnvelope {
 struct SiteReplicationErrorSummary {
     entries: Vec<String>,
     total: usize,
-    /// Those that no retry entry makes up for.
+    /// Those that nothing on record makes up for.
     unfinished: usize,
 }
 
@@ -466,7 +466,7 @@ impl SiteReplicationErrorSummary {
         }
     }
 
-    /// A delivery that has failed and waits in the retry queue.
+    /// A delivery that has failed and is on record, in the retry queue or with the final records of an add.
     fn push_queued(&mut self, error: impl AsRef<str>) {
         self.total = self.total.saturating_add(1);
         if self.entries.len() < SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT {
@@ -2541,13 +2541,15 @@ where
 fn record_initial_sync_of_join() -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
         update_site_replication_state(|state| {
+            let earlier = state.pending_initial_sync.take();
             state.pending_initial_sync = Some(PendingInitialSync {
                 // Always a new record: one that is running has already passed some buckets, and the sites that have joined
                 // now may lack those.
                 started_at: OffsetDateTime::now_utc(),
                 // An add that this site ran and has not finished sends more than the sync of a join.
-                ran_add: state.pending_initial_sync.as_ref().is_some_and(|sync| sync.ran_add),
+                ran_add: earlier.as_ref().is_some_and(|sync| sync.ran_add),
                 attempts: 0,
+                owed_final_records: earlier.map(|sync| sync.owed_final_records).unwrap_or_default(),
             });
             Ok(())
         })
@@ -2555,7 +2557,8 @@ fn record_initial_sync_of_join() -> BoxFuture<'static, S3Result<()>> {
     })
 }
 
-/// The initial sync on record as `observed` has come to its end with `errors`. What is unfinished stays on record.
+/// The initial sync on record as `observed` has come to its end with `errors`. What is unfinished stays on record, and so do
+/// the final records that a site has not acknowledged.
 fn settle_initial_sync<'a>(observed: &'a Option<PendingInitialSync>, errors: &SiteReplicationErrorSummary) -> BoxFuture<'a, ()> {
     let unfinished = errors.unfinished > 0;
     Box::pin(async move {
@@ -2564,15 +2567,17 @@ fn settle_initial_sync<'a>(observed: &'a Option<PendingInitialSync>, errors: &Si
         }
         let observed = observed.clone();
         let settled = update_site_replication_state_when_changed(move |state| {
-            let ended = state
+            let current = state
                 .pending_initial_sync
-                .as_ref()
-                .zip(observed.as_ref())
-                .is_some_and(|(current, observed)| current.is_same_sync(observed));
-            if !ended {
-                return Ok(StateCommit::Unchanged(()));
+                .as_mut()
+                .filter(|current| observed.as_ref().is_some_and(|observed| current.is_same_sync(observed)));
+            match current {
+                Some(sync) if sync.owed_final_records.is_empty() => state.pending_initial_sync = None,
+                Some(sync) if sync.attempts < PendingInitialSync::MAX_ATTEMPTS => {
+                    sync.attempts = PendingInitialSync::MAX_ATTEMPTS
+                }
+                _ => return Ok(StateCommit::Unchanged(())),
             }
-            state.pending_initial_sync = None;
             Ok(StateCommit::Changed(()))
         });
         // It stays on record otherwise and is done once more.
@@ -2582,7 +2587,7 @@ fn settle_initial_sync<'a>(observed: &'a Option<PendingInitialSync>, errors: &Si
 
 /// Sends the other sites what this one had before it joined, if the node that did so went away before the end. Nothing
 /// else would: they do not know of these buckets, and no delivery has failed. After an add, the same goes for the final
-/// records of the sites.
+/// records that a site has not acknowledged.
 ///
 /// It asks every peer about every bucket. With a peer that is away that takes long, so nothing waits for it.
 fn resume_initial_sync() -> BoxFuture<'static, ()> {
@@ -2621,17 +2626,22 @@ fn resume_initial_sync_locked() -> BoxFuture<'static, ()> {
         };
         let local_peer = current_local_runtime_peer(&state);
         let lost_before = lost_retry_entries();
+        let final_records_only = pending.attempts >= PendingInitialSync::MAX_ATTEMPTS;
         let mut errors = SiteReplicationErrorSummary::default();
         if pending.ran_add {
             match site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT).await {
                 Ok(secret) => {
-                    errors.extend(finalize_added_sites_again(&local_peer, &secret).await);
-                    errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &secret).await);
+                    errors.extend(send_final_records(&secret).await);
+                    if !final_records_only {
+                        errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &secret).await);
+                    }
                 }
                 Err(err) => errors.push(format!("service account secret: {err}")),
             }
         }
-        errors.extend(backfill_existing_buckets_after_add(&local_peer, None).await);
+        if !final_records_only {
+            errors.extend(backfill_existing_buckets_after_add(&local_peer, None).await);
+        }
         errors.check_queued(lost_before);
         warn!(
             event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -2642,7 +2652,7 @@ fn resume_initial_sync_locked() -> BoxFuture<'static, ()> {
             "admin site replication state"
         );
         // Something that never works must not repeat the whole sync for ever.
-        if errors.unfinished == 0 || pending.attempts >= 11 {
+        if errors.unfinished == 0 || pending.attempts + 1 >= PendingInitialSync::MAX_ATTEMPTS {
             settle_initial_sync(&state.pending_initial_sync, &SiteReplicationErrorSummary::default()).await;
             return;
         }
@@ -7912,7 +7922,7 @@ fn sts_replication_compatibility_policy<'a>(claims: &HashMap<String, Value>, par
 ///
 /// The exhaustive destructure makes adding a state field a compile error here
 /// until it is classified.
-fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteReplicationState) {
+fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteReplicationState, local_peer: &PeerInfo) {
     let SiteReplicationState {
         name,
         service_account_access_key,
@@ -7951,6 +7961,14 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         started_at: OffsetDateTime::now_utc(),
         ran_add: true,
         attempts: 0,
+        owed_final_records: state
+            .peers
+            .values()
+            .filter(|peer| {
+                peer.deployment_id != local_peer.deployment_id && !same_identity_endpoint(&peer.endpoint, &local_peer.endpoint)
+            })
+            .map(|peer| peer.deployment_id.clone())
+            .collect(),
     });
 }
 
@@ -8068,7 +8086,7 @@ async fn execute_site_add(
         current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
     let list_store = admission_store.clone();
     let lifecycle_store = admission_store.clone();
-    let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
+    let (state, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
             removal::with_removal_admission(lifecycle_store, move || async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
@@ -8281,6 +8299,7 @@ async fn execute_site_add(
                 let expected_buckets = synced.union(&syncing).cloned().collect();
                 let on_their_way = syncing.difference(&synced).cloned().collect();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &on_their_way, &present)?;
+                let committing_peer = local_peer.clone();
                 let commit = move |state: &mut SiteReplicationState| {
                     if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
@@ -8288,20 +8307,21 @@ async fn execute_site_add(
                             "site replication state changed during peer join; the peers may already be joined — re-run replicate add"
                         ));
                     }
-                    adopt_add_commit_state(state, next_state);
-                    Ok(next_peer_edit_generation(state))
+                    adopt_add_commit_state(state, next_state, &committing_peer);
+                    // The final records carry it: an edit from before the add must not overtake them.
+                    next_peer_edit_generation(state);
+                    Ok(())
                 };
-                let (state, edit_generation) = if let Some(add) = admission {
+                let state = if let Some(add) = admission {
                     add.commit(commit).await?
                 } else {
                     update_site_replication_topology(move |state| {
-                        let edit_generation = commit(state)?;
-                        Ok((state.clone(), edit_generation))
+                        commit(state)?;
+                        Ok(state.clone())
                     }).await?
                 };
                 Ok((
                     state,
-                    edit_generation,
                     local_peer,
                     service_account_secret_key,
                     initial_sync_errors,
@@ -8312,9 +8332,7 @@ async fn execute_site_add(
             }).await?;
 
     // Not under the initial sync lock: another sync can keep that one for long, and the sites need not wait for it.
-    let finalized = finalize_added_sites(&state, &local_peer, &service_account_secret_key, edit_generation).await;
-    let unfinalized = finalized.unfinished;
-    initial_sync_errors.extend(finalized);
+    initial_sync_errors.extend(send_final_records(&service_account_secret_key).await);
 
     let sync = run_initial_sync(state.pending_initial_sync.clone(), move || async move {
         let mut errors = bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await;
@@ -8323,8 +8341,6 @@ async fn execute_site_add(
         // are not silently left out of replication. Per-bucket failures are surfaced in the add
         // response below (BUG2) rather than swallowed; they do not abort the overall add.
         errors.extend(backfill_existing_buckets_after_add(&local_peer, None).await);
-        // The record of the add is the only thing left that sends such an edit again.
-        errors.unfinished = errors.unfinished.saturating_add(unfinalized);
         errors
     });
     match sync.await {
@@ -8335,87 +8351,85 @@ async fn execute_site_add(
     Ok(initial_sync_errors)
 }
 
-/// Send every other site the records of all sites as the add has committed them: a join leaves the sync
-/// state of a site open, and its response can have corrected a name or an address.
+/// Sends the sites that still lack them the final records of all sites. A join leaves the sync state of a site open, and
+/// its response can have corrected a name or an address.
 ///
-/// The edits carry a generation that was allocated in the transaction `state` comes from, so the receiving
-/// site orders them against any edit that follows instead of applying whichever delivery happens to arrive
-/// last. They run outside of that transaction: holding the state-object lock across peer traffic would block
-/// every node of this site, including the retry bookkeeping of this add.
-fn finalize_added_sites<'a>(
-    state: &'a SiteReplicationState,
-    local_peer: &'a PeerInfo,
-    service_account_secret_key: &'a str,
-    edit_generation: u64,
-) -> BoxFuture<'a, SiteReplicationErrorSummary> {
+/// The initial sync on record names the sites that lack them, and only the answer of a site takes it off. So a failure
+/// needs no entry in the retry queue, where an edit of a single record would settle it. And a site that has answered gets
+/// nothing again: it may have taken an edit of another site since that has not arrived here.
+fn send_final_records(service_account_secret_key: &str) -> BoxFuture<'_, SiteReplicationErrorSummary> {
     Box::pin(async move {
-        let lost_before = lost_retry_entries();
         let mut errors = SiteReplicationErrorSummary::default();
-        let local_deployment_id = current_deployment_id();
-        let edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
-        for target in state.peers.values() {
-            if target.deployment_id == local_peer.deployment_id || same_identity_endpoint(&target.endpoint, &local_peer.endpoint)
-            {
-                continue;
+        let state = match load_site_replication_state().await {
+            Ok(state) => state,
+            Err(err) => {
+                errors.push_queued(format!("finalize peer sync state failed: {err}"));
+                return errors;
             }
-            let transport = match PeerTransport::for_runtime_peer(target).await {
-                Ok(transport) => transport,
-                Err(err) => {
-                    errors.push_queued(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
-                    enqueue_site_replication_retry_event_for_generation(
-                        target,
-                        SITE_REPLICATION_PEER_EDIT_PATH,
-                        &err,
-                        Some(edit_generation),
-                    )
-                    .await;
-                    continue;
-                }
-            };
-            for peer in state.peers.values() {
-                if let Err(err) = PeerAdminRequest::put(&transport.connection, &edit_path, &state.service_account_access_key)
-                    .with_client(&transport.client)
-                    .send(service_account_secret_key, peer)
-                    .await
-                {
-                    errors.push_queued(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
-                    enqueue_site_replication_retry_event_for_generation(
-                        target,
-                        SITE_REPLICATION_PEER_EDIT_PATH,
-                        &err,
-                        Some(edit_generation),
-                    )
-                    .await;
-                }
+        };
+        let owed = state.pending_initial_sync.iter().flat_map(|sync| &sync.owed_final_records);
+        for target in owed.filter_map(|id| state.peers.get(id)) {
+            if let Err(err) = send_final_records_to(target, service_account_secret_key).await {
+                errors.push_queued(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
             }
         }
-        errors.check_queued(lost_before);
         errors
     })
 }
 
-/// [`finalize_added_sites`] for an add whose node went away before the end. The records can have changed since, so they
-/// are sent as they are now, with a generation of their own.
-fn finalize_added_sites_again<'a>(
-    local_peer: &'a PeerInfo,
-    service_account_secret_key: &'a str,
-) -> BoxFuture<'a, SiteReplicationErrorSummary> {
+/// The edits run outside of any state transaction: holding the state-object lock across peer traffic would block every node
+/// of this site. Each carries the generation of the state that it was read from, so the receiving site orders it against
+/// the edits that follow instead of applying whichever delivery happens to arrive last.
+fn send_final_records_to<'a>(target: &'a PeerInfo, service_account_secret_key: &'a str) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let current = update_site_replication_state(|state| {
-            let edit_generation = next_peer_edit_generation(state);
-            Ok((edit_generation, state.clone()))
-        })
-        .await;
-        match current {
-            Ok((edit_generation, state)) => {
-                finalize_added_sites(&state, local_peer, service_account_secret_key, edit_generation).await
+        let transport = PeerTransport::for_runtime_peer(target).await?;
+        let first = load_site_replication_state().await?;
+        let mut refused = None;
+        for id in first.peers.keys() {
+            // Another node can remove a site meanwhile. The target would take the record of that site for a new member.
+            let state = load_site_replication_state().await?;
+            if !state.peers.contains_key(&target.deployment_id) {
+                return Ok(());
             }
-            Err(err) => {
-                let mut errors = SiteReplicationErrorSummary::default();
-                errors.push(format!("finalize peer sync state failed: {err}"));
-                errors
+            let Some(record) = state.peers.get(id) else {
+                continue;
+            };
+            let edit_path = peer_edit_path_with_fence(current_deployment_id().as_deref(), state.edit_generation);
+            let sent = PeerAdminRequest::put(&transport.connection, &edit_path, &state.service_account_access_key)
+                .with_client(&transport.client)
+                .send(service_account_secret_key, record)
+                .await;
+            match sent {
+                Ok(_) => {}
+                // The next record may fare better. A target that does not answer would only draw this out.
+                Err(err) if peer_answered_request(&err.to_string()) => refused = Some(err),
+                Err(err) => return Err(err),
             }
         }
+        if let Some(err) = refused {
+            return Err(err);
+        }
+
+        let target_id = target.deployment_id.clone();
+        update_site_replication_state_when_changed(move |state| {
+            // A target also acknowledges a record that a later edit has overtaken, without applying it.
+            if state.edit_generation != first.edit_generation || state.updated_at != first.updated_at {
+                return Err(s3_error!(
+                    OperationAborted,
+                    "the records have changed meanwhile, a reconcile pass sends them again"
+                ));
+            }
+            let acknowledged = state
+                .pending_initial_sync
+                .as_mut()
+                .is_some_and(|sync| sync.owed_final_records.remove(&target_id));
+            Ok(if acknowledged {
+                StateCommit::Changed(())
+            } else {
+                StateCommit::Unchanged(())
+            })
+        })
+        .await
     })
 }
 

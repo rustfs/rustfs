@@ -139,12 +139,19 @@ pub struct PendingInitialSync {
     /// This site ran the add. It sends the final records of all sites and its users and bucket settings as well.
     #[serde(default)]
     pub ran_add: bool,
-    /// How often it was taken up and could not be finished.
+    /// How often it was taken up and could not be finished. See [`Self::MAX_ATTEMPTS`].
     #[serde(default)]
     pub attempts: u32,
+    /// The sites that have not acknowledged the final records of that add yet, by deployment id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub owed_final_records: BTreeSet<String>,
 }
 
 impl PendingInitialSync {
+    /// From here on only the final records are still owed. Those are few, and nothing else makes up for them, so they have
+    /// no limit of their own.
+    pub const MAX_ATTEMPTS: u32 = 12;
+
     /// Whether both are records of one sync, however often it was taken up in between.
     pub fn is_same_sync(&self, other: &Self) -> bool {
         self.started_at == other.started_at && self.ran_add == other.ran_add
@@ -648,6 +655,9 @@ fn persist_state_with_origins(
         }
         if !state.enabled() {
             state.pending_initial_sync = None;
+        }
+        if let Some(sync) = state.pending_initial_sync.as_mut() {
+            sync.owed_final_records.retain(|id| state.peers.contains_key(id));
         }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()

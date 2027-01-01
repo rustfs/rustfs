@@ -715,6 +715,7 @@ mod tests {
                 started_at: OffsetDateTime::UNIX_EPOCH,
                 ran_add: false,
                 attempts: 0,
+                owed_final_records: Default::default(),
             }),
             ..Default::default()
         };
