@@ -1513,6 +1513,12 @@ fn is_permanent_bucket_resync_reconcile_error(error: &Error) -> bool {
     }
 }
 
+/// Whether a failed access to the targets or the saved resync state of a bucket may succeed later. What is missing or
+/// damaged stays so.
+pub(crate) fn is_transient_bucket_resync_error(error: &Error) -> bool {
+    !is_benign_missing_bucket_resync_error(error) && !is_permanent_bucket_resync_reconcile_error(error)
+}
+
 async fn reconcile_single_bucket_resync_target_intents(
     pool: &Arc<ecstore_bucket::replication::DynReplicationPool>,
     bucket: &str,

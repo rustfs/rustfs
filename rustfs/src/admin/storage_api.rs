@@ -395,7 +395,8 @@ pub(crate) mod metadata_sys {
             if metadata.bucket_targets_config_json.is_empty() {
                 return Ok(BucketTargets::default());
             }
-            serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(super::Error::other)
+            serde_json::from_slice(&metadata.bucket_targets_config_json)
+                .map_err(|err| super::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
         })
     }
 }
@@ -430,6 +431,7 @@ pub(crate) mod replication {
         merge_incoming_replication_config, repair_previewed_replica_tags, replication_target_arn_deployment_id,
         site_replication_rule_deployment_id,
     };
+    pub(crate) use crate::storage::storage_api::is_transient_bucket_resync_error;
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
     pub(crate) type BucketStats = super::ecstore_bucket::replication::BucketStats;
     pub(crate) type BucketReplicationStats = super::ecstore_bucket::replication::BucketReplicationStats;
