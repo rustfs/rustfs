@@ -80,7 +80,8 @@ pub async fn get_proxy_targets(bucket: &str, object: &str, opts: &ObjectOptions)
 ///
 /// A target that has the object where another does not may simply not know yet that the version was
 /// deleted, and it would replicate the change, and with it the version, back to all others. So the
-/// caller also has to see the object on each of these targets before it changes one.
+/// caller also has to see the same version of the object on each of these targets before it changes
+/// that version on one.
 pub async fn get_proxy_write_targets(bucket: &str, object: &str, opts: &ObjectOptions) -> Vec<Arc<TargetClient>> {
     if opts.proxy_request || opts.proxy_header_set || opts.version_suspended {
         return Vec::new();

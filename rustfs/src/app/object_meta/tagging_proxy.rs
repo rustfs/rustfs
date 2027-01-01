@@ -17,7 +17,7 @@
 //!
 //! Responsible for: re-sending the tagging read, write or delete to each eligible replication
 //! target through the AWS SDK until one has the object, and the proxy metrics. A change goes to a
-//! target only while all targets have the object.
+//! target only while all targets have the same version of the object, and names that version.
 //! NOT responsible for: deciding whether proxying is allowed for the request (the caller checks
 //! that no tag-conditioned authorization ran), or any local tagging.
 //! Upstream: the tagging use cases.
@@ -38,7 +38,7 @@ use rustfs_s3_types::s3_error;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-/// A raw 404 covers NoSuchKey and NoSuchVersion alike; the caller then tries the next target.
+/// A raw 404 covers NoSuchKey and NoSuchVersion alike; a read then tries the next target.
 fn is_not_found<E>(err: &SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
 }
@@ -54,23 +54,52 @@ fn unconfirmed_change() -> ReplicationProxyBlocked {
     ReplicationProxyBlocked::Unconfirmed(s3_error!(ServiceUnavailable, "the tag change could not be confirmed, please retry"))
 }
 
-/// The targets to apply a tag change on, or none unless every target has the object: one that does
-/// not may already have applied the deletion that the others are still waiting for.
-async fn targets_with_object(
+/// Whether all targets answered for the same version of an object. Several targets that do not name
+/// the version leave that open.
+fn is_same_version(answered: &[Option<String>]) -> bool {
+    match answered {
+        [] | [_] => true,
+        [first, others @ ..] => first.is_some() && others.iter().all(|version| version == first),
+    }
+}
+
+/// A tag change that may be proxied: every one of the `targets` has the version to change.
+struct TagChange {
+    targets: Vec<Arc<ProxyTargetClient>>,
+    version_id: Option<String>,
+}
+
+/// Where to send a tag change, or `None` unless every target has the version to change: one that
+/// does not may already have applied the deletion that the others are still waiting for. A request
+/// without a version means the current one, which the targets have to agree on.
+async fn tag_change_for_miss(
     store: &ECStore,
     bucket: &str,
     object: &str,
     opts: &ObjectOptions,
-) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+) -> Result<Option<TagChange>, ReplicationProxyBlocked> {
     let targets = replication_proxy_write_targets_for_miss(store, bucket, object, opts).await?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let mut answered = Vec::with_capacity(targets.len());
     for target in &targets {
         let answer = proxied_request(target, target.get_object_tagging(&target.bucket, object, opts.version_id.clone())).await;
-        if !matches!(answer, Some(Ok(_))) {
+        let Some(Ok(remote)) = answer else {
             debug!(bucket, object, arn = %target.arn, "tagging proxy: not every target has the object");
-            return Ok(Vec::new());
-        }
+            return Ok(None);
+        };
+        answered.push(remote.version_id);
     }
-    Ok(targets)
+    let version_id = match &opts.version_id {
+        Some(requested) => Some(requested.clone()),
+        None if is_same_version(&answered) => answered.pop().flatten(),
+        None => {
+            debug!(bucket, object, "tagging proxy: the targets have different current versions of the object");
+            return Ok(None);
+        }
+    };
+    Ok(Some(TagChange { targets, version_id }))
 }
 
 /// The tag set of `object` from the first replication target that has it; `None` when none does.
@@ -125,7 +154,7 @@ pub(crate) async fn proxy_get_object_tagging(
     Ok(None)
 }
 
-/// Applies `tag_set` to `object` on a replication target if all of them have it.
+/// Applies `tag_set` to `object` on a replication target if all of them have the same version of it.
 pub(crate) async fn proxy_put_object_tagging(
     store: &ECStore,
     bucket: &str,
@@ -133,10 +162,9 @@ pub(crate) async fn proxy_put_object_tagging(
     opts: &ObjectOptions,
     tag_set: &[Tag],
 ) -> Result<Option<()>, ReplicationProxyBlocked> {
-    let targets = targets_with_object(store, bucket, object, opts).await?;
-    if targets.is_empty() {
+    let Some(TagChange { targets, version_id }) = tag_change_for_miss(store, bucket, object, opts).await? else {
         return Ok(None);
-    }
+    };
     let mut tagging = aws_sdk_s3::types::Tagging::builder();
     for tag in tag_set {
         let Ok(sdk_tag) = aws_sdk_s3::types::Tag::builder()
@@ -155,7 +183,7 @@ pub(crate) async fn proxy_put_object_tagging(
         // Not given up when the target goes offline meanwhile, as a read is: it may have applied
         // the change already.
         match target
-            .put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone())
+            .put_object_tagging(&target.bucket, object, version_id.clone(), tagging.clone())
             .await
         {
             Ok(_) => {
@@ -163,7 +191,10 @@ pub(crate) async fn proxy_put_object_tagging(
                 return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
-                debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
+                // The version was deleted there since the lookup, and the other targets may not
+                // know of that deletion yet.
+                debug!(bucket, object, arn = %target.arn, "tagging proxy: target no longer has the object");
+                break;
             }
             Err(err) if is_unanswered(&err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm PutObjectTagging");
@@ -179,29 +210,27 @@ pub(crate) async fn proxy_put_object_tagging(
     Ok(None)
 }
 
-/// Deletes the tags of `object` on a replication target if all of them have it.
+/// Deletes the tags of `object` on a replication target if all of them have the same version of it.
 pub(crate) async fn proxy_delete_object_tagging(
     store: &ECStore,
     bucket: &str,
     object: &str,
     opts: &ObjectOptions,
 ) -> Result<Option<()>, ReplicationProxyBlocked> {
-    let targets = targets_with_object(store, bucket, object, opts).await?;
-    if targets.is_empty() {
+    let Some(TagChange { targets, version_id }) = tag_change_for_miss(store, bucket, object, opts).await? else {
         return Ok(None);
-    }
+    };
     for target in targets {
         // Waited for like the answer to a tag write.
-        match target
-            .delete_object_tagging(&target.bucket, object, opts.version_id.clone())
-            .await
-        {
+        match target.delete_object_tagging(&target.bucket, object, version_id.clone()).await {
             Ok(_) => {
                 record_replication_proxy(bucket, "DeleteObjectTagging", false).await;
                 return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
-                debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
+                // As for a tag write, the other targets are not asked.
+                debug!(bucket, object, arn = %target.arn, "tagging proxy: target no longer has the object");
+                break;
             }
             Err(err) if is_unanswered(&err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm DeleteObjectTagging");
@@ -215,4 +244,25 @@ pub(crate) async fn proxy_delete_object_tagging(
     }
     record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_same_version;
+
+    /// Each target answers a request without a version for its own current one.
+    #[test]
+    fn a_tag_change_needs_one_version_on_all_targets() {
+        let version = |id: &str| Some(id.to_owned());
+        assert!(is_same_version(&[version("v1"), version("v1")]));
+        assert!(!is_same_version(&[version("v2"), version("v1")]));
+        assert!(!is_same_version(&[version("v1"), version("v1"), version("v2")]));
+
+        assert!(!is_same_version(&[version("v1"), None]));
+        assert!(!is_same_version(&[None, version("v1")]));
+        assert!(!is_same_version(&[None, None]));
+
+        assert!(is_same_version(&[version("v1")]));
+        assert!(is_same_version(&[None]));
+    }
 }
