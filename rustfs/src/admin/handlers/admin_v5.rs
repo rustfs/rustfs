@@ -3135,9 +3135,8 @@ mod tests {
         let negotiate = |peer| render_capabilities(intersect_peer_methods(all.clone(), &[peer]), false, false);
         let full = negotiate(current.clone());
         let methods = full["methods"].as_array().unwrap();
-        for legacy in ["GetBucketSettings", "ListBucketSummaries"] {
-            assert!(!methods.contains(&json!(legacy)));
-        }
+        assert!(!methods.contains(&json!("GetBucketSettings")));
+        assert!(methods.contains(&json!("ListBucketSummaries")));
         for (method, other) in [
             ("GetBucketEngine", "ListBucketEngines"),
             ("ListBucketEngines", "GetBucketEngine"),
@@ -3147,6 +3146,8 @@ mod tests {
             let methods = limited["methods"].as_array().unwrap();
             assert!(!methods.contains(&json!(method)));
             assert!(methods.contains(&json!(other)));
+            assert!(methods.contains(&json!("ListBucketSummaries")));
+            assert!(!methods.contains(&json!("GetBucketSettings")));
         }
         let mut old = current;
         old.contract_revision.clear();

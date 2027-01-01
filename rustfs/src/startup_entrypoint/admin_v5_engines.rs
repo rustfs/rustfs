@@ -20,7 +20,7 @@ fn start_node(mode: &str) -> Result<()> {
     // advertisement and its own comparison. Both nodes keep the same methods.
     if mode == "previous" {
         crate::admin::handlers::admin_v5::TEST_PEER_REVISION
-            .set("cd1e13bf0f77600073fee9c56899a4aa09336599fdb0bdbba3c04b07ccbc561e".into())
+            .set("afb95334f4583abc1c5eefa35a06616a0e3aa6379ccb940aa04b1138bed6d05b".into())
             .unwrap();
     }
     run_on_startup_thread(|| {
@@ -179,19 +179,16 @@ async fn check_pair(mode: &str) -> Result<()> {
     for (i, address) in admin.iter().enumerate() {
         let caps = client.read(address, "apiCapabilities").await?;
         let methods = caps["methods"].as_array().unwrap();
-        for existing in ["GetBucketSettings", "ListBucketSummaries"] {
-            assert!(!methods.contains(&json!(existing)), "{mode} node {i}");
-            assert!(
-                !caps["supportedViews"]
-                    .as_array()
-                    .is_some_and(|views| views.iter().any(|v| v["method"] == existing))
-            );
-        }
-        assert!(
-            !caps["features"]
-                .as_array()
-                .is_some_and(|f| f.contains(&json!("BUCKET_SETTINGS_NAVIGATION")))
-        );
+        let views = caps["supportedViews"].as_array().map_or(&[][..], Vec::as_slice);
+        let features = caps["features"].as_array().map_or(&[][..], Vec::as_slice);
+        assert!(!methods.contains(&json!("GetBucketSettings")), "{mode} node {i}");
+        assert!(!views.iter().any(|v| v["method"] == "GetBucketSettings"));
+        assert!(!features.contains(&json!("BUCKET_SETTINGS_NAVIGATION")));
+        let matching = mode != "previous";
+        assert_eq!(methods.contains(&json!("ListBucketSummaries")), matching, "{mode} node {i}");
+        let summaries = views.iter().find(|v| v["method"] == "ListBucketSummaries");
+        assert_eq!(summaries.map(|v| &v["views"]), matching.then_some(&json!(["BASIC", "FULL", "CATALOG"])));
+        assert_eq!(features.contains(&json!("BUCKET_KIND_FILTER")), matching);
         eprintln!("engine capabilities {mode} {i} {caps}");
         if mode == "previous" {
             assert!(methods.is_empty(), "{caps}");
@@ -199,6 +196,10 @@ async fn check_pair(mode: &str) -> Result<()> {
         }
         assert!(methods.contains(&json!(LIST)), "{caps}");
         assert_eq!(methods.contains(&json!(GET)), mode != "disabled");
+        let summary = client.read(address, "bucketSummaries?kind=GENERAL&view=BASIC").await?;
+        assert_eq!(summary["bucketSummaries"][0]["bucket"], "engine-cluster");
+        assert_eq!(summary["bucketSummaries"][0]["kind"], "GENERAL");
+        assert!(summary["bucketSummaries"][0].get("engine").is_none());
         let page = client.read(address, "bucketEngines?engine=object").await?;
         assert_eq!(page["bucketEngines"][0]["bucket"], "engine-cluster");
         if mode == "current" {
