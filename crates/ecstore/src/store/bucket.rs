@@ -58,9 +58,11 @@ impl ReplicatedBucketDeletion {
     /// Whether the bucket with `metadata` is the one that the deletion is about. `persisted` tells whether the metadata
     /// was read or made up.
     fn applies_to(&self, bucket: &str, metadata: &BucketMetadata, persisted: bool) -> Result<bool> {
-        if !persisted || !should_override_created_from_metadata(metadata.created) {
+        if !persisted {
             return Err(unknown_bucket_generation());
         }
+        // Metadata that an early version made up for an existing bucket has the epoch here, and nothing corrects it later.
+        // Every creation records its time, so such a bucket is older than the deletion.
         if metadata.created > self.deleted_at {
             return Ok(false);
         }
@@ -3406,8 +3408,8 @@ impl ECStore {
     /// passed to other nodes with a condition: a node of an older version would ignore it.
     ///
     /// # Errors
-    /// Returns the same deletion failures as `delete_bucket`. An existing bucket whose metadata cannot be read, or does
-    /// not say when it was created, is an error as well.
+    /// Returns the same deletion failures as `delete_bucket`. An existing bucket whose metadata is missing or cannot be
+    /// read is an error as well.
     pub fn delete_replicated_bucket<'a>(
         &'a self,
         bucket: &'a str,
@@ -6068,6 +6070,46 @@ mod tests {
                     .await
                     .expect("the bucket stays");
             }
+        }
+    }
+
+    /// The stored time never changes, so a refusal would leave the bucket here for good.
+    #[tokio::test]
+    async fn a_replicated_deletion_takes_a_bucket_without_a_creation_time_for_an_earlier_one() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "without-a-creation-time";
+        for force in [false, true] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket");
+            let (mut metadata, persisted) = metadata_sys::get_config_from_disk_with_presence_in(&store.ctx, bucket)
+                .await
+                .expect("metadata");
+            assert!(persisted);
+            let deleted_at = OffsetDateTime::now_utc();
+            metadata.created = OffsetDateTime::UNIX_EPOCH;
+            metadata.policy_config_json = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+            metadata.policy_config_updated_at = deleted_at + time::Duration::minutes(1);
+            metadata
+                .save_with_store(store.clone())
+                .await
+                .expect("metadata as an early version left it");
+
+            let refused = store
+                .delete_replicated_bucket(bucket, force, deleted_at, Some(deleted_at))
+                .await
+                .expect_err("the deletion would lose the policy");
+            assert!(matches!(refused, StorageError::BucketNotEmptyWithDetails { .. }), "{refused}");
+            let later = deleted_at + time::Duration::minutes(2);
+            let deleted = store
+                .delete_replicated_bucket(bucket, force, later, Some(later))
+                .await
+                .expect("a deletion after the last change");
+            assert!(deleted);
+            let gone = store.get_bucket_info_from_sets(bucket, &BucketOptions::default()).await;
+            assert!(gone.is_err_and(|err| crate::error::is_err_bucket_not_found(&err)));
         }
     }
 
