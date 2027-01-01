@@ -6,7 +6,7 @@
 pub(in crate::admin::handlers) mod edit;
 
 use super::split_policy_names;
-use crate::admin::handlers::admin_v5::{can_write_local_settings, read_limited_json_body};
+use crate::admin::handlers::admin_v5::{can_write_local_settings, read_limited_json_body, supports_revisioned_writes};
 use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, name};
 use crate::admin::handlers::pagination_v5::{DirectoryPage, valid_id};
@@ -190,9 +190,9 @@ impl Selection {
         // Querying an existing direct grant needs any mapping-list permission.
         // Empty results would also reveal principal existence, so require the
         // corresponding directory permission and an explicit selection.
-        let empty = !self.principals.is_empty() && self.policies.is_empty() && can_write_local_settings(&context.object_store());
-        let empty_users = empty && may_list(directory, false).await?;
-        let empty_groups = empty && may_list(directory, true).await?;
+        let empty = !self.principals.is_empty() && self.policies.is_empty();
+        let empty_users = empty && supports_revisioned_writes(&context.object_store()) && may_list(directory, false).await?;
+        let empty_groups = empty && can_write_local_settings(&context.object_store()) && may_list(directory, true).await?;
         // list_users reads regular users and their direct assignments from
         // the same publication. It omits temporary and service credentials.
         if self.principals.is_empty() || self.principals.iter().any(|p| p.starts_with("users/")) {
@@ -261,15 +261,16 @@ async fn may_list(directory: &DirectoryRequest<'_>, group: bool) -> S3Result<boo
 async fn bind_generations(directory: &DirectoryRequest<'_>, rows: &mut [PolicyBinding]) -> S3Result<()> {
     let context = directory.context()?;
     let store = context.object_store();
-    if !can_write_local_settings(&store) {
+    if !supports_revisioned_writes(&store) {
         return Ok(());
     }
+    let local_groups = can_write_local_settings(&store);
     let iam = context.iam().handle();
     // Keep directory selection and pagination in the cache. Read at most
     // one page of direct assignments and never mix a stale set with a new tag.
     for row in rows.iter_mut() {
         let (kind, id) = row.principal.split_once('/').ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        if id.len() > 250 {
+        if id.len() > 250 || (kind == "groups" && !local_groups) {
             continue;
         }
         let record = iam

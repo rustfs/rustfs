@@ -537,6 +537,9 @@ jobs:
     needs: [ quick-checks, classify-changes ]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      # A publisher-only rerun reuses the previous producer's evidence.
+      evidence_attempt: ${{ github.run_attempt }}
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -585,8 +588,9 @@ jobs:
 
   # DST runs on every full CI event. The daily report records mainline
   # results only: a push, schedule, or manual run on main. Pull requests
-  # and the merge queue stay CI gates. A missing token or publish error
-  # does not change the production-dst verdict or the alert.
+  # and the merge queue stay CI gates. Public publication stays in place
+  # until a live mailbox send is proven. A missing token, publish error,
+  # or email error does not change the production-dst verdict or the alert.
   publish-production-dst-report:
     name: Publish production DST daily report
     needs: [production-dst]
@@ -608,21 +612,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout daily report publisher
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: rustfs/auto-testing
-          ref: main
-          path: auto-testing-publisher
-          fetch-depth: 1
-          persist-credentials: false
-
       - name: Download production DST evidence
         if: always()
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: production-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          name: production-dst-evidence-${{ github.run_number }}-${{ needs.production-dst.outputs.evidence_attempt }}
           path: dst-evidence
 
       - name: Render production DST report
@@ -638,18 +633,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
           REPORT_FILE: artifacts/production-dst-daily-report.md
-          SUITE: production-ecstore
-          SUITE_OUTCOME: ${{ needs.production-dst.result }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
             exit 1
           fi
-          python3 auto-testing-publisher/scripts/publish_daily_report.py \
-            --category dst \
-            --suite "${SUITE}" \
-            --report-file "${REPORT_FILE:-}"
+          DATE="$(date -u +%Y-%m-%d)"
+          REPORT_PATH="reports/dst/${DATE}.md"
+          endpoint="repos/rustfs/performance/contents/${REPORT_PATH}"
+          if ! gh api "${endpoint}" > previous.json; then
+            jq -e '.status == "404"' previous.json >/dev/null
+            echo null > previous.json
+          fi
+          python3 scripts/test_report_delivery.py daily-payload --report-file "${REPORT_FILE}" \
+            --message "report: dst ${DATE}" < previous.json \
+            | gh api --method PUT "${endpoint}" --input - >/dev/null
+
+      - name: Email daily DST report
+        if: always()
+        continue-on-error: true
+        env:
+          REPORT_FILE: artifacts/production-dst-daily-report.md
+          TEST_REPORT_EMAIL_RECIPIENTS: ${{ vars.TEST_REPORT_EMAIL_RECIPIENTS }}
+          TEST_REPORT_SMTP_HOST: ${{ secrets.TEST_REPORT_SMTP_HOST }}
+          TEST_REPORT_SMTP_PORT: ${{ secrets.TEST_REPORT_SMTP_PORT }}
+          TEST_REPORT_SMTP_USERNAME: ${{ secrets.TEST_REPORT_SMTP_USERNAME }}
+          TEST_REPORT_SMTP_PASSWORD: ${{ secrets.TEST_REPORT_SMTP_PASSWORD }}
+          TEST_REPORT_EMAIL_FROM: ${{ secrets.TEST_REPORT_EMAIL_FROM }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test_report_delivery.py email \
+            --report-file "${REPORT_FILE}" \
+            --subject "RustFS DST report (${GITHUB_EVENT_NAME})"
 
   connect-feature-boundaries:
     name: Connect Feature Boundaries

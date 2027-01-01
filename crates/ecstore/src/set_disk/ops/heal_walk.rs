@@ -28,7 +28,6 @@ use super::super::{
 #[cfg(test)]
 use crate::disk::DiskAPI;
 use crate::object_api::ObjectInfo;
-#[cfg(test)]
 use rustfs_filemeta::FileMeta;
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -81,6 +80,10 @@ struct HealWalkCollector {
     batch_objects: usize,
     version_budget: usize,
     include_lifecycle_object_info: bool,
+    /// Explicit admin heal with `remove=true` needs corrupt entries surfaced as
+    /// nil-version items so the per-object heal can decide whether to discard
+    /// them, instead of aborting the whole walk page during decode.
+    emit_corrupt_entries: bool,
     objects: Mutex<Vec<HealWalkObject>>,
     decode_error: Mutex<Option<DiskError>>,
     version_total: AtomicUsize,
@@ -139,6 +142,46 @@ impl HealWalkCollector {
         })
     }
 
+    /// Whether the CRC-checked `meta` block decodes no valid version at all.
+    ///
+    /// An entry whose metadata still decodes any version is partial corruption:
+    /// emitting an unversioned placeholder would let a latest-only read succeed
+    /// and silently skip the damaged version. Listing metadata omits trailing
+    /// `InlineData`, so payload availability is checked when heal reads the full
+    /// index, not here.
+    fn whole_index_unreadable(entry: &MetaCacheEntry, bucket: &str) -> bool {
+        let Ok(meta) = FileMeta::load_without_inline_validation(&entry.metadata) else {
+            return true;
+        };
+        !meta
+            .versions
+            .iter()
+            .any(|version| version.file_info_for_read(bucket, &entry.name).is_ok())
+    }
+
+    /// An unreadable whole-index entry has no exact version selector; keep it
+    /// unversioned instead of posing as the nil version slot.
+    fn corrupt_version(name: &str) -> HealWalkVersion {
+        HealWalkVersion {
+            name: name.to_string(),
+            version_id: None,
+            mod_time_unix_nanos: None,
+            lifecycle_object_info: None,
+            is_delete_marker: false,
+        }
+    }
+
+    fn record_and_bound(&self, name: String, versions: Vec<HealWalkVersion>) {
+        let Some((objs_len, ver_total)) = self.record_object(name, versions) else {
+            return;
+        };
+        // Bound at an object boundary (this object is fully included).
+        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
+            self.truncated.store(true, Ordering::SeqCst);
+            self.cancel.cancel();
+        }
+    }
+
     /// Expand one resolved entry into its versions and record it. Cancels the
     /// walk once EITHER page bound (distinct object names OR expanded versions)
     /// is met — always at a sorted object-key boundary so a heavily-versioned
@@ -158,7 +201,12 @@ impl HealWalkCollector {
         let fiv = match entry.file_info_versions_with_free_versions(&self.bucket) {
             Ok(fiv) => fiv,
             Err(err) => {
-                self.record_decode_error(err);
+                if !self.emit_corrupt_entries || !Self::whole_index_unreadable(&entry, &self.bucket) {
+                    self.record_decode_error(err);
+                    return;
+                }
+                debug!(entry = %entry.name, error = ?err, "heal disk-walk emitting corrupt entry for explicit remove");
+                self.record_and_bound(entry.name.clone(), vec![Self::corrupt_version(&entry.name)]);
                 return;
             }
         };
@@ -184,15 +232,7 @@ impl HealWalkCollector {
             return;
         }
 
-        let Some((objs_len, ver_total)) = self.record_object(entry.name, versions) else {
-            return;
-        };
-
-        // Bound at an object boundary (this object is fully included).
-        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
-            self.truncated.store(true, Ordering::SeqCst);
-            self.cancel.cancel();
-        }
+        self.record_and_bound(entry.name, versions);
     }
 
     /// Collect versions from ALL partial entries across disks, deduplicate by
@@ -201,6 +241,8 @@ impl HealWalkCollector {
     /// returning node that was deleted on the quorum) is surfaced for healing.
     fn ingest_merged(&self, entries: &MetaCacheEntries) {
         let mut name = String::new();
+        let mut corrupt_name = None;
+        let mut decode_error = None;
         let mut seen = HashSet::new();
         let mut versions = Vec::new();
 
@@ -215,6 +257,13 @@ impl HealWalkCollector {
                 Ok(fiv) => fiv,
                 Err(err) => {
                     debug!(entry = %entry.name, error = ?err, "heal disk-walk merged skipped entry with unreadable versions");
+                    if self.emit_corrupt_entries && Self::whole_index_unreadable(entry, &self.bucket) {
+                        if corrupt_name.is_none() {
+                            corrupt_name = Some(entry.name.clone());
+                        }
+                    } else if decode_error.is_none() {
+                        decode_error = Some(err);
+                    }
                     continue;
                 }
             };
@@ -238,18 +287,29 @@ impl HealWalkCollector {
             }
         }
 
-        if versions.is_empty() || name.is_empty() {
+        if let Some(err) = decode_error
+            && (self.emit_corrupt_entries || versions.is_empty())
+        {
+            self.record_decode_error(err);
+            return;
+        }
+        if versions.is_empty() {
+            let Some(unreadable_name) = corrupt_name else {
+                return;
+            };
+            let version = Self::corrupt_version(&unreadable_name);
+            self.record_and_bound(unreadable_name, vec![version]);
+            return;
+        }
+        if corrupt_name.is_some() {
+            self.record_decode_error(rustfs_filemeta::Error::FileCorrupt);
+            return;
+        }
+        if name.is_empty() {
             return;
         }
 
-        let Some((objs_len, ver_total)) = self.record_object(name, versions) else {
-            return;
-        };
-
-        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
-            self.truncated.store(true, Ordering::SeqCst);
-            self.cancel.cancel();
-        }
+        self.record_and_bound(name, versions);
     }
 }
 
@@ -304,6 +364,7 @@ impl SetDisks {
     ///
     /// `min_disks: 1` means the page is produced from WHATEVER disks respond, so a
     /// version on a single surviving disk is still surfaced.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn heal_walk_versions_page(
         &self,
         bucket: &str,
@@ -312,6 +373,7 @@ impl SetDisks {
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
         let disks = self.get_disks_internal().await;
         self.heal_walk_disks_page(
@@ -323,6 +385,7 @@ impl SetDisks {
             batch_objects,
             version_budget,
             include_lifecycle_object_info,
+            emit_corrupt_entries,
         )
         .await
     }
@@ -386,6 +449,7 @@ impl SetDisks {
             batch_objects,
             version_budget,
             include_lifecycle_object_info,
+            false,
         )
         .await
     }
@@ -401,6 +465,7 @@ impl SetDisks {
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
         assert!(batch_objects >= 2, "heal_walk_versions_page requires batch_objects >= 2");
 
@@ -411,6 +476,7 @@ impl SetDisks {
             batch_objects,
             version_budget: version_budget.max(1),
             include_lifecycle_object_info,
+            emit_corrupt_entries: emit_corrupt_entries && self.set_drive_count == 1,
             objects: Mutex::new(Vec::new()),
             decode_error: Mutex::new(None),
             version_total: AtomicUsize::new(0),
@@ -516,6 +582,7 @@ mod tests {
             batch_objects: 2,
             version_budget: 2,
             include_lifecycle_object_info: false,
+            emit_corrupt_entries: false,
             objects: Mutex::new(Vec::new()),
             decode_error: Mutex::new(None),
             version_total: AtomicUsize::new(0),
@@ -602,7 +669,7 @@ mod tests {
             let mut pages = 0;
             loop {
                 let (versions, next, truncated) = set_disks
-                    .heal_walk_versions_page(bucket, prefix, forward.as_deref(), 2, 1, false)
+                    .heal_walk_versions_page(bucket, prefix, forward.as_deref(), 2, 1, false, false)
                     .await
                     .expect("prefix disk walk should succeed");
                 pages += 1;
@@ -701,6 +768,191 @@ mod tests {
             metadata: metadata.marshal_msg().expect("test metadata should encode with a valid CRC"),
             ..Default::default()
         }
+    }
+
+    fn crc_valid_partially_corrupt_entry(name: &str) -> MetaCacheEntry {
+        let mut metadata = FileMeta::new();
+        let mut latest = rustfs_filemeta::FileInfo::new(name, 2, 2);
+        latest.name = name.to_string();
+        latest.volume = "bucket".to_string();
+        latest.version_id = Some(Uuid::from_u128(1));
+        latest.versioned = true;
+        latest.size = 100;
+        latest.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
+        metadata.add_version(latest).expect("healthy latest version");
+        metadata
+            .add_version_filemata(FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(MetaObject {
+                    version_id: Some(Uuid::from_u128(2)),
+                    erasure_algorithm: ErasureAlgo::ReedSolomon,
+                    erasure_m: 2,
+                    erasure_n: 2,
+                    erasure_block_size: 1 << 20,
+                    bitrot_checksum_algo: ChecksumAlgo::HighwayHash,
+                    part_numbers: vec![1],
+                    part_sizes: vec![10],
+                    part_actual_sizes: vec![10, 20],
+                    mod_time: Some(OffsetDateTime::from_unix_timestamp(2).expect("fixture timestamp")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("corrupt older version should be accepted before semantic decoding");
+
+        MetaCacheEntry {
+            name: name.to_string(),
+            metadata: metadata.marshal_msg().expect("test metadata should encode with a valid CRC"),
+            ..Default::default()
+        }
+    }
+
+    fn corrupt_emitting_collector() -> Arc<HealWalkCollector> {
+        Arc::new(HealWalkCollector {
+            bucket: "bucket".to_string(),
+            prefix: String::new(),
+            forward_to: None,
+            batch_objects: 10,
+            version_budget: 100,
+            include_lifecycle_object_info: false,
+            emit_corrupt_entries: true,
+            objects: Mutex::new(Vec::new()),
+            decode_error: Mutex::new(None),
+            version_total: AtomicUsize::new(0),
+            truncated: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    #[test]
+    fn partial_multi_version_corruption_fails_closed_instead_of_emitting_unversioned_entry() {
+        for merged in [false, true] {
+            let collector = corrupt_emitting_collector();
+            let entry = crc_valid_partially_corrupt_entry("partial-object");
+            if merged {
+                collector.ingest_merged(&MetaCacheEntries(vec![Some(entry)]));
+            } else {
+                collector.ingest(entry);
+            }
+
+            let error = collector
+                .take_decode_error()
+                .expect("decode error state should remain readable")
+                .expect("partial multi-version corruption must fail the walk closed");
+            assert_eq!(error, DiskError::FileCorrupt, "merged={merged}");
+            assert!(collector.cancel.is_cancelled(), "merged={merged}");
+            assert!(
+                collector.lock_objects().expect("collector should remain readable").is_empty(),
+                "merged={merged}: a latest-only read would hide the corrupt older version"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_part_checksums_do_not_turn_partial_damage_into_whole_index_corruption() {
+        let mut entry = crc_valid_partially_corrupt_entry("bad-checksums");
+        let mut metadata = FileMeta::load(&entry.metadata).unwrap();
+        let readable = metadata
+            .versions
+            .iter_mut()
+            .find(|v| v.header.version_id == Some(Uuid::from_u128(1)))
+            .unwrap();
+        let mut version = readable.parse_version_meta().unwrap();
+        rustfs_utils::http::insert_bytes(
+            &mut version.object.as_mut().unwrap().meta_sys,
+            rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
+            b"not-json".to_vec(),
+        );
+        *readable = version.try_into().unwrap();
+        assert!(readable.into_fileinfo("bucket", &entry.name, true).is_err());
+        entry.metadata = metadata.marshal_msg().unwrap();
+        assert!(!HealWalkCollector::whole_index_unreadable(&entry, "bucket"));
+    }
+
+    #[test]
+    fn listing_stripped_inline_latest_is_not_whole_index_corruption() {
+        use bytes::Bytes;
+        use rustfs_filemeta::FileInfo;
+
+        let name = "inline-healthy";
+        let mut metadata = FileMeta::new();
+        let mut latest = FileInfo::new(name, 2, 1);
+        latest.name = name.to_string();
+        latest.volume = "bucket".to_string();
+        latest.version_id = Some(Uuid::from_u128(1));
+        latest.versioned = true;
+        latest.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
+        latest.set_inline_data();
+        latest.data = Some(Bytes::from(vec![0x52; 64]));
+        metadata.add_version(latest).expect("healthy inline latest version");
+        metadata
+            .add_version_filemata(FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(MetaObject {
+                    version_id: Some(Uuid::from_u128(2)),
+                    erasure_algorithm: ErasureAlgo::ReedSolomon,
+                    erasure_m: 2,
+                    erasure_n: 2,
+                    erasure_block_size: 1 << 20,
+                    bitrot_checksum_algo: ChecksumAlgo::HighwayHash,
+                    part_numbers: vec![1],
+                    part_sizes: vec![10],
+                    part_actual_sizes: vec![10, 20],
+                    mod_time: Some(OffsetDateTime::from_unix_timestamp(2).expect("fixture timestamp")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("corrupt older version should be accepted before semantic decoding");
+
+        let full = metadata.marshal_msg().expect("fixture metadata should serialize");
+        let (tmp_buf, _major, minor) = FileMeta::check_xl2_v1(&full).expect("valid xl header");
+        let (size, rest) = FileMeta::read_bytes_header(tmp_buf).expect("valid metadata header");
+        let header_len = full.len() - rest.len();
+        let crc_len = if minor >= 2 { 5 } else { 0 };
+        let want = usize::try_from(size).expect("metadata size fits usize") + header_len + crc_len;
+        assert!(want < full.len(), "fixture must carry trailing inline data");
+        let entry = MetaCacheEntry {
+            name: name.to_string(),
+            metadata: full[..want].to_vec(),
+            ..Default::default()
+        };
+
+        assert!(
+            !HealWalkCollector::whole_index_unreadable(&entry, "bucket"),
+            "a listing-stripped healthy inline version still proves the meta block decoded"
+        );
+        let collector = corrupt_emitting_collector();
+        collector.ingest(entry);
+        assert_eq!(
+            collector
+                .take_decode_error()
+                .expect("decode error state should remain readable")
+                .expect("partial corruption beside a healthy inline latest must fail closed"),
+            DiskError::FileCorrupt
+        );
+        assert!(
+            collector.lock_objects().expect("collector should remain readable").is_empty(),
+            "a latest-only inline read must not hide the corrupt older version"
+        );
+    }
+
+    #[test]
+    fn whole_index_corruption_still_emits_unversioned_entry_for_explicit_remove() {
+        let collector = corrupt_emitting_collector();
+        collector.ingest(crc_valid_semantically_corrupt_entry("whole-corrupt"));
+
+        assert!(
+            collector
+                .take_decode_error()
+                .expect("decode error state should remain readable")
+                .is_none(),
+            "whole-index corruption is surfaced to the per-object discard check"
+        );
+        let objects = collector.lock_objects().expect("collector should remain readable");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].versions.len(), 1);
+        assert_eq!(objects[0].versions[0].version_id, None);
     }
 
     fn version(name: &str, id: &str, dm: bool) -> HealWalkVersion {
@@ -815,6 +1067,7 @@ mod tests {
             batch_objects: 1000,
             version_budget: 10_000,
             include_lifecycle_object_info: false,
+            emit_corrupt_entries: false,
             objects: Mutex::new(Vec::new()),
             version_total: AtomicUsize::new(0),
             decode_error: Mutex::new(None),
@@ -891,10 +1144,65 @@ mod tests {
         .expect("corrupt test metadata should be written");
 
         let error = set_disks
-            .heal_walk_versions_page(bucket, "", None, 2, 2, false)
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, false)
             .await
             .expect_err("semantic metadata corruption must fail the heal disk walk");
 
+        assert_eq!(error, DiskError::FileCorrupt);
+    }
+
+    #[tokio::test]
+    async fn heal_walk_single_drive_emits_unreadable_entry_without_selector_for_explicit_remove() {
+        let bucket = "bucket";
+        let object = "corrupt-object";
+        let (temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(1).await;
+        disks[0].make_volume(bucket).await.expect("test bucket should be created");
+        let object_dir = temp_dirs[0].path().join(bucket).join(object);
+        tokio::fs::create_dir_all(&object_dir)
+            .await
+            .expect("test object directory should be created");
+        tokio::fs::write(
+            object_dir.join(crate::disk::STORAGE_FORMAT_FILE),
+            crc_valid_semantically_corrupt_entry(object).metadata,
+        )
+        .await
+        .expect("corrupt test metadata should be written");
+
+        let page = set_disks
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, true)
+            .await
+            .expect("explicit-remove walk should surface the unreadable whole-index entry");
+        assert_eq!(page.0.len(), 1, "one corrupt object should be surfaced");
+        assert_eq!(page.0[0].name, object);
+        assert_eq!(
+            page.0[0].version_id, None,
+            "whole-index corruption must not masquerade as the nil version slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_walk_multi_drive_does_not_emit_unreadable_entry_for_explicit_remove() {
+        let bucket = "bucket";
+        let object = "corrupt-object";
+        let (temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(2).await;
+        for (index, disk) in disks.iter().enumerate() {
+            disk.make_volume(bucket).await.expect("test bucket should be created");
+            let object_dir = temp_dirs[index].path().join(bucket).join(object);
+            tokio::fs::create_dir_all(&object_dir)
+                .await
+                .expect("test object directory should be created");
+            tokio::fs::write(
+                object_dir.join(crate::disk::STORAGE_FORMAT_FILE),
+                crc_valid_semantically_corrupt_entry(object).metadata,
+            )
+            .await
+            .expect("corrupt test metadata should be written");
+        }
+
+        let error = set_disks
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, true)
+            .await
+            .expect_err("multi-drive explicit remove must not emit unreadable entries as nil/absent versions");
         assert_eq!(error, DiskError::FileCorrupt);
     }
 
@@ -969,7 +1277,7 @@ mod tests {
         take_offline(&set_disks, &[0, 1]).await;
 
         let union = set_disks
-            .heal_walk_versions_page(crate::disk::RUSTFS_META_BUCKET, "config/", None, 1000, 10_000, false)
+            .heal_walk_versions_page(crate::disk::RUSTFS_META_BUCKET, "config/", None, 1000, 10_000, false, false)
             .await
             .expect("the union walk accepts the blank replacement's answer");
         assert!(union.0.is_empty(), "the union walk sees no configuration");

@@ -142,13 +142,7 @@ fn ensure_restore_metadata_lock_held(bucket: &str, object: &str, opts: &ObjectOp
         .as_ref()
         .is_some_and(NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode,
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(mode, bucket, object));
     }
     Ok(())
 }

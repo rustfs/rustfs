@@ -6,13 +6,13 @@
 //! current read permissions to any replayed projection.
 
 use super::artifact_v5::root_key;
-use super::operation_claims_v5::{TERMINAL_RETENTION, caller_digest, write_bounded_operation_record};
+use super::operation_claims_v5::{
+    TERMINAL_RETENTION, caller_digest, read_bounded_operation_record, write_bounded_operation_record,
+};
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::app_context_from_envelope;
-use crate::storage::storage_api::{
-    ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
-};
+use crate::storage::storage_api::{ECStore, contract::object::HTTPPreconditions};
 use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
@@ -77,6 +77,13 @@ pub(super) enum IamReplay {
     Awaiting(Permit, IamCacheRevision, Value),
 }
 
+/// A pending object claim can only be completed from independent, exact
+/// publication evidence. It never grants a second admission to write.
+pub(super) enum ObjectReplay {
+    Complete(Value),
+    Verify(Permit),
+}
+
 pub(super) enum Admission {
     Replay(Value),
     Fresh(Permit),
@@ -123,6 +130,26 @@ impl Request {
         let path = key.path(store)?;
         let Some((row, _)) = read(store, &path).await? else { return Ok(None) };
         key.replay(row).await.map(Some)
+    }
+
+    pub(super) async fn lookup_object(&self, store: &Arc<ECStore>) -> S3Result<Option<ObjectReplay>> {
+        let key = self.0.as_ref().ok_or_else(unavailable)?;
+        let path = key.path(store)?;
+        let Some((row, revision)) = read(store, &path).await? else { return Ok(None) };
+        if row.binding != key.binding {
+            return Err(request_id_reused());
+        }
+        if row.result.is_some() || row.awaiting_publication.is_some() {
+            return key.replay(row).await.map(|result| Some(ObjectReplay::Complete(result)));
+        }
+        let pending = Pending {
+            store: store.clone(),
+            path,
+            revision,
+            row,
+            key: key.encryption_key()?,
+        };
+        Ok(Some(ObjectReplay::Verify(Permit(Some(Box::new(pending))))))
     }
 
     pub(super) async fn lookup_iam(&self, store: &Arc<ECStore>) -> S3Result<Option<IamReplay>> {
@@ -220,27 +247,20 @@ impl Key {
 }
 
 async fn read(store: &Arc<ECStore>, path: &str) -> S3Result<Option<(Record, String)>> {
-    let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-        store.clone(),
-        path,
-        &StorageObjectOptions::default(),
-        MAX_BYTES,
-    )
+    read_bounded_operation_record(store, path, MAX_BYTES, unavailable, |row: &Record| {
+        if row.version != 1 || row.attempt.is_nil() || (row.result.is_some() && row.awaiting_publication.is_some()) {
+            return Err(unavailable());
+        }
+        Ok(())
+    })
     .await
-    {
-        Ok(record) => record,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(_) => return Err(unavailable()),
-    };
-    let row: Record = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if row.version != 1 || row.attempt.is_nil() || (row.result.is_some() && row.awaiting_publication.is_some()) {
-        return Err(unavailable());
-    }
-    let revision = info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?;
-    Ok(Some((row, revision)))
 }
 
 impl Permit {
+    pub(super) fn object_attempt(&self) -> S3Result<Uuid> {
+        self.0.as_ref().map(|pending| pending.row.attempt).ok_or_else(unavailable)
+    }
+
     /// Checkpoint the committed generation before asking peers to refresh.
     /// A retry must confirm that exact generation, never execute a second edit.
     pub(super) async fn stage_iam(&mut self, revision: IamCacheRevision, value: &Value) -> S3Result<()> {
@@ -377,6 +397,29 @@ mod tests {
         let mut rebound = row;
         rebound.binding = [4; 32];
         assert!(changed.0.unwrap().replay(rebound).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn object_recovery_can_confirm_only_the_original_attempt_and_cannot_reopen_it() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let id = Uuid::new_v4();
+        let same = || request(&store, 1, id, 7);
+        let Admission::Fresh(owner) = same().begin(&store).await.expect("admit once") else {
+            panic!("new claim")
+        };
+        let Some(ObjectReplay::Verify(pending)) = same().lookup_object(&store).await.expect("pending claim") else {
+            panic!("recover existing claim")
+        };
+        assert_eq!(
+            owner.object_attempt().expect("owner attempt"),
+            pending.object_attempt().expect("recovery attempt")
+        );
+        assert!(request(&store, 1, id, 8).lookup_object(&store).await.is_err());
+        assert!(same().begin(&store).await.is_err());
+        let result = json!({"versionId":"stable"});
+        pending.finish(&result).await.expect("confirmed write");
+        assert!(owner.finish(&json!({"versionId":"stale"})).await.is_err());
+        assert!(matches!(same().lookup_object(&store).await, Ok(Some(ObjectReplay::Complete(value))) if value == result));
     }
 
     #[tokio::test]

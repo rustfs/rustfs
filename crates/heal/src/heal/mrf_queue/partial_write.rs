@@ -736,11 +736,15 @@ impl PartialWrites {
     ) -> (Option<BucketGeneration>, Option<MrfDurableRepairAnchor>) {
         let now = self.runtime.now_instant();
         let mut due_generation = None;
+        let mut oldest_ready = now;
         let mut held = None;
         let mut generations = HashMap::new();
         for (key, entry) in &mut self.entries {
             if !entry.persisted {
                 continue;
+            }
+            if !entry.is_parked() && !entry.attempt_in_flight && entry.intent.kind == MrfKind::PartialWrite {
+                oldest_ready = oldest_ready.min(entry.next_attempt);
             }
             let Some(source) = retirement_source(entry) else {
                 continue;
@@ -780,6 +784,7 @@ impl PartialWrites {
             }
         }
 
+        metrics::gauge!("rustfs_heal_mrf_oldest_ready_seconds").set(now.saturating_duration_since(oldest_ready).as_secs_f64());
         self.retirement_checks
             .retain(|(bucket, incarnation), _| generations.contains_key(&(bucket.as_ref(), *incarnation)));
         for anchor in generations.into_values().flatten().flatten() {
@@ -1506,32 +1511,44 @@ impl PartialWrites {
     ) -> bool {
         let now = self.runtime.now_instant();
         let mut lifecycle_changed = self.probe_unknown_generation(manager, config).await;
+        if self.retry_order.is_empty() {
+            return lifecycle_changed;
+        }
         let cooling_sets = manager.read_quorum_cooling_sets(self.runtime.now_instant());
-        let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets);
+        // Exclude already-owned sets before spending a standby slot. Otherwise
+        // a busy first set could take the only slot on every small replay batch.
+        let mut in_flight = None;
+        if !cooling_sets.is_empty() {
+            in_flight = manager.try_in_flight_durable_mrf_anchors();
+        }
+        let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets, in_flight.as_ref());
         if ready.is_empty() {
             return lifecycle_changed;
         }
-        let in_flight = manager.try_in_flight_durable_mrf_anchors();
+        if cooling_sets.is_empty() {
+            in_flight = manager.try_in_flight_durable_mrf_anchors();
+        }
         let identity_cutoff = self.runtime.now_instant() + MRF_DISPATCH_IDENTITY_START_BUDGET;
         let mut observed_buckets = HashMap::new();
         for key in &ready {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            if entry.attempt_in_flight {
-                if let Some(in_flight) = in_flight.as_ref() {
-                    if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
-                        entry.next_attempt = self.runtime.now_instant() + config.admission_backoff;
-                        continue;
-                    }
-                    // A terminal attempt without proof remains owned by the journal.
-                    // Count that completion once, rather than once per consumer tick.
-                    entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
+            if entry.attempt_in_flight
+                && let Some(in_flight) = in_flight.as_ref()
+            {
+                if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
+                    entry.next_attempt = self.runtime.now_instant() + config.admission_backoff;
                     continue;
                 }
-                if Self::is_cooled_partial_write(entry, &cooling_sets) {
-                    continue;
-                }
+                // A terminal attempt without proof remains owned by the journal.
+                // Count that completion once, rather than once per consumer tick.
+                entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
+                continue;
+            }
+            if in_flight.is_none() && Self::is_cooled_partial_write(entry, &cooling_sets) {
+                metrics::counter!("rustfs_heal_mrf_cooldown_skips_total").increment(1);
+                continue;
             }
             // The observation belongs to this batch. The storage repair
             // still acquires its own fence for the expected incarnation.
@@ -1705,7 +1722,7 @@ impl PartialWrites {
 
     #[cfg(test)]
     fn ready_keys(&mut self, now: HealInstant, limit: usize) -> Vec<PartialWriteKey> {
-        self.ready_keys_for_sets(now, limit, &HashSet::new())
+        self.ready_keys_for_sets(now, limit, &HashSet::new(), None)
     }
 
     fn ready_keys_for_sets(
@@ -1713,8 +1730,20 @@ impl PartialWrites {
         now: HealInstant,
         limit: usize,
         cooling_sets: &HashSet<(usize, usize)>,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
     ) -> Vec<PartialWriteKey> {
         let mut ready = Vec::with_capacity(limit.min(self.entries.len()));
+        let mut standby = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(anchors) = in_flight {
+            seen.extend(
+                anchors
+                    .iter()
+                    .filter(|a| a.kind == MrfKind::PartialWrite)
+                    .filter_map(|a| a.scope),
+            );
+        }
+        let mut cooled_due = 0_u64;
         // Rotation prevents a permanently failing prefix from starving the
         // rest of a backlog larger than one retry interval's batch budget.
         for _ in 0..self.retry_order.len() {
@@ -1739,11 +1768,25 @@ impl PartialWrites {
             if due {
                 // Keep journal ownership and reconcile attempts already in flight.
                 let cooled = !entry.attempt_in_flight && Self::is_cooled_partial_write(entry, cooling_sets);
-                if !cooled {
+                if cooled {
+                    cooled_due += 1;
+                    if in_flight.is_some() && standby.len() < limit && entry.intent.scope.is_some_and(|scope| seen.insert(scope))
+                    {
+                        standby.push(key.clone());
+                    }
+                } else {
                     ready.push(key.clone());
                 }
             }
             self.retry_order.push_back(key);
+        }
+        // Healthy sets get their full batch first. The scheduler still gates
+        // execution until expiry, even if this poll misses the next open gap.
+        let staged = standby.len().min(limit - ready.len());
+        ready.extend(standby.into_iter().take(staged));
+        if cooled_due > 0 {
+            metrics::counter!("rustfs_heal_mrf_cooldown_skips_total")
+                .increment(cooled_due.saturating_sub(u64::try_from(staged).unwrap_or(u64::MAX)));
         }
         ready
     }
@@ -1857,6 +1900,24 @@ pub struct MrfOperatorAcceptance {
 #[cfg(test)]
 fn unix_now_ms() -> u64 {
     HealRuntime::prod().now_unix_millis()
+}
+
+/// Run the real ledger selector on a committed batch without starting storage workers.
+#[cfg(feature = "test-util")]
+pub fn probe_partial_write_replay(
+    intents: Vec<MrfIntent>,
+    limit: usize,
+    cooling: &HashSet<(usize, usize)>,
+    owners: Option<&HashSet<MrfDurableRepairAnchor>>,
+) -> Result<(Vec<Arc<str>>, usize), MrfDurableAdmissionError> {
+    let mut writes = PartialWrites::default();
+    let capacity = intents.len();
+    for intent in intents {
+        writes.admit_with_limits(intent, Some(Uuid::from_u128(1)), capacity, usize::MAX, MrfCheckpointBytes::UNLIMITED)?;
+    }
+    writes.mark_persisted();
+    let keys = writes.ready_keys_for_sets(writes.runtime.now_instant(), limit, cooling, owners);
+    Ok((keys.into_iter().map(|key| key.identity.object).collect(), writes.depth()))
 }
 
 #[cfg(test)]
@@ -2737,6 +2798,162 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn heal_quorum_cooldown_deep_timeout_preserves_mrf_until_rejoin() {
+        use crate::heal::manager::{HealConfig, process_manager_queue_once};
+        use crate::heal::storage_api::HEAL_READ_TIMEOUT;
+        use crate::heal::task::{HealPriority, HealRequest};
+        use rustfs_heal_contracts::heal_channel::{HealRequestSource, HealScanMode};
+        struct ClearFault;
+        impl Drop for ClearFault {
+            fn drop(&mut self) {
+                *HEAL_READ_TIMEOUT.lock().expect("fault lock") = None;
+            }
+        }
+        let dir = tempfile::tempdir().expect("isolated disks");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .build()
+            .await;
+        let bucket = "deep-timeout-rejoin";
+        env.make_bucket(bucket, false).await;
+        let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+        let source = storage
+            .mrf_bucket_incarnation_id(bucket)
+            .await
+            .expect("lookup")
+            .expect("live bucket");
+        let manager = HealManager::new_without_root_recovery_for_test(
+            storage,
+            Some(HealConfig {
+                max_concurrent_heals: 2,
+                set_bulkhead_enable: false,
+                mainline_throttle_enable: false,
+                ..Default::default()
+            }),
+        );
+        let keys = ["timeout-a", "timeout-b"];
+        let mut before = Vec::new();
+        for key in keys {
+            env.put_object_bytes(bucket, key, vec![17; 1024 * 1024]).await;
+            let path = env.disk_paths[0].join(bucket).join(key).join("xl.meta");
+            before.push((path.clone(), tokio::fs::read(path).await.expect("seed metadata")));
+        }
+        env.put_object_bytes(bucket, "repair", vec![99; 128]).await;
+        let missing = env.disk_paths[3].join(bucket).join("repair/xl.meta");
+        tokio::fs::remove_file(&missing).await.expect("create repairable target");
+        let _clear = ClearFault;
+        for count in [1, 3] {
+            *HEAL_READ_TIMEOUT.lock().expect("fault lock") = Some((bucket.into(), count));
+            let mut ids = Vec::new();
+            for key in keys {
+                let mut request = HealRequest::object(bucket.into(), key.into(), None);
+                request.source = HealRequestSource::Scanner;
+                request.priority = HealPriority::Low;
+                request.options.pool_index = Some(0);
+                request.options.set_index = Some(0);
+                request.options.scan_mode = HealScanMode::Deep;
+                ids.push(request.id.clone());
+                assert_eq!(
+                    manager.submit_heal_request(request).await.expect("admit scan"),
+                    HealAdmissionResult::Accepted
+                );
+            }
+            process_manager_queue_once(&manager).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while manager.operations_snapshot().await.active_tasks != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("paired completions");
+            assert_eq!(
+                manager
+                    .read_quorum_cooling_sets(manager.runtime().now_instant())
+                    .contains(&(0, 0)),
+                count == 3
+            );
+            for id in ids {
+                assert!(matches!(
+                    manager.get_task_status(&id).await.expect("status"),
+                    crate::heal::task::HealTaskStatus::Retrying { .. }
+                ));
+                manager.cancel_task(&id).await.expect("cancel retry");
+            }
+        }
+        for (path, bytes) in before {
+            assert_eq!(tokio::fs::read(path).await.expect("retained metadata"), bytes);
+        }
+        let mut item = intent("repair");
+        item.bucket = bucket.into();
+        let mut writes = PartialWrites::default();
+        writes
+            .admit_with_source_incarnation(item, Some(source), 1, 8192)
+            .expect("journal entry");
+        writes.mark_persisted();
+        writes
+            .dispatch_collecting_lifecycle_change(&manager, &MrfConsumerConfig::default())
+            .await;
+        process_manager_queue_once(&manager).await;
+        assert_eq!(manager.get_queue_length().await, 1);
+        assert_eq!(writes.depth(), 1);
+        assert!(!missing.exists());
+        drop(_clear);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cooldown expires");
+        process_manager_queue_once(&manager).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.operations_snapshot().await.active_tasks != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("repair completes");
+        assert!(missing.is_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn heal_quorum_cooldown_stages_one_durable_repair_without_discharge() {
+        let dir = tempfile::tempdir().expect("isolated MRF disks");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .build()
+            .await;
+        let bucket = "partial-write-retention";
+        env.make_bucket(bucket, false).await;
+        let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+        let incarnation = storage
+            .mrf_bucket_incarnation_id(bucket)
+            .await
+            .expect("bucket lookup")
+            .expect("live bucket");
+        let manager = HealManager::new_without_root_recovery_for_test(storage, None);
+        let mut writes = PartialWrites::default();
+        for key in ["waiting-a", "waiting-b", "waiting-c"] {
+            writes
+                .admit_with_source_incarnation(intent(key), Some(incarnation), 3, 8192)
+                .expect("durable entry");
+        }
+        let config = MrfConsumerConfig::default();
+        manager.cool_set_for_test((0, 0));
+        writes.dispatch_collecting_lifecycle_change(&manager, &config).await;
+        assert_eq!(manager.get_queue_length().await, 0, "uncommitted entries must not be staged");
+        writes.mark_persisted();
+        for _ in 0..3 {
+            writes.dispatch_collecting_lifecycle_change(&manager, &config).await;
+            assert_eq!(manager.get_queue_length().await, 1, "one standby per cooling set across dispatches");
+            assert_eq!(manager.try_in_flight_durable_mrf_anchors().expect("owners").len(), 1);
+            assert_eq!(writes.depth(), 3);
+        }
+    }
+
     #[test]
     fn partial_write_retention_preserves_batch_capacity_for_healthy_sets() {
         let mut writes = PartialWrites::default();
@@ -2749,10 +2966,15 @@ mod tests {
         }
         writes.mark_persisted();
         let now = Instant::now();
-        let ready = writes.ready_keys_for_sets(now, 1, &HashSet::from([(0, 0)]));
+        let ready = writes.ready_keys_for_sets(now, 1, &HashSet::from([(0, 0)]), Some(&HashSet::new()));
         assert_eq!(ready[0].identity.object.as_ref(), "healthy");
         assert_eq!(writes.depth(), 2);
-        let ready = writes.ready_keys_for_sets(now, 2, &HashSet::new());
+        let both = HashSet::from([(0, 0), (0, 1)]);
+        assert!(writes.ready_keys_for_sets(now, 1, &both, None).is_empty());
+        let occupied = MrfDurableRepairAnchor::from_intent(&intent("already-queued"), Uuid::new_v4()).expect("scoped owner");
+        let ready = writes.ready_keys_for_sets(now, 1, &both, Some(&HashSet::from([occupied])));
+        assert_eq!(ready[0].identity.object.as_ref(), "healthy", "the second set gets its own standby");
+        let ready = writes.ready_keys_for_sets(now, 2, &HashSet::new(), None);
         assert!(ready.iter().any(|key| key.identity.object.as_ref() == "cooling"));
     }
 

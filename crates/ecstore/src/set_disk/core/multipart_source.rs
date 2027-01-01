@@ -1808,9 +1808,40 @@ pub(in crate::set_disk) async fn recover_source(
     disks: &[Option<DiskStore>],
     fallback_geometry: &SourceGeometry,
     scope: (&str, &str, &str),
+    owned: Option<Vec<Option<MultipartPublicationResult>>>,
+    authority: &ProofVerificationContext,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> Result<SourceRecovery> {
+    recover_source_bound(disks, fallback_geometry, scope, owned, authority, namespace_owner, None).await
+}
+
+/// Only the original authenticated Admin receipt can supply this binding.
+/// A ready certificate is sufficient to identify temporarily offline members,
+/// never to fabricate a restoration or an activation vote.
+pub(in crate::set_disk) struct AdminSourceBinding<'a> {
+    pub ids: &'a [Uuid],
+    pub attempt: Uuid,
+    pub digest: [u8; 32],
+}
+
+pub(in crate::set_disk) async fn recover_admin_source(
+    disks: &[Option<DiskStore>],
+    geometry: &SourceGeometry,
+    scope: (&str, &str, &str),
+    authority: &ProofVerificationContext,
+    binding: AdminSourceBinding<'_>,
+) -> Result<SourceRecovery> {
+    recover_source_bound(disks, geometry, scope, None, authority, None, Some(binding)).await
+}
+
+async fn recover_source_bound(
+    disks: &[Option<DiskStore>],
+    fallback_geometry: &SourceGeometry,
+    scope: (&str, &str, &str),
     mut owned: Option<Vec<Option<MultipartPublicationResult>>>,
     authority: &ProofVerificationContext,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
+    binding: Option<AdminSourceBinding<'_>>,
 ) -> Result<SourceRecovery> {
     let (bucket, object, path) = scope;
     bind_multipart_proof_snapshot(disks, authority)?;
@@ -1861,6 +1892,28 @@ pub(in crate::set_disk) async fn recover_source(
     }
     let mut inspections: Vec<Option<InspectedSlot>> = raw_inspections.iter().map(|res| res.as_ref().ok().cloned()).collect();
     compatible_inspections(&inspections, &ids, &lineage)?;
+    if let Some(expected) = &binding
+        && (expected.attempt.is_nil()
+            || expected.digest != lineage.digest()?
+            || &lineage.geometry != fallback_geometry
+            || expected.ids.len() != ids.len()
+            || ids
+                .iter()
+                .zip(expected.ids)
+                .any(|(actual, expected)| actual.is_some_and(|id| id != *expected))
+            || inspections.iter().flatten().any(|item| {
+                item.snapshot
+                    .as_ref()
+                    .and_then(|s| s.publication.as_ref())
+                    .is_some_and(|p| p.attempt != expected.attempt)
+                    || item
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|round| round.old_attempt != expected.attempt)
+            }))
+    {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
     let q = lineage.geometry.write_quorum();
     let h = lineage.geometry.negative_quorum();
     if owned.is_none() {
@@ -1990,6 +2043,21 @@ pub(in crate::set_disk) async fn recover_source(
     {
         // Disjoint old attempts are not one negative certificate.
         return Err(DiskError::ErasureWriteQuorum);
+    }
+    if let Some(expected) = &binding
+        && let Some(ready) = inspections
+            .iter()
+            .flatten()
+            .filter_map(|inspection| inspection.ready_certificate.as_ref())
+            .find(|certificate| certificate.round == round)
+    {
+        // The full original membership signed this exact round. Require
+        // a fresh Q of Activated responses, without requiring all N online.
+        if ready.disk_ids.as_slice() != expected.ids || round.old_attempt != expected.attempt {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        ready.verify_with_authority(authority, MultipartProofKind::Restored, disks.len())?;
+        return activate_ready_source(disks, &ids, ready, authority, namespace_owner.as_ref()).await;
     }
     let fixed_ids = ids.iter().copied().collect::<Option<Vec<_>>>();
     let mut claims = Vec::new();
@@ -2122,17 +2190,29 @@ pub(in crate::set_disk) async fn recover_source(
         ready.verify_with_authority(authority, MultipartProofKind::Restored, disks.len())?;
         ready
     };
+    activate_ready_source(disks, &ids, &ready, authority, namespace_owner.as_ref()).await
+}
+
+async fn activate_ready_source(
+    disks: &[Option<DiskStore>],
+    ids: &[Option<Uuid>],
+    ready: &MultipartCertificate,
+    authority: &ProofVerificationContext,
+    namespace_owner: Option<&Arc<dyn Send + Sync>>,
+) -> Result<SourceRecovery> {
+    let lineage = &ready.round.lineage;
+    let path = lineage.path.as_str();
+    let q = lineage.geometry.write_quorum();
     for proof in &ready.proofs {
         verify_recovery_shape(proof, MultipartProofKind::Restored, &ready.round)?;
     }
     // A crash after partial activation resumes the persisted common cert.
     // Reinspect current revisions; do not restore an already active head or
     // replay an obsolete per-slot expected state from the certificate.
-    inspections = inspect(disks, path, namespace_owner.as_ref()).await;
-    compatible_inspections(&inspections, &ids, &lineage)?;
+    let inspections = inspect(disks, path, namespace_owner).await;
+    compatible_inspections(&inspections, ids, lineage)?;
     let activated = join_all(disks.iter().zip(&inspections).map(|(disk, inspection)| {
         let certificate = ready.clone();
-        let namespace_owner = namespace_owner.as_ref();
         async move {
             let disk = disk.as_ref()?;
             let expected = inspection.as_ref()?.snapshot.clone()?;
@@ -2152,7 +2232,7 @@ pub(in crate::set_disk) async fn recover_source(
     let mut active_count = 0;
     for (slot, proof) in activated.into_iter().enumerate() {
         let Some(proof) = proof else { continue };
-        verify_slot(&proof, slot, ids[slot], &lineage, authority)?;
+        verify_slot(&proof, slot, ids[slot], lineage, authority)?;
         verify_recovery_shape(&proof, MultipartProofKind::Activated, &ready.round)?;
         active_count += 1;
     }

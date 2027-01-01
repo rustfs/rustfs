@@ -2485,6 +2485,17 @@ impl DefaultObjectUsecase {
 
         let mt2 = metadata.clone();
         opts.user_defined.extend(metadata);
+        if let PutObjectOrigin::S3 { req, .. } = &origin {
+            req.apply_admin_publication(&mut opts.user_defined);
+            opts.admin_publication_id = req.admin_publication_id;
+            opts.admin_upload_commit = req.admin_upload_commit.clone();
+            if req.admin_upload_settlement && req.admin_publication_id.is_some()
+                && let PutObjectCompletion::S3(helper) = completion
+            {
+                // The upload receipt owns this event. Retain request auditing.
+                completion = PutObjectCompletion::S3(helper.suppress_event());
+            }
+        }
         let ec_block_size_hint_resolution = resolve_ec_block_size_hint(
             ec_block_size_hint.as_deref(),
             rustfs_utils::get_env_bool(

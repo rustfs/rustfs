@@ -19,13 +19,13 @@ const WINDOW: Duration = Duration::from_secs(2);
 
 /// Evidence for backing off ordinary object heal within a single erasure set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadQuorumWindow {
-    Witnessed { bucket: String, object: String, until: Instant },
-    Cooling { until: Instant },
+pub enum ReadQuorumWindow<I = Instant> {
+    Witnessed { bucket: String, object: String, until: I },
+    Cooling { until: I },
 }
 
-impl ReadQuorumWindow {
-    pub fn first_failure(bucket: &str, object: &str, now: Instant) -> Self {
+impl<I: Copy + Ord + std::ops::Add<Duration, Output = I>> ReadQuorumWindow<I> {
+    pub fn first_failure(bucket: &str, object: &str, now: I) -> Self {
         Self::Witnessed {
             bucket: bucket.into(),
             object: object.into(),
@@ -33,7 +33,7 @@ impl ReadQuorumWindow {
         }
     }
 
-    pub fn observe_failure(&mut self, bucket: &str, object: &str, now: Instant) {
+    pub fn observe_failure(&mut self, bucket: &str, object: &str, now: I) {
         if self.expires_at() <= now {
             *self = Self::first_failure(bucket, object, now);
         } else if let Self::Witnessed {
@@ -48,13 +48,13 @@ impl ReadQuorumWindow {
         }
     }
 
-    pub fn expires_at(&self) -> Instant {
+    pub fn expires_at(&self) -> I {
         match self {
             Self::Witnessed { until, .. } | Self::Cooling { until } => *until,
         }
     }
 
-    pub fn cooling_until(&self, now: Instant) -> Option<Instant> {
+    pub fn cooling_until(&self, now: I) -> Option<I> {
         match self {
             Self::Cooling { until } if *until > now => Some(*until),
             _ => None,

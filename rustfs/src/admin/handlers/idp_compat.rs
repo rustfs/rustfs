@@ -78,77 +78,34 @@ const IDP_TYPE_OPENID: &str = "openid";
 const IDP_TYPE_LDAP: &str = "ldap";
 
 pub fn register_idp_compat_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    // ---- rustfs/backlog#609 ----
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/import-iam-v2").as_str(),
-        AdminOperation(&ImportIamV2 {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/revoke-tokens/{{user_provider}}").as_str(),
-        AdminOperation(&RevokeTokens {}),
-    )?;
-
-    // ---- rustfs/backlog#610 ----
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp-config/{{idp_type}}").as_str(),
-        AdminOperation(&ListIdpConfig {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp-config/{{idp_type}}/{{name}}").as_str(),
-        AdminOperation(&GetIdpConfig {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/idp-config/{{idp_type}}/{{name}}").as_str(),
-        AdminOperation(&SetIdpConfig {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/idp-config/{{idp_type}}/{{name}}").as_str(),
-        AdminOperation(&SetIdpConfig {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/idp-config/{{idp_type}}/{{name}}").as_str(),
-        AdminOperation(&DeleteIdpConfig {}),
-    )?;
-
-    // ---- rustfs/backlog#616 ----
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/idp/ldap/add-service-account").as_str(),
-        AdminOperation(&AddServiceAccountLdap {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp/ldap/list-access-keys").as_str(),
-        AdminOperation(&ListAccessKeysLdap {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp/ldap/list-access-keys-bulk").as_str(),
-        AdminOperation(&LIST_ACCESS_KEYS_LDAP_BULK),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp/ldap/policy-entities").as_str(),
-        AdminOperation(&ListPolicyEntitiesBuiltin {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/idp/ldap/policy/{{operation}}").as_str(),
-        AdminOperation(&PolicyOperationLdap {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/idp/openid/list-access-keys-bulk").as_str(),
-        AdminOperation(&LIST_ACCESS_KEYS_OPENID_BULK),
-    )?;
-
+    for (method, path, operation) in [
+        // ---- rustfs/backlog#609 ----
+        (Method::PUT, "/v3/import-iam-v2", AdminOperation(&ImportIamV2 {})),
+        (Method::POST, "/v3/revoke-tokens/{user_provider}", AdminOperation(&RevokeTokens {})),
+        // ---- rustfs/backlog#610 ----
+        (Method::GET, "/v3/idp-config/{idp_type}", AdminOperation(&ListIdpConfig {})),
+        (Method::GET, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&GetIdpConfig {})),
+        (Method::PUT, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&SetIdpConfig {})),
+        (Method::POST, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&SetIdpConfig {})),
+        (Method::DELETE, "/v3/idp-config/{idp_type}/{name}", AdminOperation(&DeleteIdpConfig {})),
+        // ---- rustfs/backlog#616 ----
+        (Method::PUT, "/v3/idp/ldap/add-service-account", AdminOperation(&AddServiceAccountLdap {})),
+        (Method::GET, "/v3/idp/ldap/list-access-keys", AdminOperation(&ListAccessKeysLdap {})),
+        (
+            Method::GET,
+            "/v3/idp/ldap/list-access-keys-bulk",
+            AdminOperation(&LIST_ACCESS_KEYS_LDAP_BULK),
+        ),
+        (Method::GET, "/v3/idp/ldap/policy-entities", AdminOperation(&ListPolicyEntitiesBuiltin {})),
+        (Method::POST, "/v3/idp/ldap/policy/{operation}", AdminOperation(&PolicyOperationLdap {})),
+        (
+            Method::GET,
+            "/v3/idp/openid/list-access-keys-bulk",
+            AdminOperation(&LIST_ACCESS_KEYS_OPENID_BULK),
+        ),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

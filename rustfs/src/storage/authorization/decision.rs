@@ -143,16 +143,7 @@ fn authorize_replication_only_put_headers_slow<'a>(
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; what [`authorize_request`]
 /// refuses; then the snapshot's lock or store error.
-pub(crate) fn authorize_bucket_config_mutation<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    action: Action,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_bucket_config_mutation_erased(server_ctx, req.as_dyn_mut(), bucket, action)
-}
-
-fn authorize_bucket_config_mutation_erased<'a>(
+pub(crate) fn authorize_bucket_config_mutation<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -168,20 +159,12 @@ fn authorize_bucket_config_mutation_erased<'a>(
 }
 
 /// Authorizes tag deletion under the IAM repair scope for unreadable stored tags.
-pub(crate) fn authorize_bucket_tag_deletion<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_bucket_tag_deletion_erased(server_ctx, req.as_dyn_mut(), bucket)
-}
-
-fn authorize_bucket_tag_deletion_erased<'a>(
+pub(crate) fn authorize_bucket_tag_deletion<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    Box::pin(rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation_erased(
+    Box::pin(rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation(
         server_ctx,
         req,
         bucket,
@@ -344,6 +327,7 @@ pub(crate) async fn authorize_bucket_setting_read(
     if !matches!(
         action,
         S3Action::GetBucketPolicyAction
+            | S3Action::GetBucketLocationAction
             | S3Action::GetBucketEncryptionAction
             | S3Action::GetBucketCorsAction
             | S3Action::GetBucketTaggingAction
@@ -477,15 +461,7 @@ pub(crate) async fn authorize_write_etag_condition<R: AuthorizationRequest + ?Si
     Ok(())
 }
 
-pub(crate) fn authorize_request_with_location_constraint<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    action: Action,
-    location_constraint: Option<String>,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_request_with_location_constraint_erased(req.as_dyn_mut(), action, location_constraint)
-}
-
-fn authorize_request_with_location_constraint_erased<'a>(
+pub(crate) fn authorize_request_with_location_constraint<'a>(
     req: &'a mut dyn AuthorizationRequest,
     action: Action,
     location_constraint: Option<String>,
@@ -604,13 +580,7 @@ async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> 
 
 /// Checks whether a caller may learn that the current object is absent. Only called
 /// on a terminal read error, after the original object authorization succeeded.
-pub(crate) fn authorize_missing_object_disclosure<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_missing_object_disclosure_erased(req.as_dyn_mut())
-}
-
-fn authorize_missing_object_disclosure_erased<'a>(
+pub(crate) fn authorize_missing_object_disclosure<'a>(
     req: &'a mut dyn AuthorizationRequest,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
@@ -957,15 +927,28 @@ fn authorize_request_with_facts<'a>(
             let evaluation_conditions = probe_evaluation_conditions.as_ref().unwrap_or(&conditions);
             let iam_allowed = {
                 let mut final_args = build_args(&principal, facts, evaluation_conditions);
+                let engine_discovery = settings.is_some() && action == Action::S3Action(S3Action::GetBucketLocationAction);
                 let bucket_tags = settings
                     .filter(|_| prepared.uses_opa())
-                    .map(BucketSettingsSnapshot::tags_for_authorization)
+                    .map(|snapshot| {
+                        if engine_discovery {
+                            snapshot.tags_for_engine_discovery()
+                        } else {
+                            snapshot.tags_for_authorization()
+                        }
+                    })
                     .transpose()
                     .map_err(|_| s3_error!(ServiceUnavailable, "bucket tags unavailable"))?;
-                let allowed = iam_store
-                    .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
-                    .await
-                    .map_err(iam_authorization_error)?;
+                let allowed = if engine_discovery {
+                    iam_store
+                        .try_eval_prepared_for_discovery(&prepared, &final_args, bucket_tags.as_ref())
+                        .await
+                } else {
+                    iam_store
+                        .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
+                        .await
+                }
+                .map_err(iam_authorization_error)?;
                 if !allowed && check_explicit_iam_deny {
                     // Only an implicit IAM denial may fall back to a bucket policy Allow.
                     final_args.deny_only = true;

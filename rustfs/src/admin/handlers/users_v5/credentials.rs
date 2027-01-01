@@ -232,7 +232,7 @@ impl Operation for UserCredentialV5Handler {
         if !is_secret_key_valid(&secret) {
             return Err(s3_error!(InvalidArgument));
         }
-        let guards = IamWrite::acquire(
+        let mut guards = IamWrite::acquire(
             &req,
             &store,
             if condition.is_some() {
@@ -335,13 +335,14 @@ impl Operation for UserCredentialV5Handler {
         }
         tokio::spawn(async move {
             let selected = access.unwrap_or_default();
-            let edit = if guards.site().is_some() {
+            let edit = if guards.publication_lock().is_some() {
                 iam.prepare_user_creation(&id, secret).await
             } else {
                 iam.prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
                     .await
             }
             .map_err(write_error)?;
+            guards.prepare_replication(None).await?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,

@@ -26,7 +26,7 @@ pub(crate) use crate::runtime_sources::{
     current_object_store_handle_for_context, current_ready_iam_handle, current_region,
 };
 #[cfg(test)]
-pub(crate) use crate::runtime_sources::{IamInterface, KmsInterface};
+pub(crate) use crate::runtime_sources::{IamInterface, KmsInterface, NotificationSystemInterface};
 
 pub(crate) fn current_replication_stats_handle_for_context(
     context: Option<&AppContext>,

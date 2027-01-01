@@ -24,9 +24,8 @@ use crate::{
     store::{Key, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetType, build_queued_payload, invalidate_cache_on_connectivity_error, is_connectivity_error,
-        mark_target_disconnected_on_connectivity_error, open_target_queue_store, persist_queued_payload_to_store,
-        with_delivery_deadline,
+        TargetType, build_queued_payload, enqueue_or_return_payload, invalidate_cache_on_connectivity_error,
+        is_connectivity_error, mark_target_disconnected_on_connectivity_error, open_target_queue_store, with_delivery_deadline,
     },
 };
 use async_trait::async_trait;
@@ -587,13 +586,7 @@ impl<E> Target<E> for RedisTarget<E>
 where
     E: PluginEvent,
 {
-    fn replays_queued_payload(&self) -> bool {
-        true
-    }
-
-    fn id(&self) -> TargetID {
-        self.id.clone()
-    }
+    single_queue_target_methods!(clone_box);
 
     async fn is_active(&self) -> Result<bool, TargetError> {
         if !self.is_enabled() {
@@ -624,39 +617,22 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match build_queued_payload(event.as_ref()) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, build_queued_payload(event.as_ref()))? else {
+            debug!(target_id = %self.id, "Event saved to store for Redis target");
+            return Ok(());
         };
 
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
-
-            debug!(target_id = %self.id, "Event saved to store for Redis target");
-            Ok(())
-        } else {
-            if !self.is_enabled() {
-                return Err(TargetError::Disabled);
-            }
-
-            if let Err(err) = self.init_inner().await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-
-            if let Err(err) = self.send_body(queued.body, &queued.meta).await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-
-            Ok(())
+        if !self.is_enabled() {
+            return Err(TargetError::Disabled);
         }
+
+        self.init_inner()
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())?;
+
+        self.send_body(queued.body, &queued.meta)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError> {
@@ -692,35 +668,11 @@ where
         Ok(())
     }
 
-    fn store(&self) -> Option<&(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync)> {
-        self.store.as_deref()
-    }
-
-    fn clone_dyn(&self) -> Box<dyn Target<E> + Send + Sync> {
-        self.clone_box()
-    }
-
     async fn init(&self) -> Result<(), TargetError> {
         if !self.is_enabled() {
             return Ok(());
         }
         self.init_inner().await
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.args.enable
-    }
-
-    fn delivery_snapshot(&self) -> TargetDeliverySnapshot {
-        self.delivery_counters.snapshot(
-            self.store.as_deref().map_or(0, |store| store.len() as u64),
-            // Redis targets record no terminal failures and keep no failed store.
-            0,
-        )
-    }
-
-    fn record_final_failure(&self) {
-        self.delivery_counters.record_final_failure();
     }
 }
 

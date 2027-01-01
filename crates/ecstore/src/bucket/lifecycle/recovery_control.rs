@@ -22,7 +22,7 @@ use super::config_boundary;
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::{Error, Result as EcstoreResult};
 use crate::object_api::ObjectOptions;
-use crate::storage_api_contracts::{list::ListOperations as _, object::HTTPPreconditions};
+use crate::storage_api_contracts::list::ListOperations as _;
 use crate::store::ECStore;
 
 pub const ILM_RECOVERY_CONTROL_SCHEMA: &str = "rustfs-ilm-recovery-control-v1";
@@ -885,21 +885,7 @@ pub async fn save_recovery_control_if_absent(api: Arc<ECStore>, control: &IlmRec
     let object =
         recovery_control_record_object_name(control.identity.protocol, &control_id).map_err(recovery_control_store_error)?;
     let data = control.encode().map_err(recovery_control_store_error)?;
-    config_boundary::save_config_with_opts(
-        api.clone(),
-        &object,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await?;
+    config_boundary::save_config_with_opts(api.clone(), &object, data.clone(), &ObjectOptions::record_write_if_absent()).await?;
     api.record_durable_ilm_decommission_progress(&object, &data).await
 }
 
@@ -1093,15 +1079,7 @@ pub async fn save_recovery_control_if_current(
         api.clone(),
         &object,
         data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(current.etag.clone()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        &ObjectOptions::record_write_if_match(current.etag.clone()),
     )
     .await?;
     api.record_durable_ilm_decommission_progress(&object, &data).await

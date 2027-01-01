@@ -18,22 +18,17 @@
 //! Raw frames stay local: the exported summary contains nonce-bound symbol IDs
 //! and counts only, never symbol text, paths, addresses, or thread metadata.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -47,16 +42,8 @@ pub const MAX_ENVELOPE_BYTES: usize = 16_384;
 pub const MAX_ARCHIVE_BYTES: usize = 524_288;
 pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 pub const MAX_BUILD_FEATURES: usize = 64;
-pub const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-pub const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
-const OUTPUT_MODE: u32 = 0o600;
-
-static PROFILE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub(super) CollectorLease, PROFILE_COLLECTOR_ACTIVE, ProfileError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ProfileTool {
@@ -86,90 +73,36 @@ impl ProfileTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileOutcome {
-    Succeeded,
-    Partial,
-    Failed,
-    Unsupported,
-    Cancelled,
-}
-
-impl ProfileOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Partial => "PARTIAL",
-            Self::Failed => "FAILED",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    #[derive(Deserialize)]
+    pub enum ProfileOutcome {
+        Succeeded => "SUCCEEDED",
+        Partial => "PARTIAL",
+        Failed => "FAILED",
+        Unsupported => "UNSUPPORTED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    UnsupportedTool,
-    UnsupportedVersion,
-    UnsupportedPlatform,
-    Cancelled,
-    CounterReset,
-    InvalidInput,
-    CollectionFailed,
-}
-
-impl ProfileReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::UnsupportedTool => "UNSUPPORTED_TOOL",
-            Self::UnsupportedVersion => "UNSUPPORTED_VERSION",
-            Self::UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
-            Self::Cancelled => "CANCELLED",
-            Self::CounterReset => "COUNTER_RESET",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    #[derive(Deserialize)]
+    pub enum ProfileReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        UnsupportedTool => "UNSUPPORTED_TOOL",
+        UnsupportedVersion => "UNSUPPORTED_VERSION",
+        UnsupportedPlatform => "UNSUPPORTED_PLATFORM",
+        Cancelled => "CANCELLED",
+        CounterReset => "COUNTER_RESET",
+        InvalidInput => "INVALID_INPUT",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ProfileOsFamily,
-    architecture: ProfileArchitecture,
-    build_features: Vec<String>,
-}
+super::provenance::define_provenance!(ProfileProvenance, pub ProfileOsFamily, pub ProfileArchitecture);
 
 impl ProfileProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ProfileOsFamily::current(),
-            architecture: ProfileArchitecture::current(),
-            build_features,
-        }
-    }
-
     pub(crate) fn executable_sha256(&self) -> &str {
         &self.executable_sha256
     }
@@ -192,47 +125,6 @@ impl ProfileProvenance {
             && version(&self.rustfs_version)
             && self.build_features.len() <= MAX_BUILD_FEATURES
             && self.build_features.iter().all(|feature| build_feature(feature))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ProfileOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProfileArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ProfileArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
     }
 }
 
@@ -560,12 +452,7 @@ pub struct SignedProfileExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedProfileExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedProfileExport);
 
 #[derive(Debug, Error)]
 pub enum ProfileError {
@@ -606,6 +493,8 @@ pub enum ProfileError {
     #[error("profile_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+artifact::impl_export_errors!(ProfileError);
 
 pub fn capture_cpu_profile<'a>(
     request: &'a ProfileCaptureRequest,
@@ -1070,10 +959,7 @@ pub fn encode_signed_profile_export(
         return Err(ProfileError::LimitExceeded);
     }
 
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = ProfileEnvelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_bytes, signature_bytes) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -1086,34 +972,15 @@ pub fn encode_signed_profile_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: ProfilePayload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_bytes.len() as u64,
-            sha256: hex_lower(&Sha256::digest(&result_bytes)),
-        },
-    };
-    let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ProfileError::Encoding)?;
-    if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(ProfileError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let signature_bytes = signature_document(key, &device_key_id, &envelope_bytes)?;
-    let decompressed = result_bytes
-        .len()
-        .checked_add(envelope_bytes.len())
-        .and_then(|size| size.checked_add(signature_bytes.len()))
-        .ok_or(ProfileError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(ProfileError::LimitExceeded);
-    }
+    .sign(key, &result_bytes, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(ProfileError::Expired);
     }
 
-    let archive_bytes = archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
+    let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ProfileError::LimitExceeded);
     }
@@ -1135,44 +1002,13 @@ pub fn save_signed_profile_export(
     cancel: &CancellationToken,
 ) -> Result<SavedProfileExport, ProfileError> {
     check_cancel(cancel)?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(ProfileError::InvalidRequest)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let result = (|| {
-        file.write_all(&export.archive_bytes).map_err(ProfileError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ProfileError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(ProfileError::DurabilityAfterCommit(error));
-        }
-        #[cfg(unix)]
-        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
-            return Err(ProfileError::DurabilityAfterCommit(error));
-        }
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedProfileExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    })
 }
 
 impl ProfileCaptureRequest {
@@ -1183,23 +1019,7 @@ impl ProfileCaptureRequest {
         if self.capability != tool.capability() {
             return Err(ProfileError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(ProfileError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(ProfileError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(ProfileError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || self.expires_at_unix <= now_unix
-            || validity > MAX_VALIDITY_SECONDS
-        {
-            return Err(ProfileError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, ProfileError)?;
         if self.duration.is_zero()
             || self.duration > MAX_PROFILE_DURATION
             || self.sample_period.is_zero()
@@ -1217,94 +1037,6 @@ impl ProfileCaptureRequest {
         }
         Ok(())
     }
-}
-
-pub(super) struct CollectorLease;
-
-impl CollectorLease {
-    pub(super) fn acquire() -> Result<Self, ProfileError> {
-        PROFILE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| ProfileError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        PROFILE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfileEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: ProfileTool,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: ProfilePayload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfilePayload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfileSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, ProfileError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| ProfileError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| ProfileError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    let value = URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes());
-    serde_json::to_vec(&ProfileSignature {
-        algorithm: "ES256",
-        key_id,
-        value,
-    })
-    .map_err(|_| ProfileError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, ProfileError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| ProfileError::Encoding)?;
-        writer.write_all(bytes).map_err(ProfileError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| ProfileError::Encoding)
 }
 
 fn timestamp(unix: i64) -> Result<String, ProfileError> {
@@ -1326,30 +1058,5 @@ pub(super) fn check_cancel(cancel: &CancellationToken) -> Result<(), ProfileErro
         Err(ProfileError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
-}
-
-fn map_create_error(error: std::io::Error) -> ProfileError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ProfileError::AlreadyExists
-    } else {
-        ProfileError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ProfileError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ProfileError::AlreadyExists
-    } else {
-        ProfileError::Io(error)
     }
 }

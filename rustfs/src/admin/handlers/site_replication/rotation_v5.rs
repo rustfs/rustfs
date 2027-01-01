@@ -13,7 +13,7 @@ use super::{
     validate_site_replication_admin_request, with_site_replication_state_transaction,
 };
 use crate::admin::handlers::{
-    admin_v5::{deployment_methods, etag_mismatch, read_json_body, single_node_deployment, valid_etag},
+    admin_v5::{deployment_methods, etag_mismatch, read_json_body, valid_etag},
     bucket_settings_v5::present_value,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
     site_resync_v5::{check_context, resource_id},
@@ -229,28 +229,31 @@ async fn authorize(req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<[u8; 32
     Ok(credential_digest(&cred))
 }
 
-async fn submit(req: &AdminRequest, store: &Arc<ECStore>, command: Rotation) -> S3Result<Value> {
+async fn submit(req: AdminRequest, store: Arc<ECStore>, command: Rotation) -> S3Result<Value> {
     let id = command.receipt.request_id;
     let owner = command.receipt.owner;
     if let Some(operation) = command.replay(&load_site_replication_state().await?)? {
         return Ok(operation);
     }
-    if !single_node_deployment(store) || !deployment_methods(req, store).await.contains(&"RotateSiteServiceAccount") {
-        return Err(unavailable());
-    }
     let _lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
-    if authorize(req, store).await? != owner {
-        return Err(s3_error!(AccessDenied));
-    }
-    // The first submitter may have committed while this request waited.
-    if let Some(operation) = command.replay(&load_site_replication_state().await?)? {
-        return Ok(operation);
-    }
-    let (pending, here) = with_site_replication_state_transaction(move |state| command.admit(state)).await?;
-    // Errors after admission leave the original pending rotation for the site
-    // reconciler. Only the persisted acknowledgement set can finish the job.
-    let _ = drive_pending_rotation(&pending, &here, true).await;
-    visible_to(req, store, id, None, owner).await?.ok_or_else(unavailable)
+    super::removal::with_removal_admission(store.clone(), move || async move {
+        if !deployment_methods(&req, &store).await.contains(&"RotateSiteServiceAccount") {
+            return Err(unavailable());
+        }
+        if authorize(&req, &store).await? != owner {
+            return Err(s3_error!(AccessDenied));
+        }
+        // The first submitter may have committed while this request waited.
+        if let Some(operation) = command.replay(&load_site_replication_state().await?)? {
+            return Ok(operation);
+        }
+        let (pending, here) = with_site_replication_state_transaction(move |state| command.admit(state)).await?;
+        // Errors after admission leave the original pending rotation for the site
+        // reconciler. Only the persisted acknowledgement set can finish the job.
+        let _ = drive_pending_rotation(&pending, &here, true).await;
+        visible_to(&req, &store, id, None, owner).await?.ok_or_else(unavailable)
+    })
+    .await
 }
 
 #[async_trait::async_trait]
@@ -261,7 +264,8 @@ impl Operation for RotateSiteServiceAccountV5Handler {
             .object_store();
         let owner = authorize(&req, &store).await?;
         let body: Request = read_json_body(&mut req).await?;
-        let operation = submit(&req, &store, body.prepare(store.id, owner)?).await?;
+        let command = body.prepare(store.id, owner)?;
+        let operation = submit(req, store, command).await?;
         owned_json_response(StatusCode::OK, &operation)
     }
 }

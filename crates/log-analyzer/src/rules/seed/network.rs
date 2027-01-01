@@ -15,66 +15,55 @@
 //! Inter-node network / RPC rules.
 
 use super::super::model::{Rule, Severity::*};
-use super::{all, any, base, contains, field, prefix, strings};
+use super::{Category, all, any, contains, field, prefix, strings};
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("network");
     vec![
         Rule {
             evidence_fields: strings(["peer"]),
-            anchors: strings(["Remote peer operation timeout after"]),
-            ..base(
+            ..category.rule(
                 "peer-rpc-timeout",
                 P2Degraded,
-                "network",
                 "节点间 RPC 超时",
                 prefix("Remote peer operation timeout after"),
                 "节点间 RPC 超时。",
                 "检查网络延迟/丢包与目标节点负载。",
             )
         },
-        Rule {
-            anchors: strings(["server_info timed out after retry"]),
-            ..base(
-                "peer-probe-timeout",
-                P2Degraded,
-                "network",
-                "peer 探活重试后仍超时",
-                contains("server_info timed out after retry"),
-                "peer 探活重试后仍超时。",
-                "检查网络延迟/丢包与目标节点负载。",
-            )
-        },
+        category.rule(
+            "peer-probe-timeout",
+            P2Degraded,
+            "peer 探活重试后仍超时",
+            contains("server_info timed out after retry"),
+            "peer 探活重试后仍超时。",
+            "检查网络延迟/丢包与目标节点负载。",
+        ),
         Rule {
             anchors: strings(["peer request failed"]),
-            ..base(
+            ..category.rule(
                 "internode-signature-mismatch",
                 P1Unavailable,
-                "network",
                 "节点间 RPC 鉴权失败",
                 all([contains("peer request failed"), contains("SignatureDoesNotMatch")]),
                 "节点间 RPC 鉴权失败——各节点 RUSTFS_ACCESS_KEY/SECRET_KEY 不一致,或节点间时钟偏移过大。",
                 "核对各节点凭证环境变量一致;检查 NTP 同步。",
             )
         },
-        Rule {
-            anchors: strings(["RPC auth secret resolution failed"]),
-            ..base(
-                "rpc-secret-resolution",
-                P1Unavailable,
-                "network",
-                "内部 RPC 密钥解析失败",
-                prefix("RPC auth secret resolution failed"),
-                "内部 RPC 密钥解析失败,节点间调用将全部失败。",
-                "检查凭证配置来源(env/文件)完整性。",
-            )
-        },
+        category.rule(
+            "rpc-secret-resolution",
+            P1Unavailable,
+            "内部 RPC 密钥解析失败",
+            prefix("RPC auth secret resolution failed"),
+            "内部 RPC 密钥解析失败,节点间调用将全部失败。",
+            "检查凭证配置来源(env/文件)完整性。",
+        ),
         Rule {
             evidence_fields: strings(["peer", "host"]),
             anchors: strings(["peer_connection_marked_offline"]),
-            ..base(
+            ..category.rule(
                 "peer-connection-offline",
                 P2Degraded,
-                "network",
                 "peer 连接被标记离线",
                 any([
                     contains("peer_connection_marked_offline"),
@@ -84,17 +73,13 @@ pub(super) fn rules() -> Vec<Rule> {
                 "检查目标节点与网络。",
             )
         },
-        Rule {
-            anchors: strings(["Expected number of all hosts"]),
-            ..base(
-                "topology-mismatch",
-                P1Unavailable,
-                "network",
-                "集群成员拓扑不一致",
-                prefix("Expected number of all hosts"),
-                "集群成员拓扑与配置不一致(各节点 volumes 参数不一致/DNS 漂移)。",
-                "逐节点比对启动参数中的 endpoint 列表。",
-            )
-        },
+        category.rule(
+            "topology-mismatch",
+            P1Unavailable,
+            "集群成员拓扑不一致",
+            prefix("Expected number of all hosts"),
+            "集群成员拓扑与配置不一致(各节点 volumes 参数不一致/DNS 漂移)。",
+            "逐节点比对启动参数中的 endpoint 列表。",
+        ),
     ]
 }

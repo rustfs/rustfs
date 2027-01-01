@@ -112,6 +112,41 @@
       "name": "ecstore_validation_blackbox::blackbox_get_restores_body_after_one_shard_file_is_removed"
     },
     {
+      "invariant": "get-exact-quorum-integrity",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::prepared_get_object_metadata_tests::codec_streaming_auto_rejects_stale_frames_at_late_exact_quorum"
+    },
+    {
+      "invariant": "get-unbroken-part-verification",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::prepared_get_object_metadata_tests::full_get_does_not_split_away_legacy_part_verification"
+    },
+    {
+      "invariant": "get-verified-reconstruction-before-emit",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::prepared_get_object_metadata_tests::codec_streaming_lockstep_requires_surplus_or_proof_before_emitting_reconstructed_data"
+    },
+    {
+      "invariant": "get-later-part-integrity",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::ops::multipart::tests::codec_streaming_checks_degraded_later_part_before_success"
+    },
+    {
+      "invariant": "get-metadata-fanout",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::prepared_get_object_metadata_tests::codec_streaming_auto_preserves_quorum_plan_for_excluded_requests"
+    },
+    {
+      "invariant": "heal-exact-quorum-integrity",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::ops::heal::heal_result_report_tests::normal_heal_checks_legacy_part_at_exact_quorum_before_publishing"
+    },
+    {
+      "invariant": "get-verified-repair-admission",
+      "suite": "rustfs-ecstore",
+      "name": "set_disk::read::tests::codec_streaming_repair_evidence_requires_recovered_damage"
+    },
+    {
       "invariant": "range-reconstruction",
       "suite": "rustfs-ecstore",
       "name": "ecstore_validation_blackbox::blackbox_range_read_restores_exact_slice_with_one_offline_disk"

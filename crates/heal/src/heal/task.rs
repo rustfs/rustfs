@@ -14,7 +14,7 @@
 
 use crate::error::{HealErrorClass, classify_heal_error};
 use crate::heal::{
-    DiskError, ErasureSetHealer, HealDiskExt as _,
+    DiskError, ErasureSetHealer, HealDiskExt as _, StorageError,
     erasure_healer::target_outcomes_complete,
     outcome::{
         HealAbortReason, HealDeferredReason, HealExecutionOutcome, HealFailureClass, HealObjectDisposition, HealObjectIdentity,
@@ -310,6 +310,21 @@ impl Default for HealOptions {
 }
 
 impl HealOptions {
+    pub(super) fn to_storage_opts(&self) -> HealOpts {
+        HealOpts {
+            recursive: self.recursive,
+            dry_run: self.dry_run,
+            remove: self.remove_corrupted,
+            recreate: self.recreate_missing,
+            scan_mode: self.scan_mode,
+            update_parity: self.update_parity,
+            no_lock: self.no_lock,
+            read_repair: false,
+            pool: self.pool_index,
+            set: self.set_index,
+        }
+    }
+
     pub(crate) fn set_key(&self) -> Option<String> {
         match (self.pool_index, self.set_index) {
             (Some(pool), Some(set)) => Some(format!("pool_{pool}_set_{set}")),
@@ -1424,12 +1439,20 @@ impl HealTask {
                     HealType::Bucket { bucket } => current_task.heal_bucket(bucket).await,
                     HealType::Prefix { bucket, prefix } => current_task.heal_prefix(bucket, prefix).await,
 
-                    HealType::Metadata { bucket, object } => current_task.heal_metadata(bucket, object).await,
+                    HealType::Metadata { bucket, object } => {
+                        current_task
+                            .heal_single_version(bucket, object, heal_metadata::ObjectRepair::Metadata)
+                            .await
+                    }
                     HealType::ECDecode {
                         bucket,
                         object,
                         version_id,
-                    } => current_task.heal_ec_decode(bucket, object, version_id.as_deref()).await,
+                    } => {
+                        current_task
+                            .heal_single_version(bucket, object, heal_metadata::ObjectRepair::EcDecode(version_id.as_deref()))
+                            .await
+                    }
                     HealType::DeleteMarkerPurge {
                         bucket,
                         object,
@@ -1750,8 +1773,9 @@ impl HealTask {
     }
 
     pub(super) async fn record_result_item(&self, result: HealResultItem) {
-        let seq = self.next_item_seq.fetch_add(1, Ordering::Relaxed);
         let mut result_items = self.result_items.write().await;
+        // A writer cancelled while waiting must not consume a sequence.
+        let seq = self.next_item_seq.fetch_add(1, Ordering::Relaxed);
         if result_items.len() < MAX_RETAINED_HEAL_RESULT_ITEMS {
             result_items.push_back((seq, result));
         } else {

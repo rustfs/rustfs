@@ -1461,6 +1461,7 @@ pub mod refresh_iam_cache_request {
         UserAbsent = 3,
         UserAccess = 4,
         UserAccessAbsent = 5,
+        PolicyAbsent = 6,
     }
     impl Target {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -1475,6 +1476,7 @@ pub mod refresh_iam_cache_request {
                 Self::UserAbsent => "USER_ABSENT",
                 Self::UserAccess => "USER_ACCESS",
                 Self::UserAccessAbsent => "USER_ACCESS_ABSENT",
+                Self::PolicyAbsent => "POLICY_ABSENT",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1486,6 +1488,7 @@ pub mod refresh_iam_cache_request {
                 "USER_ABSENT" => Some(Self::UserAbsent),
                 "USER_ACCESS" => Some(Self::UserAccess),
                 "USER_ACCESS_ABSENT" => Some(Self::UserAccessAbsent),
+                "POLICY_ABSENT" => Some(Self::PolicyAbsent),
                 _ => None,
             }
         }

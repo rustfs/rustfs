@@ -1173,6 +1173,18 @@ fn smoke_fuzz_mrf_startup_replay_recovery_issue_10949() {
 }
 
 #[test]
+fn smoke_fuzz_startup_latch_recovery_siblings() {
+    let mut seeds = synthetic_corpus(0x1094_951B_11A6, 192);
+    seeds.push(vec![0u8; 128]);
+    seeds.push(vec![1u8; 128]);
+    seeds.push(vec![0xFFu8; 128]);
+    seeds.push((0u8..=255u8).collect());
+    for input in &seeds {
+        rustfs_fuzz::fuzz_startup_latch_recovery(input);
+    }
+}
+
+#[test]
 fn smoke_fuzz_post_policy_lifetime_issue_10856() {
     rustfs_fuzz::verify_post_policy_lifetime_boundaries();
     for input in synthetic_corpus(0x1085_6000_0001, 128) {

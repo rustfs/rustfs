@@ -15,6 +15,37 @@
 //! S3 Vectors REST JSON boundary and stateless pagination codec.
 //! Authentication and storage orchestration remain in the host service.
 
+// Declaration order is the wire operation list and the gateway's Action index.
+// Tag operations use the claimed /tags path; all others use POST /<operation>.
+macro_rules! vector_operations {
+    ($define:ident) => {
+        $define! {
+            CreateIndex(CreateIndexInput, CreateIndexOutput),
+            CreateVectorBucket(CreateVectorBucketInput, CreateVectorBucketOutput),
+            DeleteIndex(DeleteIndexInput, DeleteIndexOutput),
+            DeleteVectorBucket(DeleteVectorBucketInput, DeleteVectorBucketOutput),
+            DeleteVectorBucketPolicy(DeleteVectorBucketPolicyInput, DeleteVectorBucketPolicyOutput),
+            DeleteVectors(DeleteVectorsInput, DeleteVectorsOutput),
+            GetIndex(GetIndexInput, GetIndexOutput),
+            GetVectorBucket(GetVectorBucketInput, GetVectorBucketOutput),
+            GetVectorBucketPolicy(GetVectorBucketPolicyInput, GetVectorBucketPolicyOutput),
+            GetVectors(GetVectorsInput, GetVectorsOutput),
+            ListIndexes(ListIndexesInput, ListIndexesOutput),
+            ListTagsForResource(ListTagsForResourceInput, ListTagsForResourceOutput) tags(GET),
+            ListVectorBuckets(ListVectorBucketsInput, ListVectorBucketsOutput),
+            ListVectors(ListVectorsInput, ListVectorsOutput),
+            PutVectorBucketDefaultIndexMode(PutVectorBucketDefaultIndexModeInput, PutVectorBucketDefaultIndexModeOutput),
+            PutVectorBucketPolicy(PutVectorBucketPolicyInput, PutVectorBucketPolicyOutput),
+            PutVectors(PutVectorsInput, PutVectorsOutput),
+            QueryVectors(QueryVectorsInput, QueryVectorsOutput),
+            TagResource(TagResourceInput, TagResourceOutput) tags(POST),
+            UntagResource(UntagResourceInput, UntagResourceOutput) tags(DELETE),
+            UpdateIndexMode(UpdateIndexModeInput, UpdateIndexModeOutput),
+            UpdateMetadataConfiguration(UpdateMetadataConfigurationInput, UpdateMetadataConfigurationOutput),
+        }
+    };
+}
+
 pub mod dto;
 mod error;
 pub mod gateway;
@@ -32,191 +63,50 @@ use dto::*;
 use http::{HeaderValue, StatusCode};
 use validation::Validate;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    CreateIndex,
-    CreateVectorBucket,
-    DeleteIndex,
-    DeleteVectorBucket,
-    DeleteVectorBucketPolicy,
-    DeleteVectors,
-    GetIndex,
-    GetVectorBucket,
-    GetVectorBucketPolicy,
-    GetVectors,
-    ListIndexes,
-    ListTagsForResource,
-    ListVectorBuckets,
-    ListVectors,
-    PutVectorBucketDefaultIndexMode,
-    PutVectorBucketPolicy,
-    PutVectors,
-    QueryVectors,
-    TagResource,
-    UntagResource,
-    UpdateIndexMode,
-    UpdateMetadataConfiguration,
-}
-
-impl Operation {
-    pub const ALL: [Self; 22] = [
-        Self::CreateIndex,
-        Self::CreateVectorBucket,
-        Self::DeleteIndex,
-        Self::DeleteVectorBucket,
-        Self::DeleteVectorBucketPolicy,
-        Self::DeleteVectors,
-        Self::GetIndex,
-        Self::GetVectorBucket,
-        Self::GetVectorBucketPolicy,
-        Self::GetVectors,
-        Self::ListIndexes,
-        Self::ListTagsForResource,
-        Self::ListVectorBuckets,
-        Self::ListVectors,
-        Self::PutVectorBucketDefaultIndexMode,
-        Self::PutVectorBucketPolicy,
-        Self::PutVectors,
-        Self::QueryVectors,
-        Self::TagResource,
-        Self::UntagResource,
-        Self::UpdateIndexMode,
-        Self::UpdateMetadataConfiguration,
-    ];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::CreateIndex => "CreateIndex",
-            Self::CreateVectorBucket => "CreateVectorBucket",
-            Self::DeleteIndex => "DeleteIndex",
-            Self::DeleteVectorBucket => "DeleteVectorBucket",
-            Self::DeleteVectorBucketPolicy => "DeleteVectorBucketPolicy",
-            Self::DeleteVectors => "DeleteVectors",
-            Self::GetIndex => "GetIndex",
-            Self::GetVectorBucket => "GetVectorBucket",
-            Self::GetVectorBucketPolicy => "GetVectorBucketPolicy",
-            Self::GetVectors => "GetVectors",
-            Self::ListIndexes => "ListIndexes",
-            Self::ListTagsForResource => "ListTagsForResource",
-            Self::ListVectorBuckets => "ListVectorBuckets",
-            Self::ListVectors => "ListVectors",
-            Self::PutVectorBucketDefaultIndexMode => "PutVectorBucketDefaultIndexMode",
-            Self::PutVectorBucketPolicy => "PutVectorBucketPolicy",
-            Self::PutVectors => "PutVectors",
-            Self::QueryVectors => "QueryVectors",
-            Self::TagResource => "TagResource",
-            Self::UntagResource => "UntagResource",
-            Self::UpdateIndexMode => "UpdateIndexMode",
-            Self::UpdateMetadataConfiguration => "UpdateMetadataConfiguration",
+macro_rules! define_protocol {
+    ($($name:ident($input:ty, $output:ty) $(tags($method:ident))?),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Operation {
+            $($name,)+
         }
-    }
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Request {
-    CreateIndex(CreateIndexInput),
-    CreateVectorBucket(CreateVectorBucketInput),
-    DeleteIndex(DeleteIndexInput),
-    DeleteVectorBucket(DeleteVectorBucketInput),
-    DeleteVectorBucketPolicy(DeleteVectorBucketPolicyInput),
-    DeleteVectors(DeleteVectorsInput),
-    GetIndex(GetIndexInput),
-    GetVectorBucket(GetVectorBucketInput),
-    GetVectorBucketPolicy(GetVectorBucketPolicyInput),
-    GetVectors(GetVectorsInput),
-    ListIndexes(ListIndexesInput),
-    ListTagsForResource(ListTagsForResourceInput),
-    ListVectorBuckets(ListVectorBucketsInput),
-    ListVectors(ListVectorsInput),
-    PutVectorBucketDefaultIndexMode(PutVectorBucketDefaultIndexModeInput),
-    PutVectorBucketPolicy(PutVectorBucketPolicyInput),
-    PutVectors(PutVectorsInput),
-    QueryVectors(QueryVectorsInput),
-    TagResource(TagResourceInput),
-    UntagResource(UntagResourceInput),
-    UpdateIndexMode(UpdateIndexModeInput),
-    UpdateMetadataConfiguration(UpdateMetadataConfigurationInput),
-}
+        impl Operation {
+            pub const ALL: [Self; 22] = [$(Self::$name,)+];
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Response {
-    CreateIndex(CreateIndexOutput),
-    CreateVectorBucket(CreateVectorBucketOutput),
-    DeleteIndex(DeleteIndexOutput),
-    DeleteVectorBucket(DeleteVectorBucketOutput),
-    DeleteVectorBucketPolicy(DeleteVectorBucketPolicyOutput),
-    DeleteVectors(DeleteVectorsOutput),
-    GetIndex(GetIndexOutput),
-    GetVectorBucket(GetVectorBucketOutput),
-    GetVectorBucketPolicy(GetVectorBucketPolicyOutput),
-    GetVectors(GetVectorsOutput),
-    ListIndexes(ListIndexesOutput),
-    ListTagsForResource(ListTagsForResourceOutput),
-    ListVectorBuckets(ListVectorBucketsOutput),
-    ListVectors(ListVectorsOutput),
-    PutVectorBucketDefaultIndexMode(PutVectorBucketDefaultIndexModeOutput),
-    PutVectorBucketPolicy(PutVectorBucketPolicyOutput),
-    PutVectors(PutVectorsOutput),
-    QueryVectors(QueryVectorsOutput),
-    TagResource(TagResourceOutput),
-    UntagResource(UntagResourceOutput),
-    UpdateIndexMode(UpdateIndexModeOutput),
-    UpdateMetadataConfiguration(UpdateMetadataConfigurationOutput),
-}
-
-impl Request {
-    pub fn operation(&self) -> Operation {
-        match self {
-            Self::CreateIndex(_) => Operation::CreateIndex,
-            Self::CreateVectorBucket(_) => Operation::CreateVectorBucket,
-            Self::DeleteIndex(_) => Operation::DeleteIndex,
-            Self::DeleteVectorBucket(_) => Operation::DeleteVectorBucket,
-            Self::DeleteVectorBucketPolicy(_) => Operation::DeleteVectorBucketPolicy,
-            Self::DeleteVectors(_) => Operation::DeleteVectors,
-            Self::GetIndex(_) => Operation::GetIndex,
-            Self::GetVectorBucket(_) => Operation::GetVectorBucket,
-            Self::GetVectorBucketPolicy(_) => Operation::GetVectorBucketPolicy,
-            Self::GetVectors(_) => Operation::GetVectors,
-            Self::ListIndexes(_) => Operation::ListIndexes,
-            Self::ListTagsForResource(_) => Operation::ListTagsForResource,
-            Self::ListVectorBuckets(_) => Operation::ListVectorBuckets,
-            Self::ListVectors(_) => Operation::ListVectors,
-            Self::PutVectorBucketDefaultIndexMode(_) => Operation::PutVectorBucketDefaultIndexMode,
-            Self::PutVectorBucketPolicy(_) => Operation::PutVectorBucketPolicy,
-            Self::PutVectors(_) => Operation::PutVectors,
-            Self::QueryVectors(_) => Operation::QueryVectors,
-            Self::TagResource(_) => Operation::TagResource,
-            Self::UntagResource(_) => Operation::UntagResource,
-            Self::UpdateIndexMode(_) => Operation::UpdateIndexMode,
-            Self::UpdateMetadataConfiguration(_) => Operation::UpdateMetadataConfiguration,
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($name),)+
+                }
+            }
         }
-    }
-    fn validate(&self, region: &str) -> Result<(), ProtocolError> {
-        match self {
-            Self::CreateIndex(input) => input.validate("", region),
-            Self::CreateVectorBucket(input) => input.validate("", region),
-            Self::DeleteIndex(input) => input.validate("", region),
-            Self::DeleteVectorBucket(input) => input.validate("", region),
-            Self::DeleteVectorBucketPolicy(input) => input.validate("", region),
-            Self::DeleteVectors(input) => input.validate("", region),
-            Self::GetIndex(input) => input.validate("", region),
-            Self::GetVectorBucket(input) => input.validate("", region),
-            Self::GetVectorBucketPolicy(input) => input.validate("", region),
-            Self::GetVectors(input) => input.validate("", region),
-            Self::ListIndexes(input) => input.validate("", region),
-            Self::ListTagsForResource(input) => input.validate("", region),
-            Self::ListVectorBuckets(input) => input.validate("", region),
-            Self::ListVectors(input) => input.validate("", region),
-            Self::PutVectorBucketDefaultIndexMode(input) => input.validate("", region),
-            Self::PutVectorBucketPolicy(input) => input.validate("", region),
-            Self::PutVectors(input) => input.validate("", region),
-            Self::QueryVectors(input) => input.validate("", region),
-            Self::TagResource(input) => input.validate("", region),
-            Self::UntagResource(input) => input.validate("", region),
-            Self::UpdateIndexMode(input) => input.validate("", region),
-            Self::UpdateMetadataConfiguration(input) => input.validate("", region),
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Request {
+            $($name($input),)+
         }
-    }
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Response {
+            $($name($output),)+
+        }
+
+        impl Request {
+            pub fn operation(&self) -> Operation {
+                match self {
+                    $(Self::$name(_) => Operation::$name,)+
+                }
+            }
+
+            fn validate(&self, region: &str) -> Result<(), ProtocolError> {
+                match self {
+                    $(Self::$name(input) => input.validate("", region),)+
+                }
+            }
+        }
+    };
 }
+
+vector_operations!(define_protocol);
 
 impl Response {
     pub fn body_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
