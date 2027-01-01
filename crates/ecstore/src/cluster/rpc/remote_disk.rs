@@ -14011,15 +14011,6 @@ mod tests {
             .expect("bind verification peer");
         *peer.peer.verify_disk.lock().expect("read fixture") = Some(drive);
 
-        let other = missing_read_set(&peer, format.clone()).await;
-        assert!(
-            read_config_no_lock_preserve_empty_with_metadata_no_repair(other.clone(), "pool.bin.backup")
-                .await
-                .is_err()
-        );
-        assert_eq!(peer.peer.read_all_calls(), 0, "unrelated metadata must not probe missing disks");
-        assert!(other.disks.read().await[0].is_none());
-
         for (object, retry) in [
             (POOL_META_NAME, false),
             (POOL_META_IDENTITY_NAME, false),
@@ -14027,15 +14018,14 @@ mod tests {
         ] {
             let set = missing_read_set(&peer, format.clone()).await;
             if retry {
-                // The peer finishes formatting between the identity and pool reads.
+                // An earlier GET failed while the peer was still formatting.
                 peer.peer.fail_format_reads.store(true, Ordering::Release);
-                let failed =
-                    read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), POOL_META_IDENTITY_NAME).await;
+                assert!(set.get_disks_for_data_read().await[0].is_none());
                 peer.peer.fail_format_reads.store(false, Ordering::Release);
-                assert!(failed.is_err() && set.disks.read().await[0].is_none());
                 assert!(peer.peer.read_all_calls() > 2, "the initial probe must reach the unavailable peer");
             }
             let probes = peer.peer.read_all_calls();
+            set.refresh_missing_disks_for_startup().await;
             let result = read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), object).await;
             let disk = set.disks.read().await[0]
                 .clone()
@@ -14044,6 +14034,73 @@ mod tests {
             assert!(matches!(result, Err(crate::error::Error::ConfigNotFound)), "{object}: {result:?}");
             assert_eq!(peer.peer.read_all_calls(), probes + 1, "validate the returning peer once");
             disk.close().await.expect("close reconnected disk");
+        }
+        peer.stop().await;
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn startup_refresh_rechecks_missing_slots_after_a_cancelled_or_failed_sweep() {
+        runtime_sources::ensure_test_rpc_secret();
+        let mut format = crate::layout::format::FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        for (cancel, fail) in [(true, false), (false, true), (false, false)] {
+            let peer = TestGrpcPeer::spawn(Bytes::from(format.to_json().expect("serialize format")), Bytes::new())
+                .await
+                .expect("bind probe peer");
+            let set = missing_read_set(&peer, format.clone()).await;
+            let gate = peer.peer.pause_next_format_read();
+            let reader = Arc::clone(&set);
+            let pending = tokio::spawn(async move { reader.get_disks_for_data_read().await[0].is_none() });
+            time::timeout(Duration::from_secs(2), gate.entered.notified())
+                .await
+                .expect("wait for GET probe");
+            let mut startup = std::pin::pin!(set.refresh_missing_disks_for_startup());
+            assert!(futures::poll!(&mut startup).is_pending());
+            if cancel {
+                pending.abort();
+                assert!(pending.await.expect_err("GET probe should be cancelled").is_cancelled());
+                gate.release.cancel();
+            } else {
+                peer.peer.fail_format_reads.store(fail, Ordering::Release);
+                gate.release.cancel();
+                assert_eq!(pending.await.expect("GET probe must finish"), fail);
+                peer.peer.fail_format_reads.store(false, Ordering::Release);
+            }
+            let missing = cancel || fail;
+            assert_eq!(set.disks.read().await[0].is_none(), missing);
+            let probes = peer.peer.read_all_calls();
+            startup.await;
+            let disk = set.disks.read().await[0]
+                .clone()
+                .expect("startup must validate the still-missing slot");
+            assert_eq!(peer.peer.read_all_calls(), probes + u32::from(missing));
+            assert_eq!(disk.get_disk_id().await.expect("read disk ID"), Some(format.erasure.this));
+            disk.close().await.expect("close disk");
+            peer.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn read_only_pool_metadata_does_not_wait_for_remote_disks() {
+        runtime_sources::ensure_test_rpc_secret();
+        let mut format = crate::layout::format::FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        let peer = TestGrpcPeer::spawn(Bytes::from(format.to_json().expect("serialize format")), Bytes::new())
+            .await
+            .expect("bind probe peer");
+        for object in [
+            crate::core::pools::POOL_META_NAME,
+            crate::core::pools::POOL_META_IDENTITY_NAME,
+            "pool.bin.backup",
+        ] {
+            let set = missing_read_set(&peer, format.clone()).await;
+            let result =
+                crate::config::com::read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), object).await;
+            assert!(result.is_err());
+            assert_eq!(peer.peer.read_all_calls(), 0, "a read-only admission must not probe a remote drive");
+            assert!(set.disks.read().await[0].is_none());
         }
         peer.stop().await;
     }

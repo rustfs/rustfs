@@ -1313,7 +1313,21 @@ impl ECStore {
                     .first()
                     .ok_or_else(|| Error::other("startup has no storage pools"))?;
                 let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
-                Some(Arc::new(lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?))
+                let writer = Arc::new(lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?);
+                // A peer may finish formatting while we wait for the writer fence.
+                // Probe the distinct metadata sets concurrently before deriving
+                // CAS tokens, without adding probe time to read-only admission.
+                let sets = self.pools.iter().flat_map(|pool| {
+                    let metadata = pool.get_disks_by_key(crate::core::pools::POOL_META_NAME);
+                    let identity = pool.get_disks_by_key(crate::core::pools::POOL_META_IDENTITY_NAME);
+                    let separate_identity = (!Arc::ptr_eq(&metadata, &identity)).then_some(identity);
+                    std::iter::once(metadata).chain(separate_identity)
+                });
+                futures::future::join_all(sets.map(|set| async move { set.refresh_missing_disks_for_startup().await })).await;
+                if writer.is_lock_lost() || writer.is_released() {
+                    return Err(Error::other("startup pool metadata fence was lost during disk refresh"));
+                }
+                Some(writer)
             } else {
                 None
             };
