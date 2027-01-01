@@ -136,7 +136,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
             let encoded = serde_json::to_vec(&backup)
                 .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode object catalog backup: {error}")))?;
             if encoded.len() > OBJECT_CATALOG_BACKUP_MAX_SIZE {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "object catalog backup exceeds the maximum encoded size of {OBJECT_CATALOG_BACKUP_MAX_SIZE} bytes"
                 )));
             }
@@ -331,7 +331,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
                 || expected_catalog_etag.is_some_and(str::is_empty)
             {
-                return Err(TableCatalogStoreError::Invalid("catalog restore request identity is invalid".to_string()));
+                return Err(invalid("catalog restore request identity is invalid"));
             }
             let guards = self.acquire_object_backup_fence(table_bucket).await?;
             let fence = Self::object_backup_mutation_fence(&guards);
@@ -349,9 +349,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                 .filter(|etag| !etag.is_empty())
                 .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog backup has no usable ETag".to_string()))?;
             if backup.backup_id != backup_id {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup identity does not match its request".to_string(),
-                ));
+                return Err(invalid("catalog backup identity does not match its request"));
             }
             let request_fingerprint =
                 restore_request_fingerprint(table_bucket, restore_id, backup_id, expected_catalog_etag, allow_replace)?;
@@ -615,9 +613,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                             .cmp(&object.bucket)
                             .then_with(|| reference.object.cmp(&object.object))
                     })
-                    .map_err(|_| {
-                        TableCatalogStoreError::Invalid("catalog backup embeds an unreferenced table object".to_string())
-                    })?;
+                    .map_err(|_| invalid("catalog backup embeds an unreferenced table object"))?;
                 let reference = &references[index];
                 if u64::try_from(object.data.len()).ok() != Some(reference.size_bytes)
                     || reference.sha256.as_deref() != Some(backup_sha256(&object.data).as_str())
@@ -714,9 +710,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                 || !safe_object_key(object)
                 || data.len() > OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "backup object preparation has an invalid bucket, key, or body size".to_string(),
-                ));
+                return Err(invalid("backup object preparation has an invalid bucket, key, or body size"));
             }
             let guards = self.acquire_object_backup_fence(table_bucket).await?;
             let fence = Self::object_backup_mutation_fence(&guards);
@@ -733,9 +727,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
             })?;
             let backup = self.decode_object_catalog_backup(table_bucket, &artifact.data)?;
             if backup.backup_id != backup_id {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup identity does not match its preparation request".to_string(),
-                ));
+                return Err(invalid("catalog backup identity does not match its preparation request"));
             }
             let references = backup
                 .references
@@ -753,19 +745,13 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                         .cmp(table_bucket)
                         .then_with(|| reference.object.as_str().cmp(object))
                 })
-                .map_err(|_| {
-                    TableCatalogStoreError::Invalid(
-                        "object is not present in this catalog backup reference inventory".to_string(),
-                    )
-                })?;
+                .map_err(|_| invalid("object is not present in this catalog backup reference inventory"))?;
             let reference = &references[index];
             let sha256 = backup_sha256(&data);
             if u64::try_from(data.len()).ok() != Some(reference.size_bytes)
                 || reference.sha256.as_deref() != Some(sha256.as_str())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "prepared object body does not match its backup size and SHA-256 watermark".to_string(),
-                ));
+                return Err(invalid("prepared object body does not match its backup size and SHA-256 watermark"));
             }
             let gate = self.backup_object_preparation_restore_gate(table_bucket, &backup).await?;
             self.validate_backup_object_preparation_scope(table_bucket, &backup, references, reference, &data, &fence)
@@ -853,9 +839,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                 .ok_or_else(|| TableCatalogStoreError::NotFound(format!("catalog backup {backup_id}")))?;
             let backup = self.decode_object_catalog_backup(table_bucket, &artifact.data)?;
             if backup.backup_id != backup_id {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup identity does not match its request".to_string(),
-                ));
+                return Err(invalid("catalog backup identity does not match its request"));
             }
             let _validated_tables = self.validate_catalog_backup_metadata_identities(table_bucket, &backup.objects)?;
             fence.ensure_held()?;

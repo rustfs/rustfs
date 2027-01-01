@@ -56,9 +56,9 @@ pub use backup_types::{
 };
 pub use cleanup::{EmptyTableBucketCleanup, TableBucketDisablement, cleanup_conflict};
 pub use manifest::table_catalog_backing_manifest;
-pub use object::ObjectTableCatalogStore;
 #[cfg(test)]
 pub(super) use object::bounded_table_entry_objects_for_data_plane_scan;
+pub use object::{ObjectTableCatalogStore, parse_table_catalog_update_time};
 
 pub struct PeriodicTableMaintenanceQueueGuard<'a> {
     pub table_id: &'a str,
@@ -89,16 +89,16 @@ pub(crate) fn catalog_lock_acquisition_error(operation: &str, err: rustfs_lock::
 fn validate_table_bucket_entry(entry: &TableBucketEntry) -> TableCatalogStoreResult<()> {
     validate_catalog_entry_version("table bucket", entry.version)?;
     if entry.vector_bucket_binding.is_some() {
-        return Err(TableCatalogStoreError::Invalid("Table scope rejects Vector bucket binding".to_string()));
+        return Err(error::invalid("Table scope rejects Vector bucket binding"));
     }
     if entry.table_bucket.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("table bucket name cannot be empty".to_string()));
+        return Err(error::invalid("table bucket name cannot be empty"));
     }
     if entry.catalog_type != TABLE_BUCKET_CATALOG_TYPE {
-        return Err(TableCatalogStoreError::Invalid("unsupported table bucket catalog type".to_string()));
+        return Err(error::invalid("unsupported table bucket catalog type"));
     }
     if entry.active_rename_id.as_ref().is_some_and(String::is_empty) {
-        return Err(TableCatalogStoreError::Invalid("active table rename id cannot be empty".to_string()));
+        return Err(error::invalid("active table rename id cannot be empty"));
     }
     Ok(())
 }
@@ -109,12 +109,10 @@ fn validate_table_entry_version_and_id(entry: &TableEntry) -> TableCatalogStoreR
         || entry.vector_index_definition.is_some()
         || !entry.format.eq_ignore_ascii_case("iceberg")
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "Table scope requires Iceberg without Vector binding".to_string(),
-        ));
+        return Err(error::invalid("Table scope requires Iceberg without Vector binding"));
     }
     if entry.table_id.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("table id cannot be empty".to_string()));
+        return Err(error::invalid("table id cannot be empty"));
     }
     Ok(())
 }
@@ -122,7 +120,7 @@ fn validate_table_entry_version_and_id(entry: &TableEntry) -> TableCatalogStoreR
 fn validate_view_entry_version_and_id(entry: &ViewEntry) -> TableCatalogStoreResult<()> {
     validate_catalog_entry_version("view", entry.version)?;
     if entry.view_id.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("view id cannot be empty".to_string()));
+        return Err(error::invalid("view id cannot be empty"));
     }
     Ok(())
 }
@@ -131,9 +129,7 @@ fn validate_namespace_entry_identity(entry: &NamespaceEntry) -> TableCatalogStor
     validate_catalog_entry_version("namespace", entry.version)?;
     let namespace = parse_namespace_for_store(&entry.namespace)?;
     if entry.namespace_id != namespace.storage_id() {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog namespace entry storage identity does not match its namespace".to_string(),
-        ));
+        return Err(error::invalid("catalog namespace entry storage identity does not match its namespace"));
     }
     Ok(namespace)
 }
@@ -147,9 +143,7 @@ fn direct_namespace_children(
     let mut children = BTreeMap::new();
     for entry in entries {
         if entry.table_bucket != table_bucket {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog namespace entry belongs to a different table bucket".to_string(),
-            ));
+            return Err(error::invalid("catalog namespace entry belongs to a different table bucket"));
         }
         let namespace = validate_namespace_entry_identity(&entry)?;
         if entry.state != TableCatalogEntryState::Active
@@ -621,9 +615,7 @@ pub(crate) fn validate_rest_idempotency_receipt_object(
     if let Some(expected_principal_scope) = expected_principal_scope
         && receipt.principal_scope != expected_principal_scope
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "REST idempotency receipt principal_scope mismatch".to_string(),
-        ));
+        return Err(error::invalid("REST idempotency receipt principal_scope mismatch"));
     }
     let expected = paths.rest_idempotency_entry_path(table_bucket, &receipt.principal_scope, &receipt.idempotency_key);
     if object != expected {
@@ -644,6 +636,11 @@ pub trait TableCommitPublication: Send + Sync {
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         Arc::new(TablePublicationPreparation::default())
+    }
+
+    /// Whether newly written commit logs may persist `request_fingerprint`.
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()>;
@@ -1447,6 +1444,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Arc::new(TablePublicationPreparation::default())
     }
 
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
+    }
+
     async fn begin_table_bucket_commit_publication(&self, _table_bucket: &str) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -1490,6 +1491,10 @@ where
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         self.table_publication_preparation_budget()
+    }
+
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        self.persist_table_commit_request_fingerprint()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()> {
@@ -1568,16 +1573,14 @@ impl TableCatalogObjectPaths {
         let binding = entry
             .vector_bucket_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector bucket binding is required".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector bucket binding is required"))?;
         let handle = binding.to_handle()?;
         if entry.version != 2
             || entry.catalog_type != "s3vectors"
             || entry.table_bucket != handle.storage_bucket_id().as_str()
             || entry.active_rename_id.is_some()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket entry contradicts scope or identity".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket entry contradicts scope or identity"));
         }
         Ok(())
     }
@@ -1598,14 +1601,14 @@ impl TableCatalogObjectPaths {
         if self.scope == CatalogScope::Table {
             validate_catalog_entry_version("commit", entry.version)?;
             if entry.vector_commit_binding.is_some() || entry.vector_resource_mutation.is_some() {
-                return Err(TableCatalogStoreError::Invalid("Table scope rejects Vector commit binding".to_string()));
+                return Err(error::invalid("Table scope rejects Vector commit binding"));
             }
             return Ok(());
         }
         let binding = entry
             .vector_commit_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector commit binding is required".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector commit binding is required"))?;
         binding.validate_log(entry, bucket, table_id)
     }
 
@@ -2231,10 +2234,10 @@ where
             .map_err(|err| storage_error_to_catalog("validate table bucket kind", err))?
             != BucketKind::Table
         {
-            return Err(TableCatalogStoreError::Invalid("catalog requires a Table bucket".to_string()));
+            return Err(error::invalid("catalog requires a Table bucket"));
         }
         if metadata.bucket_incarnation_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid("table bucket has no persistent incarnation".to_string()));
+            return Err(error::invalid("table bucket has no persistent incarnation"));
         }
         Ok(metadata.bucket_incarnation_id)
     }
@@ -2609,9 +2612,7 @@ where
         fence: &TableCatalogObjectMutationFence,
     ) -> TableCatalogStoreResult<()> {
         if expected_incarnation_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid(
-                "cleanup requires a non-nil bucket incarnation".to_string(),
-            ));
+            return Err(error::invalid("cleanup requires a non-nil bucket incarnation"));
         }
         fence.ensure_held()?;
         self.delete_object_if_match_with_fence(bucket, object, expected_etag, Some(fence), Some(expected_incarnation_id))
@@ -2672,8 +2673,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogObjectListPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let result = self
             .store
             .clone()
@@ -2700,8 +2700,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogObjectListPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -2727,8 +2726,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -2759,8 +2757,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -3126,7 +3123,7 @@ impl VectorCatalogEntry {
         let definition = entry
             .vector_index_definition
             .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector v3 entry has no Index definition".into()))?;
+            .ok_or_else(|| error::invalid("Vector v3 entry has no Index definition"))?;
         Ok(Self { head, definition, entry })
     }
     pub fn head(&self) -> &CatalogHead {
@@ -3140,11 +3137,11 @@ impl VectorCatalogEntry {
             .entry
             .created_at
             .as_deref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector entry has no creation time".into()))?;
+            .ok_or_else(|| error::invalid("Vector entry has no creation time"))?;
         let timestamp = OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-            .map_err(|_| TableCatalogStoreError::Invalid("Vector entry creation time is invalid".into()))?;
+            .map_err(|_| error::invalid("Vector entry creation time is invalid"))?;
         if timestamp.offset() != time::UtcOffset::UTC {
-            return Err(TableCatalogStoreError::Invalid("Vector entry creation time is not UTC".into()));
+            return Err(error::invalid("Vector entry creation time is not UTC"));
         }
         Ok(timestamp)
     }
@@ -3175,7 +3172,7 @@ impl VectorIndexCreateReservation {
         let planned_manifest = CatalogMetadataRef::try_from(&intent.planned_manifest)?;
         let initialization_payload = base64_simd::STANDARD
             .decode_to_vec(intent.initialization_payload_base64.as_bytes())
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid reserved initialization payload".into()))?;
+            .map_err(|_| error::invalid("invalid reserved initialization payload"))?;
         Ok(Self {
             intent,
             expected_head,

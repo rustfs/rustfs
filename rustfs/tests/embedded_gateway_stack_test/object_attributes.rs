@@ -431,8 +431,9 @@ async fn attributes_wire(server: RustFSServer) {
     .await;
     assert_eq!((plain_parts.status, plain_parts.count), (200, 1), "plain multipart parts");
     plain_parts.contains("PartsCount", "2", "plain multipart parts");
-    plain_parts.contains("MaxParts", "1000", "plain multipart parts");
-    plain_parts.contains("IsTruncated", "false", "plain multipart parts");
+    for field in ["MaxParts", "IsTruncated", "PartNumberMarker", "NextPartNumberMarker"] {
+        plain_parts.omits(field, "plain multipart parts");
+    }
     assert_eq!(
         plain_parts.xml().matches("<Part>").count(),
         0,
@@ -440,8 +441,6 @@ async fn attributes_wire(server: RustFSServer) {
         plain_parts.xml()
     );
 
-    // Temporary gateway-DTO behavior tracked in rustfs/rustfs#10716: count-only
-    // parts responses still carry validated MaxParts/IsTruncated values.
     let plain_parts_page = observe(
         &server,
         &format!("/{BUCKET}/plain-multipart?attributes"),
@@ -455,8 +454,9 @@ async fn attributes_wire(server: RustFSServer) {
         "paginated plain multipart parts"
     );
     plain_parts_page.contains("PartsCount", "2", "paginated plain multipart parts");
-    plain_parts_page.contains("MaxParts", "1", "paginated plain multipart parts");
-    plain_parts_page.contains("IsTruncated", "false", "paginated plain multipart parts");
+    for field in ["MaxParts", "IsTruncated", "PartNumberMarker", "NextPartNumberMarker"] {
+        plain_parts_page.omits(field, "paginated plain multipart parts");
+    }
     assert_eq!(
         plain_parts_page.xml().matches("<Part>").count(),
         0,

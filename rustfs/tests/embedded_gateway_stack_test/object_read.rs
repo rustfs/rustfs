@@ -401,6 +401,44 @@ fn gateway_get_and_head_preserve_stored_utf8_content_type() {
 
 #[test]
 #[serial_test::serial]
+fn gateway_empty_object_ignores_only_positive_suffix_ranges() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "range-empty-object";
+        super::create_bucket_in_the_store(BUCKET).await;
+        let client = super::s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        client
+            .put_object()
+            .bucket(BUCKET)
+            .key("empty")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b""))
+            .send()
+            .await
+            .expect("put empty object");
+        let path = format!("/{BUCKET}/empty");
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        for method in ["GET", "HEAD"] {
+            for range in ["bytes=-1", "bytes=-5", "bytes=-64"] {
+                let result = wire.request(method, &path, b"", &[("range", range)], Some(0)).await;
+                assert_eq!(result.status, 200, "{method} {range}");
+                assert_eq!(result.headers.get("content-length").map(String::as_str), Some("0"));
+                assert!(!result.headers.contains_key("content-range"));
+                assert!(result.body.is_empty());
+            }
+            for range in ["bytes=-0", "bytes=0-", "bytes=0-1"] {
+                let result = wire.request(method, &path, b"", &[("range", range)], Some(0)).await;
+                assert_eq!(result.status, 416, "{method} {range}");
+            }
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn gateway_get_if_range_drops_the_range_for_a_stale_validator() {
     super::with_stack(super::GATEWAY, |server| async move {
         const BUCKET: &str = "if-range-parity";

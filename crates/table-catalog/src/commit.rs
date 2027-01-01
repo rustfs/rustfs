@@ -231,16 +231,42 @@ pub fn table_commit_recovery_entry_from_history(
 ) -> TableCommitRecoveryEntry {
     let mut entry = table_commit_recovery_entry(table, commit_log, idempotency_commit, history.proves_committed(commit_log));
     if entry.recovery_state == TableCommitRecoveryState::ManualReview
-        && matches!(
+        && (matches!(
             entry.idempotency_index_status,
             TableCommitIdempotencyIndexStatus::NotRequired | TableCommitIdempotencyIndexStatus::Matches
-        )
+        ) || (!history.vector_entry
+            && table.version == TABLE_CATALOG_ENTRY_VERSION
+            && table.vector_head_binding.is_none()
+            && entry.idempotency_index_status == TableCommitIdempotencyIndexStatus::Stale
+            && idempotency_commit.is_some_and(|indexed| staged_idempotency_has_only_timestamp_drift(commit_log, indexed))))
         && let Some(winner) = history.proven_superseding_commit(commit_log)
     {
         entry.recovery_state = TableCommitRecoveryState::Superseded;
         entry.reason = format!("staged request lost CAS to reachable committed successor {}", winner.commit_id);
     }
     entry
+}
+
+pub(crate) fn staged_idempotency_has_only_timestamp_drift(commit_log: &CommitLogEntry, indexed: &CommitLogEntry) -> bool {
+    if commit_log.version != TABLE_CATALOG_ENTRY_VERSION
+        || commit_log.vector_commit_binding.is_some()
+        || commit_log.vector_resource_mutation.is_some()
+        || !matches!(commit_log.status, CommitLogStatus::Staged)
+        || !matches!(indexed.status, CommitLogStatus::Staged)
+        || !commit_logs_share_recovery_payload(indexed, commit_log)
+        || indexed.created_at != commit_log.created_at
+    {
+        return false;
+    }
+    let Some(commit_updated_at) = parse_table_catalog_update_time(commit_log.updated_at.as_deref()) else {
+        return false;
+    };
+    match indexed.updated_at.as_deref() {
+        None => true,
+        Some(raw) => {
+            parse_table_catalog_update_time(Some(raw)).is_some_and(|indexed_updated_at| indexed_updated_at < commit_updated_at)
+        }
+    }
 }
 
 pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitLogEntry) -> bool {
@@ -255,6 +281,7 @@ pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitL
         && left.new_version_token == right.new_version_token
         && left.previous_metadata_location == right.previous_metadata_location
         && left.new_metadata_location == right.new_metadata_location
+        && left.request_fingerprint == right.request_fingerprint
         && left.requirements == right.requirements
         && left.writer == right.writer
 }
@@ -501,7 +528,7 @@ impl CatalogDigestEncoder {
         self.0.update([1]);
         self.0.update(
             u64::try_from(value.len())
-                .map_err(|_| TableCatalogStoreError::Invalid("catalog digest input too large".to_string()))?
+                .map_err(|_| error::invalid("catalog digest input too large"))?
                 .to_be_bytes(),
         );
         self.0.update(value);
@@ -564,8 +591,7 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
     encoding.text(resource.table_id().as_str())?;
     encoding.text(resource.format().as_str())?;
     encoding.number(
-        u64::try_from(prepared.namespace().segments().len())
-            .map_err(|_| TableCatalogStoreError::Invalid("namespace segment count overflow".to_string()))?,
+        u64::try_from(prepared.namespace().segments().len()).map_err(|_| error::invalid("namespace segment count overflow"))?,
     );
     for segment in prepared.namespace().segments() {
         encoding.text(segment.as_str())?;
@@ -594,7 +620,19 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
         encoding.number(u64::from(version));
     }
     encoding.bytes(prepared.legacy_requirements())?;
+    // Preserve existing prepared digests, including all persisted Vector bindings.
+    if let Some(fingerprint) = prepared.request_fingerprint() {
+        encoding.text(fingerprint)?;
+    }
     Ok(CatalogRequestDigest::from_bytes(encoding.0.finalize().into()))
+}
+
+/// Missing fingerprints are compatible during rolling upgrades; two present fingerprints must agree.
+pub fn optional_request_fingerprints_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
 }
 
 pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCatalogCommit, table_id: &str) -> bool {
@@ -606,7 +644,8 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
         && log.expected_version_token == request.expected_version_token
         && log.previous_metadata_location == request.expected_metadata_location
         && log.new_metadata_location == request.new_metadata_location
-        && log.writer == request.writer;
+        && log.writer == request.writer
+        && optional_request_fingerprints_compatible(log.request_fingerprint.as_deref(), prepared.request_fingerprint());
     if !fields_match {
         return false;
     }
@@ -625,6 +664,7 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
                     .vector_resource_mutation()
                     .map_or(2, VectorResourceMutationBinding::entry_version)
                 && log.vector_resource_mutation.as_ref() == prepared.vector_resource_mutation()
+                && log.request_fingerprint.is_none()
                 && log.requirements.is_empty()
                 && VectorCommitBindingV1::from_prepared(prepared).ok().as_ref() == log.vector_commit_binding.as_ref()
         }
@@ -643,6 +683,7 @@ pub struct CatalogCommitFields {
     pub expected_metadata_location: String,
     pub new_metadata_location: String,
     pub writer: Option<String>,
+    pub request_fingerprint: Option<String>,
 }
 impl CatalogCommitFields {
     pub fn from_prepared(prepared: &PreparedCatalogCommit) -> Self {
@@ -662,6 +703,7 @@ impl CatalogCommitFields {
                 .to_string(),
             new_metadata_location: prepared.candidate_metadata().object_key().as_str().to_string(),
             writer: prepared.writer().map(str::to_string),
+            request_fingerprint: prepared.request_fingerprint().map(str::to_owned),
         }
     }
 
@@ -728,7 +770,7 @@ pub(crate) fn vector_committed_history_versions(
     let mut versions = Vec::new();
     loop {
         if !seen_tokens.insert(token.clone()) {
-            return Err(TableCatalogStoreError::Invalid("Vector history reuses a version token".to_string()));
+            return Err(error::invalid("Vector history reuses a version token"));
         }
         let Some(candidate) = by_state.get(&(token.as_str(), metadata.object_key().as_str())) else {
             let initial = match record_version {
@@ -736,22 +778,19 @@ pub(crate) fn vector_committed_history_versions(
                 _ => is_initial_vector_history_state(record_version, generation, maintenance, state, &token),
             };
             if !initial {
-                return Err(TableCatalogStoreError::Invalid("Vector history is incomplete".to_string()));
+                return Err(error::invalid("Vector history is incomplete"));
             }
             versions.push(CatalogCommittedVersion::new(metadata, descriptor, None)?);
             break;
         };
-        let log =
-            candidate.ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()))?;
+        let log = candidate.ok_or_else(|| error::invalid("Vector history has ambiguous predecessors"))?;
         if !history_index.proves_committed(log) {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector history cannot prove committed ancestry".to_string(),
-            ));
+            return Err(error::invalid("Vector history cannot prove committed ancestry"));
         }
         let binding = log
             .vector_commit_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history record has no binding".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector history record has no binding"))?;
         binding.validate_log(log, &entry.table_bucket, &entry.table_id)?;
         match (record_version, log.version, definition, log.vector_resource_mutation.as_ref()) {
             (3 | 4, 3 | 4, Some(current), Some(mutation))
@@ -770,9 +809,7 @@ pub(crate) fn vector_committed_history_versions(
             }
             (2, 2, None, None) => {}
             _ => {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector history resource mutation contradicts its successor".into(),
-                ));
+                return Err(error::invalid("Vector history resource mutation contradicts its successor"));
             }
         }
         if head.resource_identity().vector_bucket() != Some(&binding.bucket.to_handle()?)
@@ -780,9 +817,7 @@ pub(crate) fn vector_committed_history_versions(
             || CatalogMetadataRef::try_from(&binding.candidate_metadata)? != metadata
             || CatalogFormatDescriptor::try_from(&binding.descriptor)? != descriptor
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector history binding contradicts its successor".to_string(),
-            ));
+            return Err(error::invalid("Vector history binding contradicts its successor"));
         }
         versions.push(CatalogCommittedVersion::new(
             metadata,
@@ -793,13 +828,13 @@ pub(crate) fn vector_committed_history_versions(
             binding
                 .expected_metadata
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has no initial metadata".to_string()))?,
+                .ok_or_else(|| error::invalid("Vector history has no initial metadata"))?,
         )?;
         descriptor = CatalogFormatDescriptor::try_from(
             binding
                 .expected_descriptor
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has no initial descriptor".to_string()))?,
+                .ok_or_else(|| error::invalid("Vector history has no initial descriptor"))?,
         )?;
         token.clone_from(&log.expected_version_token);
         generation = binding.expected_generation;
@@ -856,6 +891,10 @@ impl<'a> CatalogCommitInput<'a> {
                     && log.previous_metadata_location == fields.expected_metadata_location
                     && log.new_metadata_location == fields.new_metadata_location
                     && log.writer == fields.writer
+                    && optional_request_fingerprints_compatible(
+                        log.request_fingerprint.as_deref(),
+                        fields.request_fingerprint.as_deref(),
+                    )
                     && compatibility.matches_values(&log.requirements)
             }
         }
@@ -884,9 +923,7 @@ impl<'a> CatalogCommitInput<'a> {
                     if CatalogCommitFields::from_prepared(&prepared) != *fields
                         || prepared.compatibility_json_array()? != compatibility
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "catalog preparation changed its request identity".to_string(),
-                        ));
+                        return Err(error::invalid("catalog preparation changed its request identity"));
                     }
                     Ok(prepared)
                 }

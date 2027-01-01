@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::error::conflict as evidence_error;
 use crate::store::object::{canonical_vector_bucket_v2, canonical_vector_namespace_v1};
 #[cfg(test)]
 use std::cmp::Ordering;
@@ -15,10 +16,6 @@ const PROOF_PAGE_BODY_BUDGET: usize = VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES - 
 type Fact = VectorCatalogRetirementProofFactV1;
 type Ref = CatalogMetadataRefRecordV1;
 type Kind = VectorCatalogRetirementTargetKind;
-
-fn evidence_error(message: &str) -> TableCatalogStoreError {
-    TableCatalogStoreError::Conflict(message.into())
-}
 
 fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("rustfs-v-") else {
@@ -220,7 +217,7 @@ impl IndexedBucketCatalog {
         }
         let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&object.data)?;
         if job.resource().identity()? != *resource || *job.job_id() != job_id {
-            return Err(TableCatalogStoreError::Conflict("maintenance job path or resource mismatch".into()));
+            return Err(error::conflict("maintenance job path or resource mismatch"));
         }
         if object.etag.as_deref().is_none_or(str::is_empty) {
             return Err(maintenance_error("maintenance job requires an ETag"));
@@ -432,7 +429,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     || entry.namespace != namespace.public_name()
                     || entry.table != name.as_str()
                 {
-                    return Err(TableCatalogStoreError::Conflict("maintenance resource binding changed".into()));
+                    return Err(error::conflict("maintenance resource binding changed"));
                 }
                 if entry.state == TableCatalogEntryState::Active {
                     return Err(evidence_error("Catalog retirement requires a completed logical deletion"));
@@ -454,7 +451,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || intent.namespace != namespace.public_name()
                 || intent.name != name.as_str()
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance delete intent identity changed".into()));
+                return Err(error::conflict("maintenance delete intent identity changed"));
             }
             if intent.phase == VectorIndexDeletePhase::Prepared {
                 return Err(evidence_error("Catalog retirement requires a completed logical deletion"));
@@ -487,7 +484,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || intent.namespace != namespace.public_name()
                 || intent.name != name.as_str()
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance create intent identity changed".into()));
+                return Err(error::conflict("maintenance create intent identity changed"));
             }
             return Err(evidence_error("Catalog retirement requires a completed logical deletion"));
         }
@@ -1064,7 +1061,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 table_catalog_path_hash(&authorization.retirement_id.to_string())
             );
             if path != reference.object_key || authorization.resource.identity()? != *resource {
-                return Err(TableCatalogStoreError::Conflict("retirement chain identity or path mismatch".into()));
+                return Err(error::conflict("retirement chain identity or path mismatch"));
             }
             let previous = authorization.previous_ref.clone();
             chain.push((reference, authorization));
@@ -1272,9 +1269,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let current = &resource_index.snapshot;
         fence.ensure_held()?;
         if current.state != VectorMaintenanceResourceState::Deleted {
-            return Err(TableCatalogStoreError::Conflict(
-                "retirement evidence reuse requires a deleted resource".into(),
-            ));
+            return Err(error::conflict("retirement evidence reuse requires a deleted resource"));
         }
         let binding = current
             .maintenance
@@ -1298,7 +1293,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             || evidence.base_head != selected.base_head
             || evidence.delete_intent_ref != selected.delete_intent_ref
         {
-            return Err(TableCatalogStoreError::Conflict("published retirement evidence binding changed".into()));
+            return Err(error::conflict("published retirement evidence binding changed"));
         }
         let copy_ref = evidence
             .delete_intent_ref
@@ -1370,7 +1365,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .get(expected.object_key.as_str())
                 .is_some_and(|refs| refs.iter().any(|&r| *r == expected))
             {
-                return Err(TableCatalogStoreError::Conflict("retirement proof omits a committed manifest".into()));
+                return Err(error::conflict("retirement proof omits a committed manifest"));
             }
         }
         let mut unresolved_by_key: BTreeMap<&str, Vec<&Ref>> = BTreeMap::new();
@@ -1382,9 +1377,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if log.status == CommitLogStatus::Staged
                 || (log.status == CommitLogStatus::Committed && !history_index.proves_committed(log))
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "NeedsRecovery: retirement publication has unresolved Catalog work".into(),
-                ));
+                return Err(error::conflict("NeedsRecovery: retirement publication has unresolved Catalog work"));
             }
             if log.status == CommitLogStatus::Failed || !history_index.proves_committed(log) {
                 let binding = log
@@ -1395,9 +1388,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .get(binding.candidate_metadata.object_key.as_str())
                     .is_some_and(|refs| refs.iter().any(|&r| *r == binding.candidate_metadata))
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "retirement proof needs unresolved commit recovery".into(),
-                    ));
+                    return Err(error::conflict("retirement proof needs unresolved commit recovery"));
                 }
             }
         }

@@ -1,7 +1,17 @@
 # S3 Tables Catalog Lifecycle
 
-**Use this when:** enabling or disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
-**Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
+**Use this when:** rolling out Iceberg metadata retention, enabling or disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
+**Source of truth:** `crates/table-iceberg/src/maintenance/post_commit_cleanup.rs`, `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
+
+## Roll Out Iceberg Metadata Retention
+
+Leave `RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED` at its default of `false` during a rolling upgrade. Table properties alone do not enable automatic trimming. Set the flag to `true` on all nodes only after all serving nodes, maintenance workers and rollback targets support [metadata retention records](../architecture/compat-cleanup-register.md). Older releases can reject commit fingerprints or fail to replay a trimmed commit.
+
+With the flag enabled, catalog-generated metadata retains the newest `write.metadata.previous-versions-max` history entries (default 100, minimum 1). Check the new head's `metadata-log` after the next commit. Trimming leaves old files in place by default. To request best-effort deletion of files dropped by future commits, set the table property `write.metadata.delete-after-commit.enabled` to `true`. The committing principal needs `s3:GetObject` and `s3:DeleteObject` on those files. Post-commit deletion is bounded inline best-effort per commit. Remaining files, including those skipped due to transient errors, fall back to periodic table metadata maintenance GC according to its configuration and retention protections. Protected or still referenced metadata can remain.
+
+Commit receipts written before the fleet switch can require their original base and target metadata to distinguish a retry from a conflicting update. Both inline cleanup and periodic maintenance protect these files even after they leave the metadata log. Inline cleanup defers to periodic maintenance when the commit inventory exceeds 128 entries.
+
+Turning the fleet flag off stops new retention writes and inline post-commit deletes. The flag cannot restore deleted files or remove persisted commit fingerprints.
 
 ## Disable A Table Catalog
 

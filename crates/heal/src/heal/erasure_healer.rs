@@ -73,9 +73,8 @@ fn deletable_iam_entry(object: &str) -> bool {
     let Some(path) = object.strip_prefix("config/iam/") else { return false };
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("users"), Some(name), Some("identity.json"), None) | (Some("policies"), Some(name), Some("policy.json"), None) => {
-            !name.is_empty()
-        }
+        (Some("users" | "sts"), Some(name), Some("identity.json"), None)
+        | (Some("policies"), Some(name), Some("policy.json"), None) => !name.is_empty(),
         (Some("policydb"), Some("users"), Some(file), None) => file.strip_suffix(".json").is_some_and(|name| !name.is_empty()),
         _ => false,
     }
@@ -4259,8 +4258,10 @@ mod resume_loop_tests {
             "config/iam/users/alice/identity.json",
             "config/iam/policydb/users/alice.json",
             "config/iam/policies/read/policy.json",
+            "config/iam/sts/temporary/identity.json",
         ];
-        let (env, mut healer, task_id) = system_config_replacement(&[stale[0], stale[1], stale[2], IAM_FORMAT]).await;
+        let keys = [stale.as_slice(), &[IAM_FORMAT]].concat();
+        let (env, mut healer, task_id) = system_config_replacement(&keys).await;
         healer.heal_opts.remove = true;
         env.storage.iam_remnant.store(true, Ordering::SeqCst);
         for key in stale {
@@ -4310,6 +4311,11 @@ mod resume_loop_tests {
         for (key, evidence, error) in [
             (identity, false, EcstoreError::ErasureReadQuorum),
             (identity, true, EcstoreError::DiskNotFound),
+            ("config/iam/sts/temporary/identity.json", false, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temporary/identity.json", true, EcstoreError::DiskNotFound),
+            ("config/iam/sts//identity.json", true, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temp/nested/identity.json", true, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temporary/config.json", true, EcstoreError::ErasureReadQuorum),
             (IAM_FORMAT, true, EcstoreError::ErasureReadQuorum),
             (SERVER_CONFIG, true, EcstoreError::ErasureReadQuorum),
         ] {

@@ -290,15 +290,24 @@ pub(super) fn validate_table_rename_intent_object(
     Ok(())
 }
 
-pub(super) fn next_table_catalog_update_time(previous: Option<&str>) -> String {
+/// Parses an optional RFC3339 catalog `updated_at` timestamp for causal ordering comparisons.
+pub fn parse_table_catalog_update_time(value: Option<&str>) -> Option<OffsetDateTime> {
+    value.and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+}
+
+pub(super) fn next_table_catalog_update_time_after<'a>(previous: impl IntoIterator<Item = Option<&'a str>>) -> String {
     let now = OffsetDateTime::now_utc();
-    let update_time = previous
-        .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+    let max_previous = previous.into_iter().filter_map(parse_table_catalog_update_time).max();
+    let update_time = max_previous
         .filter(|previous| *previous >= now)
         .map_or(now, |previous| previous.saturating_add(Duration::nanoseconds(1)));
     update_time
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| update_time.to_string())
+}
+
+pub(super) fn next_table_catalog_update_time(previous: Option<&str>) -> String {
+    next_table_catalog_update_time_after([previous])
 }
 
 pub(super) fn validate_view_entry_object(
@@ -4228,6 +4237,20 @@ where
         table: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<ExternalCatalogBridgeEntry>>> {
         Box::pin(async move {
+            Ok(self
+                .get_external_catalog_bridge_with_etag(table_bucket, namespace, table)
+                .await?
+                .map(|(entry, _)| entry))
+        })
+    }
+
+    pub fn get_external_catalog_bridge_with_etag<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<OptionalTaggedEntry<ExternalCatalogBridgeEntry>>> {
+        Box::pin(async move {
             self.with_catalog_restore_read(table_bucket, async {
                 self.require_table_bucket(table_bucket).await?;
                 let namespace = parse_namespace_for_store(namespace)?;
@@ -4240,14 +4263,14 @@ where
                     )));
                 }
                 let bridge_path = self.paths.external_catalog_bridge_path(table_bucket, &namespace, &table);
-                let Some((entry, _)) = self
+                let Some((entry, etag)) = self
                     .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
                     .await?
                 else {
                     return Ok(None);
                 };
                 validate_external_catalog_bridge_entry_object(&self.paths, &bridge_path, &entry)?;
-                Ok(Some(entry))
+                Ok(Some((entry, etag)))
             })
             .await
         })
@@ -4256,6 +4279,14 @@ where
     pub fn put_external_catalog_bridge(
         &self,
         entry: ExternalCatalogBridgeEntry,
+    ) -> BoxFuture<'_, TableCatalogStoreResult<ExternalCatalogBridgeEntry>> {
+        self.put_external_catalog_bridge_conditionally(entry, TableCatalogPutPrecondition::Any)
+    }
+
+    pub fn put_external_catalog_bridge_conditionally(
+        &self,
+        mut entry: ExternalCatalogBridgeEntry,
+        precondition: TableCatalogPutPrecondition,
     ) -> BoxFuture<'_, TableCatalogStoreResult<ExternalCatalogBridgeEntry>> {
         Box::pin(async move {
             validate_catalog_entry_version("external catalog bridge", entry.version)?;
@@ -4273,7 +4304,21 @@ where
                 .paths
                 .external_catalog_bridge_path(&entry.table_bucket, &namespace, &table);
             validate_external_catalog_bridge_entry_object(&self.paths, &bridge_path, &entry)?;
-            self.write_entry(self.catalog_bucket(), &bridge_path, &entry, TableCatalogPutPrecondition::Any)
+            let existing_bridge_updated_at = self
+                .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
+                .await?
+                .and_then(|(existing, _)| existing.updated_at);
+            let table_path = self.paths.table_entry_path(&entry.table_bucket, &namespace, &table);
+            let existing_table_updated_at = self
+                .read_entry::<TableEntry>(self.catalog_bucket(), &table_path)
+                .await?
+                .and_then(|(existing, _)| existing.updated_at);
+            entry.updated_at = Some(next_table_catalog_update_time_after([
+                entry.updated_at.as_deref(),
+                existing_bridge_updated_at.as_deref(),
+                existing_table_updated_at.as_deref(),
+            ]));
+            self.write_entry(self.catalog_bucket(), &bridge_path, &entry, precondition)
                 .await?;
             Ok(entry)
         })
@@ -4319,6 +4364,42 @@ where
             validate_commit_idempotency_entry_object(&self.paths, &object, table_bucket, table_id, &commit)?;
             Ok(Some(commit))
         })
+    }
+
+    /// Legacy receipts compare retries against both metadata files. A truncated
+    /// inventory cannot prove any candidate safe for synchronous reclamation.
+    pub async fn legacy_commit_metadata_locations(
+        &self,
+        entry: &TableEntry,
+        limit: Option<NonZeroUsize>,
+    ) -> TableCatalogStoreResult<Option<BTreeSet<String>>> {
+        let prefix = self.paths.commit_log_entries_prefix(&entry.table_bucket, &entry.table_id);
+        let bucket = self.catalog_bucket();
+        let objects = if let Some(limit) = limit {
+            let page = self.backend.list_objects_page(bucket, &prefix, None, limit).await?;
+            if page.is_truncated {
+                return Ok(None);
+            }
+            page.objects
+        } else {
+            self.backend.list_objects(bucket, &prefix).await?
+        };
+        let mut protected = BTreeSet::new();
+        for object in objects.into_iter().filter(|path| path.ends_with(".json")) {
+            let log = self
+                .read_commit_by_path(&object)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Conflict("commit disappeared during metadata cleanup".into()))?;
+            validate_commit_log_entry_object(&self.paths, &object, &entry.table_bucket, &entry.table_id, &log)?;
+            if log.request_fingerprint.is_none() && log.status != CommitLogStatus::Failed {
+                for location in [log.previous_metadata_location, log.new_metadata_location] {
+                    if let Some(key) = table_catalog_object_key_from_location(&entry.table_bucket, &location) {
+                        protected.insert(key);
+                    }
+                }
+            }
+        }
+        Ok(Some(protected))
     }
 
     /// Only committed metadata locations belong to a table. Prefix membership
@@ -6597,7 +6678,8 @@ where
                     )));
                 }
 
-                let now = next_table_catalog_update_time(bucket_entry.updated_at.as_deref());
+                let now =
+                    next_table_catalog_update_time_after([bucket_entry.updated_at.as_deref(), source.updated_at.as_deref()]);
                 let mut destination = source.clone();
                 destination.namespace = destination_namespace.public_name();
                 destination.table = destination_table.as_str().to_string();
@@ -7556,6 +7638,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .transpose()?;
                 let has_existing_commit = existing_commit.is_some();
                 let mut staged_commit_log = existing_commit.unwrap_or_else(|| CommitLogEntry {
+                    request_fingerprint: publication
+                        .persist_commit_request_fingerprint()
+                        .then(|| request.request_fingerprint.clone())
+                        .flatten(),
                     vector_resource_mutation: prepared.vector_resource_mutation().cloned(),
                     vector_commit_binding,
                     version: if self.paths.scope == CatalogScope::Vector {
@@ -7602,6 +7688,36 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
                 next.version_token = staged_commit_log.new_version_token.clone();
                 next.generation = prepared.expected_head().generation().checked_next()?.get();
+                let mut staged_commit_log_changed = false;
+                if self.paths.scope == CatalogScope::Table {
+                    let table_segment = parse_table_for_store(&current.table)?;
+                    let bridge_path = self
+                        .paths
+                        .external_catalog_bridge_path(&current.table_bucket, &namespace, &table_segment);
+                    let bridge_updated_at = self
+                        .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
+                        .await?
+                        .and_then(|(bridge, _)| bridge.updated_at);
+                    let prior_updated_at = [current.updated_at.as_deref(), bridge_updated_at.as_deref()]
+                        .into_iter()
+                        .filter_map(parse_table_catalog_update_time)
+                        .max();
+                    let reuse_staged_updated_at = has_existing_commit
+                        && parse_table_catalog_update_time(staged_commit_log.updated_at.as_deref())
+                            .is_some_and(|staged| prior_updated_at.is_none_or(|prior| staged > prior));
+                    if reuse_staged_updated_at {
+                        next.updated_at.clone_from(&staged_commit_log.updated_at);
+                    } else {
+                        let next_updated_at = Some(next_table_catalog_update_time_after([
+                            current.updated_at.as_deref(),
+                            bridge_updated_at.as_deref(),
+                            staged_commit_log.updated_at.as_deref(),
+                        ]));
+                        next.updated_at.clone_from(&next_updated_at);
+                        staged_commit_log.updated_at = next_updated_at;
+                        staged_commit_log_changed = has_existing_commit;
+                    }
+                }
                 if let Some(mutation) = prepared.vector_resource_mutation() {
                     next.vector_index_definition = Some(mutation.next_definition().clone());
                     next.state = mutation.next_state().clone();
@@ -7633,17 +7749,35 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             vector_mutation_fence,
                         )
                         .await?;
-                    }
-                    if let Some(idempotency_path) = idempotency_path.as_deref()
-                        && existing_idempotency_commit.is_none()
-                    {
+                    } else if staged_commit_log_changed {
                         self.write_commit_record_with_fence(
-                            idempotency_path,
+                            &commit_path,
                             &staged_commit_log,
-                            TableCatalogPutPrecondition::IfAbsent,
+                            TableCatalogPutPrecondition::Any,
                             vector_mutation_fence,
                         )
                         .await?;
+                    }
+                    if let Some(idempotency_path) = idempotency_path.as_deref() {
+                        if existing_idempotency_commit.is_none() {
+                            self.write_commit_record_with_fence(
+                                idempotency_path,
+                                &staged_commit_log,
+                                TableCatalogPutPrecondition::IfAbsent,
+                                vector_mutation_fence,
+                            )
+                            .await?;
+                        } else if self.paths.scope == CatalogScope::Table
+                            && existing_idempotency_commit.as_ref() != Some(&staged_commit_log)
+                        {
+                            self.write_commit_record_with_fence(
+                                idempotency_path,
+                                &staged_commit_log,
+                                TableCatalogPutPrecondition::Any,
+                                vector_mutation_fence,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(())
                 }

@@ -24,6 +24,9 @@ mod delete_compaction;
 #[path = "tests/dropped_table_history.rs"]
 mod dropped_table_history;
 
+#[path = "tests/metadata_log_retention.rs"]
+mod metadata_log_retention;
+
 #[path = "tests/superseded_commit_recovery.rs"]
 mod superseded_commit_recovery;
 
@@ -1134,6 +1137,7 @@ async fn object_catalog_persists_table_format_upgrade_and_replay() {
     entry.format_version = 2;
     backend.seed_table_metadata(&entry, &[&next_metadata]).await;
     let request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_owned(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -1236,6 +1240,7 @@ async fn object_catalog_hides_and_rejects_mutation_of_inactive_resources() {
     backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
     let commit_error = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_owned(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -1615,6 +1620,7 @@ async fn object_catalog_table_rename_recovers_after_destination_publish_and_fenc
     let commit = tokio::spawn(async move {
         commit_store
             .commit_table(TableCommitRequest {
+                request_fingerprint: None,
                 table_bucket: bucket.to_string(),
                 namespace: "sales".to_string(),
                 table: "orders".to_string(),
@@ -1823,6 +1829,7 @@ fn catalog_entry_structures_serialize_stable_fields() {
         updated_at: Some("2026-05-23T00:00:00Z".to_string()),
     };
     let commit = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -1939,6 +1946,7 @@ async fn table_catalog_store_trait_covers_entry_read_write_shapes() {
 async fn table_catalog_store_trait_has_atomic_commit_shape() {
     let store: &dyn IcebergCatalogCommit = &NoopTableCatalogStore;
     let request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
         table: "orders".to_string(),
@@ -1992,6 +2000,7 @@ where
 
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -5732,6 +5741,7 @@ async fn object_catalog_registration_cache_observes_pointer_commits_and_rename()
         .await;
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: "analytics".to_string(),
             namespace: "sales".to_string(),
             table: "orders".to_string(),
@@ -11730,6 +11740,7 @@ async fn compaction_rejects_a_concurrent_catalog_commit_and_preserves_its_pointe
         .expect("existing table");
     let winning = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_owned(),
             namespace: "sales".to_owned(),
             table: "orders".to_owned(),
@@ -12572,6 +12583,7 @@ async fn maintenance_delete_conflicts_when_current_pointer_changes_before_delete
         .await;
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13036,6 +13048,7 @@ async fn object_table_catalog_store_commits_with_token_match_and_writes_log() {
     backend.reset_call_counts().await;
     let result = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13121,6 +13134,7 @@ where
 
     let error = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13194,6 +13208,7 @@ async fn object_table_catalog_store_syncs_warehouse_location_from_committed_meta
 
     let result = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13267,6 +13282,7 @@ async fn object_table_catalog_store_reuses_old_prefix_after_failed_relocation_in
 
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13341,6 +13357,7 @@ async fn object_table_catalog_store_does_not_advance_table_when_idempotency_stag
 
     let err = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13393,6 +13410,7 @@ async fn object_table_catalog_store_recovers_staged_commit_after_post_cas_finali
     backend.fail_put_attempt(CATALOG_META_BUCKET, &commit_path, 2).await;
 
     let request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -13435,6 +13453,7 @@ fn failed_commit_does_not_prove_historical_staged_commit() {
     table.version_token = "token-v3".to_string();
     table.generation = 3;
     let target = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -13453,6 +13472,7 @@ fn failed_commit_does_not_prove_historical_staged_commit() {
         updated_at: None,
     };
     let failed = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -13488,6 +13508,7 @@ fn committed_commit_outside_current_history_requires_manual_review() {
         default_table_metadata_file_path(&namespace, &table_name, "00001.metadata.json"),
     );
     let commit = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -13520,6 +13541,7 @@ fn commit_history_index_scales_across_a_long_table_history() {
     let commit_count = 10_000;
     let commits = (0..commit_count)
         .map(|index| CommitLogEntry {
+            request_fingerprint: None,
             vector_resource_mutation: None,
             vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
@@ -13552,6 +13574,7 @@ fn commit_history_index_rejects_ambiguous_states_and_cycles() {
     let table_name = IdentifierSegment::parse("orders").expect("table should parse");
     let metadata = |version| default_table_metadata_file_path(&namespace, &table_name, &format!("{version:05}.metadata.json"));
     let commit = |commit_id: &str, previous: u8, next: u8| CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -13620,6 +13643,7 @@ async fn object_table_catalog_store_recovers_historical_staged_commit_after_late
     backend.fail_put_attempt(CATALOG_META_BUCKET, &first_commit_path, 2).await;
 
     let first_request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -13648,6 +13672,7 @@ async fn object_table_catalog_store_recovers_historical_staged_commit_after_late
 
     let second = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13727,6 +13752,7 @@ async fn table_commit_recovery_reports_post_cas_staged_commit() {
 
     let result = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13784,6 +13810,7 @@ async fn diagnostics_report_includes_table_commit_recovery_state() {
 
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13841,6 +13868,7 @@ async fn table_commit_recovery_finalizes_post_cas_staged_commit() {
 
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13894,6 +13922,7 @@ async fn table_commit_recovery_reports_staged_commit_after_table_cas_failure() {
 
     let err = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -13954,6 +13983,7 @@ async fn table_commit_recovery_repairs_stale_idempotency_index_after_partial_fin
 
     let result = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -14026,6 +14056,7 @@ async fn table_commit_recovery_does_not_overwrite_conflicting_idempotency_index(
         )
         .await;
     let request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -14130,6 +14161,7 @@ async fn object_table_catalog_store_rejects_stale_commit_token() {
 
     let err = store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.as_str().to_string(),
@@ -15463,6 +15495,7 @@ async fn object_catalog_source_recreation_after_rename_preserves_the_original_id
             .await;
         store
             .commit_table(TableCommitRequest {
+                request_fingerprint: None,
                 table_bucket: bucket.to_string(),
                 namespace: source_namespace.public_name(),
                 table: source_table.as_str().to_string(),
@@ -16297,6 +16330,7 @@ async fn publication_deadline_commit_metadata_read_does_not_publish_object_backi
         .seed_table_metadata(&test_table_entry("analytics", &namespace, &table, current.clone()), &[&current, &next])
         .await;
     let request = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
         table: "orders".to_string(),
