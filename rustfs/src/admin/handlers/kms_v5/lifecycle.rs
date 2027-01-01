@@ -15,8 +15,8 @@ use super::{
 use crate::admin::{
     handlers::{
         admin_v5::{deployment_methods, read_limited_json_body},
-        bucket_settings_v5::present_request_id,
         mutation_receipt_v5::{Admission, Request},
+        mutation_v5::present_request_id,
         recovery_identity,
     },
     runtime_sources::{AppContext, current_object_store_handle},

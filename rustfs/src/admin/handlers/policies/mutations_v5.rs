@@ -8,12 +8,13 @@ mod document;
 
 use self::document::Document;
 use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, valid_etag};
-use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
+use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
 use crate::admin::handlers::groups_v5::batch;
 use crate::admin::handlers::iam_directory_v5::IamWrite;
 use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, authorize, name, policy_target_id};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
+use crate::admin::handlers::mutation_v5::{DeleteQuery, UpdateQuery, present_request_id};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::handlers::policies_v5::policy_etag;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -40,22 +41,6 @@ pub(in crate::admin::handlers) struct DeletePolicyV5Handler;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateQuery {
     policy_id: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateQuery {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DeleteQuery {
-    etag: String,
     #[serde(default, deserialize_with = "present_request_id")]
     request_id: Option<String>,
 }

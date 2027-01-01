@@ -13,6 +13,7 @@ use source::{Purpose, Source};
 
 use super::admin_v5::read_json_body_with_validated_query;
 use super::bucket_settings_v5::authenticate_settings_request;
+use super::mutation_v5::RequestIdQuery as CreateQuery;
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
 use super::upload_v5::{canonical_id, request_id, request_id_reused};
@@ -47,12 +48,6 @@ const LIFETIME: Duration = Duration::minutes(15);
 pub(super) struct CreateIamExport;
 pub(super) struct GetArtifact;
 pub(super) struct DownloadArtifact;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

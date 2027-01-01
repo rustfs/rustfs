@@ -8,6 +8,7 @@ use crate::admin::auth::action_credentials_from_envelope;
 use crate::admin::handlers::{
     admin_v5::read_json_body_with_validated_query,
     bucket_settings_v5::{authenticate_settings_request, present_value},
+    mutation_v5::RequestIdQuery,
     operation_claims_v5::{MAX_RECORD_BYTES, caller_digest, write_operation_record},
     pagination_v5::parse_query,
     upload_v5::{request_id, request_id_reused},
@@ -34,12 +35,6 @@ pub(in crate::admin::handlers) struct CreateObjectZipDownloadV5Handler;
 
 const MAX_SELECTIONS: usize = 1_000;
 const MAX_ENTRIES: usize = 10_000;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -461,7 +456,7 @@ impl Operation for CreateObjectZipDownloadV5Handler {
         {
             return Err(s3_error!(InvalidArgument));
         }
-        let query: Query = parse_query(req.uri().query())?;
+        let query: RequestIdQuery = parse_query(req.uri().query())?;
         let supplied = request_id(query.request_id.as_deref())?;
         let input: Input = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let private = crate::admin::route_table::is_object_api_path(req.uri().path());

@@ -6,9 +6,10 @@
 mod rule_input;
 
 use super::admin_v5::read_json_body;
-use super::bucket_settings_v5::{authenticate_settings_request, config_section, iam_access, present_request_id, without_nulls};
+use super::bucket_settings_v5::{authenticate_settings_request, config_section, iam_access, without_nulls};
 use super::hourly_lifecycle::require_hourly_lifecycle_support;
 use super::mutation_receipt_v5::{Admission, Request};
+use super::mutation_v5::present_request_id;
 use super::tier_lists_v5::{authorize_list_tiers, lifecycle_tier_choices};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
