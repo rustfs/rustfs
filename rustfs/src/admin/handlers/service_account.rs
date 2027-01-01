@@ -362,61 +362,20 @@ fn service_account_update_replication_change(
 }
 
 pub fn register_service_account_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/update-service-account").as_str(),
-        AdminOperation(&UpdateServiceAccount {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/info-service-account").as_str(),
-        AdminOperation(&InfoServiceAccount {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/temporary-account-info").as_str(),
-        AdminOperation(&TemporaryAccountInfo {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/info-access-key").as_str(),
-        AdminOperation(&InfoAccessKey {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/list-service-accounts").as_str(),
-        AdminOperation(&ListServiceAccount {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/list-access-keys-bulk").as_str(),
-        AdminOperation(&ListAccessKeysBulk {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/delete-service-accounts").as_str(),
-        AdminOperation(&DeleteServiceAccount {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/delete-service-account").as_str(),
-        AdminOperation(&DeleteServiceAccount {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/add-service-accounts").as_str(),
-        AdminOperation(&AddServiceAccount {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/add-service-account").as_str(),
-        AdminOperation(&AddServiceAccount {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/update-service-account", AdminOperation(&UpdateServiceAccount {})),
+        (Method::GET, "/v3/info-service-account", AdminOperation(&InfoServiceAccount {})),
+        (Method::GET, "/v3/temporary-account-info", AdminOperation(&TemporaryAccountInfo {})),
+        (Method::GET, "/v3/info-access-key", AdminOperation(&InfoAccessKey {})),
+        (Method::GET, "/v3/list-service-accounts", AdminOperation(&ListServiceAccount {})),
+        (Method::GET, "/v3/list-access-keys-bulk", AdminOperation(&ListAccessKeysBulk {})),
+        (Method::DELETE, "/v3/delete-service-accounts", AdminOperation(&DeleteServiceAccount {})),
+        (Method::DELETE, "/v3/delete-service-account", AdminOperation(&DeleteServiceAccount {})),
+        (Method::PUT, "/v3/add-service-accounts", AdminOperation(&AddServiceAccount {})),
+        (Method::PUT, "/v3/add-service-account", AdminOperation(&AddServiceAccount {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

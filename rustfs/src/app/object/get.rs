@@ -2521,11 +2521,26 @@ impl GetObjectResumeIdentity {
     }
 }
 
+/// Recheck the original authorization on every physical reopen, including
+/// transparent retries after headers have already been sent.
+pub(crate) struct BoundObjectRead {
+    pub(crate) incarnation: uuid::Uuid,
+    pub(crate) revision: [u8; 32],
+    pub(crate) reauthorize: Box<dyn Fn() -> BoxFuture<'static, S3Result<()>> + Send + Sync>,
+}
+
+impl BoundObjectRead {
+    fn matches(&self, info: &ObjectInfo) -> bool {
+        info.deletion_revision(self.incarnation) == Some(self.revision)
+    }
+}
+
 /// Reopen parameters for a mid-stream resume. Only the SSE-C headers the store
 /// read path consumes are retained: the store-level `get_object_reader` spans
 /// record their header argument at debug level, so retaining the full request
 /// headers would re-log credentials on every attempt.
 struct GetObjectResumeContext {
+    bound: Option<BoundObjectRead>,
     store: Arc<ECStore>,
     bucket: String,
     key: String,
@@ -2568,6 +2583,7 @@ impl GetObjectResumeContext {
             opts,
             ssec_headers,
             principal: None,
+            bound: None,
             range_start,
             range_end,
             identity: GetObjectResumeIdentity {
@@ -2578,6 +2594,11 @@ impl GetObjectResumeContext {
                 range_dependent_size: info.is_encrypted() || info.is_compressed(),
             },
         }
+    }
+
+    fn with_bound(mut self, bound: Option<BoundObjectRead>) -> Self {
+        self.bound = bound;
+        self
     }
 
     fn with_principal(mut self, principal: Option<SseKmsPrincipal>) -> Self {
@@ -2605,6 +2626,9 @@ impl GetObjectResumeContext {
             #[cfg(test)]
             GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
 
+            if let Some(bound) = &self.bound {
+                (bound.reauthorize)().await.map_err(|_| GetObjectResumeFailure::Fatal)?;
+            }
             // A resumed read must hold disk-read admission just like the initial
             // read; otherwise recovery reads bypass the concurrency caps exactly
             // while rebalance is stressing the pool.
@@ -2632,7 +2656,12 @@ impl GetObjectResumeContext {
                     );
                     GetObjectResumeFailure::Retryable
                 })?;
-            if !self.identity.matches_metadata(prepared.object_info()) {
+            if !self.identity.matches_metadata(prepared.object_info())
+                || self
+                    .bound
+                    .as_ref()
+                    .is_some_and(|bound| !bound.matches(prepared.object_info()))
+            {
                 warn!(
                     bucket = %self.bucket,
                     object = %self.key,
@@ -5517,8 +5546,19 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
+        self.execute_bound_get_object(envelope, input, None).await
+    }
+
+    /// Administrative media must match the exact generation that was authorized.
+    /// A replication proxy or a synthesized response cannot prove that identity.
+    pub(crate) async fn execute_bound_get_object(
+        &self,
+        envelope: RequestEnvelope,
+        input: GetObjectFields,
+        bound: Option<BoundObjectRead>,
+    ) -> S3Result<Answered<GetObjectOutputFacts>> {
         let helper = OperationHelper::audit_only_from_view(&envelope.audit_view(), S3Operation::GetObject);
-        let result = self.execute_get_object_inner(envelope, input).boxed().await;
+        let result = self.execute_get_object_inner(envelope, input, bound).boxed().await;
         let event_complete_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         complete_read(helper, &result, GetObjectOutputFacts::range_status);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_EVENT_COMPLETE, event_complete_start);
@@ -5566,6 +5606,7 @@ impl DefaultObjectUsecase {
         &self,
         mut envelope: RequestEnvelope,
         input: GetObjectFields,
+        bound: Option<BoundObjectRead>,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let request_shape_start = stage_metrics_enabled.then(std::time::Instant::now);
@@ -5632,7 +5673,8 @@ impl DefaultObjectUsecase {
         }
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BUCKET_VALIDATION, bucket_validation_start);
 
-        if validated.version_id.is_none()
+        if bound.is_none()
+            && validated.version_id.is_none()
             && let Some(kind) = veeam_sosapi::handled_kind(&validated.key)
         {
             let served = self
@@ -5700,7 +5742,8 @@ impl DefaultObjectUsecase {
         // their semantics) may still be served by a remote copy.
         let prepared_read = match prepared_read {
             Err(err)
-                if matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
+                if bound.is_none()
+                    && matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
                     && envelope.object_tag_conditions().is_none() =>
             {
                 // Active-active replication lag window: proxy the GET to a
@@ -5794,6 +5837,12 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut envelope, err).await;
             }
         };
+        if let Some(binding) = &bound
+            && !binding.matches(&prepared_read.read_setup.info)
+        {
+            lifecycle.finish_err();
+            return Err(s3_error!(PreconditionFailed));
+        }
         let GetObjectPreparedRead {
             io_planning,
             read_setup,
@@ -5877,7 +5926,8 @@ impl DefaultObjectUsecase {
                                 resume_range_start,
                                 resume_range_end,
                             )
-                            .with_principal(SseKmsPrincipal::from_request(&envelope)),
+                            .with_principal(SseKmsPrincipal::from_request(&envelope))
+                            .with_bound(bound),
                         )
                     })
                 },

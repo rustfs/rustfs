@@ -25,6 +25,12 @@ use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
+struct AdminPreparation {
+    allocation: uuid::Uuid,
+    issued: time::OffsetDateTime,
+    initial: std::sync::Arc<std::sync::OnceLock<String>>,
+}
+
 fn create_multipart_upload_metadata(
     input_metadata: Option<HashMap<String, String>>,
     headers: &HeaderMap,
@@ -180,7 +186,7 @@ impl DefaultMultipartUsecase {
             query_version_id: Option<String>,
         ) -> S3Result<CreateMultipartUploadResult> {
             usecase
-                .create_multipart_with_origin_inner(envelope, input, query_version_id, MultipartOrigin::Request)
+                .create_multipart_with_origin_inner(envelope, input, query_version_id, MultipartOrigin::Request, None)
                 .await
         }
 
@@ -198,7 +204,32 @@ impl DefaultMultipartUsecase {
         query_version_id: Option<String>,
         origin: MultipartOrigin,
     ) -> futures::future::BoxFuture<'a, S3Result<CreateMultipartUploadResult>> {
-        self.create_multipart_with_origin_inner(envelope, input, query_version_id, origin)
+        self.create_multipart_with_origin_inner(envelope, input, query_version_id, origin, None)
+    }
+
+    /// Authorization and preparation use the native creation path, including
+    /// encryption and pool selection. No physical install is permitted here.
+    pub(crate) async fn prepare_admin_multipart_upload(
+        &self,
+        envelope: RequestEnvelope,
+        input: CreateMultipartUploadFields,
+        allocation: uuid::Uuid,
+        issued: time::OffsetDateTime,
+    ) -> S3Result<String> {
+        let preparation = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.create_multipart_with_origin_inner(
+            envelope,
+            input,
+            None,
+            MultipartOrigin::Request,
+            Some(AdminPreparation {
+                allocation,
+                issued,
+                initial: preparation.clone(),
+            }),
+        )
+        .await?;
+        preparation.get().cloned().ok_or_else(|| s3_error!(ServiceUnavailable))
     }
 
     fn create_multipart_with_origin_inner<'a>(
@@ -207,6 +238,7 @@ impl DefaultMultipartUsecase {
         input: CreateMultipartUploadFields,
         query_version_id: Option<String>,
         mut origin: MultipartOrigin,
+        admin_allocation: Option<AdminPreparation>,
     ) -> BoxFuture<'a, S3Result<CreateMultipartUploadResult>> {
         async move {
             validate_new_object_key(&input.key, "CreateMultipartUpload")?;
@@ -458,6 +490,16 @@ impl DefaultMultipartUsecase {
                 .map_err(ApiError::from)?
             };
             origin.apply_bucket_guard(&envelope, &bucket, &mut opts)?;
+            if let Some(AdminPreparation {
+                allocation,
+                issued,
+                initial,
+            }) = admin_allocation
+            {
+                opts.admin_multipart_preparation = Some(initial);
+                opts.admin_multipart_allocation = Some(allocation);
+                opts.mod_time = Some(issued);
+            }
             let shard_integrity_rollout = rustfs_utils::get_env_bool(
                 rustfs_config::ENV_SHARD_INTEGRITY_WRITE,
                 rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE,

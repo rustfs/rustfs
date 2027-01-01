@@ -1052,7 +1052,7 @@ impl Run {
             let (status, body) = admin_request(
                 &self.dist.cluster.nodes[node].admin_url(),
                 Method::GET,
-                "/rustfs/admin/v3/top/locks?count=1000",
+                "/rustfs/admin/v5/topLocks?count=1000",
                 None,
                 &self.dist.cluster.access_key,
                 &self.dist.cluster.secret_key,

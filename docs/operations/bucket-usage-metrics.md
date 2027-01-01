@@ -97,13 +97,13 @@ The Collector can retain the last sample after export stops; the shipped
 configuration uses a five-minute `metric_expiration`. Prometheus history also
 retains past samples.
 
-If metrics are absent, first check OTLP connectivity and metrics export enablement, then the scanner leader's `GET /rustfs/admin/v3/scanner/status` and the admin usage snapshot. Check that the scanner has published measurements for the buckets you are querying. The scanner publication and cache path is shared with the Console's usage display.
+If metrics are absent, first check OTLP connectivity and metrics export enablement, then `rc admin scanner status LEADER_ALIAS` and the admin usage snapshot. Check that the scanner has published measurements for the buckets you are querying. The scanner publication and cache path is shared with the Console's usage display.
 
 ## Remote tier inventory and transition metrics
 
-When at least one remote tier is configured, RustFS exports six OpenTelemetry gauges aligned with `GET /rustfs/admin/v3/tier-stats` (see [tier stats contract](../architecture/tier-stats-contract.md)) from the same cached scanner usage snapshot and local 24-hour transition ring:
+When at least one remote tier is configured, RustFS exports six OpenTelemetry gauges aligned with the V5 tier statistics view (see [tier stats contract](../architecture/tier-stats-contract.md)) from the same cached scanner usage snapshot and local 24-hour transition ring:
 
-| Metric | Labels | Scope | Admin API mapping (`GET /rustfs/admin/v3/tier-stats`) |
+| Metric | Labels | Scope | Admin API mapping (the V5 tier statistics view) |
 |---|---|---|---|
 | `rustfs_tier_inventory_bytes` | `tier`, `tier_type` | Cluster-wide snapshot | `tiers[].inventory.totalSize` |
 | `rustfs_tier_inventory_objects_count` | `tier`, `tier_type` | Cluster-wide snapshot | `tiers[].inventory.numObjects` |

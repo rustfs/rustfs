@@ -449,3 +449,45 @@ async fn s3vectors_enable_env_kill_switch_returns_503_without_affecting_ordinary
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn vector_rpc_drain_covers_lock_handoffs_without_waiting_for_live_peers() {
+    let start = tokio::time::Instant::now();
+    let mut states = ["running", "draining", "draining"].into_iter();
+    wait_for_peer_worker(|| std::future::ready(states.next().map(String::from))).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(300));
+
+    let start = tokio::time::Instant::now();
+    wait_for_peer_worker(|| std::future::ready(Some("running".to_owned()))).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+    let start = tokio::time::Instant::now();
+    wait_for_peer_worker(|| std::future::ready(None)).await;
+    assert!(start.elapsed().is_zero(), "a peer without worker metadata does not delay shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn vector_rpc_drain_keeps_the_last_worker_reachable_and_bounds_unresponsive_peers() {
+    use tokio::time::Instant;
+    let server = ServerContextSlot::new();
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let owner = server.track_vector_worker(&stopping);
+    stopping.cancel();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let peers = futures::future::join_all((0..3).map(|_| wait_for_peer_worker(|| std::future::ready(None))));
+    let drain = drain_workers(&server, deadline, async {
+        peers.await;
+    });
+    tokio::pin!(drain);
+    assert!(futures::poll!(&mut drain).is_pending());
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert_eq!(server.vector_worker_status(), Some("draining"));
+    drop(owner);
+    drain.await;
+    assert!(Instant::now() < deadline);
+    assert_eq!(server.vector_worker_status(), None);
+
+    let disabled = ServerContextSlot::new();
+    drain_workers(&disabled, deadline, std::future::pending()).await;
+    assert_eq!(Instant::now(), deadline);
+}

@@ -20,183 +20,226 @@
 use crate::metrics::report::PrometheusMetric;
 use crate::metrics::schema::scanner::*;
 
-/// Scanner statistics.
-#[derive(Debug, Clone, Default)]
-pub struct ScannerStats {
-    pub startup: rustfs_scanner_metrics::startup::ScannerStartupStatus,
+// Declare each field with its metric and any fixed reason label. Startup and runtime series are projected separately.
+macro_rules! scanner_stats {
+    ($($(#[$attr:meta])* pub $field:ident: $kind:ident => $descriptor:ident $(($reason:literal))?,)+) => {
+        /// Scanner statistics.
+        #[derive(Debug, Clone, Default)]
+        pub struct ScannerStats {
+            pub startup: rustfs_scanner_metrics::startup::ScannerStartupStatus,
+            $($(#[$attr])* pub $field: $kind,)+
+        }
+
+        /// Collects scanner metrics from the given stats.
+        ///
+        /// Uses the metric descriptors from `metrics_type::scanner` module.
+        /// Returns a vector of Prometheus metrics for scanner statistics.
+        pub fn collect_scanner_metrics(stats: &ScannerStats) -> Vec<PrometheusMetric> {
+            let startup = &stats.startup;
+            vec![
+                PrometheusMetric::from_descriptor(&SCANNER_RUNTIME_ACTIVE_MD, if startup.runtime_active { 1.0 } else { 0.0 }),
+                PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_MD, startup.phase.code() as f64),
+                PrometheusMetric::from_descriptor(&SCANNER_STARTUP_STARTED_UNIX_SECONDS_MD, startup.started_at_unix_secs as f64),
+                PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_AGE_SECONDS_MD, startup.phase_age_seconds as f64),
+                PrometheusMetric::from_descriptor(
+                    &SCANNER_STARTUP_PLANNED_ATTEMPT_UNIX_SECONDS_MD,
+                    startup.planned_attempt_at_unix_secs.unwrap_or_default() as f64,
+                ),
+                PrometheusMetric::from_descriptor(
+                    &SCANNER_STARTUP_WAIT_REMAINING_SECONDS_MD,
+                    startup.wait_remaining_seconds as f64,
+                ),
+                PrometheusMetric::from_descriptor(&SCANNER_STARTUP_WAIT_OVERDUE_SECONDS_MD, startup.wait_overdue_seconds as f64),
+                PrometheusMetric::from_descriptor(
+                    &SCANNER_STARTUP_FIRST_ATTEMPT_UNIX_SECONDS_MD,
+                    startup.first_attempt_at_unix_secs.unwrap_or_default() as f64,
+                ),
+                $(
+                    PrometheusMetric::from_descriptor(&$descriptor, scanner_stats!(@value $kind, stats.$field))
+                        $(.with_label("reason", $reason))?,
+                )+
+            ]
+        }
+    };
+    (@value u64, $value:expr) => { $value as f64 };
+    (@value f64, $value:expr) => { $value };
+    (@value bool, $value:expr) => { if $value { 1.0 } else { 0.0 } };
+}
+
+scanner_stats! {
     /// Number of bucket-drive scans finished
-    pub bucket_scans_finished: u64,
+    pub bucket_scans_finished: u64 => SCANNER_BUCKET_SCANS_FINISHED_MD,
     /// Number of bucket-drive scans started
-    pub bucket_scans_started: u64,
+    pub bucket_scans_started: u64 => SCANNER_BUCKET_SCANS_STARTED_MD,
     /// Number of bucket-drive scans that failed
-    pub bucket_scans_failed: u64,
+    pub bucket_scans_failed: u64 => SCANNER_BUCKET_SCANS_FAILED_MD,
     /// Number of directories scanned
-    pub directories_scanned: u64,
+    pub directories_scanned: u64 => SCANNER_DIRECTORIES_SCANNED_MD,
     /// Number of objects scanned
-    pub objects_scanned: u64,
+    pub objects_scanned: u64 => SCANNER_OBJECTS_SCANNED_MD,
     /// Number of object versions scanned
-    pub versions_scanned: u64,
+    pub versions_scanned: u64 => SCANNER_VERSIONS_SCANNED_MD,
     /// Seconds since last scanner activity
-    pub last_activity_seconds: u64,
+    pub last_activity_seconds: u64 => SCANNER_LAST_ACTIVITY_SECONDS_MD,
     /// Number of scanner paths currently being processed
-    pub active_paths: u64,
+    pub active_paths: u64 => SCANNER_ACTIVE_PATHS_MD,
     /// Age in seconds of the oldest active scanner path update
-    pub oldest_active_path_age_seconds: u64,
+    pub oldest_active_path_age_seconds: u64 => SCANNER_OLDEST_ACTIVE_PATH_AGE_SECONDS_MD,
     /// Current aggregate set scan concurrency limit
-    pub current_set_scan_concurrency_limit: u64,
+    pub current_set_scan_concurrency_limit: u64 => SCANNER_CURRENT_SET_SCAN_CONCURRENCY_LIMIT_MD,
     /// Current number of queued set scans
-    pub current_set_scans_queued: u64,
+    pub current_set_scans_queued: u64 => SCANNER_CURRENT_SET_SCANS_QUEUED_MD,
     /// Current number of active set scans
-    pub current_set_scans_active: u64,
+    pub current_set_scans_active: u64 => SCANNER_CURRENT_SET_SCANS_ACTIVE_MD,
     /// Current aggregate disk-bucket scan concurrency limit
-    pub current_disk_scan_concurrency_limit: u64,
+    pub current_disk_scan_concurrency_limit: u64 => SCANNER_CURRENT_DISK_SCAN_CONCURRENCY_LIMIT_MD,
     /// Current number of queued disk-bucket scans
-    pub current_disk_bucket_scans_queued: u64,
+    pub current_disk_bucket_scans_queued: u64 => SCANNER_CURRENT_DISK_BUCKET_SCANS_QUEUED_MD,
     /// Current number of active disk-bucket scans
-    pub current_disk_bucket_scans_active: u64,
+    pub current_disk_bucket_scans_active: u64 => SCANNER_CURRENT_DISK_BUCKET_SCANS_ACTIVE_MD,
     /// Whether scanner idle-mode self-throttling is enabled
-    pub throttle_idle_mode_enabled: bool,
+    pub throttle_idle_mode_enabled: bool => SCANNER_THROTTLE_IDLE_MODE_ENABLED_MD,
     /// Effective scanner sleep factor
-    pub throttle_sleep_factor: f64,
+    pub throttle_sleep_factor: f64 => SCANNER_THROTTLE_SLEEP_FACTOR_MD,
     /// Effective scanner maximum self-throttle sleep duration in seconds
-    pub throttle_max_sleep_seconds: f64,
+    pub throttle_max_sleep_seconds: f64 => SCANNER_THROTTLE_MAX_SLEEP_SECONDS_MD,
     /// Object interval for cooperative scanner runtime yields
-    pub yield_every_n_objects: u64,
+    pub yield_every_n_objects: u64 => SCANNER_YIELD_EVERY_N_OBJECTS_MD,
     /// Effective scanner cycle interval in seconds
-    pub cycle_interval_seconds: f64,
+    pub cycle_interval_seconds: f64 => SCANNER_CYCLE_INTERVAL_SECONDS_MD,
     /// Effective maximum scanner cycle runtime in seconds
-    pub cycle_max_duration_seconds: f64,
+    pub cycle_max_duration_seconds: f64 => SCANNER_CYCLE_MAX_DURATION_SECONDS_MD,
     /// Effective maximum objects processed by one scanner cycle
-    pub cycle_max_objects: u64,
+    pub cycle_max_objects: u64 => SCANNER_CYCLE_MAX_OBJECTS_MD,
     /// Effective maximum directories entered by one scanner cycle
-    pub cycle_max_directories: u64,
+    pub cycle_max_directories: u64 => SCANNER_CYCLE_MAX_DIRECTORIES_MD,
     /// Whether periodic scanner bitrot deep scans are enabled
-    pub bitrot_cycle_enabled: bool,
+    pub bitrot_cycle_enabled: bool => SCANNER_BITROT_CYCLE_ENABLED_MD,
     /// Effective scanner bitrot deep-scan interval in seconds
-    pub bitrot_cycle_seconds: f64,
+    pub bitrot_cycle_seconds: f64 => SCANNER_BITROT_CYCLE_SECONDS_MD,
     /// Current scanner cycle number, or zero when idle
-    pub current_cycle: u64,
+    pub current_cycle: u64 => SCANNER_CURRENT_CYCLE_MD,
     /// Number of scanner cycles completed since server start
-    pub completed_cycles: u64,
+    pub completed_cycles: u64 => SCANNER_COMPLETED_CYCLES_MD,
     /// Seconds elapsed since the current scanner cycle started
-    pub current_cycle_age_seconds: u64,
+    pub current_cycle_age_seconds: u64 => SCANNER_CURRENT_CYCLE_AGE_SECONDS_MD,
     /// Number of objects scanned by the currently running scanner cycle
-    pub current_cycle_objects_scanned: u64,
+    pub current_cycle_objects_scanned: u64 => SCANNER_CURRENT_CYCLE_OBJECTS_SCANNED_MD,
     /// Number of directories scanned by the currently running scanner cycle
-    pub current_cycle_directories_scanned: u64,
+    pub current_cycle_directories_scanned: u64 => SCANNER_CURRENT_CYCLE_DIRECTORIES_SCANNED_MD,
     /// Number of bucket-drive scans finished by the currently running scanner cycle
-    pub current_cycle_bucket_drive_scans: u64,
+    pub current_cycle_bucket_drive_scans: u64 => SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_SCANS_MD,
     /// Number of bucket-drive scans that failed in the currently running scanner cycle
-    pub current_cycle_bucket_drive_failures: u64,
+    pub current_cycle_bucket_drive_failures: u64 => SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_FAILURES_MD,
     /// Object scan rate for the currently running scanner cycle
-    pub current_cycle_objects_per_second: f64,
+    pub current_cycle_objects_per_second: f64 => SCANNER_CURRENT_CYCLE_OBJECTS_PER_SECOND_MD,
     /// Directory scan rate for the currently running scanner cycle
-    pub current_cycle_directories_per_second: f64,
+    pub current_cycle_directories_per_second: f64 => SCANNER_CURRENT_CYCLE_DIRECTORIES_PER_SECOND_MD,
     /// Bucket-drive scan rate for the currently running scanner cycle
-    pub current_cycle_bucket_drive_scans_per_second: f64,
+    pub current_cycle_bucket_drive_scans_per_second: f64 => SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_SCANS_PER_SECOND_MD,
     /// Number of scanner cooperative yield events in the current scanner cycle
-    pub current_cycle_yield_events: u64,
+    pub current_cycle_yield_events: u64 => SCANNER_CURRENT_CYCLE_YIELD_EVENTS_MD,
     /// Total scanner cooperative yield duration in seconds for the current scanner cycle
-    pub current_cycle_yield_duration_seconds: f64,
+    pub current_cycle_yield_duration_seconds: f64 => SCANNER_CURRENT_CYCLE_YIELD_DURATION_SECONDS_MD,
     /// Number of scanner self-throttle sleep events in the current scanner cycle
-    pub current_cycle_throttle_sleep_events: u64,
+    pub current_cycle_throttle_sleep_events: u64 => SCANNER_CURRENT_CYCLE_THROTTLE_SLEEP_EVENTS_MD,
     /// Total scanner self-throttle sleep duration in seconds for the current scanner cycle
-    pub current_cycle_throttle_sleep_duration_seconds: f64,
+    pub current_cycle_throttle_sleep_duration_seconds: f64 => SCANNER_CURRENT_CYCLE_THROTTLE_SLEEP_DURATION_SECONDS_MD,
     /// Number of lifecycle actions applied by the current scanner cycle
-    pub current_cycle_ilm_actions: u64,
+    pub current_cycle_ilm_actions: u64 => SCANNER_CURRENT_CYCLE_ILM_ACTIONS_MD,
     /// Number of object heal candidates enqueued by the current scanner cycle
-    pub current_cycle_heal_objects: u64,
+    pub current_cycle_heal_objects: u64 => SCANNER_CURRENT_CYCLE_HEAL_OBJECTS_MD,
     /// Number of replication heal checks run by the current scanner cycle
-    pub current_cycle_replication_checks: u64,
+    pub current_cycle_replication_checks: u64 => SCANNER_CURRENT_CYCLE_REPLICATION_CHECKS_MD,
     /// Number of data-usage save operations run by the current scanner cycle
-    pub current_cycle_usage_saves: u64,
+    pub current_cycle_usage_saves: u64 => SCANNER_CURRENT_CYCLE_USAGE_SAVES_MD,
     /// Current scanner mode: 0 unknown or idle, 1 normal, 2 deep bitrot scan
-    pub current_scan_mode: u64,
+    pub current_scan_mode: u64 => SCANNER_CURRENT_SCAN_MODE_MD,
     /// Last scanner cycle result: 0 unknown, 1 success, 2 error, 3 partial, 4 superseded, 5 deferred
-    pub last_cycle_result: u64,
+    pub last_cycle_result: u64 => SCANNER_LAST_CYCLE_RESULT_MD,
     /// Last scanner partial cycle reason: 0 unknown, 1 runtime, 2 objects, 3 directories,
     /// 4 cache_cycle_ahead, 5 activity_unverified, 6 incomplete_coverage, 7 cancelled
-    pub last_cycle_partial_reason: u64,
+    pub last_cycle_partial_reason: u64 => SCANNER_LAST_CYCLE_PARTIAL_REASON_MD,
     /// Duration in seconds of the last finished scanner cycle
-    pub last_cycle_duration_seconds: f64,
+    pub last_cycle_duration_seconds: f64 => SCANNER_LAST_CYCLE_DURATION_SECONDS_MD,
     /// Number of objects scanned by the last finished scanner cycle
-    pub last_cycle_objects_scanned: u64,
+    pub last_cycle_objects_scanned: u64 => SCANNER_LAST_CYCLE_OBJECTS_SCANNED_MD,
     /// Number of directories scanned by the last finished scanner cycle
-    pub last_cycle_directories_scanned: u64,
+    pub last_cycle_directories_scanned: u64 => SCANNER_LAST_CYCLE_DIRECTORIES_SCANNED_MD,
     /// Number of bucket-drive scans finished by the last scanner cycle
-    pub last_cycle_bucket_drive_scans: u64,
+    pub last_cycle_bucket_drive_scans: u64 => SCANNER_LAST_CYCLE_BUCKET_DRIVE_SCANS_MD,
     /// Number of bucket-drive scans that failed in the last finished scanner cycle
-    pub last_cycle_bucket_drive_failures: u64,
+    pub last_cycle_bucket_drive_failures: u64 => SCANNER_LAST_CYCLE_BUCKET_DRIVE_FAILURES_MD,
     /// Object scan rate for the last finished scanner cycle
-    pub last_cycle_objects_per_second: f64,
+    pub last_cycle_objects_per_second: f64 => SCANNER_LAST_CYCLE_OBJECTS_PER_SECOND_MD,
     /// Directory scan rate for the last finished scanner cycle
-    pub last_cycle_directories_per_second: f64,
+    pub last_cycle_directories_per_second: f64 => SCANNER_LAST_CYCLE_DIRECTORIES_PER_SECOND_MD,
     /// Bucket-drive scan rate for the last finished scanner cycle
-    pub last_cycle_bucket_drive_scans_per_second: f64,
+    pub last_cycle_bucket_drive_scans_per_second: f64 => SCANNER_LAST_CYCLE_BUCKET_DRIVE_SCANS_PER_SECOND_MD,
     /// Number of scanner cooperative yield events in the last finished scanner cycle
-    pub last_cycle_yield_events: u64,
+    pub last_cycle_yield_events: u64 => SCANNER_LAST_CYCLE_YIELD_EVENTS_MD,
     /// Total scanner cooperative yield duration in seconds for the last finished scanner cycle
-    pub last_cycle_yield_duration_seconds: f64,
+    pub last_cycle_yield_duration_seconds: f64 => SCANNER_LAST_CYCLE_YIELD_DURATION_SECONDS_MD,
     /// Number of scanner self-throttle sleep events in the last finished scanner cycle
-    pub last_cycle_throttle_sleep_events: u64,
+    pub last_cycle_throttle_sleep_events: u64 => SCANNER_LAST_CYCLE_THROTTLE_SLEEP_EVENTS_MD,
     /// Total scanner self-throttle sleep duration in seconds for the last finished scanner cycle
-    pub last_cycle_throttle_sleep_duration_seconds: f64,
+    pub last_cycle_throttle_sleep_duration_seconds: f64 => SCANNER_LAST_CYCLE_THROTTLE_SLEEP_DURATION_SECONDS_MD,
     /// Number of lifecycle actions applied by the last finished scanner cycle
-    pub last_cycle_ilm_actions: u64,
+    pub last_cycle_ilm_actions: u64 => SCANNER_LAST_CYCLE_ILM_ACTIONS_MD,
     /// Number of object heal candidates enqueued by the last finished scanner cycle
-    pub last_cycle_heal_objects: u64,
+    pub last_cycle_heal_objects: u64 => SCANNER_LAST_CYCLE_HEAL_OBJECTS_MD,
     /// Number of replication heal checks run by the last finished scanner cycle
-    pub last_cycle_replication_checks: u64,
+    pub last_cycle_replication_checks: u64 => SCANNER_LAST_CYCLE_REPLICATION_CHECKS_MD,
     /// Number of data-usage save operations run by the last finished scanner cycle
-    pub last_cycle_usage_saves: u64,
+    pub last_cycle_usage_saves: u64 => SCANNER_LAST_CYCLE_USAGE_SAVES_MD,
     /// Number of scanner cycles that failed since server start
-    pub failed_cycles: u64,
+    pub failed_cycles: u64 => SCANNER_FAILED_CYCLES_MD,
     /// Number of scanner cycles superseded by concurrent namespace activity
-    pub superseded_cycles: u64,
+    pub superseded_cycles: u64 => SCANNER_SUPERSEDED_CYCLES_MD,
     /// Number of scanner cycles stopped by runtime budget since server start
-    pub partial_cycles: u64,
+    pub partial_cycles: u64 => SCANNER_PARTIAL_CYCLES_MD,
     /// Number of scanner cycles stopped by an unknown budget reason
-    pub partial_cycles_unknown: u64,
+    pub partial_cycles_unknown: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("unknown"),
     /// Number of scanner cycles stopped by runtime budget
-    pub partial_cycles_runtime: u64,
+    pub partial_cycles_runtime: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("runtime"),
     /// Number of scanner cycles stopped by object budget
-    pub partial_cycles_objects: u64,
+    pub partial_cycles_objects: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("objects"),
     /// Number of scanner cycles stopped by directory budget
-    pub partial_cycles_directories: u64,
+    pub partial_cycles_directories: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("directories"),
     /// Number of scanner cycles stopped to recover a newer durable cache generation
-    pub partial_cycles_cache_cycle_ahead: u64,
+    pub partial_cycles_cache_cycle_ahead: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("cache_cycle_ahead"),
     /// Number of scanner cycles that persisted observational usage while activity baseline was unverified
-    pub partial_cycles_activity_unverified: u64,
+    pub partial_cycles_activity_unverified: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("activity_unverified"),
     /// Number of scanner cycles that ended partial due to incomplete coverage
-    pub partial_cycles_incomplete_coverage: u64,
+    pub partial_cycles_incomplete_coverage: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("incomplete_coverage"),
     /// Number of scanner cycles stopped by owner cancellation before certifying coverage
-    pub partial_cycles_cancelled: u64,
+    pub partial_cycles_cancelled: u64 => SCANNER_PARTIAL_CYCLES_BY_REASON_MD ("cancelled"),
     /// Number of buckets with pending scanner dirty-usage acknowledgements
-    pub dirty_usage_pending_buckets: u64,
+    pub dirty_usage_pending_buckets: u64 => SCANNER_DIRTY_USAGE_PENDING_BUCKETS_MD,
     /// Unix timestamp of the last scanner dirty-usage mark
-    pub dirty_usage_last_mark_unix_seconds: u64,
+    pub dirty_usage_last_mark_unix_seconds: u64 => SCANNER_DIRTY_USAGE_LAST_MARK_UNIX_SECONDS_MD,
     /// Unix timestamp of the last scanner dirty-usage clear
-    pub dirty_usage_last_clear_unix_seconds: u64,
+    pub dirty_usage_last_clear_unix_seconds: u64 => SCANNER_DIRTY_USAGE_LAST_CLEAR_UNIX_SECONDS_MD,
     /// Number of dirty-usage buckets observed by the last scanner cycle
-    pub dirty_usage_last_cycle_buckets: u64,
+    pub dirty_usage_last_cycle_buckets: u64 => SCANNER_DIRTY_USAGE_LAST_CYCLE_BUCKETS_MD,
     /// Number of dirty-usage buckets cleared by the last scanner cycle
-    pub dirty_usage_last_cycle_cleared_buckets: u64,
+    pub dirty_usage_last_cycle_cleared_buckets: u64 => SCANNER_DIRTY_USAGE_LAST_CYCLE_CLEARED_BUCKETS_MD,
     /// Unix timestamp of the last scanner usage-cache save attempt
-    pub usage_last_save_unix_seconds: u64,
+    pub usage_last_save_unix_seconds: u64 => SCANNER_USAGE_LAST_SAVE_UNIX_SECONDS_MD,
     /// Last scanner usage-cache save result code
-    pub usage_last_save_result: u64,
+    pub usage_last_save_result: u64 => SCANNER_USAGE_LAST_SAVE_RESULT_MD,
     /// Unix timestamp of the last durable scanner usage-cache publication success
-    pub usage_last_durable_success_unix_seconds: u64,
+    pub usage_last_durable_success_unix_seconds: u64 => SCANNER_USAGE_LAST_DURABLE_SUCCESS_UNIX_SECONDS_MD,
     /// Unix timestamp of the last scanner usage-cache publication state update
-    pub usage_last_publication_unix_seconds: u64,
+    pub usage_last_publication_unix_seconds: u64 => SCANNER_USAGE_LAST_PUBLICATION_UNIX_SECONDS_MD,
     /// Last scanner usage-cache publication result code
-    pub usage_last_publication_result: u64,
+    pub usage_last_publication_result: u64 => SCANNER_USAGE_LAST_PUBLICATION_RESULT_MD,
     /// Whether scanner usage-cache publication is currently deferred
-    pub usage_deferred_pending: bool,
+    pub usage_deferred_pending: bool => SCANNER_USAGE_DEFERRED_PENDING_MD,
     /// Total scanner usage-cache publication deferrals since server start
-    pub usage_deferred_total: u64,
+    pub usage_deferred_total: u64 => SCANNER_USAGE_DEFERRED_TOTAL_MD,
     /// Unix timestamp of the last scanner usage-cache publication deferral
-    pub usage_last_deferred_unix_seconds: u64,
+    pub usage_last_deferred_unix_seconds: u64 => SCANNER_USAGE_LAST_DEFERRED_UNIX_SECONDS_MD,
 }
 
 /// Scanner source-work metrics for a source.
@@ -243,19 +286,7 @@ pub(crate) struct ScannerRuntimeStats {
     pub(crate) active_bucket_drive_scans: Vec<ScannerActiveBucketDriveStats>,
 }
 
-/// Collects scanner metrics from the given stats.
-///
-/// Uses the metric descriptors from `metrics_type::scanner` module.
-/// Returns a vector of Prometheus metrics for scanner statistics.
-pub fn collect_scanner_metrics(stats: &ScannerStats) -> Vec<PrometheusMetric> {
-    collect_scanner_metrics_with_runtime(stats, None)
-}
-
-pub(crate) fn collect_scanner_runtime_metrics(stats: &ScannerRuntimeStats) -> Vec<PrometheusMetric> {
-    collect_scanner_metrics_with_runtime(&stats.stats, Some(stats))
-}
-
-fn collect_scanner_metrics_with_runtime(stats: &ScannerStats, runtime: Option<&ScannerRuntimeStats>) -> Vec<PrometheusMetric> {
+pub(crate) fn collect_scanner_runtime_metrics(runtime: &ScannerRuntimeStats) -> Vec<PrometheusMetric> {
     fn push_source_work_metric(
         metrics: &mut Vec<PrometheusMetric>,
         descriptor: &'static crate::metrics::schema::MetricDescriptor,
@@ -325,262 +356,63 @@ fn collect_scanner_metrics_with_runtime(stats: &ScannerStats, runtime: Option<&S
         }
     }
 
-    let mut metrics = vec![
-        PrometheusMetric::from_descriptor(&SCANNER_RUNTIME_ACTIVE_MD, if stats.startup.runtime_active { 1.0 } else { 0.0 }),
-        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_MD, stats.startup.phase.code() as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_STARTED_UNIX_SECONDS_MD, stats.startup.started_at_unix_secs as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_PHASE_AGE_SECONDS_MD, stats.startup.phase_age_seconds as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_STARTUP_PLANNED_ATTEMPT_UNIX_SECONDS_MD,
-            stats.startup.planned_attempt_at_unix_secs.unwrap_or_default() as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_STARTUP_WAIT_REMAINING_SECONDS_MD,
-            stats.startup.wait_remaining_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_STARTUP_WAIT_OVERDUE_SECONDS_MD, stats.startup.wait_overdue_seconds as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_STARTUP_FIRST_ATTEMPT_UNIX_SECONDS_MD,
-            stats.startup.first_attempt_at_unix_secs.unwrap_or_default() as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_FINISHED_MD, stats.bucket_scans_finished as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_STARTED_MD, stats.bucket_scans_started as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_BUCKET_SCANS_FAILED_MD, stats.bucket_scans_failed as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_DIRECTORIES_SCANNED_MD, stats.directories_scanned as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_OBJECTS_SCANNED_MD, stats.objects_scanned as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_VERSIONS_SCANNED_MD, stats.versions_scanned as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_ACTIVITY_SECONDS_MD, stats.last_activity_seconds as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_ACTIVE_PATHS_MD, stats.active_paths as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_OLDEST_ACTIVE_PATH_AGE_SECONDS_MD,
-            stats.oldest_active_path_age_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_SET_SCAN_CONCURRENCY_LIMIT_MD,
-            stats.current_set_scan_concurrency_limit as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_SET_SCANS_QUEUED_MD, stats.current_set_scans_queued as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_SET_SCANS_ACTIVE_MD, stats.current_set_scans_active as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_DISK_SCAN_CONCURRENCY_LIMIT_MD,
-            stats.current_disk_scan_concurrency_limit as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_DISK_BUCKET_SCANS_QUEUED_MD,
-            stats.current_disk_bucket_scans_queued as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_DISK_BUCKET_SCANS_ACTIVE_MD,
-            stats.current_disk_bucket_scans_active as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_THROTTLE_IDLE_MODE_ENABLED_MD,
-            bool_metric_value(stats.throttle_idle_mode_enabled),
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_THROTTLE_SLEEP_FACTOR_MD, stats.throttle_sleep_factor),
-        PrometheusMetric::from_descriptor(&SCANNER_THROTTLE_MAX_SLEEP_SECONDS_MD, stats.throttle_max_sleep_seconds),
-        PrometheusMetric::from_descriptor(&SCANNER_YIELD_EVERY_N_OBJECTS_MD, stats.yield_every_n_objects as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CYCLE_INTERVAL_SECONDS_MD, stats.cycle_interval_seconds),
-        PrometheusMetric::from_descriptor(&SCANNER_CYCLE_MAX_DURATION_SECONDS_MD, stats.cycle_max_duration_seconds),
-        PrometheusMetric::from_descriptor(&SCANNER_CYCLE_MAX_OBJECTS_MD, stats.cycle_max_objects as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CYCLE_MAX_DIRECTORIES_MD, stats.cycle_max_directories as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_BITROT_CYCLE_ENABLED_MD, bool_metric_value(stats.bitrot_cycle_enabled)),
-        PrometheusMetric::from_descriptor(&SCANNER_BITROT_CYCLE_SECONDS_MD, stats.bitrot_cycle_seconds),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_MD, stats.current_cycle as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_COMPLETED_CYCLES_MD, stats.completed_cycles as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_AGE_SECONDS_MD, stats.current_cycle_age_seconds as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_OBJECTS_SCANNED_MD, stats.current_cycle_objects_scanned as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_DIRECTORIES_SCANNED_MD,
-            stats.current_cycle_directories_scanned as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_SCANS_MD,
-            stats.current_cycle_bucket_drive_scans as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_FAILURES_MD,
-            stats.current_cycle_bucket_drive_failures as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_OBJECTS_PER_SECOND_MD, stats.current_cycle_objects_per_second),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_DIRECTORIES_PER_SECOND_MD,
-            stats.current_cycle_directories_per_second,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_BUCKET_DRIVE_SCANS_PER_SECOND_MD,
-            stats.current_cycle_bucket_drive_scans_per_second,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_YIELD_EVENTS_MD, stats.current_cycle_yield_events as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_YIELD_DURATION_SECONDS_MD,
-            stats.current_cycle_yield_duration_seconds,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_THROTTLE_SLEEP_EVENTS_MD,
-            stats.current_cycle_throttle_sleep_events as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_THROTTLE_SLEEP_DURATION_SECONDS_MD,
-            stats.current_cycle_throttle_sleep_duration_seconds,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_ILM_ACTIONS_MD, stats.current_cycle_ilm_actions as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_HEAL_OBJECTS_MD, stats.current_cycle_heal_objects as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_CURRENT_CYCLE_REPLICATION_CHECKS_MD,
-            stats.current_cycle_replication_checks as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_CYCLE_USAGE_SAVES_MD, stats.current_cycle_usage_saves as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_CURRENT_SCAN_MODE_MD, stats.current_scan_mode as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_RESULT_MD, stats.last_cycle_result as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_PARTIAL_REASON_MD, stats.last_cycle_partial_reason as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_DURATION_SECONDS_MD, stats.last_cycle_duration_seconds),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_OBJECTS_SCANNED_MD, stats.last_cycle_objects_scanned as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_LAST_CYCLE_DIRECTORIES_SCANNED_MD,
-            stats.last_cycle_directories_scanned as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_BUCKET_DRIVE_SCANS_MD, stats.last_cycle_bucket_drive_scans as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_LAST_CYCLE_BUCKET_DRIVE_FAILURES_MD,
-            stats.last_cycle_bucket_drive_failures as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_OBJECTS_PER_SECOND_MD, stats.last_cycle_objects_per_second),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_DIRECTORIES_PER_SECOND_MD, stats.last_cycle_directories_per_second),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_LAST_CYCLE_BUCKET_DRIVE_SCANS_PER_SECOND_MD,
-            stats.last_cycle_bucket_drive_scans_per_second,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_YIELD_EVENTS_MD, stats.last_cycle_yield_events as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_YIELD_DURATION_SECONDS_MD, stats.last_cycle_yield_duration_seconds),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_LAST_CYCLE_THROTTLE_SLEEP_EVENTS_MD,
-            stats.last_cycle_throttle_sleep_events as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_LAST_CYCLE_THROTTLE_SLEEP_DURATION_SECONDS_MD,
-            stats.last_cycle_throttle_sleep_duration_seconds,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_ILM_ACTIONS_MD, stats.last_cycle_ilm_actions as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_HEAL_OBJECTS_MD, stats.last_cycle_heal_objects as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_REPLICATION_CHECKS_MD, stats.last_cycle_replication_checks as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_LAST_CYCLE_USAGE_SAVES_MD, stats.last_cycle_usage_saves as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_FAILED_CYCLES_MD, stats.failed_cycles as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_SUPERSEDED_CYCLES_MD, stats.superseded_cycles as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_MD, stats.partial_cycles as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_unknown as f64)
-            .with_label("reason", "unknown"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_runtime as f64)
-            .with_label("reason", "runtime"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_objects as f64)
-            .with_label("reason", "objects"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_directories as f64)
-            .with_label("reason", "directories"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_cache_cycle_ahead as f64)
-            .with_label("reason", "cache_cycle_ahead"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_activity_unverified as f64)
-            .with_label("reason", "activity_unverified"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_incomplete_coverage as f64)
-            .with_label("reason", "incomplete_coverage"),
-        PrometheusMetric::from_descriptor(&SCANNER_PARTIAL_CYCLES_BY_REASON_MD, stats.partial_cycles_cancelled as f64)
-            .with_label("reason", "cancelled"),
-        PrometheusMetric::from_descriptor(&SCANNER_DIRTY_USAGE_PENDING_BUCKETS_MD, stats.dirty_usage_pending_buckets as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_DIRTY_USAGE_LAST_MARK_UNIX_SECONDS_MD,
-            stats.dirty_usage_last_mark_unix_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_DIRTY_USAGE_LAST_CLEAR_UNIX_SECONDS_MD,
-            stats.dirty_usage_last_clear_unix_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_DIRTY_USAGE_LAST_CYCLE_BUCKETS_MD,
-            stats.dirty_usage_last_cycle_buckets as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_DIRTY_USAGE_LAST_CYCLE_CLEARED_BUCKETS_MD,
-            stats.dirty_usage_last_cycle_cleared_buckets as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_USAGE_LAST_SAVE_UNIX_SECONDS_MD, stats.usage_last_save_unix_seconds as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_USAGE_LAST_SAVE_RESULT_MD, stats.usage_last_save_result as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_USAGE_LAST_DURABLE_SUCCESS_UNIX_SECONDS_MD,
-            stats.usage_last_durable_success_unix_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_USAGE_LAST_PUBLICATION_UNIX_SECONDS_MD,
-            stats.usage_last_publication_unix_seconds as f64,
-        ),
-        PrometheusMetric::from_descriptor(&SCANNER_USAGE_LAST_PUBLICATION_RESULT_MD, stats.usage_last_publication_result as f64),
-        PrometheusMetric::from_descriptor(&SCANNER_USAGE_DEFERRED_PENDING_MD, bool_metric_value(stats.usage_deferred_pending)),
-        PrometheusMetric::from_descriptor(&SCANNER_USAGE_DEFERRED_TOTAL_MD, stats.usage_deferred_total as f64),
-        PrometheusMetric::from_descriptor(
-            &SCANNER_USAGE_LAST_DEFERRED_UNIX_SECONDS_MD,
-            stats.usage_last_deferred_unix_seconds as f64,
-        ),
-    ];
+    let mut metrics = collect_scanner_metrics(&runtime.stats);
 
-    if let Some(runtime) = runtime {
-        push_source_work_metrics(&mut metrics, &SCANNER_SOURCE_WORK_TOTAL_MD, &runtime.server, &runtime.source_work, None);
-        push_source_work_metrics(
-            &mut metrics,
-            &SCANNER_CYCLE_SOURCE_WORK_MD,
-            &runtime.server,
-            &runtime.current_cycle_source_work,
-            Some("current"),
-        );
-        push_source_work_metrics(
-            &mut metrics,
-            &SCANNER_CYCLE_SOURCE_WORK_MD,
-            &runtime.server,
-            &runtime.last_cycle_source_work,
-            Some("last"),
-        );
-        push_bucket_drive_result_metrics(
-            &mut metrics,
-            &SCANNER_BUCKET_DRIVE_RESULT_TOTAL_MD,
-            &runtime.server,
-            &runtime.bucket_drive_results,
-            None,
-        );
-        push_bucket_drive_result_metrics(
-            &mut metrics,
-            &SCANNER_CYCLE_BUCKET_DRIVE_RESULT_MD,
-            &runtime.server,
-            &runtime.current_cycle_bucket_drive_results,
-            Some("current"),
-        );
-        push_bucket_drive_result_metrics(
-            &mut metrics,
-            &SCANNER_CYCLE_BUCKET_DRIVE_RESULT_MD,
-            &runtime.server,
-            &runtime.last_cycle_bucket_drive_results,
-            Some("last"),
-        );
-        for active in &runtime.active_bucket_drive_scans {
-            let labels = |metric: PrometheusMetric| {
-                metric
-                    .with_label_owned(SERVER_LABEL, runtime.server.clone())
-                    .with_label_owned(SOURCE_LABEL, active.source.clone())
-                    .with_label_owned(BUCKET_LABEL, active.bucket.clone())
-                    .with_label_owned(DRIVE_LABEL, active.drive.clone())
-            };
-            metrics.push(labels(PrometheusMetric::from_descriptor(
-                &SCANNER_ACTIVE_BUCKET_DRIVE_SCANS_MD,
-                active.count as f64,
-            )));
-            metrics.push(labels(PrometheusMetric::from_descriptor(
-                &SCANNER_ACTIVE_BUCKET_DRIVE_SCAN_AGE_SECONDS_MD,
-                active.age_seconds as f64,
-            )));
-        }
+    push_source_work_metrics(&mut metrics, &SCANNER_SOURCE_WORK_TOTAL_MD, &runtime.server, &runtime.source_work, None);
+    push_source_work_metrics(
+        &mut metrics,
+        &SCANNER_CYCLE_SOURCE_WORK_MD,
+        &runtime.server,
+        &runtime.current_cycle_source_work,
+        Some("current"),
+    );
+    push_source_work_metrics(
+        &mut metrics,
+        &SCANNER_CYCLE_SOURCE_WORK_MD,
+        &runtime.server,
+        &runtime.last_cycle_source_work,
+        Some("last"),
+    );
+    push_bucket_drive_result_metrics(
+        &mut metrics,
+        &SCANNER_BUCKET_DRIVE_RESULT_TOTAL_MD,
+        &runtime.server,
+        &runtime.bucket_drive_results,
+        None,
+    );
+    push_bucket_drive_result_metrics(
+        &mut metrics,
+        &SCANNER_CYCLE_BUCKET_DRIVE_RESULT_MD,
+        &runtime.server,
+        &runtime.current_cycle_bucket_drive_results,
+        Some("current"),
+    );
+    push_bucket_drive_result_metrics(
+        &mut metrics,
+        &SCANNER_CYCLE_BUCKET_DRIVE_RESULT_MD,
+        &runtime.server,
+        &runtime.last_cycle_bucket_drive_results,
+        Some("last"),
+    );
+    for active in &runtime.active_bucket_drive_scans {
+        let labels = |metric: PrometheusMetric| {
+            metric
+                .with_label_owned(SERVER_LABEL, runtime.server.clone())
+                .with_label_owned(SOURCE_LABEL, active.source.clone())
+                .with_label_owned(BUCKET_LABEL, active.bucket.clone())
+                .with_label_owned(DRIVE_LABEL, active.drive.clone())
+        };
+        metrics.push(labels(PrometheusMetric::from_descriptor(
+            &SCANNER_ACTIVE_BUCKET_DRIVE_SCANS_MD,
+            active.count as f64,
+        )));
+        metrics.push(labels(PrometheusMetric::from_descriptor(
+            &SCANNER_ACTIVE_BUCKET_DRIVE_SCAN_AGE_SECONDS_MD,
+            active.age_seconds as f64,
+        )));
     }
 
     metrics
-}
-
-fn bool_metric_value(enabled: bool) -> f64 {
-    if enabled { 1.0 } else { 0.0 }
 }
 
 #[cfg(test)]

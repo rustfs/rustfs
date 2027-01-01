@@ -19,6 +19,7 @@ use crate::admin::storage_api::bucket::{
     metadata_sys::BucketSettingsSnapshot,
     replication::{OperatorRuleContract, effective_role_target_arn, site_replication_rule_deployment_id},
     target::{BucketTarget, BucketTargetType},
+    target_sys::BucketTargetSys,
     utils::check_valid_bucket_name_strict,
 };
 use crate::admin::storage_api::error::StorageError;
@@ -474,6 +475,10 @@ fn target_at(row: &BucketMetadata, target: &BucketTarget, updated: OffsetDateTim
             "skipTlsVerify": target.skip_tls_verify,
             "hasCaCert": !target.ca_cert_pem.is_empty(),
             "hasCredentials": target.credentials.is_some(),
+            "deploymentId": target.deployment_id,
+            "accessKeyFingerprint": target.credentials.as_ref().map(|credentials| {
+                faster_hex::hex_string(&Sha256::digest(credentials.access_key.as_bytes()))
+            }),
             "healthCheckDuration": target.health_check_duration.as_nanos().to_string(),
             "storageClass": target.storage_class,
             "bandwidthLimit": target.bandwidth_limit,
@@ -850,7 +855,20 @@ impl Operation for ListReplicationTargetsV5Handler {
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         let snapshot = snapshot.with_replication_configs();
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-        let (targets, next) = page(&req, row, query, target_rows(row)?)?;
+        let (mut targets, next) = page(&req, row, query, target_rows(row)?)?;
+        // Heartbeats are observations, not configuration revisions. Attach
+        // them only to the selected page, after validating the snapshot.
+        for target in &mut targets {
+            if let Some(arn) = target["arn"].as_str()
+                && let Some(origin) = target["source"]["endpoint"].as_str().and_then(|s| url::Url::parse(s).ok())
+                && let Some(last) = BucketTargetSys::get().target_last_online(bucket, arn, &origin).await
+            {
+                let timestamp = last
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(|_| s3_error!(ServiceUnavailable))?;
+                target["lastOnline"] = json!(timestamp);
+            }
+        }
         let mut output = json!({"replicationTargets":targets});
         if let Some(next) = next {
             output["nextPageToken"] = json!(next);
@@ -1079,7 +1097,9 @@ mod tests {
             endpoint: "remote.test:9000".to_owned(),
             target_bucket: "destination".to_owned(),
             secure: true,
+            deployment_id: "peer-1".to_owned(),
             credentials: Some(Credentials {
+                access_key: "remote-access-id".to_owned(),
                 secret_key: "redacted".to_owned(),
                 ..Default::default()
             }),
@@ -1095,6 +1115,12 @@ mod tests {
         assert_eq!(projection["options"]["bandwidthLimit"], 1024);
         assert_eq!(projection["options"]["disableProxy"], true);
         assert_eq!(projection["source"]["endpoint"], "https://remote.test:9000");
+        assert_eq!(projection["options"]["deploymentId"], "peer-1");
+        assert_eq!(
+            projection["options"]["accessKeyFingerprint"],
+            faster_hex::hex_string(&Sha256::digest(b"remote-access-id"))
+        );
+        assert!(!projection.to_string().contains("remote-access-id"));
         assert!(!projection.to_string().contains("redacted"));
         item.endpoint = "https://user:redacted@remote.test".to_owned();
         assert!(target(&row, &item)["source"].get("endpoint").is_none());

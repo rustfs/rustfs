@@ -56,56 +56,23 @@ const LOG_SUBSYSTEM_POLICY: &str = "policy";
 const EVENT_ADMIN_POLICY_STATE: &str = "admin_policy_state";
 
 pub fn register_iam_policy_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/list-canned-policies").as_str(),
-        AdminOperation(&ListCannedPolicies {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/info-canned-policy").as_str(),
-        AdminOperation(&InfoCannedPolicy {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/add-canned-policy").as_str(),
-        AdminOperation(&AddCannedPolicy {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/remove-canned-policy").as_str(),
-        AdminOperation(&RemoveCannedPolicy {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-user-or-group-policy").as_str(),
-        AdminOperation(&SetPolicyForUserOrGroup {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-policy").as_str(),
-        AdminOperation(&SetPolicyForUserOrGroup {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/idp/builtin/policy/attach").as_str(),
-        AdminOperation(&AttachPolicyBuiltin {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/idp/builtin/policy/detach").as_str(),
-        AdminOperation(&DetachPolicyBuiltin {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/idp/builtin/policy-entities").as_str(),
-        AdminOperation(&ListPolicyEntitiesBuiltin {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/list-canned-policies", AdminOperation(&ListCannedPolicies {})),
+        (Method::GET, "/v3/info-canned-policy", AdminOperation(&InfoCannedPolicy {})),
+        (Method::PUT, "/v3/add-canned-policy", AdminOperation(&AddCannedPolicy {})),
+        (Method::DELETE, "/v3/remove-canned-policy", AdminOperation(&RemoveCannedPolicy {})),
+        (Method::PUT, "/v3/set-user-or-group-policy", AdminOperation(&SetPolicyForUserOrGroup {})),
+        (Method::PUT, "/v3/set-policy", AdminOperation(&SetPolicyForUserOrGroup {})),
+        (Method::POST, "/v3/idp/builtin/policy/attach", AdminOperation(&AttachPolicyBuiltin {})),
+        (Method::POST, "/v3/idp/builtin/policy/detach", AdminOperation(&DetachPolicyBuiltin {})),
+        (
+            Method::GET,
+            "/v3/idp/builtin/policy-entities",
+            AdminOperation(&ListPolicyEntitiesBuiltin {}),
+        ),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

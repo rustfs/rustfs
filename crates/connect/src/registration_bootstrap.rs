@@ -242,7 +242,7 @@ fn ready_marker_exists(path: &Path) -> Result<bool, RegistrationBootstrapError> 
     let metadata = file.metadata().map_err(RegistrationBootstrapError::Input)?;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mode = metadata.permissions().mode() & 0o777;
-    if !metadata.is_file() || !unix_ready_marker_is_trusted(metadata.uid(), mode, process_uid()) {
+    if !metadata.is_file() || !unix_ready_marker_is_trusted(metadata.uid(), mode, crate::process_uid()) {
         return Err(RegistrationBootstrapError::StateMarkerSecurity);
     }
 
@@ -368,7 +368,7 @@ fn validate_directory(path: &Path, require_process_owner: bool) -> Result<(), Re
         return Err(RegistrationBootstrapError::StateDirectorySecurity);
     }
     let mode = metadata.permissions().mode() & 0o777;
-    if !unix_directory_is_trusted(metadata.uid(), mode, process_uid(), require_process_owner) {
+    if !unix_directory_is_trusted(metadata.uid(), mode, crate::process_uid(), require_process_owner) {
         return Err(RegistrationBootstrapError::StateDirectorySecurity);
     }
     Ok(())
@@ -382,13 +382,6 @@ fn unix_directory_is_trusted(owner_uid: u32, mode: u32, process_uid: u32, requir
 #[cfg(unix)]
 fn unix_ready_marker_is_trusted(owner_uid: u32, mode: u32, process_uid: u32) -> bool {
     owner_uid == process_uid && mode & 0o400 != 0 && mode & 0o177 == 0
-}
-
-#[cfg(unix)]
-// SAFETY: geteuid has no pointer arguments or caller preconditions.
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(unix)]
@@ -425,10 +418,10 @@ fn open_regular_file(path: &Path, owner_only: bool) -> Result<File, Registration
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mode = metadata.permissions().mode() & 0o777;
     if owner_only {
-        if metadata.uid() != process_uid() || mode & 0o400 == 0 || mode & 0o177 != 0 {
+        if metadata.uid() != crate::process_uid() || mode & 0o400 == 0 || mode & 0o177 != 0 {
             return Err(RegistrationBootstrapError::TokenFileSecurity);
         }
-    } else if !unix_ca_file_is_trusted(metadata.uid(), mode, process_uid()) {
+    } else if !unix_ca_file_is_trusted(metadata.uid(), mode, crate::process_uid()) {
         return Err(RegistrationBootstrapError::RootCaFileSecurity);
     }
     Ok(file)

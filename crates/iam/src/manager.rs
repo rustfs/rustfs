@@ -971,40 +971,46 @@ where
             {
                 continue;
             }
-            let lock = self.cache.sts_account_mutation_lock(key);
-            let _guard = lock.lock().await;
-            // A successor with the same access key is never a member of the original batch.
-            let current = match self.api.load_user_identity(key, UserType::Sts).await {
-                Ok(user) => user,
-                Err(error) if is_err_no_such_user(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            use subtle::ConstantTimeEq as _;
-            if !bool::from(
-                current
-                    .credentials
-                    .session_token
-                    .as_bytes()
-                    .ct_eq(original.session_token.as_bytes()),
-            ) || !bool::from(
-                current
-                    .credentials
-                    .secret_key
-                    .as_bytes()
-                    .ct_eq(original.secret_key.as_bytes()),
-            ) || current.sts_generation != session.sts_generation
-                || current.credentials.parent_user != parent
-                || current.credentials.access_key != *key
-                || current.credentials.is_service_account()
-            {
-                continue;
-            }
-            let (_, deleted) = self.remove_identity_locked(key, UserType::Sts).await?;
+            let deleted = self.remove_sts_if_current(key, session).await?;
             if deleted && let Some(keys) = &mut revoked {
                 keys.push(key.clone());
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn remove_sts_if_current(&self, key: &str, session: &UserIdentity) -> Result<bool> {
+        let original = &session.credentials;
+        let lock = self.cache.sts_account_mutation_lock(key);
+        let _guard = lock.lock().await;
+        // A successor with the same access key is never a member of the original batch.
+        let current = match self.api.load_user_identity(key, UserType::Sts).await {
+            Ok(user) => user,
+            Err(error) if is_err_no_such_user(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        use subtle::ConstantTimeEq as _;
+        if !bool::from(
+            current
+                .credentials
+                .session_token
+                .as_bytes()
+                .ct_eq(original.session_token.as_bytes()),
+        ) || !bool::from(
+            current
+                .credentials
+                .secret_key
+                .as_bytes()
+                .ct_eq(original.secret_key.as_bytes()),
+        ) || current.sts_generation != session.sts_generation
+            || current.credentials.parent_user != original.parent_user
+            || current.credentials.access_key != key
+            || current.credentials.is_service_account()
+        {
+            return Ok(false);
+        }
+        let (_, deleted) = self.remove_identity_locked(key, UserType::Sts).await?;
+        Ok(deleted)
     }
 
     pub async fn list_sts_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {

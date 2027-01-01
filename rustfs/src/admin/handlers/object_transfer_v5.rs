@@ -77,7 +77,7 @@ impl ObjectRef {
         Ok(())
     }
 
-    fn copy_source(&self) -> CopySourceValue {
+    pub(super) fn copy_source(&self) -> CopySourceValue {
         CopySourceValue::Bucket {
             bucket: self.bucket.clone(),
             key: self.object.clone(),
@@ -103,6 +103,10 @@ struct Plan {
     mode: Mode,
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     expected_source_content_etag: Option<String>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    destination_bucket_etag: Option<String>,
 }
 
 impl Plan {
@@ -111,6 +115,12 @@ impl Plan {
         self.destination.validate()?;
         if self.destination.version_id.is_some()
             || (self.source.bucket == self.destination.bucket && self.source.object == self.destination.object)
+            || [&self.source_revision, &self.destination_bucket_etag]
+                .into_iter()
+                .flatten()
+                .any(|condition| {
+                    condition.is_empty() || condition.len() > 128 || !condition.bytes().all(|byte| byte.is_ascii_graphic())
+                })
             || self
                 .expected_source_content_etag
                 .as_ref()
@@ -138,6 +148,11 @@ impl Operation for CreateObjectTransferV5Handler {
         let id = canonical_id(&query.request_id).ok_or_else(|| s3_error!(InvalidArgument))?;
         let plan: Plan = read_json_body_with_validated_query(&mut req, 64 * 1024).await?;
         plan.validate()?;
+        if !crate::admin::route_table::is_object_api_path(req.uri().path())
+            && (plan.source_revision.is_some() || plan.destination_bucket_etag.is_some())
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
         let key = Key::new(&req, &store, id)?;
         // A running transfer may hold the claim longer than the lock timeout.
         // Reject revoked callers before waiting and recheck after acquiring it.
@@ -158,7 +173,12 @@ impl Operation for CreateObjectTransferV5Handler {
                         return record.render();
                     }
                 }
-                if !deployment_methods(&req, &store).await.contains(&"CreateObjectTransfer") {
+                let enabled = if crate::admin::route_table::is_object_api_path(req.uri().path()) {
+                    super::admin_v5::object_writes_available(&req, &store, "CreateObjectTransfer").await
+                } else {
+                    deployment_methods(&req, &store).await.contains(&"CreateObjectTransfer")
+                };
+                if !enabled {
                     return Err(unavailable());
                 }
                 let (mut row, revision) = match existing {

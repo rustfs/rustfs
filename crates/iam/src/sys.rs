@@ -1096,25 +1096,7 @@ where
             let operation = async move {
                 store.delete_user(&access_key, UserType::Sts).await?;
 
-                let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
-                for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
-                    let attempt_error =
-                        match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(&access_key, true))
-                            .await
-                        {
-                            Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
-                            Err(_) => Some(Error::other("peer STS invalidation timed out")),
-                        };
-                    let Some(err) = attempt_error else {
-                        return Ok(());
-                    };
-                    if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
-                        return Err(Error::other(err));
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay = delay.saturating_mul(2);
-                }
-                unreachable!("STS invalidation retry loop always returns")
+                Self::notify_sts_removal(&access_key).await
             };
 
             #[cfg(test)]
@@ -1129,6 +1111,77 @@ where
 
             task.await.map_err(Error::other)?
         })
+    }
+
+    async fn notify_sts_removal(access_key: &str) -> Result<()> {
+        let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
+        for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
+            let attempt_error =
+                match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(access_key, true)).await {
+                    Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
+                    Err(_) => Some(Error::other("peer STS invalidation timed out")),
+                };
+            let Some(err) = attempt_error else {
+                return Ok(());
+            };
+            if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
+                return Err(Error::other(err));
+            }
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2);
+        }
+        unreachable!("STS invalidation retry loop always returns")
+    }
+
+    /// Enumerate durable sessions rather than the asynchronously populated
+    /// node cache. Report committed removals even if a peer cannot refresh.
+    pub async fn revoke_parent_sessions_tracked(
+        &self,
+        parent: &str,
+        matches_provider: impl Fn(&Credentials) -> bool + Send + Sync,
+        removed: &mut Vec<String>,
+    ) -> Result<usize> {
+        use futures::StreamExt as _;
+        removed.clear();
+        if parent.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let notify = !self.has_watcher();
+        if notify && crate::runtime_sources::notification_sys().is_none() {
+            return Err(Error::other("IAM peer notification system is unavailable"));
+        }
+        let mut sessions = HashMap::new();
+        self.load_users(UserType::Sts, &mut sessions).await?;
+        sessions.retain(|_, session| {
+            let credentials = &session.credentials;
+            credentials.parent_user == parent
+                && credentials.is_temp()
+                && !credentials.is_service_account()
+                && matches_provider(credentials)
+        });
+        let mut stream = futures::stream::iter(sessions)
+            .map(|(key, session)| async move {
+                let _permit = STS_REVOCATION_PERMITS.acquire().await.map_err(Error::other)?;
+                let deleted = self.store.remove_sts_if_current(&key, &session).await?;
+                let result = if notify && deleted {
+                    Self::notify_sts_removal(&key).await
+                } else {
+                    Ok(())
+                };
+                Ok::<_, Error>((key, deleted, result))
+            })
+            .buffer_unordered(STS_REVOCATION_BATCH_CONCURRENCY);
+        let mut status = Ok(());
+        while let Some(outcome) = stream.next().await {
+            let result = outcome.and_then(|(key, deleted, result)| {
+                if deleted {
+                    removed.push(key);
+                }
+                result
+            });
+            status = status.and(result);
+        }
+        status.map(|()| removed.len())
     }
 
     /// Revoke a set of STS access keys, returning how many were deleted.
@@ -3164,6 +3217,33 @@ where
         self.try_eval_prepared_with_bucket_tags(prepared, args, None).await
     }
 
+    /// Preserve missing OPA decisions so an inventory cannot silently skip a bucket.
+    /// Pass the snapshot's tags when projecting data from a particular revision.
+    ///
+    /// # Errors
+    /// An OPA denial is terminal for the action and forbids bucket-policy fallback.
+    /// Lookup and transport errors remain distinct from an authorization refusal.
+    pub async fn try_eval_prepared_for_discovery(
+        &self,
+        prepared: &PreparedIamAuth,
+        args: &Args<'_>,
+        bucket_tags: Option<&HashMap<String, String>>,
+    ) -> Result<bool> {
+        if prepared.uses_opa() {
+            return match self.opa_decision(args, bucket_tags).await? {
+                Some(true) => Ok(true),
+                Some(false) => Err(Error::IAMActionNotAllowed),
+                None => Err(Error::other("OPA decision unavailable")),
+            };
+        }
+        if prepared.denies_all_without_policy_evaluation()
+            && !matches!(**get_policy_plugin_state().load(), PolicyPluginState::Disabled)
+        {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        self.try_eval_prepared(prepared, args).await
+    }
+
     /// Evaluate OPA with authoritative tags already read for this bucket, if supplied.
     /// A caller taking a conditional snapshot must supply facts from that same revision.
     pub async fn try_eval_prepared_with_bucket_tags(
@@ -3187,7 +3267,7 @@ where
                 }
                 true
             }
-            PreparedIamMode::Opa => self.eval_opa_prepared(args, bucket_tags).await?,
+            PreparedIamMode::Opa => self.opa_decision(args, bucket_tags).await?.unwrap_or(false),
             PreparedIamMode::Owner => true,
             PreparedIamMode::Deny => false,
             PreparedIamMode::Regular { combined_policy } => combined_policy.is_allowed(args).await,
@@ -3243,15 +3323,15 @@ where
         })
     }
 
-    fn eval_opa_prepared<'a>(
+    fn opa_decision<'a>(
         &'a self,
         args: &'a Args<'a>,
         bucket_tags: Option<&'a HashMap<String, String>>,
-    ) -> BoxFuture<'a, Result<bool>> {
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
         Box::pin(async move {
             let Some(opa_enable) = Self::get_policy_plugin_client().await else {
                 tracing::warn!("eval_prepared: OPA mode requested but plugin is unavailable");
-                return Ok(false);
+                return Ok(None);
             };
             let tags = if args.bucket.is_empty() {
                 HashMap::new()
@@ -3275,7 +3355,7 @@ where
             };
             let conditions = opa_bucket_tag_conditions(args.conditions, tags);
             Ok(opa_enable
-                .is_allowed(&Args {
+                .decision(&Args {
                     conditions: conditions.as_ref(),
                     ..args.clone()
                 })
@@ -3847,7 +3927,7 @@ where
             match plugin {
                 PolicyPluginState::Ready(client) => {
                     if matches!(effective_args.action, Action::S3Action(_)) {
-                        return self.eval_opa_prepared(&effective_args, None).await;
+                        return Ok(self.opa_decision(&effective_args, None).await?.unwrap_or(false));
                     }
                     return Ok(client.is_allowed(&effective_args).await);
                 }
@@ -7621,6 +7701,10 @@ mod tests {
                 args.bucket = "unavailable";
                 let prepared = iam.prepare_auth(&args).await;
                 let error = iam.try_eval_prepared(&prepared, &args).await;
+                assert!(matches!(
+                    iam.try_eval_prepared_for_discovery(&prepared, &args, None).await,
+                    Err(Error::Io(_))
+                ));
                 let denied = !iam.eval_prepared(&prepared, &args).await;
                 args.action = Action::S3Action(S3Action::PutBucketTaggingAction);
                 assert!(

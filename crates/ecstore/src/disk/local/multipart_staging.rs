@@ -3,6 +3,8 @@
 
 //! A completion consumes its own hardlinks, never the authoritative upload.
 
+pub(crate) mod admin_installation;
+
 use super::{LocalDisk, effective_durability, tmp_staging_mutation_path};
 use crate::disk::{
     RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,

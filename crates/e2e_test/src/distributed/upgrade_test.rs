@@ -28,9 +28,7 @@ use super::harness::{
     DistCluster, DistLayout, TestResult, assert_object_bytes, cluster_admin_ok, enable_versioning, get_object_bytes, put_object,
     s3_probe_client, s3_probe_error_code, sha256_hex, unique_bucket, wait_until,
 };
-use crate::common::{
-    AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via, init_logging,
-};
+use crate::common::init_logging;
 use crate::upgrade_compatibility_test::{UpgradeSourceCapabilities, wait_for_upgrade_write_readiness};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -105,12 +103,23 @@ fn iam_rw_policy(bucket: &str) -> String {
 }
 
 async fn create_iam_user(dist: &DistCluster, user: &str, secret: &str, policy_name: &str, bucket: &str) -> TestResult {
-    let url = &dist.cluster.nodes[0].admin_url();
-    let access = &dist.cluster.access_key;
-    let admin_secret = &dist.cluster.secret_key;
-    admin_create_user_via(AdminTransport::Signed, url, access, admin_secret, user, secret).await?;
-    admin_add_canned_policy_via(AdminTransport::Signed, url, access, admin_secret, policy_name, &iam_rw_policy(bucket)).await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, url, access, admin_secret, policy_name, user).await?;
+    // These three writes seed the historical binary before any node is upgraded.
+    for (path, body) in [
+        (
+            format!("/rustfs/admin/v3/add-user?accessKey={user}"),
+            Some(serde_json::json!({"secretKey":secret,"status":"enabled"}).to_string()),
+        ),
+        (
+            format!("/rustfs/admin/v3/add-canned-policy?name={policy_name}"),
+            Some(iam_rw_policy(bucket)),
+        ),
+        (
+            format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={user}&isGroup=false"),
+            None,
+        ),
+    ] {
+        cluster_admin_ok(&dist.cluster, http::Method::PUT, &path, body).await?;
+    }
     Ok(())
 }
 

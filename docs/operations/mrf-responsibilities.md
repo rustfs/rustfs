@@ -6,28 +6,28 @@
 
 ## Cluster inspection and disposition
 
-Use a signed admin client with `admin:Heal`. The cluster routes are rooted at `/rustfs/admin/v4/heal/mrf/cluster`; the existing node-local endpoints remain available. The [management contract](../architecture/mrf-management-contract.md) defines observation and durability boundaries.
+Use `rc admin heal mrf` with `admin:Heal` and an alias configured for V5 management. The [management contract](../architecture/mrf-management-contract.md) describes ownership and retention.
 
-| Method and suffix | Purpose |
+| Command | Observation or action |
 |---|---|
-| `GET` at the root path, without a trailing slash | Cached per-node summary; `limit` is 1–32 |
-| `GET /responsibilities` | Bounded parked-responsibility pages; `limit` is 1–256 |
-| `GET /responsibilities/{node_id}/{id}` | Observe one retained ID, including a source-bound `active` responsibility |
-| `POST /responsibilities/actions` | Route an explicit refresh, recheck, or risk acceptance to its owning node |
+| `rc admin heal mrf status local` | One bounded page of node summaries |
+| `rc admin heal mrf list local` | One page of retained responsibilities |
+| `rc admin heal mrf get` | One responsibility selected by node and ID, including active work |
+| `rc admin heal mrf refresh`, `recheck` or `accept-risk` | An explicit action on the owning node |
 
 Follow `nextCursor` from the same endpoint until absent and preserve `topologyFingerprint`, node outcomes, and observation timestamps. Cursors cannot be reused across summary and responsibility endpoints or across a topology change. `pageComplete` describes only the current page; it does not certify the entire cluster. A summary uses the consumer's last sample, so retain `sampledAtMs` when comparing observations. Summary and list requests have a five-second deadline; a summary page contacts at most four nodes concurrently and a list page visits at most four nodes.
 
 Treat `unsupported`, `unavailable`, `timed_out`, `budget_exceeded`, `invalid_peer_response`, and node errors as gaps in observation. They must not be converted to zero responsibilities. A `busy` node has exhausted query admission; back off rather than issuing parallel page scans. A `budget_exceeded` node has not started and remains in the continuation. After a topology-change error, restart observation and correlate retained IDs without mixing old and new page completeness.
 
-An action body has a topology-derived `nodeId` and a `request` object. Refresh needs `action: "refresh"` and `responsibilityId`; use the latest observed `expectedBucketIncarnationId` when known. Recheck additionally requires a known current incarnation, and the owner validates whether the source identity permits retry. Risk acceptance uses `action: "acceptUnverifiedRisk"`, the same ID/incarnation preconditions, `acknowledgeUnverifiedDataRisk: true`, explicit boolean `acknowledgeUnknownSourceIncarnation` and `acknowledgeBucketIncarnationMismatch`, a nonempty `reason` and `reference`, and a stable non-nil UUID `requestId`. The server supplies the authenticated operator identity.
+Select the topology-derived node and exact responsibility ID. Use `refresh` for identity observations and `recheck` for a new verification bound to the expected bucket incarnation. Risk acceptance requires an explicit reason, reference and acknowledgment that data remains unverified. Keep the action request ID and original receipt.
 
 Read the returned per-node outcome before treating an action as acknowledged. Successful action replies retain the durable responsibility and explicitly report `dataVerified: false`. A timeout is ambiguous: observe the same ID on the same node before retrying, and retain the original risk-acceptance request ID. Disappearance from a parked list can mean the entry became `active`; disappearance from a single-ID lookup is not a verification receipt.
 
 ## Task diagnostics and guarded actions
 
-The cluster management root also exposes `GET /responsibilities?view=active`, `GET /responsibilities/{node_id}/{id}?view=diagnostics`, `POST /responsibilities/actions?version=2` and `GET /responsibilities/{node_id}/{id}?view=receipt&request_id={request_id}`. All require `admin:Heal`. Active and parked lists use different continuations. Across nodes, legacy operations keep RPC protocol 1 and the added operations use protocol 2. A node that only implements protocol 1 reports the newer capability as unsupported. Diagnostics contain a bounded observation of canonical task IDs, admission and any execution state still available on the owner. A merged admission uses the same canonical task ID. The diagnostics contain no inferred association based on a matching object name.
+Use `rc admin heal mrf active` for active entries and `rc admin heal mrf diagnostics` for the original target. After a lost response, read `rc admin heal mrf receipt` or use `rc admin heal mrf reconcile` with the saved Console or CLI receipt.
 
-A single-ID response can supply `revision`. Send that revision as `expectedRevision` next to `nodeId` and `request` on the guarded endpoint. Every guarded action requires a non-nil `requestId` inside `request`. The owner checks the revision and performs the transition serially. Repeating the same retained request returns its recorded outcome. Reusing an ID with different input is rejected. If a client loses the response, query its original owner, responsibility ID and request ID. When reconciling an imported request, compare the stored request digest as well as the target and revision. The digest is lowercase hexadecimal SHA-256 of the UTF-8 JSON array of responsibility ID, request ID, revision, actor, action state, expected bucket incarnation, and risk fields. UUIDs use lowercase hyphenated form. Unset incarnation and risk fields are JSON null. For risk acceptance the last array entry is an array of reason, reference, unknown-source acknowledgment and incarnation-mismatch acknowledgment. Never automatically retry a submitted request against the legacy endpoint.
+Use the observed revision for each action. If the revision changes, inspect the same ID and incarnation again. Reconcile uncertain actions under the original request ID. Never reissue a disposition against a replacement responsibility.
 
 The owner publishes accepted requests and exact retirement or repair evidence with the matching committed checkpoint. An optional checksummed companion preserves this information across restart without changing the existing lifecycle data format. Old readers can process the recovery data. A subsequent older writer does not maintain the new history. Missing history may also indicate expiry or eviction. Retention is up to 24 hours and 512 records each for actions and responsibility terminals, per owner. Short-term admission observations are process-local and retained for up to 10 minutes. The execution state describes the task. The terminal outcome describes the proof that released the responsibility. Independent content verification is still available through the integrity job API.
 
@@ -57,7 +57,7 @@ If no eligible expected digest exists, report the content as unverified and reta
 
 ## Unknown bucket identity
 
-`GET /rustfs/admin/v4/heal/mrf/responsibilities` lists retained responsibilities on the receiving node. Follow `nextCursor` until it is absent; the maximum page size is 256. Compare responsibility IDs and original pool/set scopes, rather than matching only bucket and object names.
+Run `rc admin heal mrf list local`. Pass the returned cursor to the next page using `--cursor` until exhausted. Compare responsibility IDs and original pool and set scopes. Bucket and object names alone cannot prove identity.
 
 `legacy_generation_unobserved` means the original source identity is unknown and no current identity has been observed. Both incarnation fields remain null. A missing bucket is not evidence that this responsibility can be acknowledged or removed.
 

@@ -500,14 +500,22 @@ pub fn record_iam_snapshot_retries(state: &mut SiteReplicationState, local_peer:
         .collect::<Vec<_>>();
     let mut escalated = 0usize;
     for peer in peers {
-        if state.retry_queue.iter().any(|event| {
-            retry_event_matches(event, &peer, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
-                && event.last_error == SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER
-        }) {
-            escalated += 1;
+        if let Some(event) = state
+            .retry_queue
+            .iter()
+            .find(|event| retry_event_matches(event, &peer, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH))
+        {
+            if event.last_error == SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER {
+                escalated += 1;
+            }
             continue;
         }
         ensure_site_replication_retry_event(&mut state.retry_queue, &peer, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, reason)?;
+        // A new schedule has not failed a delivery. Only an actual failure
+        // starts backoff. Re-scheduling an existing row preserves that delay.
+        if let Some(event) = state.retry_queue.last_mut() {
+            event.updated_at = None;
+        }
     }
     Ok(escalated)
 }
@@ -710,7 +718,11 @@ pub fn record_failed_iam_delivery(
     error: &str,
 ) -> S3Result<()> {
     upsert_site_replication_retry_event(&mut state.retry_queue, peer, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, error, None)?;
+    record_iam_deletion_replay(state, peer, item)
+}
 
+/// Stage the removal for a scheduled snapshot without counting a failed delivery.
+pub fn record_iam_deletion_replay(state: &mut SiteReplicationState, peer: &PeerInfo, item: &SRIAMItem) -> S3Result<()> {
     let Some(entity) = iam_item_deletion_entity(item) else {
         return Ok(());
     };
@@ -1940,6 +1952,41 @@ pub fn drain_site_replication_retry_queue_inner(host: &'static dyn SiteReplicati
         // replays them in this same round.
         promote_reachable_deferred_retry_events(host, &runtime, &actionable, deferred).await?;
 
+        drain_under_repair_lock(host, false).await
+    })
+}
+
+/// Deliver the durable snapshot after a user creation. Use the normal
+/// settlement protocol without promoting unrelated deferred repairs.
+pub fn drain_site_replication_iam_snapshot(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<()>> {
+    drain_under_repair_lock(host, true)
+}
+
+pub(crate) fn repair_drain_events(
+    state: &SiteReplicationState,
+    now: OffsetDateTime,
+    interval: Duration,
+    iam_only: bool,
+) -> Vec<SiteReplicationRetryEvent> {
+    // The midpoint compensates for periodic ticks only. A user request
+    // must never advance a failed delivery's backoff.
+    let horizon = if iam_only {
+        now
+    } else {
+        heavyweight_retry_drain_horizon_for(now, interval)
+    };
+    let mut actionable = actionable_site_replication_retry_events(state, horizon);
+    if iam_only {
+        actionable.retain(|event| event.path == SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH);
+    }
+    actionable
+}
+
+fn drain_under_repair_lock(host: &'static dyn SiteReplicationHost, iam_only: bool) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        if !host.is_storage_ready() {
+            return Ok(());
+        }
         // Serialize against operator repair execution.
         let op: ConfigWriteLockOp = Box::new(move |_write_tx| {
             async move {
@@ -1955,8 +2002,24 @@ pub fn drain_site_replication_retry_queue_inner(host: &'static dyn SiteReplicati
                 {
                     return Ok(Box::new(()) as BoxedAny);
                 }
-                let horizon = heavyweight_retry_drain_horizon_for(OffsetDateTime::now_utc(), host.reconcile_interval());
-                let actionable = actionable_site_replication_retry_events(&runtime.state, horizon);
+                let runtime = if runtime.state.pending_iam_removal.is_some() {
+                    host.recover_iam_removal().await?;
+                    let Some(fresh) = runtime_site_replication_targets(host).await? else {
+                        return Ok(Box::new(()) as BoxedAny);
+                    };
+                    if fresh.state.pending_iam_removal.is_some()
+                        || fresh.state.pending_endpoint_refresh.is_some()
+                        || fresh.state.removal_pending()
+                        || fresh.state.pending_rotation.is_some()
+                    {
+                        return Ok(Box::new(()) as BoxedAny);
+                    }
+                    fresh
+                } else {
+                    runtime
+                };
+                let actionable =
+                    repair_drain_events(&runtime.state, OffsetDateTime::now_utc(), host.reconcile_interval(), iam_only);
                 if actionable.is_empty() {
                     return Ok(Box::new(()) as BoxedAny);
                 }
@@ -2085,6 +2148,19 @@ fn drain_site_replication_retry_queue_lightweight_locked(
     })
 }
 
+// Retry settlement may run on a different node before it has received the
+// cache refresh. Use the durable credentials for membership as well as data.
+// Do not expand filtered, operator-selected repair plans this way.
+pub(crate) fn retry_snapshot_plan(
+    mut info: SRInfo,
+    credentials: &SiteReplicationIamCredentials,
+) -> S3Result<SiteReplicationBootstrapPlan> {
+    for key in credentials.users.keys() {
+        info.user_info_map.entry(key.clone()).or_default();
+    }
+    site_replication_bootstrap_plan(&info, credentials)
+}
+
 pub fn drain_site_replication_retry_queue_locked(
     host: &'static dyn SiteReplicationHost,
     runtime: SiteReplicationRuntime,
@@ -2098,7 +2174,7 @@ pub fn drain_site_replication_retry_queue_locked(
         // tick and only when a snapshot resend is actually due.
         let plan = if needs_plan {
             let info = build_sr_info(host, &runtime.state, &runtime.local_peer).await?;
-            Some(build_site_replication_bootstrap_plan(host, &info).await?)
+            Some(retry_snapshot_plan(info, &build_sr_iam_credentials(host).await?)?)
         } else {
             None
         };
@@ -2287,7 +2363,7 @@ pub fn drain_one_site_replication_retry_event<'a>(
                         }
                     }
                     let fresh_info = build_sr_info(host, &runtime.state, &runtime.local_peer).await?;
-                    let fresh_plan = build_site_replication_bootstrap_plan(host, &fresh_info).await?;
+                    let fresh_plan = retry_snapshot_plan(fresh_info, &build_sr_iam_credentials(host).await?)?;
                     let fresh_snapshot = RetrySnapshot::from_plan(&action, &fresh_plan).expect("snapshot action has a snapshot");
                     if fresh_snapshot.fingerprint()? == current_fingerprint {
                         if is_iam {

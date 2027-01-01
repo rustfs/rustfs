@@ -17,6 +17,35 @@
 //! This module contains implementations for fetching metadata
 //! from various cloud providers.
 
+// Expand at the provider so tracing keeps its module filter and call site.
+// Each provider owns the exact ranges, their order and its error label.
+macro_rules! parse_default_ranges {
+    ($ranges:expr, provider = $provider:literal, operation = $operation:literal, label = $label:literal) => {{
+        let networks: Result<Vec<_>, _> = $ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
+
+        match networks {
+            Ok(networks) => {
+                tracing::debug!(
+                    event = "trusted_proxies.cloud_metadata",
+                    component = "trusted_proxies",
+                    subsystem = concat!($provider, "_metadata"),
+                    provider = $provider,
+                    operation = $operation,
+                    result = "fallback",
+                    source = "default_ranges",
+                    range_count = networks.len(),
+                    "trusted proxy cloud metadata fallback applied"
+                );
+                Ok(networks)
+            }
+            Err(e) => Err(crate::AppError::cloud(format!(
+                concat!("Failed to parse default ", $label, " ranges: {}"),
+                e
+            ))),
+        }
+    }};
+}
+
 mod aws;
 mod azure;
 mod gcp;

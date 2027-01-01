@@ -620,7 +620,7 @@ fn validate_directory(directory: &File) -> Result<(), BundleError> {
 
     let metadata = directory.metadata()?;
     let mode = metadata.permissions().mode() & 0o7777;
-    if !metadata.is_dir() || metadata.uid() != process_uid() || mode & 0o022 != 0 {
+    if !metadata.is_dir() || metadata.uid() != crate::process_uid() || mode & 0o022 != 0 {
         return Err(BundleError::UnsafeOutput);
     }
     Ok(())
@@ -673,7 +673,7 @@ fn validate_regular_file(file: &File) -> Result<(u64, u64), BundleError> {
 
     let metadata = file.metadata()?;
     if !metadata.is_file()
-        || metadata.uid() != process_uid()
+        || metadata.uid() != crate::process_uid()
         || metadata.permissions().mode() & 0o7777 != OUTPUT_MODE
         || metadata.nlink() != 1
     {
@@ -742,13 +742,6 @@ fn c_name(name: &std::ffi::OsStr) -> Result<CString, BundleError> {
     CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
         .map_err(Into::into)
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(all(test, target_os = "linux"))]

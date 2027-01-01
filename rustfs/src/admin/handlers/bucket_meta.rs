@@ -352,30 +352,14 @@ pub struct ExportBucketMetadataQuery {
 pub struct ExportBucketMetadata {}
 
 pub fn register_bucket_meta_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/export-bucket-metadata").as_str(),
-        AdminOperation(&ExportBucketMetadata {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/export-bucket-metadata").as_str(),
-        AdminOperation(&ExportBucketMetadata {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/import-bucket-metadata").as_str(),
-        AdminOperation(&ImportBucketMetadata {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/import-bucket-metadata").as_str(),
-        AdminOperation(&ImportBucketMetadata {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/export-bucket-metadata", AdminOperation(&ExportBucketMetadata {})),
+        (Method::GET, "/v3/export-bucket-metadata", AdminOperation(&ExportBucketMetadata {})),
+        (Method::PUT, "/import-bucket-metadata", AdminOperation(&ImportBucketMetadata {})),
+        (Method::PUT, "/v3/import-bucket-metadata", AdminOperation(&ImportBucketMetadata {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

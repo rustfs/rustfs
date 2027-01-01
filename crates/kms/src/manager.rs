@@ -346,6 +346,9 @@ impl KmsManager {
             if let Some(observed) = self.backend.rotation_target(key_id).await? {
                 return Ok(observed);
             }
+            if let Some(observed) = self.backend.deletion_target(key_id).await? {
+                return Ok(observed);
+            }
             let metadata = self
                 .describe_key_inner(DescribeKeyRequest {
                     key_id: key_id.to_owned(),
@@ -737,15 +740,14 @@ impl KmsManager {
         result
     }
 
-    /// Conditional state changes are supported only by a Local client. Keep
-    /// the same audit identity and cache invalidation as ordinary key control.
-    pub(crate) async fn update_local_key_state(
+    /// Keep the same audit identity and cache invalidation as ordinary key control.
+    pub(crate) async fn update_key_state_if_current(
         &self,
         key_id: &str,
         expected: &[u8; 32],
         edit: KeyStateEdit,
         context: &OperationContext,
-    ) -> Result<Option<crate::types::KeyMetadata>> {
+    ) -> Result<Option<ObservedKey>> {
         let started = Instant::now();
         let operation = edit.audit_operation();
         let result = async {
@@ -759,10 +761,22 @@ impl KmsManager {
                     ..Default::default()
                 })?;
             }
-            let client = self
-                .local_backup_client()
-                .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional key state changes"))?;
-            client.update_key_state(key_id, Some(expected), edit).await
+            if let Some(client) = self.local_backup_client() {
+                client
+                    .update_key_state(key_id, Some(expected), edit)
+                    .await?
+                    .map(|metadata| {
+                        Ok(ObservedKey {
+                            revision: metadata.revision()?,
+                            metadata,
+                        })
+                    })
+                    .transpose()
+            } else if matches!(edit, KeyStateEdit::ScheduleDeletion(_) | KeyStateEdit::CancelDeletion) {
+                self.backend.change_deletion_plan_if_current(key_id, expected, edit).await
+            } else {
+                Err(KmsError::unsupported_capability("non-local", "conditional key state changes"))
+            }
         }
         .await;
         if result.is_ok() {

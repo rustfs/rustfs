@@ -142,7 +142,7 @@ mod tests {
             .expect("start RustFS");
 
         // Get current scanner status
-        let body = admin_ok(&env, http::Method::GET, "/rustfs/admin/v3/scanner/status", None)
+        let body = admin_ok(&env, http::Method::GET, "/rustfs/admin/v5/scanner?view=DETAIL", None)
             .await
             .expect("get scanner status");
 
@@ -153,7 +153,7 @@ mod tests {
         // Restart and verify config is still accessible
         env.restart_server_preserving_data(vec![], &[]).await.expect("restart RustFS");
 
-        let body2 = admin_ok(&env, http::Method::GET, "/rustfs/admin/v3/scanner/status", None)
+        let body2 = admin_ok(&env, http::Method::GET, "/rustfs/admin/v5/scanner?view=DETAIL", None)
             .await
             .expect("get scanner status after restart");
 

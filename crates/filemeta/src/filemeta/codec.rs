@@ -48,6 +48,34 @@ impl FileMeta {
         Ok((xl, inline_buf))
     }
 
+    /// Parses the CRC-checked `meta` block and retains trailing `InlineData` without validating it.
+    ///
+    /// A damaged trailing inline payload must not hide otherwise decodable version metadata
+    /// when an explicit corrupt-index check decides whether the whole index is unreadable.
+    /// Callers must use [`FileMeta::has_recoverable_version`] rather than decoding version
+    /// metadata alone, so an inline version with a damaged payload is not treated as healthy.
+    pub fn load_without_inline_validation(buf: &[u8]) -> Result<FileMeta> {
+        let mut xl = FileMeta::default();
+        let (meta, inline_buf) = Self::parse_checked_xl_envelope(buf)?;
+        if !inline_buf.is_empty() {
+            xl.data.update(inline_buf);
+        }
+        if !meta.is_empty() {
+            let (versions_len, header_ver, meta_ver, meta) = Self::decode_validated_xl_headers(meta)?;
+            xl.meta_ver = meta_ver;
+            xl.versions = Vec::with_capacity(versions_len);
+            let mut cur: Cursor<&[u8]> = Cursor::new(meta);
+            for _ in 0..versions_len {
+                let (header, ver_meta) = Self::read_next_shallow_slice(meta, &mut cur, header_ver)?;
+                xl.versions.push(FileMetaShallowVersion {
+                    header,
+                    meta: ver_meta.to_vec(),
+                });
+            }
+        }
+        Ok(xl)
+    }
+
     /// Loads the predecessor for an inline replacement with `replacement`.
     ///
     /// The replaced payload may be omitted. Callers must add the same
@@ -175,7 +203,7 @@ impl FileMeta {
     }
 
     #[inline]
-    pub(super) fn parse_validated_xl_envelope(buf: &[u8]) -> Result<(&[u8], &[u8])> {
+    pub(super) fn parse_checked_xl_envelope(buf: &[u8]) -> Result<(&[u8], &[u8])> {
         // check version, buf = buf[8..]
         let (buf, _, _) = Self::check_xl2_v1(buf)?;
 
@@ -229,12 +257,19 @@ impl FileMeta {
             return Err(Error::FileCorrupt);
         }
 
-        if !buf.is_empty() {
-            InlineData::validate_slice(buf).map_err(|e| {
+        Ok((meta, buf))
+    }
+
+    #[inline]
+    pub(super) fn parse_validated_xl_envelope(buf: &[u8]) -> Result<(&[u8], &[u8])> {
+        let (meta, inline_buf) = Self::parse_checked_xl_envelope(buf)?;
+
+        if !inline_buf.is_empty() {
+            InlineData::validate_slice(inline_buf).map_err(|e| {
                 error!("data validation failed: {}", e);
                 // Validation only examines bytes already read. Classify damage
                 // as repairable corruption only for formats we understand.
-                if InlineData::version_ok_slice(buf) && Self::decode_xl_headers(meta).is_ok() {
+                if InlineData::version_ok_slice(inline_buf) && Self::decode_xl_headers(meta).is_ok() {
                     Error::FileCorrupt
                 } else {
                     e
@@ -242,7 +277,7 @@ impl FileMeta {
             })?;
         }
 
-        Ok((meta, buf))
+        Ok((meta, inline_buf))
     }
 
     #[inline]
