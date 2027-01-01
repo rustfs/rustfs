@@ -234,7 +234,7 @@ impl SiteReplicationEndpoint {
         credentials: SiteReplicationCredentials,
         timeout: Duration,
     ) -> Result<Self, SiteReplicationPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(SiteReplicationPerformanceError::InvalidEndpoint)?;
         if credentials.access_key.is_empty() || credentials.secret_key.is_empty() {
             return Err(SiteReplicationPerformanceError::InvalidCredential);
         }
@@ -291,7 +291,7 @@ impl S3SiteReplicationProbe {
         root_ca_pem: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Self, SiteReplicationPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(SiteReplicationPerformanceError::InvalidEndpoint)?;
         self.source_admin = Some(SiteReplicationTransport::new(endpoint, root_ca_pem, timeout)?);
         Ok(self)
     }
@@ -1083,28 +1083,6 @@ fn list_versions_url(endpoint: &Url, bucket: &str, key: &str) -> Result<Url, Sit
         .join(&format!("{bucket}/"))
         .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
     url.query_pairs_mut().append_pair("versions", "").append_pair("prefix", key);
-    Ok(url)
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, SiteReplicationPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| SiteReplicationPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(SiteReplicationPerformanceError::InvalidEndpoint);
-    }
-    if !url.path().ends_with('/') {
-        url.set_path("/");
-    }
     Ok(url)
 }
 

@@ -185,7 +185,10 @@ impl HttpClientProbe {
         session_token: Zeroizing<String>,
         timeout: Duration,
     ) -> Result<Self, ClientPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let mut endpoint = super::performance::deployment_endpoint(endpoint).ok_or(ClientPerformanceError::InvalidEndpoint)?;
+        if !endpoint.path().ends_with('/') {
+            endpoint.set_path(&format!("{}/", endpoint.path()));
+        }
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(ClientPerformanceError::InvalidCredential);
         }
@@ -199,7 +202,7 @@ impl HttpClientProbe {
             builder = builder.add_root_certificate(certificate);
         }
         if let Some(proxy) = proxy {
-            let proxy_url = proxy_url(proxy)?;
+            let proxy_url = super::performance::http_url(proxy).ok_or(ClientPerformanceError::InvalidProxy)?;
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|_| ClientPerformanceError::InvalidProxy)?);
         }
         let client = builder.build().map_err(|_| ClientPerformanceError::TransportConfiguration)?;
@@ -595,43 +598,6 @@ fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
         ClientProbeError::Cancelled => ClientTargetReasonCode::Cancelled,
         ClientProbeError::ProtocolFailure => ClientTargetReasonCode::ProtocolFailure,
     }
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, ClientPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| ClientPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ClientPerformanceError::InvalidEndpoint);
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn proxy_url(value: &str) -> Result<Url, ClientPerformanceError> {
-    let url = Url::parse(value).map_err(|_| ClientPerformanceError::InvalidProxy)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ClientPerformanceError::InvalidProxy);
-    }
-    Ok(url)
 }
 
 fn unix_now() -> Result<i64, ClientPerformanceError> {

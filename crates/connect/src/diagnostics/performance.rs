@@ -250,3 +250,30 @@ pub(super) fn transfer_time(value: u128) -> u64 {
     const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
     u64::try_from(value).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
 }
+
+pub(super) fn http_url(value: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.cannot_be_a_base()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+pub(super) fn deployment_endpoint(value: &str) -> Option<reqwest::Url> {
+    let url = http_url(value)?;
+    let local_http = url.scheme() == "http"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    (url.scheme() == "https" || local_http).then_some(url)
+}
+
+pub(super) fn deployment_root(value: &str) -> Option<reqwest::Url> {
+    deployment_endpoint(value).filter(|url| url.path() == "/")
+}
