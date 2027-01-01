@@ -8591,17 +8591,21 @@ fn apply_peer_join_service_account(
 /// repetition of a rotation whose answer got lost, and this site already holds the secret. Without
 /// this the sender would wait forever for an acknowledgement, with every topology change blocked.
 ///
-/// A join from an older sender does not say that it is a rotation. It counts as delivered only if its
-/// topology is in place too, because `replicate add` relies on the refusal (rustfs/rustfs#5963).
+/// A join from an older sender does not say that it is a rotation. It counts as delivered only if the
+/// group has the same members. A join of `replicate add` never counts: it can carry other settings for
+/// the same members, and its sender relies on the refusal (rustfs/rustfs#5963). Every sender that reads
+/// the verdict also defers something in such a join or sends a bootstrap token with it.
 fn rotation_join_already_applied(
-    join_req: &SRPeerJoinReq,
-    rotation: bool,
+    join: &SRPeerJoinEnvelope,
+    has_bootstrap_token: bool,
     local_peers: &BTreeMap<String, PeerInfo>,
     installed_secret: Option<&str>,
 ) -> bool {
-    !join_req.svc_acct_secret_key.is_empty()
-        && installed_secret.is_some_and(|installed| crate::auth::constant_time_eq(installed, &join_req.svc_acct_secret_key))
-        && (rotation || local_peers.keys().eq(join_req.peers.keys()))
+    let secret = &join.request.svc_acct_secret_key;
+    let marked_as_add = join.defer_sync_state_enable || join.defer_initial_sync || has_bootstrap_token;
+    !secret.is_empty()
+        && installed_secret.is_some_and(|installed| crate::auth::constant_time_eq(installed, secret))
+        && (join.rotation || (!marked_as_add && local_peers.keys().eq(join.request.peers.keys())))
 }
 
 /// The answer to a join this site refused to apply because it had already
@@ -8653,6 +8657,7 @@ impl Operation for SRPeerJoinHandler {
         let defer_sync_state_enable = join_envelope.defer_sync_state_enable;
         let defer_initial_sync = join_envelope.defer_initial_sync;
         let rotation = join_envelope.rotation;
+        let received = join_envelope.clone();
         let mut join_req = join_envelope.request;
         if !caller.is_owner() {
             // Steady-state peer rotation sends the initiating site's local
@@ -8662,7 +8667,6 @@ impl Operation for SRPeerJoinHandler {
         validate_join_peer_snapshot(&join_req.peers)?;
         let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
         admin_endpoint::validate_registered_join_peers(&join_req.peers, require_registered).await?;
-        let received = join_req.clone();
 
         let _initial_sync_guard = if initial_sync_only {
             Some(SiteReplicationLifecycleGuard::acquire().await?)
@@ -8691,7 +8695,7 @@ impl Operation for SRPeerJoinHandler {
                     .await
                     .ok();
                 let local_peers = load_site_replication_state().await?.peers;
-                if rotation_join_already_applied(&received, rotation, &local_peers, installed.as_deref()) {
+                if rotation_join_already_applied(&received, bootstrap_token.is_some(), &local_peers, installed.as_deref()) {
                     let mut response = applied_join_response(peer, String::new());
                     response.refreshes_targets = true;
                     return owned_json_response(StatusCode::OK, &response);
