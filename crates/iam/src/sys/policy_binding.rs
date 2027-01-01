@@ -189,7 +189,10 @@ impl PreparedBindingChange<'_> {
         let name = self.target.name.as_str();
         let transaction = self.target.group.as_ref();
         let group = transaction.is_some();
-        let mapping = MappedPolicy::new(&self.next.join(","));
+        let mapping = MappedPolicy {
+            update_at: self.current.edit_at,
+            ..MappedPolicy::new(&self.next.join(","))
+        };
         store.api.save_binding(name, group, &mapping, &self.edit, transaction).await?;
         *changed = true;
         let now = OffsetDateTime::now_utc();

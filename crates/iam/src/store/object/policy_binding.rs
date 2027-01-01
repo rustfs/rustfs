@@ -10,11 +10,16 @@ use super::{
     get_user_identity_path, read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
     validate_regular_user_identity,
 };
+use crate::storage_api::local_edit_stamp;
+use time::OffsetDateTime;
 
 pub struct PolicyBindingRecord {
     pub principal_revision: [u8; 16],
     pub mapping_revision: Option<[u8; 16]>,
     pub policies: Vec<String>,
+    /// The time that an edit of this assignment gets. Sites order the assignment by it, so the record and what is sent to
+    /// the peers must carry the same one.
+    pub edit_at: OffsetDateTime,
 }
 
 pub(crate) struct BindingEdit {
@@ -120,6 +125,7 @@ impl ObjectStore {
             .ok_or_else(|| Error::other("missing principal generation"))?
             .into_bytes();
         let mapping = self.mapping_with_generation(name, group, edit, transaction).await?;
+        let edit_at = local_edit_stamp(mapping.as_ref().map(|(mapping, _)| mapping.update_at));
         let (mapping_revision, policies) = match mapping {
             Some((mapping, generation)) => {
                 let mut policies = mapping.to_slice();
@@ -133,6 +139,7 @@ impl ObjectStore {
             principal_revision,
             mapping_revision,
             policies,
+            edit_at,
         })
     }
 

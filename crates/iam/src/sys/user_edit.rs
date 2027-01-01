@@ -492,7 +492,7 @@ impl PreparedUserChange<'_> {
             return Ok(Some(self.revision));
         }
         self.current.credentials.status = status.to_owned();
-        self.current.update_at = Some(OffsetDateTime::now_utc());
+        self.current.update_at = Some(crate::storage_api::local_edit_stamp(self.current.update_at));
         self.edit.save_with_assignments(&self.current, false, site.as_slice()).await?;
         *changed = true;
         cache.add_or_update_user(self.name, &self.current, OffsetDateTime::now_utc());
