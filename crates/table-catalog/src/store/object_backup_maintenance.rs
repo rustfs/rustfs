@@ -62,18 +62,16 @@ where
         let mut seen_paths = BTreeSet::new();
         for object in objects.iter().filter(|object| object.bucket == self.catalog_bucket()) {
             if !seen_paths.insert(object.object.as_str()) {
-                return Err(TableCatalogStoreError::Invalid("catalog backup has a duplicate object path".to_string()));
+                return Err(error::invalid("catalog backup has a duplicate object path"));
             }
             if !object.object.ends_with(TABLE_ENTRY_FILE) {
                 continue;
             }
             let entry: TableEntry = serde_json::from_slice(&object.data)
-                .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance catalog owner in backup".to_string()))?;
+                .map_err(|_| error::invalid("invalid maintenance catalog owner in backup"))?;
             validate_table_entry_object(&self.paths, &object.object, &entry)?;
             if entry.table_bucket != table_bucket {
-                return Err(TableCatalogStoreError::Invalid(
-                    "backup maintenance owner belongs to another bucket".to_string(),
-                ));
+                return Err(error::invalid("backup maintenance owner belongs to another bucket"));
             }
             if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                 return Err(backup_maintenance_recovery_required("catalog owner has a pending table operation"));
@@ -119,8 +117,8 @@ where
                 validate_backup_maintenance_config(&object.data)?;
                 continue;
             }
-            let report: TableMetadataMaintenanceReport = serde_json::from_slice(&object.data)
-                .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance report in backup".to_string()))?;
+            let report: TableMetadataMaintenanceReport =
+                serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid maintenance report in backup"))?;
             validate_table_maintenance_report_path(&self.paths, table_bucket, &object.object, suffix, &report)?;
             let owner = reports.entry(prefix.to_string()).or_default();
             match suffix {
@@ -183,8 +181,8 @@ fn backup_maintenance_recovery_required(reason: &str) -> TableCatalogStoreError 
 }
 
 fn validate_backup_maintenance_config(data: &[u8]) -> TableCatalogStoreResult<()> {
-    let config: TableMaintenanceConfig = serde_json::from_slice(data)
-        .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance config in backup".to_string()))?;
+    let config: TableMaintenanceConfig =
+        serde_json::from_slice(data).map_err(|_| error::invalid("invalid maintenance config in backup"))?;
     validate_table_maintenance_config(&config)
 }
 

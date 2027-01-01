@@ -475,9 +475,10 @@ struct ResponsibilityCost {
 
 impl ResponsibilityCost {
     fn new(intent: &MrfIntent, state: &ResponsibilityState, audit: Option<&MrfOperatorAcceptance>) -> Self {
-        // Cover all automatic state transitions, a 32-byte digest encoded as
-        // decimal JSON, UUIDs, maximum-width numbers, and the record separator.
-        const LIFECYCLE_RECORD_RESERVE: usize = 600;
+        // Largest automatic transition: BucketIncarnationChanged, including
+        // source incarnation, a 32-octet all-255 digest, maximum timestamp
+        // and one comma. The encoding test pins this bound for both formats.
+        const LIFECYCLE_RECORD_RESERVE: usize = 536;
         const AUDIT_FIELDS_RESERVE: usize = 256;
         fn audit_bytes(actor: &str, reason: &str, reference: &str) -> usize {
             // JSON may expand one ASCII control byte to a six-byte escape.
@@ -1966,6 +1967,46 @@ mod tests {
     }
 
     #[test]
+    fn durable_admission_fits_sixty_thousand_legacy_records_in_default_checkpoints() {
+        use crate::heal::mrf_queue::{
+            MRF_LIFECYCLE_ENVELOPE, MRF_LIFECYCLE_FORMAT_VERSION, decode_mrf_lifecycle_checkpoint,
+            encode_mrf_lifecycle_checkpoint, intent_digest,
+        };
+        const COUNT: usize = 60_000;
+        let source = Uuid::from_u128(1);
+        let journal = 8 * 1024 * 1024;
+        let limit = MrfCheckpointBytes {
+            journal,
+            lifecycle: journal * 4 - MRF_LIFECYCLE_ENVELOPE,
+        };
+        let mut writes = PartialWrites::default();
+        for index in 0..COUNT {
+            // Match the reported queue's 136-byte journal records.
+            let item = intent(&format!("{index:080}"));
+            let key = PartialWriteKey::new(&item, Some(source));
+            let anchor = MrfDurableRepairAnchor::from_intent(&item, source).expect("scoped anchor");
+            writes
+                .admit_with_limits(item, Some(source), COUNT, 256 * 1024 * 1024, limit)
+                .unwrap_or_else(|error| panic!("record {index} should fit both files: {error:?}"));
+            writes.entries.get_mut(&key).expect("admitted").anchor = Some(anchor.clone());
+            assert!(writes.park_unverified_legacy(&anchor));
+        }
+        assert_eq!(writes.checkpoint_bytes().journal, COUNT * 136);
+        assert!(writes.checkpoint_bytes().lifecycle <= limit.lifecycle);
+        let records = writes.checkpoint_records(intent_digest);
+        let encoded = encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, source, 1, records, journal * 4)
+            .expect("serialize all held entries within the reader limit");
+        let restored = decode_mrf_lifecycle_checkpoint(&encoded, journal * 4).expect("restart can read the checkpoint");
+        assert_eq!(restored.records.len(), COUNT);
+        assert!(
+            restored
+                .records
+                .iter()
+                .all(|record| matches!(record.state, ResponsibilityState::HeldUnverifiedLegacy { .. }))
+        );
+    }
+
+    #[test]
     fn durable_admission_reserves_both_checkpoint_encodings() {
         let owner = Uuid::from_u128(1);
         let source = Uuid::from_u128(2);
@@ -2013,6 +2054,11 @@ mod tests {
                 last_operator_acceptance: audit,
                 state,
             };
+            let encoded_len = serde_json::to_vec(&record).expect("serialize record").len();
+            assert!(
+                encoded_len < reserved.lifecycle,
+                "reserve the record and a comma independently of the envelope"
+            );
             let available = reserved.lifecycle + crate::heal::mrf_queue::MRF_LIFECYCLE_ENVELOPE;
             assert!(
                 crate::heal::mrf_queue::encode_mrf_lifecycle_checkpoint(

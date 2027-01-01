@@ -421,28 +421,23 @@ fn table_metadata_dir_from_object_key(object_key: &str) -> Option<String> {
 }
 
 pub fn table_metadata_dir_path_for_entry(entry: &TableEntry) -> TableCatalogStoreResult<String> {
-    let object_key = table_catalog_object_key_from_location(&entry.table_bucket, &entry.metadata_location).ok_or_else(|| {
-        TableCatalogStoreError::Invalid("current metadata location must be inside a table metadata directory".to_string())
-    })?;
+    let object_key = table_catalog_object_key_from_location(&entry.table_bucket, &entry.metadata_location)
+        .ok_or_else(|| error::invalid("current metadata location must be inside a table metadata directory"))?;
     if let Some(metadata_dir) = table_metadata_dir_from_object_key(&object_key) {
         return Ok(metadata_dir);
     }
     if is_reserved_table_object_key(&object_key) {
-        return Err(TableCatalogStoreError::Invalid(
-            "current metadata location has an invalid protected table metadata path".to_string(),
-        ));
+        return Err(error::invalid("current metadata location has an invalid protected table metadata path"));
     }
-    let (metadata_dir, metadata_file_name) = object_key.rsplit_once('/').ok_or_else(|| {
-        TableCatalogStoreError::Invalid("current metadata location must be inside a table metadata directory".to_string())
-    })?;
+    let (metadata_dir, metadata_file_name) = object_key
+        .rsplit_once('/')
+        .ok_or_else(|| error::invalid("current metadata location must be inside a table metadata directory"))?;
     if metadata_dir
         .strip_suffix(&format!("/{METADATA_DIR}"))
         .is_none_or(str::is_empty)
         || !is_valid_table_metadata_file_name(metadata_file_name)
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "current metadata location must be inside a table metadata directory".to_string(),
-        ));
+        return Err(error::invalid("current metadata location must be inside a table metadata directory"));
     }
     Ok(metadata_dir.to_string())
 }
@@ -461,7 +456,7 @@ pub fn is_valid_table_metadata_location_for_entry(entry: &TableEntry, metadata_l
 
 pub fn table_metadata_file_path_for_entry(entry: &TableEntry, metadata_file_name: &str) -> TableCatalogStoreResult<String> {
     if !is_valid_table_metadata_file_name(metadata_file_name) {
-        return Err(TableCatalogStoreError::Invalid("invalid table metadata file name".to_string()));
+        return Err(error::invalid("invalid table metadata file name"));
     }
     Ok(format!("{}/{}", table_metadata_dir_path_for_entry(entry)?, metadata_file_name))
 }

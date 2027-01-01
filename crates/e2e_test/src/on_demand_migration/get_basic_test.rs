@@ -177,11 +177,11 @@ async fn get_large_object_streams_through_and_backfills_in_background() -> TestR
         .object_parts()
         .expect("RustFS must expose the stored multipart layout");
     assert_eq!(parts.total_parts_count(), Some(2));
-    assert_eq!(parts.max_parts(), Some(1));
-    assert_eq!(parts.is_truncated(), Some(false));
+    assert_eq!(parts.max_parts(), None);
+    assert_eq!(parts.is_truncated(), None);
     assert!(
         parts.parts().is_empty(),
-        "AWS S3 omits the part list for an unchecksummed multipart object; MaxParts/IsTruncated are temporary gateway fields (#10716): {:?}",
+        "AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",
         parts.parts()
     );
     assert_eq!(

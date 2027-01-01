@@ -4436,12 +4436,8 @@ async fn assert_layout_attributes(client: &Client, case: &LayoutCase, context: &
             "{context}: {label}: AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",
             parts.parts()
         );
-        assert_eq!(parts.max_parts(), Some(100), "{context}: {label}: temporary gateway MaxParts placeholder");
-        assert_eq!(
-            parts.is_truncated(),
-            Some(false),
-            "{context}: {label}: temporary gateway IsTruncated placeholder"
-        );
+        assert_eq!(parts.max_parts(), None, "{context}: {label}: unexpected MaxParts");
+        assert_eq!(parts.is_truncated(), None, "{context}: {label}: unexpected IsTruncated");
     } else {
         assert!(
             attributes.object_parts().is_none_or(|parts| parts.parts().is_empty()),

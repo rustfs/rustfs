@@ -106,6 +106,10 @@ impl fmt::Display for TableCatalogStoreError {
     }
 }
 
+pub fn conflict(message: impl Into<String>) -> TableCatalogStoreError {
+    TableCatalogStoreError::Conflict(message.into())
+}
+
 impl TableCatalogStoreError {
     const VERSION_TOKEN_CONFLICT: &'static str = "current table version token does not match expected token";
 
@@ -142,6 +146,14 @@ impl std::error::Error for TableCatalogStoreError {
 }
 
 pub type TableCatalogStoreResult<T> = Result<T, TableCatalogStoreError>;
+
+pub(crate) fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
+    TableCatalogStoreError::Invalid(message.into())
+}
+
+pub(crate) fn ensure(condition: bool, message: &str) -> TableCatalogStoreResult<()> {
+    if condition { Ok(()) } else { Err(invalid(message)) }
+}
 
 #[test]
 fn version_token_conflict_requires_the_exact_catalog_rejection() {
