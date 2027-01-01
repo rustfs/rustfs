@@ -7627,6 +7627,35 @@ fn detach_deleted_owner<'a>(
     })
 }
 
+/// The user `name` was made again after `deleted_at` and arrived here first, so it still has the groups of the deleted one. It
+/// keeps those that it was added to after that. The others must go: with the mark of the deletion this site describes every
+/// member that it lists as one that was added later, and the peers would take that over.
+fn leave_groups_of_deleted_user<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    name: &'a str,
+    deleted_at: OffsetDateTime,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        for group in iam_sys.user_group_memberships(name) {
+            let added_at = iam_deletion_mark(marks, &[iam_group_member_added_mark_entity(&group, name)]);
+            if added_at.is_some_and(|added_at| added_at > deleted_at) {
+                continue;
+            }
+            // Without all marks since the deletion, a later change of the group may have added the user.
+            let changed_at = iam_sys.get_group_info(&group).await.and_then(|group| group.update_at);
+            if changed_at > Some(deleted_at) && !iam_marks_cover(marks, deleted_at) {
+                continue;
+            }
+            iam_sys
+                .remove_users_from_group_at(&group, vec![name.to_string()], deleted_at)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok(())
+    })
+}
+
 /// A change of group members that is older than the last change of the group. That one may have been
 /// about other members: two sites changed the group at the same moment, or this item waited for this
 /// site to come back. So each member is judged by its own marks, and the group keeps its time.
@@ -7964,6 +7993,9 @@ fn apply_iam_user_item<'a>(
                 // A user of the same name who was made after the deletion does not get what the deleted one had.
                 if iam_sys.get_user(&user.access_key).await.is_some() {
                     detach_deleted_owner(iam_sys, &user.access_key, false, stamp).await?;
+                    if let Some(deleted_at) = incoming_updated_at {
+                        leave_groups_of_deleted_user(iam_sys, state, &user.access_key, deleted_at).await?;
+                    }
                 }
                 return Ok(IamItemVerdict::SkipStale);
             }

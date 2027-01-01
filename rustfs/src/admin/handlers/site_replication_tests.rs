@@ -1564,6 +1564,72 @@ async fn durable_iam_state_apply_group_changes_end_the_same_in_any_order() {
     clear_seeded_state().await;
 }
 
+/// The user who was made again arrives before the deletion. The groups of the deleted one are not theirs here either, and this
+/// site must not tell the peers that they are.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_late_user_deletion_takes_the_user_made_again_out_of_the_old_groups() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let request = || Some(user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled));
+    let add = |group: &str, members: &[&str], minutes| {
+        let mut item = sr_group_item(group, members, false, at(minutes));
+        stamp_group_change(&mut item);
+        item
+    };
+    let described = async |group: &str| {
+        let mut info = iam.get_group_info(group).await.expect("group");
+        info.members.sort();
+        (info.members, info.update_at)
+    };
+
+    // In the second round this site keeps marks only since a time after the deletion.
+    for (round, marks_since) in [("marked", at(0)), ("unmarked", at(20))] {
+        update_site_replication_state(move |state| {
+            state.iam_marks_since = Some(marks_since);
+            Ok(())
+        })
+        .await
+        .expect("state");
+        let [user, other, old, changed, joined] =
+            ["user", "other", "old", "changed", "joined"].map(|name| format!("sr-late-deletion-{round}-{name}"));
+        for item in [
+            sr_user_item(&user, request(), at(1)),
+            sr_user_item(&other, request(), at(1)),
+            add(&old, &[&user, &other], 2),
+            add(&changed, &[&user], 2),
+            add(&joined, &[&user], 2),
+            sr_user_item(&user, request(), at(6)),
+            add(&changed, &[&other], 7),
+            add(&joined, &[&user], 7),
+            sr_user_item(&user, None, at(5)),
+        ] {
+            apply_iam_item(item).await.expect("change of a peer");
+        }
+        assert!(iam.get_user(&user).await.is_some(), "{round}");
+        assert_eq!(described(&old).await, (vec![other.clone()], Some(at(5))), "{round}");
+        let added_again = described(&joined).await;
+        assert_eq!(added_again, (vec![user.clone()], Some(at(7))), "{round}: added after the deletion");
+        // Nothing shows in the second round whether the later change of the group added the user.
+        let kept = if round == "marked" {
+            vec![other.clone()]
+        } else {
+            vec![other.clone(), user.clone()]
+        };
+        assert_eq!(described(&changed).await, (kept, Some(at(7))), "{round}");
+
+        // A peer that has not heard of the deletion describes the group later.
+        let mut snapshot = add(&old, &[&user, &other], 2);
+        snapshot.updated_at = Some(at(9));
+        apply_iam_item(snapshot).await.expect("snapshot of a peer");
+        assert_eq!(described(&old).await, (vec![other], Some(at(9))), "{round}: the deletion holds");
+    }
+    clear_seeded_state().await;
+}
+
 /// A user is deleted, made again and given a policy on another site. A mapping without its user would keep the name in use
 /// here, so the policy waits for the user.
 #[tokio::test]
