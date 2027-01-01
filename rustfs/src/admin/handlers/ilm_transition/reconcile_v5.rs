@@ -23,7 +23,7 @@ use crate::admin::storage_api::lifecycle::{
     reconcile_transition_transaction_if_current,
 };
 use crate::storage::helper::spawn_detached_mutation_owner;
-use crate::storage::storage_api::{StorageObjectOptions, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
+use crate::storage::storage_api::{ecstore_object::WriteCommitGuard, with_config_object_write_lock};
 use receipt::{Key, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, recovery, state, transaction};
 pub(in crate::admin::handlers) use retry::RetryTransitionRecoveryV5Handler;

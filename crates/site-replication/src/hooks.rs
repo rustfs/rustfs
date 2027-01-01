@@ -442,19 +442,23 @@ pub fn build_site_replication_bootstrap_plan<'a>(
     Box::pin(async move {
         let credentials = build_sr_iam_credentials(host).await?;
         let plan = site_replication_bootstrap_plan(info, &credentials)?;
-        if !plan.unreadable_buckets.is_empty() {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                result = "bucket_metadata_unreadable",
-                bucket_count = plan.unreadable_buckets.len(),
-                first_bucket = plan.unreadable_buckets.first().map(String::as_str),
-                "site replication plan leaves out buckets"
-            );
-        }
+        warn_about_unreadable_buckets(&plan);
         Ok(plan)
     })
+}
+
+pub(crate) fn warn_about_unreadable_buckets(plan: &SiteReplicationBootstrapPlan) {
+    if !plan.unreadable_buckets.is_empty() {
+        warn!(
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            result = "bucket_metadata_unreadable",
+            bucket_count = plan.unreadable_buckets.len(),
+            first_bucket = plan.unreadable_buckets.first().map(String::as_str),
+            "site replication plan leaves out buckets"
+        );
+    }
 }
 
 pub fn site_replication_bootstrap_plan(

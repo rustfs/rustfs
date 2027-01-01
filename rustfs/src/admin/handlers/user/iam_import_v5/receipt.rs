@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids, write_bounded_operation_record};
-use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use crate::admin::handlers::operation_claims_v5::{
+    TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, write_bounded_operation_record,
+};
+use crate::storage::storage_api::contract::object::HTTPPreconditions;
 use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
@@ -46,21 +48,8 @@ impl Key {
     }
 
     pub(super) async fn load(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
-        let (data, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECEIPT,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let receipt: Receipt = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-        receipt.validate(self)?;
-        Ok(Some((receipt, info.etag.filter(|s| !s.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECEIPT, unavailable, |receipt: &Receipt| receipt.validate(self))
+            .await
     }
 }
 

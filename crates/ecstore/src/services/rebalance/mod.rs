@@ -15,7 +15,9 @@
 #[cfg(any(test, feature = "test-util"))]
 use crate::disk::DiskAPI;
 use crate::error::{Error, Result};
-use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
+#[cfg(test)]
+use crate::object_api::GetObjectReader;
+use crate::object_api::{ObjectInfo, ObjectOptions};
 use tokio::time::Duration;
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";

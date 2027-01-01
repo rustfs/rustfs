@@ -45,9 +45,33 @@ pub(crate) fn is_admin_v5_path(path: &str) -> bool {
         })
 }
 
+/// Both the private media and JSON endpoints are management-listener only.
+/// Reserve the other spelling as well, without installing aliases for it.
+pub(crate) fn is_management_path(path: &str) -> bool {
+    is_admin_v5_path(path) || is_object_api_path(path)
+}
+
+pub(crate) fn is_object_api_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN_PREFIX)
+        .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+        .is_some_and(|suffix| {
+            [
+                "/buckets",
+                "/objectDownloads",
+                "/objectUploads",
+                "/objectTransfers",
+                "/objectZipDownloads",
+                "/media/objectDownloads",
+                "/media/objectUploads",
+            ]
+            .iter()
+            .any(|prefix| has_path_prefix(suffix, prefix))
+        })
+}
+
 pub(crate) fn canonicalize_admin_path(path: &str) -> std::borrow::Cow<'_, str> {
     if is_admin_path(path)
-        && !is_admin_v5_path(path)
+        && !is_management_path(path)
         && let Some(suffix) = path.strip_prefix(MINIO_ADMIN_PREFIX)
     {
         return std::borrow::Cow::Owned(format!("{ADMIN_PREFIX}{suffix}"));

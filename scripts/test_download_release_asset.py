@@ -82,6 +82,44 @@ else:
         self.assert_failed_atomically(self.invoke(("--sha256", "0" * 64)))
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
+    def test_console_pin_rejects_replacement_even_with_matching_release_metadata(self):
+        # Run the pin command and the real downloader against the same fake GitHub API.
+        candidate = self.root / "scripts/release/candidate.py"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes((SCRIPT.parents[3] / "scripts/release/candidate.py").read_bytes())
+        downloader = self.root / ".github/actions/setup/download_release_asset.py"
+        downloader.parent.mkdir(parents=True)
+        downloader.write_bytes(SCRIPT.read_bytes())
+        lock = self.root / ".config/console.lock.json"
+        tag, name = "v0.1.53", "rustfs-console-v0.1.53.zip"
+        self.asset.update(name=name, browser_download_url=f"https://github.com/rustfs/console/releases/download/{tag}/{name}")
+        self.metadata.update(tag_name=tag, draft=False, prerelease=False)
+        pin = [sys.executable, str(candidate), "pin-console", "--tag", tag]
+        download = [sys.executable, str(downloader), "--repository", "rustfs/console", "--tag", tag,
+                    "--asset", name, "--output", str(self.output), "--sha256", self.sha256]
+
+        def run(args):
+            env = dict(self.env, METADATA=json.dumps(self.metadata), BODY=self.body.hex())
+            return subprocess.run(args, env=env, capture_output=True, text=True)
+
+        for field in ("draft", "prerelease"):
+            self.metadata[field] = True
+            self.assert_failed_atomically(run(download))
+            self.assert_failed_atomically(run([*download[:3], "RustFS/Console", *download[4:]]))
+            self.metadata[field] = False
+        self.assert_failed_atomically(run(download[:-2]))
+        result = run(pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {"schema": 1, "tag": tag, "asset": name, "sha256": self.sha256}
+        self.assertEqual(json.loads(lock.read_text()), expected)
+        self.body = b"replacement ZIP"
+        self.asset.update(size=len(self.body), digest="sha256:" + hashlib.sha256(self.body).hexdigest())
+        self.assert_failed_atomically(run(download))
+        result = run(pin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to replace", result.stderr)
+        self.assertEqual(json.loads(lock.read_text()), expected)
+
     def test_ambiguous_or_missing_assets_fail_before_download(self):
         for assets in ([], [self.asset, self.asset]):
             with self.subTest(assets=len(assets)):

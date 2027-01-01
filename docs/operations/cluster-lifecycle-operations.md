@@ -144,17 +144,17 @@ Multipart parts use the object's geometry and write quorum; `CompleteMultipartUp
 
 ## 6. Post-start verification
 
-Read-only checks:
+Use a current `rc` alias with separate S3 and management addresses. The examples use `local` and a zero-based pool ID. Verify the alias and pool identity on every node before changing placement.
 
-```text
-GET /rustfs/admin/v3/pools/list
-GET /rustfs/admin/v3/pools/status?pool=<pool>[&by-id=true]
-GET /rustfs/admin/v3/decommission/status[?pool=<pool>&by-id=true]
-GET /rustfs/admin/v4/cluster/snapshot
-GET /rustfs/admin/v4/runtime/capabilities
+```bash
+rc admin pool list local
+rc admin pool status local 0 --by-id
+rc admin decommission status local
+rc admin diagnostics cluster local
+rc admin capabilities local
 ```
 
-`pool` is a pool command line, or a zero-based index with `by-id=true`. Status queries ignore unknown parameters; mutation queries reject unknown or duplicate parameters and a `by-id` value other than `true` or `false` (`parse_pool_query`). Per-pool status fields, including `decommissionInfo`, are listed in [decommission-compatibility.md](../architecture/decommission-compatibility.md#status-response-shape); the `storage_classes` payload of runtime capabilities is owned by [runtime-capability-contracts.md](../architecture/runtime-capability-contracts.md); `pool_meta_write_gate` in the cluster snapshot is explained in [s3-write-failure-diagnostics.md](s3-write-failure-diagnostics.md).
+Without `--by-id`, supply the pool command line. Check the [decommission status contract](../architecture/decommission-compatibility.md#status-response-shape) and [runtime capabilities](../architecture/runtime-capability-contracts.md) when comparing nodes of different versions.
 
 Confirm: pool count, endpoints per pool, set count and width per pool, local versus remote endpoints, no legacy flag on a deployment that will ever decommission, peer readiness, and no topology mismatch.
 
@@ -176,15 +176,11 @@ Adding a pool does not add parity to existing objects and does not copy anything
 
 Rebalance redistributes objects across pools by usage. Preconditions checked by `RebalanceStart` (`rustfs/src/admin/handlers/rebalance.rs`): more than one pool (a single pool returns `NotImplemented`), no decommission running or conflicting (`InvalidRequest`), and no query string on `start` or `stop` (`InvalidArgument`).
 
-```text
-POST /rustfs/admin/v3/rebalance/start     → {"id": "<uuid>"}
-GET  /rustfs/admin/v3/rebalance/status
-POST /rustfs/admin/v3/rebalance/stop
-```
+Check `rc admin rebalance status local` first. Use `rc admin rebalance start local` only after the readiness checks, record the returned operation name and read status again. To request an early stop, use `rc admin rebalance stop local` and verify the final status.
 
 Start walks object metadata on the participating sets before publishing a plan. Allow time for the bucket and version inventory, especially on large clusters. The walk uses the configured drive stall timeout. Suspended pools do not contribute buckets or capacity, but the cluster still needs readable pool metadata and a valid activation fence. An inconclusive listing or a change to the bucket inventory can prevent activation. Check drive health and retry after the inventory stabilizes. The walk allows concurrent writes, so it does not provide a cluster-wide point-in-time snapshot. The source pools and capacity-weighted goal stay fixed for the run. Status samples `used` separately and can lag recent changes while the scanner catches up.
 
-Status (`RebalanceAdminStatus`): `id`; `pools[]` with `id`, `status`, `stopping`, `used`, `lastError`, `cleanupWarnings`, and `progress` (`objects`, `versions`, `bytes`, `remainingBuckets`, `bucket`, `object`, `elapsed`, `eta`); `stoppedAt`; and `stopPropagation` (`lastAttemptAt`, `failedPeers`, `terminalReloadAttemptAt`, `terminalReloadFailedPeers`, `pendingTerminalReload`).
+Track the V5 rebalance state, individual pool progress, pending terminal reload and stop propagation. Inspect the returned operation with `rc admin operation local "$OPERATION"` before retrying an uncertain start.
 
 Start propagates an admission fence and worker state to peers; a propagation failure rolls back to a terminal state and reports any peer that did not roll back. Stop closes admission, stops local and remote workers, and persists the stopped state. Treat a rebalance as finished only when no pool is active or stopping, `lastError` is empty or explained, `cleanupWarnings` are understood, `pendingTerminalReload` is false, and migrated objects read from their new pool. Per-pool state lives in `rebalance.bin` (`REBAL_META_NAME`); never delete it to unblock a run. If the deployment ran rebalance on a release listed in [rebalance-stored-representation-impact.md](rebalance-stored-representation-impact.md), run that assessment first.
 
@@ -197,18 +193,12 @@ Contract: [decommission-compatibility.md](../architecture/decommission-compatibi
 - Requests go to any node and are forwarded to the pool leader (§1).
 - In-flight data movement (an object copy or source cleanup, another start, a scanner publication lease) can hold the start, rebalance activation, and data-movement gates. The leader's rebalance pre-check and the start itself each spend at most 20 seconds in total waiting for those gates; preflight work such as bucket heals does not count, and a free gate is always taken. When the budget runs out the start persists nothing and fails with a lock timeout that names the gate: a request served by the leader answers `503 ServiceUnavailable` with `Retry-After`, while a forwarded request reaches the client as a generic internal error because the internode RPC carries only the message. Preflight bucket heals wait for the movement gate without this budget.
 - A start keeps running on the leader after its caller stops waiting, for example a forwarded start that hits the internode RPC timeout (`RUSTFS_INTERNODE_RPC_TIMEOUT_SECS`, 30 seconds by default) or an admin client that disconnects; this needs a leader running a release that includes it. Only one start runs on a leader at a time: until it finishes, another start request, including a retry, is rejected as already running. That includes its preflight (bucket heals, capacity scans), while `decommission/status` does not yet show the pool active and a cancel reports that the pool is not decommissioning. A start either fails before persisting anything, or records the pool as active in `pool.bin`, has the other nodes reload pool metadata, and starts the worker. If that reload fails the leader rolls the start back and the start fails with `decommission start rollback succeeded`; the pool returns to its state before the start. The rollback clears only the activation that start wrote, and only while `pool.bin` still holds it unchanged: if a worker has already recorded progress or another start has taken over the pool, the rollback is refused rather than clearing a running decommission. A cancel that landed before the rollback does not stop it; the rollback clears the canceled record too, so the pool also returns to its state before the start. A node that had already picked up the rolled back start drops it at its next promotion, bucket completion or progress checkpoint, or, after a fresh start, as soon as it reloads the restored record; until then its worker keeps moving objects, for up to about 30 seconds after the rollback of a retry. Writes for the rolled back start, including a failure mark, are rejected, so the pool keeps the record the rollback restored. This also holds for a retry of a failed or canceled decommission, whose rollback restores that terminal record. When the rollback fails (`rollback_failed` or `rollback_partial` in the leader log), the pool can stay active without a worker, or nodes can disagree about it: the leader's decommission watchdog resumes a missing worker within about 30 seconds once no other decommission worker runs on that node, restarting the leader resumes it otherwise, and other nodes keep their current view until they reload pool metadata, for example on restart. Check `decommission/status` before retrying.
-- Status reads (`pools/list`, `pools/status`, `decommission/status`) never wait for data movement. While movement holds the gates, a node answers from the persisted `pool.bin` and `rebalance.bin` merged into its in-memory view without publishing them; with the gates free it also publishes the refresh, as before.
+- Status reads (pool list, pool status and decommission status) never wait for data movement. While movement holds the gates, a node answers from the persisted `pool.bin` and `rebalance.bin` merged into its in-memory view without publishing them; with the gates free it also publishes the refresh, as before.
 - Target mutations serialize on each target pool's capacity mutation gate. If entries remain deferred after the end-of-round replay, the worker checkpoints progress and pauses. A `decommission_capacity_gate_busy` report in `capacityBlockedReason` for that replay identifies a contended target pool and gives the total number of entries still deferred for the source bucket and set. The watchdog retries automatically and backs off when the same pause recurs without progress.
 - `RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY` (default `min(CPU count, 8)`, clamped to 64) and `RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY` (default `min(CPU count, 4)`) trade worker throughput against gate waits. If `decommission_capacity_gate_busy` persists, reduce entry concurrency. Use `rustfs_decommission_capacity_gate_retries_total` and `rustfs_decommission_capacity_gate_wait_seconds` to track retries and backoff delays.
 - Deferrals are counted by bounded cause in `rustfs_decommission_entry_deferrals_total`; the `rustfs_decommission_objects_decommissioned_total`, `rustfs_decommission_bytes_decommissioned_total`, `rustfs_decommission_objects_failed_total`, and `rustfs_decommission_bytes_failed_total` counters stream settled item outcomes per source pool. All of these are process-local and restart from zero, while `pool.bin` keeps the durable totals.
 
-```text
-POST /rustfs/admin/v3/pools/decommission?pool=<a>[,<b>]      # by command line
-POST /rustfs/admin/v3/pools/decommission?pool=1&by-id=true   # by index
-GET  /rustfs/admin/v3/decommission/status[?pool=1&by-id=true]
-POST /rustfs/admin/v3/pools/cancel?pool=1&by-id=true
-POST /rustfs/admin/v3/pools/clear?pool=1&by-id=true
-```
+After confirming the exact source pool, choose its command line or zero-based ID. For example, `rc admin decommission start local 1 --by-id` targets the second pool. Monitor it with `rc admin decommission status local 1 --by-id`. To interrupt that job, use `rc admin decommission cancel local 1 --by-id` and wait for the terminal state. Only use `rc admin decommission clear local 1 --by-id` when the entry is eligible for clearing.
 
 Entry states persisted in `pool.bin`: `queued` → `active` → `completed`, `failed`, or `canceled`. One entry owns a worker at a time; startup resumes non-terminal entries and skips terminal predecessors. A source pool in any decommission state, terminal or not, rejects new ordinary PUTs and new multipart uploads (a staged PUT gets `SlowDown`); existing multipart uploads may drain while the source is non-terminal. `clear` removes failed or canceled metadata only and never moves data back. `queuedBuckets` is an inventory, not proof of a live worker.
 
@@ -218,21 +208,15 @@ Remove a pool from the launch arguments only after its entry is `completed`, fre
 
 ### 10.1 Admin heal
 
-```text
-POST /rustfs/admin/v3/heal/                    # root: cluster, or one erasure set with pool+set
-POST /rustfs/admin/v3/heal/<bucket>
-POST /rustfs/admin/v3/heal/<bucket>/<prefix>
-POST /rustfs/admin/v3/background-heal/status
-GET  /rustfs/admin/v4/heal/replacement-recovery
+Start with the narrowest affected scope. A bucket traversal can use `rc admin heal start local --bucket logs --scan-mode deep`. For a prefix, also pass `--prefix 2026/ --recursive`. Omitting the bucket requests a cluster traversal.
+
+Save the token returned by `rc` for that V5 job. Keep the same alias, bucket and prefix for later reads and for a cancellation request. For the bucket example above, query status as follows.
+
+```bash
+rc admin heal status local --bucket logs --client-token "$HEAL_TOKEN"
 ```
 
-The JSON body carries `recursive`, `dryRun`, `remove`, `recreate`, `scanMode`, `updateParity`, `nolock`, `readRepair`, `pool`, and `set`. Handler rules (`rustfs/src/admin/handlers/heal.rs`):
-
-- a root heal must set `recursive=true` or name both `pool` and `set`; a bucket heal without a prefix is always recursive, and a prefix heal honors `recursive`;
-- `readRepair=true` is rejected with `InvalidArgument`;
-- `nolock` is accepted on the wire but forced to `false` (`build_heal_channel_request`); admin heals always take the object namespace lock, so there is no lock bypass to misuse;
-- `clientToken` correlates start, status, and stop; `forceStart` and `forceStop` are validated against it and against each other, and unknown or duplicate query keys are rejected;
-- overlapping starts follow `RUSTFS_HEAL_OVERLAP_POLICY`.
+Use `rc admin heal stop` with the same scope and token only to request cancellation. Verify the terminal outcome. Plain `rc admin heal status local` reads background activity. A background summary cannot prove a particular job finished. The server takes normal object locks and applies `RUSTFS_HEAL_OVERLAP_POLICY` to overlapping starts.
 
 Heal selects the authoritative version from quorum metadata, refuses when more shards are missing than parity can rebuild or when the stored geometry does not match the set (`heal-concurrency-model.md`, [erasure-coding.md §9](../architecture/erasure-coding.md#9-healing)), and shares the `(bucket, object)` lock with PUT, delete, multipart complete, and data movement. Retained outcomes are described in [heal-terminal-reports.md](../architecture/heal-terminal-reports.md).
 
@@ -240,8 +224,8 @@ Heal selects the authoritative version from quorum metadata, refuses when more s
 
 1. Confirm the affected set still meets read quorum for its objects (impossible at `EC:0`, see §5) and record pool index, set index, slot, and the failed disk's UUID from the pool status.
 2. Replace the drive at the **same** endpoint and mount path with an empty filesystem owned by RustFS. Do not copy the old drive's directories. A copied `format.json` claims an identity the set already tracks. On Linux, automatic replacement checks that the endpoint is an independent mount by default. When the endpoint is a data directory below the mount, set `RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS` on that node to the colon-separated absolute mount paths, for example `/srv/disk1:/srv/disk2` for endpoints `/srv/disk1/rustfs` and `/srv/disk2/rustfs`. Use canonical mount paths without trailing slashes. For endpoints matched by this setting, Linux verifies the most specific matching mount before local disk initialization or reconnect can write to the path. If the mount is unavailable, its configured slot stays offline and the surviving disks determine quorum. Automatic replacement also requires isolation from the system and sibling drives. Setting this variable disables the unsafe directory-backed heal fallback on that node.
-3. Bring the node back. The empty drive is not a format-quorum member, so `retain_format_quorum_members` keeps its slot offline; the endpoint monitor (`monitor_and_connect_endpoints_task` in `crates/ecstore/src/core/sets.rs`) retries the connection every 15 seconds. The erasure-set heal task (`crates/heal/src/heal/task/heal_erasure_set.rs`) writes the format into the original slot, through `heal_replacement_format` when an automatic replacement intent exists (schema 7 records under `.rustfs.sys/buckets/ahm-replacement/`, created when startup or the disk scanner observes a changed mount identity) or through `heal_format` for an admin erasure-set heal (`POST /rustfs/admin/v3/heal/` with `pool` and `set`), and then rebuilds the shards. Legacy schema 5/6 intents follow [replacement-generation-recovery.md](replacement-generation-recovery.md). If the drive held the node's pool metadata, follow [pool-metadata-recovery.md](pool-metadata-recovery.md#disk-replacement-and-metadata-erasure) first.
-4. Watch `GET /rustfs/admin/v4/heal/replacement-recovery`, background heal status, disk health, and bitrot counters. Completion criteria are in [scanner-runtime-controls.md](scanner-runtime-controls.md#replacement-recovery-completion): an `idle` queue or a readable object is not proof.
+3. Bring the node back. The empty drive is not a format-quorum member, so `retain_format_quorum_members` keeps its slot offline; the endpoint monitor (`monitor_and_connect_endpoints_task` in `crates/ecstore/src/core/sets.rs`) retries the connection every 15 seconds. The erasure-set heal task (`crates/heal/src/heal/task/heal_erasure_set.rs`) writes the format into the original slot, through `heal_replacement_format` when an automatic replacement intent exists (schema 7 records under `.rustfs.sys/buckets/ahm-replacement/`, created when startup or the disk scanner observes a changed mount identity) or through `heal_format` for an admin erasure-set heal (a V5 root heal job restricted to the selected pool and set), and then rebuilds the shards. Legacy schema 5/6 intents follow [replacement-generation-recovery.md](replacement-generation-recovery.md). If the drive held the node's pool metadata, follow [pool-metadata-recovery.md](pool-metadata-recovery.md#disk-replacement-and-metadata-erasure) first.
+4. Watch the V5 replacement recovery detail view, background heal status, disk health, and bitrot counters. Completion criteria are in [scanner-runtime-controls.md](scanner-runtime-controls.md#replacement-recovery-completion): an `idle` queue or a readable object is not proof.
 5. The replacement is done when recovery reports `completed` for that instance and sampled objects have `xl.meta` and parts on the new drive.
 
 If a set has lost more drives than its parity, heal cannot rebuild; recover from replication, a remote tier, or backup.
@@ -258,7 +242,7 @@ If a set has lost more drives than its parity, heal cannot rebuild; recover from
 ### 11.1 Scanner pause backlog recovery
 
 1. Record the running version and build commit on every node. Confirm that every potential scanner leader includes serialized replica publication and cancellation-safe publication ownership; a version label or successful rolling restart alone does not prove this. An older writer can still use the earlier concurrent publication path during a mixed-version rollout.
-2. Query `/rustfs/admin/v3/scanner/status` on each node, identify the leader, and retain complete, timestamped snapshots before and after its next persistence retry. For an unavailable or degraded backlog, `pause_backlog.replica_diagnostics` lists every currently writable `(pool_index, set_index)`, its `missing`, `valid`, `invalid`, `future_schema`, or `unavailable` state, its object revision (CAS token), stable and committed generations/epochs, and read/decode errors. `committed_replicas` names the membership claimed by that record, while `committed_replica_count` gives its size. Compare this list with the actual configured topology on every node; a reported set count differing from `replica_count` needs investigation before recovery.
+2. Run `rc admin scanner status NODE_ALIAS --json` against each node, identify the leader, and retain complete, timestamped snapshots before and after its next persistence retry. For an unavailable or degraded backlog, `pause_backlog.replica_diagnostics` lists every currently writable `(pool_index, set_index)`, its `missing`, `valid`, `invalid`, `future_schema`, or `unavailable` state, its object revision (CAS token), stable and committed generations/epochs, and read/decode errors. `committed_replicas` names the membership claimed by that record, while `committed_replica_count` gives its size. Compare this list with the actual configured topology on every node; a reported set count differing from `replica_count` needs investigation before recovery.
 3. Restore access to unavailable members and resolve object-lock or storage failures without editing the ledger. Publication is serialized to avoid competition within one replica cohort; external contention can still make a write fail. The leader retries failed claims on the five-minute persistence schedule; read/write duration can consume that delay, so a slow attempt does not guarantee another five-minute wait after it returns.
 4. A surviving, complete membership commit or identical stable rollback values across all current replicas permit automatic recovery. When interleaved writers leave neither, the selector rolls forward to the unique newest stable ledger by writer epoch and generation (`rolled_forward_partial_commit`): a stable field is written only after its ledger was selected as authority, so that ledger is the last proven one. This requires every stored replica to be readable and valid, and every member named by a stored commit to be present in the read; missing replicas that no stored commit names are new members and are allowed. A scanner writer whose read excludes a named member, such as a retiring decommission source, does not roll forward. The writer stabilizes that proven ledger using each member's current CAS revision (missing members first, stopping at the first failure), verifies all members by readback, and advances its writer epoch/generation. A decommission that reaches the ledger first does not wait for a writer: when the survivors cannot select a ledger on their own, or select the same one, retirement reads the source and queued pools as well, applies the same selection under the writers' object fence, and stabilizes the rolled-forward ledger on the surviving members itself. This needs at least one surviving member that holds a record; when every surviving member is missing, retirement still refuses with no proven native authority until a writer seeds the survivors. It creates missing survivors first, one at a time, and a failed create leaves every stored survivor unchanged for the retry. Survivors that agree on a different ledger keep the source-authority check and fail closed. `rolled_back_partial_commit` and `rolled_forward_partial_commit` can therefore recover without an operator reset. Its `healthy_replicas: 0` means no record currently matches the selected stable/commit combination; it does not mean every object is missing. Status reads can also straddle publication phases, so a single transient snapshot is not a completed recovery proof. Confirm repeated `healthy` status with no persistence error, a successfully advanced writer epoch/generation, and then scanner cycle progress; pending full-scan work must remain until it completes.
 5. If the writer cannot prove either a complete membership commit or a common stable rollback, preserve the original objects and revisions and escalate with the snapshots, build commits, topology, and lock/storage errors. Invalid or newer-schema records require a compatible reader or supported repair. Two different stable ledgers at the same newest writer epoch and generation, or a missing replica that a stored commit names as a member, stay fail-closed and must not be resolved by choosing one of them. There is no supported force-reset for lost authority. Do not delete, copy over, or manually edit `.scanner-pause-backlog.json`; doing so may discard pending data-movement work. `usage-state/reset` requests a usage rebuild and does not repair or bypass this ledger gate.
@@ -287,39 +271,28 @@ After heal or replacement: replacement recovery `completed`; slot and UUID corre
 
 ## 14. `rc` CLI mapping
 
-`rc` ships from the separate `rustfs/cli` repository; its admin reference is https://github.com/rustfs/cli/blob/main/docs/reference/rc/admin.md, and its `expand` group is an alias of `rebalance` (there is no server-side expand API). Flags below are the ones that reference documents; anything else, check `rc admin <group> --help` for the installed version.
+Use the [current admin reference](https://github.com/rustfs/cli/blob/main/docs/reference/rc/admin.md) for the installed client. Configure the management endpoint for an existing alias with `rc alias migrate local --admin-endpoint "$MANAGEMENT_URL"`. The S3 address continues to serve data requests.
 
 ```bash
-rc alias set local http://node1:9000 <ACCESS_KEY> <SECRET_KEY>
 rc ping local
 rc ready local --timeout 2
 rc admin info cluster local
 rc admin info disk local --offline
 rc admin pool list local
 rc admin pool status local 0 --by-id
-rc admin rebalance start local
 rc admin rebalance status local
-rc admin rebalance stop local
-rc admin decommission start local '/data/pool1/disk{1...4}'
-rc admin decommission status local 1 --by-id
-rc admin decommission cancel local 1 --by-id
-rc admin decommission clear local 1 --by-id
-rc admin heal start local --scan-mode deep
-rc admin heal start local --bucket logs --prefix 2026/ --scan-mode deep
-rc admin heal status local --client-token <TOKEN_FROM_START>
-rc admin heal stop local --client-token <TOKEN_FROM_START>
+rc admin decommission status local
+rc admin heal status local
 ```
 
-| `rc` command | Server route |
+| Operator question | Read-only check |
 |---|---|
-| `rc ping` / `rc ready` | `GET /health` / `GET /health/ready` |
-| `rc admin pool list` / `status` | `GET /rustfs/admin/v3/pools/list` / `GET /rustfs/admin/v3/pools/status` |
-| `rc admin rebalance …` (alias `expand`) | `/rustfs/admin/v3/rebalance/*` |
-| `rc admin decommission start` / `cancel` / `clear` | `POST /rustfs/admin/v3/pools/decommission` / `cancel` / `clear` |
-| `rc admin decommission status` | `GET /rustfs/admin/v3/decommission/status` |
-| `rc admin heal start` / `status` / `stop` | `/rustfs/admin/v3/heal/*`, `POST /rustfs/admin/v3/background-heal/status` |
+| Is the service accepting traffic? | `rc ping` and `rc ready` |
+| Which pool does this ID select? | `rc admin pool list` and `rc admin pool status` |
+| Is movement still active? | `rc admin rebalance status` and `rc admin decommission status` |
+| Has a specific heal finished? | `rc admin heal status` with its token and original scope |
 
-`rc admin heal start` exposes `--bucket`, `--prefix`, `--scan-mode`, `--remove`, `--recreate`, and `--dry-run`; it does not expose `nolock`, `forceStart`, `forceStop`, `pool`, or `set`. There is no `rc` command for replacement recovery; call `GET /rustfs/admin/v4/heal/replacement-recovery` directly.
+Use `rc admin heal start --help` for supported options. The CLI does not expose every internal repair control. Replacement recovery is a separate V5 observation. See [drive replacement](replacement-generation-recovery.md) for the evidence required before declaring success.
 
 ## 15. Source and contract index
 

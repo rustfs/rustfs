@@ -27,6 +27,8 @@ use time::OffsetDateTime;
 pub(in crate::store) struct PoolErr {
     pub(in crate::store) index: Option<usize>,
     pub(in crate::store) err: Option<Error>,
+    /// Only for secondary copies deleted before the logical system-record winner.
+    pub(super) secondary_delete_etag: Option<String>,
 }
 
 #[derive(Debug, Default)]

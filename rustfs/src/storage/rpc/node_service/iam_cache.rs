@@ -84,7 +84,7 @@ impl NodeService {
         self.check_iam_target(&context, &request)?;
         let iam = context.iam().handle();
         let name = &request.name;
-        if !matches!(revision, IamCacheRevision::Policy(_))
+        if !matches!(revision, IamCacheRevision::Policy(_) | IamCacheRevision::PolicyAbsent)
             && context
                 .action_credentials_ref()
                 .get_shared()
@@ -93,6 +93,7 @@ impl NodeService {
             return Err(Status::failed_precondition("IAM cache identity not eligible"));
         }
         match revision {
+            IamCacheRevision::PolicyAbsent => iam.refresh_policy_absence(name).await,
             IamCacheRevision::Policy(expected) => iam.refresh_policy_revision(name, expected).await,
             IamCacheRevision::User(expected) => iam.refresh_user_revision(name, expected).await,
             IamCacheRevision::UserAccess { principal, mapping } => {

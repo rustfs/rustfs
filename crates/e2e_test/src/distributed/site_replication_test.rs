@@ -22,11 +22,12 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{ObjectLockMode, ObjectLockRetention, ObjectLockRetentionMode, ReplicationStatus};
 use http::{Method, StatusCode};
-use rustfs_madmin::{PeerSite, SiteReplicationInfo, SyncStatus};
+use rustfs_madmin::PeerSite;
+use serde_json::{Value, json};
 use std::time::Duration;
 
-async fn site_replication_info(cluster: &crate::common::RustFSTestClusterEnvironment) -> TestResult<SiteReplicationInfo> {
-    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v3/site-replication/info", None).await?;
+async fn site_replication_info(cluster: &crate::common::RustFSTestClusterEnvironment) -> TestResult<Value> {
+    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v5/siteReplication?view=HEALTH", None).await?;
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -35,7 +36,10 @@ async fn wait_for_site_replication_enabled(cluster: &crate::common::RustFSTestCl
         Duration::from_secs(30),
         || async {
             let info = site_replication_info(cluster).await?;
-            Ok(info.enabled && info.sites.len() == 2 && info.sites.iter().all(|site| site.sync_state == SyncStatus::Enable))
+            Ok(info["enabled"] == true
+                && info["sites"]
+                    .as_array()
+                    .is_some_and(|sites| sites.len() == 2 && sites.iter().all(|site| site["state"] == "ENABLED")))
         },
         "site replication enabled with two synchronized sites",
     )
@@ -58,19 +62,26 @@ async fn four_node_site_replication_replicates_object_to_peer_site() -> TestResu
     pair_sites(&site_a, &site_b).await?;
 
     let info_a = site_replication_info(&site_a.cluster).await?;
-    let remote = info_a
-        .sites
+    let sites = info_a["sites"].as_array().ok_or("missing peers")?;
+    let remote = sites
         .iter()
-        .find(|site| site.name == "site-b")
+        .find(|site| site["displayName"] == "site-b")
         .ok_or_else(|| format!("site A info omitted the configured site-b peer: {info_a:?}"))?;
-    assert_eq!(remote.endpoint, site_b.cluster.nodes[0].url);
-    let deployment_ids: std::collections::BTreeSet<_> = info_a.sites.iter().map(|site| site.deployment_id.as_str()).collect();
-    assert!(
-        deployment_ids.iter().all(|deployment_id| !deployment_id.is_empty()) && deployment_ids.len() == 2,
-        "site peers must have two distinct non-empty deployment IDs: {info_a:?}"
-    );
-    assert!(info_a.retry_stats.is_none(), "site A has pending replication retries: {info_a:?}");
-    assert!(info_a.pending_operation.is_none(), "site A has a pending operation: {info_a:?}");
+    assert_eq!(remote["s3Endpoint"], site_b.cluster.nodes[0].url);
+    let mut deployments = std::collections::BTreeSet::new();
+    for site in sites {
+        let id = site["name"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("replicationSites/"))
+            .ok_or("invalid peer resource")?;
+        let uuid = uuid::Uuid::parse_str(id)?;
+        assert!(!uuid.is_nil() && deployments.insert(uuid));
+    }
+    assert_eq!(deployments.len(), 2);
+    let work = &info_a["operationSummary"];
+    assert_eq!(work["pendingRetries"], "0");
+    assert_eq!(work["failedRetries"], "0");
+    assert!(work.get("pendingOperation").is_none(), "site A has a pending operation: {info_a:?}");
 
     let key = "site-object.bin";
     let body = b"four-node-site-replication".to_vec();
@@ -118,21 +129,25 @@ async fn pair_sites(site_a: &DistCluster, site_b: &DistCluster) -> TestResult {
         },
         management: site.cluster.nodes[0].admin_url(),
     });
-    let add_status = site_endpoints::join(&sites).await?;
-    assert!(
-        add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
-        "site replication add reported failure: {add_status:?}"
-    );
+    site_endpoints::join(&sites).await?;
     wait_for_site_replication_enabled(&site_a.cluster).await?;
     wait_for_site_replication_enabled(&site_b.cluster).await?;
     // Every site, the one that received `add` included, carries the name the request gave it. The
     // endpoints are loopback addresses, so a name inferred from the host could not pass for either.
     for (cluster, own_name) in [(&site_a.cluster, "site-a"), (&site_b.cluster, "site-b")] {
         let info = site_replication_info(cluster).await?;
-        let mut names: Vec<&str> = info.sites.iter().map(|site| site.name.as_str()).collect();
+        let sites = info["sites"].as_array().ok_or("missing sites")?;
+        let local = sites
+            .iter()
+            .find(|site| site["name"] == info["localSite"])
+            .ok_or("missing local site")?;
+        let mut names = sites
+            .iter()
+            .filter_map(|site| site["displayName"].as_str())
+            .collect::<Vec<_>>();
         names.sort_unstable();
         assert_eq!(
-            (info.name.as_str(), names.as_slice()),
+            (local["displayName"].as_str().ok_or("missing local name")?, names.as_slice()),
             (own_name, ["site-a", "site-b"].as_slice()),
             "site names differ from the add request on {own_name}"
         );
@@ -140,21 +155,26 @@ async fn pair_sites(site_a: &DistCluster, site_b: &DistCluster) -> TestResult {
     Ok(())
 }
 
-async fn list_users_contains(
+async fn user_exists(
     cluster: &crate::common::RustFSTestClusterEnvironment,
     node_idx: usize,
     access_key: &str,
 ) -> TestResult<bool> {
-    let (status, body) = node_admin(cluster, node_idx, Method::GET, "/rustfs/admin/v3/list-users", None).await?;
-    if !status.is_success() {
-        return Err(format!("list-users on node {node_idx} failed: {status} {body}").into());
+    let name = format!("users/{access_key}");
+    let (status, body) = node_admin(cluster, node_idx, Method::GET, &format!("/rustfs/admin/v5/{name}"), None).await?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(false);
     }
-    let users: serde_json::Value = serde_json::from_str(&body)?;
-    Ok(users.get(access_key).is_some())
+    if status != StatusCode::OK {
+        return Err(format!("GetUser on node {node_idx} failed: {status} {body}").into());
+    }
+    let user: Value = serde_json::from_str(&body)?;
+    assert_eq!(user["name"], name);
+    Ok(true)
 }
 
 /// backlog#2367 A-7 / functional SITE-102: an IAM change handled by a node
-/// other than the one that ran `site-replication/add` must still reach the
+/// other than the one that ran `siteReplication:addSites` must still reach the
 /// peer site. Behind a load balancer every admin call may land on a
 /// different node, so the coordinator node is not special.
 #[tokio::test]
@@ -164,29 +184,66 @@ async fn four_node_site_replication_converges_iam_user_created_on_a_non_coordina
     pair_sites(&site_a, &site_b).await?;
 
     let user = format!("siteuser-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let body = serde_json::json!({ "secretKey": "siteuser-secret-key-1234", "status": "enabled" }).to_string();
+    let body = serde_json::json!({ "secretKey": "siteuser-secret-key-1234" }).to_string();
     let (status, response) = node_admin(
         &site_a.cluster,
         1,
-        Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
+        Method::POST,
+        &format!("/rustfs/admin/v5/users?userId={user}"),
         Some(body),
     )
     .await?;
-    assert!(status.is_success(), "add-user on site A node 1 failed: {status} {response}");
+    assert!(status.is_success(), "CreateUser on site A node 1 failed: {status} {response}");
 
     let site_b_cluster = &site_b.cluster;
     let user_ref = user.as_str();
     wait_until(
         Duration::from_secs(90),
-        || async move { list_users_contains(site_b_cluster, 0, user_ref).await },
+        || async move { user_exists(site_b_cluster, 0, user_ref).await },
         "user created on site A node 1 visible on site B",
     )
     .await?;
     assert!(
-        list_users_contains(&site_a.cluster, 2, &user).await?,
+        user_exists(&site_a.cluster, 2, &user).await?,
         "the user must be visible on every site A node"
     );
+
+    let path = format!("/rustfs/admin/v5/users/{user}");
+    let read = |node| node_admin(&site_a.cluster, node, Method::GET, &path, None);
+    let (status, body) = read(2).await?;
+    assert_eq!(status, StatusCode::OK);
+    let initial: Value = serde_json::from_str(&body)?;
+    assert_eq!(initial["status"], "ENABLED");
+    let condition = serde_json::json!({"etag": initial["etag"]}).to_string();
+    let (status, _) = node_admin(&site_a.cluster, 3, Method::POST, &format!("{path}:disable"), Some(condition.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (stale, _) = node_admin(&site_a.cluster, 0, Method::POST, &format!("{path}:enable"), Some(condition)).await?;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    let path_ref = path.as_str();
+    wait_until(
+        Duration::from_secs(90),
+        || async move {
+            let (status, body) = node_admin(site_b_cluster, 1, Method::GET, path_ref, None).await?;
+            Ok(status == StatusCode::OK && serde_json::from_str::<Value>(&body)?["status"] == "DISABLED")
+        },
+        "disabled user on site B",
+    )
+    .await?;
+    let (status, body) = read(0).await?;
+    assert_eq!(status, StatusCode::OK);
+    let disabled: Value = serde_json::from_str(&body)?;
+    assert_eq!(disabled["status"], "DISABLED");
+    let revision = disabled["etag"].as_str().ok_or("missing disabled user revision")?;
+    let deletion = format!("{path}?etag={}", urlencoding::encode(revision));
+    let (status, _) = node_admin(&site_a.cluster, 1, Method::DELETE, &deletion, None).await?;
+    assert!(status.is_success());
+    wait_until(
+        Duration::from_secs(90),
+        || async move { Ok(!user_exists(site_b_cluster, 2, user_ref).await?) },
+        "user tombstone on site B",
+    )
+    .await?;
+    assert!(!user_exists(&site_a.cluster, 3, &user).await?);
     Ok(())
 }
 
@@ -214,44 +271,40 @@ async fn four_node_site_replication_resync_start_right_after_pairing_reports_no_
 
     pair_sites(&site_a, &site_b).await?;
 
-    let (status, info) = node_admin(&site_a.cluster, 1, Method::GET, "/rustfs/admin/v3/site-replication/info", None).await?;
-    assert!(status.is_success(), "site-replication/info failed: {status} {info}");
-    let info: serde_json::Value = serde_json::from_str(&info)?;
+    let (status, info) = node_admin(&site_a.cluster, 1, Method::GET, "/rustfs/admin/v5/siteReplication", None).await?;
+    assert_eq!(status, StatusCode::OK, "siteReplication failed: {info}");
+    let info: Value = serde_json::from_str(&info)?;
     let peer = info["sites"]
         .as_array()
-        .and_then(|sites| sites.iter().find(|site| site["name"] == "site-b"))
-        .cloned()
+        .and_then(|sites| sites.iter().find(|site| site["displayName"] == "site-b"))
         .ok_or_else(|| format!("site-b peer missing from info: {info}"))?;
 
     // Through a non-coordinator node, like a load-balanced admin call.
     let (status, response) = node_admin(
         &site_a.cluster,
         1,
-        Method::PUT,
-        "/rustfs/admin/v3/site-replication/resync/op?operation=start",
-        Some(peer.to_string()),
+        Method::POST,
+        &format!("/rustfs/admin/v5/siteResyncs?requestId={}", uuid::Uuid::new_v4()),
+        Some(json!({"site":peer["name"]}).to_string()),
     )
     .await?;
-    assert!(status.is_success(), "resync start failed: {status} {response}");
-    let resync: rustfs_madmin::SRResyncOpStatus = serde_json::from_str(&response)?;
-    let failed: Vec<String> = resync
-        .buckets
-        .iter()
-        .filter(|bucket| bucket.status == "failed")
-        .map(|bucket| format!("{}: {}", bucket.bucket, bucket.err_detail))
-        .collect();
+    assert_eq!(status, StatusCode::OK, "resync start failed: {response}");
+    let resync: Value = serde_json::from_str(&response)?;
+    assert_eq!(resync["site"], peer["name"]);
+    assert_eq!(resync["failedBuckets"], "0", "{resync}");
+    let buckets = resync["buckets"].as_array().ok_or("resync omitted its bucket inventory")?;
     assert!(
-        failed.is_empty(),
-        "resync right after pairing reported failed buckets: {failed:?} (status={}, detail={})",
-        resync.status,
-        resync.err_detail
+        buckets
+            .iter()
+            .all(|bucket| bucket["state"].as_str().is_some_and(|state| state != "FAILED")),
+        "{buckets:?}"
     );
-    assert!(
-        resync.buckets.iter().any(|bucket| bucket.bucket == pre_src)
-            && resync.buckets.iter().any(|bucket| bucket.bucket == plain),
-        "both buckets must be part of the resync: {:?}",
-        resync.buckets
-    );
+    for expected in [pre_src, plain] {
+        assert!(
+            buckets.iter().any(|bucket| bucket["bucket"] == expected),
+            "missing {expected} from resync: {resync}"
+        );
+    }
     Ok(())
 }
 

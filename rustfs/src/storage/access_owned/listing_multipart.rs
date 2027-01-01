@@ -82,15 +82,7 @@ fn authorize_bucket_listing_erased<'a>(
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; otherwise what the policy
 /// decision, the table catalog or the generation read refuses.
-pub(crate) fn authorize_list_multipart_uploads<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_list_multipart_uploads_erased(server_ctx, req.as_dyn_mut(), bucket)
-}
-
-fn authorize_list_multipart_uploads_erased<'a>(
+pub(crate) fn authorize_list_multipart_uploads<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -106,16 +98,7 @@ fn authorize_list_multipart_uploads_erased<'a>(
 }
 
 /// Checks ListMultipartUploadParts on the object and hands its bucket generation to the use case.
-pub(crate) fn authorize_list_parts<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_list_parts_erased(server_ctx, req.as_dyn_mut(), bucket, key)
-}
-
-fn authorize_list_parts_erased<'a>(
+pub(crate) fn authorize_list_parts<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -135,16 +118,7 @@ fn authorize_list_parts_erased<'a>(
 
 /// Checks the three object actions GetPart requires: `s3:GetObject`, `s3:GetIncompleteUpload`
 /// and `s3:GetObjectVersion`, and hands its bucket generation to the use case.
-pub(crate) fn authorize_get_part<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_get_part_erased(server_ctx, req.as_dyn_mut(), bucket, key)
-}
-
-fn authorize_get_part_erased<'a>(
+pub(crate) fn authorize_get_part<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -347,16 +321,7 @@ pub(crate) fn authorize_get_part_version<'a, R: AuthorizationRequest + ?Sized>(
 }
 
 /// Authorizes Abort on the object and installs the bucket generation captured before the decision.
-pub(crate) fn authorize_abort_multipart_upload<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_abort_multipart_upload_erased(server_ctx, req.as_dyn_mut(), bucket, key)
-}
-
-fn authorize_abort_multipart_upload_erased<'a>(
+pub(crate) fn authorize_abort_multipart_upload<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -386,15 +351,7 @@ pub(crate) struct CreateMultipartAuthorization<'a> {
 
 /// Binds authorization to the requested object and captures its bucket incarnation before
 /// checking write, replication and Object Lock permissions.
-pub(crate) fn authorize_create_multipart_upload<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    facts: CreateMultipartAuthorization<'a>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_create_multipart_upload_erased(server_ctx, req.as_dyn_mut(), facts)
-}
-
-fn authorize_create_multipart_upload_erased<'a>(
+pub(crate) fn authorize_create_multipart_upload<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     facts: CreateMultipartAuthorization<'a>,
@@ -437,15 +394,7 @@ fn authorize_create_multipart_upload_erased<'a>(
 ///
 /// As [`authorize_bucket_listing`]. A generation that could not be read is handed on, not raised:
 /// the use case surfaces it only if it has to consult the source.
-pub(crate) fn authorize_list_objects_v2<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_list_objects_v2_erased(server_ctx, req.as_dyn_mut(), bucket)
-}
-
-fn authorize_list_objects_v2_erased<'a>(
+pub(crate) fn authorize_list_objects_v2<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,

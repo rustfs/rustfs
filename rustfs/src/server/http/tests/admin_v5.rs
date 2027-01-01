@@ -462,6 +462,11 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
         config.console_enable = false;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        const METRICS: &str = "/rustfs/admin/v5/metricSamples";
+        v5_json(get(READER, METRICS, "view=DETAIL").await, StatusCode::FORBIDDEN);
+        let live = v5_json(get(ROOT, METRICS, "view=DETAIL").await, StatusCode::OK);
+        assert!(live["http"]["requests"].is_array());
+        assert!(live.get("hosts").is_none());
         let background = v5_json(get(READER, BACKGROUND, "").await, StatusCode::OK);
         assert_eq!(background["name"], "backgroundHeal");
         assert!(background["coverage"]["expected"].is_string());
@@ -1387,6 +1392,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetSiteAdminEndpoint",
             "RegisterSiteAdminEndpoint",
             "GetSiteResync",
+            "ListBucketEngines",
+            "GetBucketEngine",
             "ListBucketSummaries",
             "ProvisionBucket",
             "ResumeBucketProvisioning",
@@ -1463,14 +1470,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "RepairReplicaMetadata",
             "RepairReplicaTags",
             "RepairLegacyReplicaMetadata",
-            "CreateSiteResync",
-            "CancelSiteResync",
-            "UpdateSiteReplication",
             "EditSiteReplicationState",
             "CreateReplicationTarget",
             "UpdateReplicationTarget",
-            "RotateSiteServiceAccount",
-            "UpdateReplicationSite",
             "CreateTier",
             "UpdateTier",
             "DeleteTier",
@@ -1484,8 +1486,6 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ReconcileTransitionState",
             "AbandonRemoteCleanup",
             "RetryTransitionRecovery",
-            "AddReplicationSites",
-            "RemoveReplicationSites",
             "RepairSiteReplication",
             "CheckVectorKeys",
             "QueryVectorsByKey",
@@ -1513,6 +1513,13 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             assert_eq!(methods.iter().any(|m| m == method), batch_jobs, "{method}");
         }
         let settings_methods = [
+            "AddReplicationSites",
+            "RemoveReplicationSites",
+            "UpdateSiteReplication",
+            "UpdateReplicationSite",
+            "RotateSiteServiceAccount",
+            "CreateSiteResync",
+            "CancelSiteResync",
             "StartKms",
             "ConfigureKms",
             "ReconfigureKms",
@@ -1549,6 +1556,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateIdentityProvider",
             "DeleteIdentityProvider",
             "RevokeIdentityProviderTokens",
+            "RevokeAccessKeySessions",
             "BatchReplacePolicyBindings",
             "CreateIamImport",
             "BatchDeleteUsers",
@@ -1621,6 +1629,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         })));
         let mut features = vec![
             "CLUSTER_SECTIONS",
+            "BUCKET_KIND_FILTER",
             "BUCKET_QUOTA_REQUEST_ID",
             "BUCKET_SETTINGS_NAVIGATION",
             "BUCKET_SETTINGS_CORS_WRITE",
@@ -1640,15 +1649,37 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         if methods.iter().any(|method| method == "CreateUser") {
             features.push("CREATE_USER_INITIAL_ACCESS");
         }
+        if settings_write {
+            features.push("OBJECT_MANAGEMENT_V2");
+        } else {
+            features.extend([
+                "OBJECT_MANAGEMENT_V2/CreateObjectDownload",
+                "OBJECT_MANAGEMENT_V2/ReadObjectDownload",
+                "OBJECT_MANAGEMENT_V2/GetObjectUpload",
+                "OBJECT_MANAGEMENT_V2/WriteObjectUploadPart",
+                "OBJECT_MANAGEMENT_V2/CompleteObjectUpload",
+                "OBJECT_MANAGEMENT_V2/DeleteObjectUpload",
+                "OBJECT_MANAGEMENT_V2/ListObjectEntries",
+                "OBJECT_MANAGEMENT_V2/CreateObjectZipDownload",
+                "OBJECT_MANAGEMENT_V2/SearchObjectVersions",
+                "OBJECT_MANAGEMENT_V2/InspectObject",
+            ]);
+        }
         assert_eq!(capabilities["features"], json!(features));
+        assert_eq!(
+            capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+                "method": "ListMetricSamples", "views": ["DETAIL"]
+            })),
+            methods.iter().any(|method| method == "ListMetricSamples")
+        );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
+            "method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListTiers", "views": ["BASIC", "WITH_STATS"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "ListPools", "views": ["BASIC", "OPERATIONS"]
+            "method": "ListPools", "views": ["BASIC", "OPERATIONS", "DETAIL"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetBucketQuota", "views": ["FULL", "CONFIG"]

@@ -463,7 +463,7 @@ mod init;
 pub(crate) mod init_format;
 pub(crate) mod list_objects;
 mod multipart;
-pub use multipart::{ActiveMultipartPart, CompletedMultipartObject};
+pub use multipart::{ActiveMultipartPart, AdminMultipartInstallation, CompletedMultipartObject};
 mod object;
 #[cfg(any(test, feature = "test-util"))]
 pub use object::DeleteAfterObjectLockSnapshotBarrier;
@@ -923,6 +923,11 @@ impl ECStore {
     /// Get this store instance's endpoint topology without consulting process globals.
     pub fn instance_endpoints(&self) -> Option<EndpointServerPools> {
         self.ctx.endpoints()
+    }
+
+    /// The generation of this store that a pool reload last made live, if it is still alive.
+    pub fn live_generation(&self) -> Option<Arc<Self>> {
+        self.ctx.live_store().filter(|live| live.id == self.id)
     }
 
     /// Pin the endpoint topology published by this store's instance.

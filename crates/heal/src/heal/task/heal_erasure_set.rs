@@ -74,18 +74,7 @@ impl HealTask {
             progress.update_stage(0, 4);
         }
 
-        let mut heal_opts = HealOpts {
-            recursive: self.options.recursive,
-            dry_run: self.options.dry_run,
-            remove: self.options.remove_corrupted,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
-        };
+        let mut heal_opts = self.options.to_storage_opts();
         let admin_resume_disk = if self.source == HealRequestSource::Admin {
             let (pool, set) = crate::heal::utils::parse_set_disk_id(&set_disk_id)?;
             if heal_opts.pool.is_some_and(|expected| expected != pool) || heal_opts.set.is_some_and(|expected| expected != set) {
@@ -489,15 +478,9 @@ impl HealTask {
         let auto_bucket_fence = self.source == HealRequestSource::AutoHeal && replacement_resume.is_none();
         let bucket_heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
             remove: false,
             recreate: self.options.recreate_missing && !auto_bucket_fence,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
 
         let mut unresolved_delete_recovery = false;

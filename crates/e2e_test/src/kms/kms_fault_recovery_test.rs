@@ -21,8 +21,8 @@
 //! - Corrupted key files
 //! - Recovery from transient failures
 
-use super::common::{LocalKMSTestEnvironment, create_default_key, create_key_with_specific_id, kms_admin_request};
-use crate::common::{TEST_BUCKET, init_logging};
+use super::common::{LocalKMSTestEnvironment, clear_cache, create_default_key, key_etag, start_kms};
+use crate::common::{TEST_BUCKET, admin_ok, init_logging};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::ServerSideEncryption;
 use std::fs;
@@ -544,36 +544,25 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     init_logging();
 
     let mut kms_env = LocalKMSTestEnvironment::new().await?;
-    let default_key_id = "rustfs-e2e-test-default-key";
-    create_key_with_specific_id(&kms_env.kms_keys_dir, default_key_id).await?;
-    let key_dir = kms_env.kms_keys_dir.clone();
+    // V5 requires matching persisted and running configuration before destruction.
     kms_env
         .base_env
         .start_rustfs_server_with_env(
-            vec![
-                "--kms-enable",
-                "--kms-backend",
-                "local",
-                "--kms-key-dir",
-                &key_dir,
-                "--kms-default-key-id",
-                default_key_id,
-            ],
+            vec![],
             &[
                 ("RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS", "true"),
-                // Immediate deletion is refused on a default server; the test
-                // needs the key gone now rather than after the waiting window.
                 ("RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION", "true"),
             ],
         )
         .await?;
+    let default_key_id = kms_env.configure_local_kms().await?;
+    start_kms(&kms_env.base_env).await?;
     kms_env.wait_for_kms_ready().await?;
     let base = &kms_env.base_env;
     let s3_client = base.create_s3_client();
     base.create_test_bucket(TEST_BUCKET).await?;
 
-    let management_url = base.management_url()?;
-    let doomed_key_id = create_default_key(&management_url, &base.access_key, &base.secret_key).await?;
+    let doomed_key_id = create_default_key(base).await?;
     let object_key = "wrapped-under-doomed-key";
     let payload = b"readable only while the key exists".to_vec();
     let put = s3_client
@@ -590,40 +579,25 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     // Destruction is two requests: schedule the deletion, then destroy the
     // pending key without waiting out its window.
     info!("🗑️ scheduling {doomed_key_id} for deletion, then destroying it");
-    kms_admin_request(
-        &management_url,
-        http::Method::DELETE,
-        "/rustfs/admin/v3/kms/keys/delete",
-        Some(&serde_json::json!({ "key_id": doomed_key_id }).to_string()),
-        &base.access_key,
-        &base.secret_key,
-    )
-    .await?;
-    kms_admin_request(
-        &management_url,
-        http::Method::DELETE,
-        "/rustfs/admin/v3/kms/keys/delete",
-        Some(
-            &serde_json::json!({
-                "key_id": doomed_key_id,
-                "force_immediate": true,
-                "confirm_key_id": doomed_key_id,
-            })
-            .to_string(),
-        ),
-        &base.access_key,
-        &base.secret_key,
-    )
-    .await?;
-    kms_admin_request(
-        &management_url,
+    let key_path = format!("/rustfs/admin/v5/kmsKeys/{doomed_key_id}");
+    let enabled = key_etag(base, &doomed_key_id).await?;
+    admin_ok(
+        base,
         http::Method::POST,
-        "/rustfs/admin/v3/kms/clear-cache",
-        Some("{}"),
-        &base.access_key,
-        &base.secret_key,
+        &format!("{key_path}:scheduleDeletion"),
+        Some(serde_json::json!({"etag":enabled,"pendingWindowInDays":7}).to_string()),
     )
     .await?;
+    let pending = key_etag(base, &doomed_key_id).await?;
+    assert_ne!(pending, enabled);
+    admin_ok(
+        base,
+        http::Method::POST,
+        &format!("{key_path}:destroy"),
+        Some(serde_json::json!({"etag":pending,"confirmKeyId":doomed_key_id}).to_string()),
+    )
+    .await?;
+    clear_cache(base).await?;
 
     let head = s3_client.head_object().bucket(TEST_BUCKET).key(object_key).send().await?;
     assert_eq!(head.ssekms_key_id(), Some(doomed_key_id.as_str()));
@@ -667,7 +641,7 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
         .server_side_encryption(ServerSideEncryption::AwsKms)
         .send()
         .await?;
-    assert_eq!(unaffected.ssekms_key_id(), Some(default_key_id));
+    assert_eq!(unaffected.ssekms_key_id(), Some(default_key_id.as_str()));
 
     base.delete_test_bucket(TEST_BUCKET).await?;
     Ok(())

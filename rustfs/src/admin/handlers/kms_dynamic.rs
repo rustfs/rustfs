@@ -888,42 +888,16 @@ fn with_node_local_backend_warning(message: String, warning: Option<&'static str
 }
 
 pub fn register_kms_dynamic_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/configure").as_str(),
-        AdminOperation(&ConfigureKmsHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/start").as_str(),
-        AdminOperation(&StartKmsHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/stop").as_str(),
-        AdminOperation(&StopKmsHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/service-status").as_str(),
-        AdminOperation(&GetKmsStatusHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/reconfigure").as_str(),
-        AdminOperation(&ReconfigureKmsHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/reload").as_str(),
-        AdminOperation(&ReloadKmsHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/kms/configure", AdminOperation(&ConfigureKmsHandler {})),
+        (Method::POST, "/v3/kms/start", AdminOperation(&StartKmsHandler {})),
+        (Method::POST, "/v3/kms/stop", AdminOperation(&StopKmsHandler {})),
+        (Method::GET, "/v3/kms/service-status", AdminOperation(&GetKmsStatusHandler {})),
+        (Method::POST, "/v3/kms/reconfigure", AdminOperation(&ReconfigureKmsHandler {})),
+        (Method::POST, "/v3/kms/reload", AdminOperation(&ReloadKmsHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

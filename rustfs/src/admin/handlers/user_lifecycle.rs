@@ -21,41 +21,15 @@ use crate::{
 use hyper::Method;
 
 pub fn register_user_lifecycle_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/list-users").as_str(),
-        AdminOperation(&ListUsers {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/user-info").as_str(),
-        AdminOperation(&GetUserInfo {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/remove-user").as_str(),
-        AdminOperation(&RemoveUser {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/add-user").as_str(),
-        AdminOperation(&AddUser {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-user-status").as_str(),
-        AdminOperation(&SetUserStatus {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-user-secret-key").as_str(),
-        AdminOperation(&SetUserSecretKeyHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/list-users", AdminOperation(&ListUsers {})),
+        (Method::GET, "/v3/user-info", AdminOperation(&GetUserInfo {})),
+        (Method::DELETE, "/v3/remove-user", AdminOperation(&RemoveUser {})),
+        (Method::PUT, "/v3/add-user", AdminOperation(&AddUser {})),
+        (Method::PUT, "/v3/set-user-status", AdminOperation(&SetUserStatus {})),
+        (Method::PUT, "/v3/set-user-secret-key", AdminOperation(&SetUserSecretKeyHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }

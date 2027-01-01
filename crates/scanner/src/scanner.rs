@@ -1534,6 +1534,138 @@ async fn run_scanner_usage_recovery_intents_for_startup(
     Ok(attempted)
 }
 
+const SCANNER_STARTUP_RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const SCANNER_STARTUP_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+fn is_permanent_cleanup_marker_error(error: &ScannerError) -> bool {
+    error.to_string().contains("pending scanner cleanup marker is invalid")
+}
+
+struct ScannerStartupRecoveryPlan {
+    intents_pending: bool,
+    cleanup_pending: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+async fn run_scanner_startup_recovery_with_retry<IntentsFn, IntentsFut, CleanupFn, CleanupFut, OnCleanupRecovered>(
+    ctx: CancellationToken,
+    plan: ScannerStartupRecoveryPlan,
+    mut run_intents: IntentsFn,
+    mut resume_cleanup: CleanupFn,
+    mut on_cleanup_recovered: OnCleanupRecovered,
+) where
+    IntentsFn: FnMut() -> IntentsFut,
+    IntentsFut: Future<Output = Result<usize, ScannerError>>,
+    CleanupFn: FnMut() -> CleanupFut,
+    CleanupFut: Future<Output = Result<(), ScannerError>>,
+    OnCleanupRecovered: FnMut(),
+{
+    let mut intents_pending = plan.intents_pending;
+    let mut cleanup_pending = plan.cleanup_pending;
+    let mut backoff = plan.initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = plan.max_backoff.max(backoff);
+    let mut attempts: u32 = 0;
+    let mut last_intents_error: Option<String> = None;
+    let mut last_cleanup_error: Option<String> = None;
+
+    while (intents_pending || cleanup_pending) && !ctx.is_cancelled() {
+        if intents_pending {
+            match run_intents().await {
+                Ok(attempted) => {
+                    intents_pending = false;
+                    if attempts > 0 {
+                        info!(
+                            target: "rustfs::scanner",
+                            event = EVENT_SCANNER_PERSIST_STATE,
+                            component = LOG_COMPONENT_SCANNER,
+                            subsystem = LOG_SUBSYSTEM_RUNTIME,
+                            state = "recovery_intent_startup_recovered",
+                            attempts,
+                            attempted,
+                            "Scanner startup recovery intents succeeded after retry"
+                        );
+                    }
+                }
+                Err(error) => {
+                    let err_text = error.to_string();
+                    if last_intents_error.as_deref() != Some(err_text.as_str()) {
+                        warn!(
+                            target: "rustfs::scanner",
+                            event = EVENT_SCANNER_PERSIST_STATE,
+                            component = LOG_COMPONENT_SCANNER,
+                            subsystem = LOG_SUBSYSTEM_RUNTIME,
+                            state = "recovery_intent_startup_discovery_failed",
+                            attempts,
+                            error = %error,
+                            "Scanner recovery intent startup discovery failed; retrying with backoff"
+                        );
+                        last_intents_error = Some(err_text);
+                    }
+                }
+            }
+        }
+
+        if cleanup_pending && !ctx.is_cancelled() {
+            match resume_cleanup().await {
+                Ok(()) => {
+                    cleanup_pending = false;
+                    on_cleanup_recovered();
+                    if attempts > 0 {
+                        info!(
+                            target: "rustfs::scanner",
+                            event = EVENT_SCANNER_PERSIST_STATE,
+                            component = LOG_COMPONENT_SCANNER,
+                            subsystem = LOG_SUBSYSTEM_RUNTIME,
+                            state = "cleanup_resume_recovered",
+                            attempts,
+                            "Pending scanner cycle cleanup recovered after startup retry"
+                        );
+                    }
+                }
+                Err(error) if is_permanent_cleanup_marker_error(&error) => {
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        state = "cleanup_marker_invalid",
+                        error = %error,
+                        "Pending scanner cleanup marker is invalid and requires operator repair"
+                    );
+                    cleanup_pending = false;
+                }
+                Err(error) => {
+                    let err_text = error.to_string();
+                    if last_cleanup_error.as_deref() != Some(err_text.as_str()) {
+                        warn!(
+                            target: "rustfs::scanner",
+                            event = EVENT_SCANNER_PERSIST_STATE,
+                            component = LOG_COMPONENT_SCANNER,
+                            subsystem = LOG_SUBSYSTEM_RUNTIME,
+                            state = "cleanup_resume_deferred",
+                            attempts,
+                            error = %error,
+                            "Pending scanner cycle cleanup deferred; retrying with backoff"
+                        );
+                        last_cleanup_error = Some(err_text);
+                    }
+                }
+            }
+        }
+
+        if !intents_pending && !cleanup_pending {
+            break;
+        }
+        attempts = attempts.saturating_add(1);
+        tokio::select! {
+            _ = ctx.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
+}
+
 /// Return the normal scanner supervisor or one finite disabled recovery task.
 /// The disabled branch never enables ordinary namespace scanning while it
 /// replays durable reset intents and cleanup markers.
@@ -1558,22 +1690,103 @@ pub async fn init_scanner_with_recovery(
         );
     }
     if enabled {
-        let runtime_guard = ScannerRuntimeGuard::new();
-        if let Err(error) = run_scanner_usage_recovery_intents_for_startup(ctx.clone(), storeapi.clone()).await {
-            warn!(
-                target: "rustfs::scanner",
-                event = EVENT_SCANNER_PERSIST_STATE,
-                component = LOG_COMPONENT_SCANNER,
-                subsystem = LOG_SUBSYSTEM_RUNTIME,
-                state = "recovery_intent_startup_discovery_failed",
-                error = %error,
-                "Scanner recovery intent startup discovery failed"
-            );
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
         }
+
+        let runtime_guard = ScannerRuntimeGuard::new();
+        // Run both startup recovery probes concurrently in a single parallel window
+        // on isolated tasks so heavy debug async frames cannot stack-overflow caller
+        // threads, while RAII abort-on-drop cancels them cleanly if startup is dropped.
+        let mut intents_task = AbortOnDrop(tokio::spawn(run_scanner_usage_recovery_intents_for_startup(
+            ctx.clone(),
+            storeapi.clone(),
+        )));
+        let mut cleanup_task = AbortOnDrop(tokio::spawn(resume_scanner_cycle_cleanup(ctx.clone(), storeapi.clone())));
+        let (intents_join, cleanup_join) = tokio::join!(&mut intents_task.0, &mut cleanup_task.0);
+
+        let intents_result = match intents_join {
+            Ok(res) => res,
+            Err(join_err) => Err(ScannerError::Other(format!("scanner recovery intent startup task failed: {join_err}"))),
+        };
+        let intents_failed = match intents_result {
+            Ok(_) => false,
+            Err(error) => {
+                warn!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_PERSIST_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    state = "recovery_intent_startup_discovery_failed",
+                    error = %error,
+                    "Scanner recovery intent startup discovery failed; scheduling background retry"
+                );
+                true
+            }
+        };
+        let cleanup_result = match cleanup_join {
+            Ok(res) => res,
+            Err(join_err) => Err(ScannerError::Other(format!("scanner cleanup resume startup task failed: {join_err}"))),
+        };
+        let cleanup_failed = match cleanup_result {
+            Ok(()) => false,
+            Err(error) if is_permanent_cleanup_marker_error(&error) => {
+                warn!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_PERSIST_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    state = "cleanup_marker_invalid",
+                    error = %error,
+                    "Pending scanner cleanup marker is invalid and requires operator repair"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_PERSIST_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    state = "cleanup_resume_deferred",
+                    error = %error,
+                    "Pending scanner cycle cleanup deferred at startup; scheduling background retry"
+                );
+                true
+            }
+        };
         let dynamic_store = storeapi.dynamic_handle();
         drop(storeapi);
+        if (intents_failed || cleanup_failed) && !ctx.is_cancelled() {
+            let retry_ctx = ctx.clone();
+            let retry_store = dynamic_store.clone();
+            tokio::spawn(async move {
+                let mut backoff = SCANNER_STARTUP_RECOVERY_INITIAL_BACKOFF;
+                tokio::select! {
+                    _ = retry_ctx.cancelled() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = backoff.saturating_mul(2).min(SCANNER_STARTUP_RECOVERY_MAX_BACKOFF);
+                Box::pin(run_scanner_startup_recovery_with_retry(
+                    retry_ctx.clone(),
+                    ScannerStartupRecoveryPlan {
+                        intents_pending: intents_failed,
+                        cleanup_pending: cleanup_failed,
+                        initial_backoff: backoff,
+                        max_backoff: SCANNER_STARTUP_RECOVERY_MAX_BACKOFF,
+                    },
+                    || Box::pin(run_scanner_usage_recovery_intents_for_startup(retry_ctx.clone(), retry_store.current())),
+                    || Box::pin(resume_scanner_cycle_cleanup(retry_ctx.clone(), retry_store.current())),
+                    notify_scanner_cycle_recovery_wake,
+                ))
+                .await;
+            });
+        }
         return Some(
-            init_data_scanner_task_with_store_provider(
+            Box::pin(init_data_scanner_task_with_store_provider(
                 ctx,
                 move || {
                     let generation = dynamic_store.topology_generation();
@@ -1581,38 +1794,26 @@ pub async fn init_scanner_with_recovery(
                     (current, generation)
                 },
                 runtime_guard,
-            )
+            ))
             .await,
         );
     }
     let dynamic_store = storeapi.dynamic_handle();
     drop(storeapi);
     Some(tokio::spawn(async move {
-        let initial_store = dynamic_store.current();
-        if let Err(error) = run_scanner_usage_recovery_intents_for_startup(ctx.clone(), initial_store).await {
-            warn!(
-                target: "rustfs::scanner",
-                event = EVENT_SCANNER_PERSIST_STATE,
-                component = LOG_COMPONENT_SCANNER,
-                subsystem = LOG_SUBSYSTEM_RUNTIME,
-                state = "recovery_intent_startup_discovery_failed",
-                error = %error,
-                "Scanner recovery intent startup discovery failed"
-            );
-        }
-        let cleanup_store = dynamic_store.current();
-        drop(dynamic_store);
-        if let Err(error) = resume_scanner_cycle_cleanup(ctx, cleanup_store).await {
-            warn!(
-                target: "rustfs::scanner",
-                event = EVENT_SCANNER_PERSIST_STATE,
-                component = LOG_COMPONENT_SCANNER,
-                subsystem = LOG_SUBSYSTEM_RUNTIME,
-                state = "disabled_cleanup_deferred",
-                error = %error,
-                "Disabled scanner cleanup remains pending for an operator retry"
-            );
-        }
+        Box::pin(run_scanner_startup_recovery_with_retry(
+            ctx.clone(),
+            ScannerStartupRecoveryPlan {
+                intents_pending: true,
+                cleanup_pending: true,
+                initial_backoff: SCANNER_STARTUP_RECOVERY_INITIAL_BACKOFF,
+                max_backoff: SCANNER_STARTUP_RECOVERY_MAX_BACKOFF,
+            },
+            || Box::pin(run_scanner_usage_recovery_intents_for_startup(ctx.clone(), dynamic_store.current())),
+            || Box::pin(resume_scanner_cycle_cleanup(ctx.clone(), dynamic_store.current())),
+            || {},
+        ))
+        .await;
     }))
 }
 
