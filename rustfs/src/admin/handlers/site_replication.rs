@@ -9410,6 +9410,20 @@ impl Operation for SRPeerRemoveHandler {
             .and_then(|stamp| stamp.parse::<i128>().ok())
             .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
+        // The fence can outlast the wait of the sender, and the removal would end with the connection. While a
+        // site that does not answer slows down every bucket change here, each attempt could end like that.
+        tokio::spawn(Self::remove(remove_req, remove_id_valid, remove_at))
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("the removal stopped: {err}")))?
+    }
+}
+
+impl SRPeerRemoveHandler {
+    async fn remove(
+        remove_req: SRRemoveReq,
+        remove_id_valid: bool,
+        remove_at: Option<OffsetDateTime>,
+    ) -> S3Result<AdminResponse> {
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let bucket_mutations = acquire_bucket_mutation_fence().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;

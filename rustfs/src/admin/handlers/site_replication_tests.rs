@@ -624,6 +624,37 @@ fn peer_request(peer: &rustfs_credentials::Credentials, route: &str, body: Strin
         .build()
 }
 
+/// The request of another site that removes the one of [`add_third_site_to_the_group`].
+fn third_site_removal(peer: &rustfs_credentials::Credentials) -> AdminRequest {
+    let request = SRRemoveReq {
+        site_names: vec!["site-c".to_string()],
+        ..Default::default()
+    };
+    peer_request(peer, "remove", serde_json::to_string(&request).expect("removal request"))
+}
+
+async fn third_site_is_member() -> bool {
+    let state = load_site_replication_state().await.expect("state");
+    state.peers.contains_key("site-c")
+}
+
+/// Another node shares only the distributed locks with this one. The deletion holds them until the sender is used.
+async fn begin_bucket_deletion_on_another_node() -> (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let (started, deleting) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let deletion = tokio::spawn(async move {
+        with_site_replication_bucket_mutation_lock(store, "deleted-on-another-node", move || async move {
+            let _ = started.send(());
+            let _ = finished.await;
+        })
+        .await
+        .expect("deletion");
+    });
+    deleting.await.expect("the deletion holds its locks");
+    (finish, deletion)
+}
+
 /// The removal keeps the shared credentials and leaves the other sites in an enabled group, so only the
 /// origin tells that the deletion comes from a site that has left.
 #[tokio::test]
@@ -683,41 +714,46 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
 async fn a_removal_waits_for_a_bucket_deletion_of_another_node() {
     let credentials = join_group_as_seen_by_a_peer().await;
     add_third_site_to_the_group().await;
-    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
-    let is_member = || async {
-        let state = load_site_replication_state().await.expect("state");
-        state.peers.contains_key("site-c")
-    };
-    let (started, deleting) = tokio::sync::oneshot::channel();
-    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
-    // Another node shares only the distributed locks with this one.
-    let deletion = tokio::spawn(with_site_replication_bucket_mutation_lock(
-        store,
-        "deleted-on-another-node",
-        move || async move {
-            let _ = started.send(());
-            let _ = finished.await;
-        },
-    ));
-    deleting.await.expect("the deletion holds its locks");
-
-    let request = SRRemoveReq {
-        site_names: vec!["site-c".to_string()],
-        ..Default::default()
-    };
-    let body = serde_json::to_string(&request).expect("removal request");
+    let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
     let handler = SRPeerRemoveHandler {};
-    let mut removal = handler.call(peer_request(&credentials, "remove", body), Params::new());
+    let mut removal = handler.call(third_site_removal(&credentials), Params::new());
     assert!(
         tokio::time::timeout(Duration::from_millis(500), &mut removal).await.is_err(),
         "the deletion goes to the members that it has read before"
     );
-    assert!(is_member().await);
+    assert!(third_site_is_member().await);
 
     let _ = finish.send(());
-    deletion.await.expect("deletion task").expect("deletion");
+    deletion.await.expect("deletion task");
     removal.await.expect("removal");
-    assert!(!is_member().await);
+    assert!(!third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The sender gives up before the removal does. If that ended the removal, a site that is always creating a
+/// bucket would never apply it.
+#[tokio::test]
+#[serial]
+async fn a_removal_goes_on_when_its_sender_stops_waiting() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
+    let handler = SRPeerRemoveHandler {};
+    let mut removal = handler.call(third_site_removal(&credentials), Params::new());
+    let begun = || SiteReplicationLifecycleGuard::try_acquire().is_none();
+    for _ in 0..100 {
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut removal).await.is_err());
+        if begun() {
+            break;
+        }
+    }
+    assert!(begun(), "the removal waits for the deletion");
+    drop(removal);
+
+    let _ = finish.send(());
+    deletion.await.expect("deletion task");
+    let _ended = SiteReplicationLifecycleGuard::acquire().await.expect("the removal ends");
+    assert!(!third_site_is_member().await);
     clear_seeded_state().await;
 }
 
