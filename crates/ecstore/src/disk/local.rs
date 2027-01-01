@@ -6184,13 +6184,14 @@ async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::Stamp> {
 ///
 /// Applies exactly the filters the uncached path applies to the raw entries
 /// (`name/` for a subdirectory `name`): multipart data dirs to skip, the
-/// filter prefix and the forward marker, then the forward remainder. Only the
-/// entries the frame consumes are materialized, `CACHED_TAIL_CHUNK` at a time.
+/// filter prefix and the forward marker, then the forward remainder. Merge
+/// the decoded markers with plain keys in chunks of `CACHED_TAIL_CHUNK`.
 struct CachedDirTail {
     listing: Arc<dir_listing_cache::DirListing>,
     /// Keys below `forward` that still pass it: proper prefixes of the marker.
     head: Vec<usize>,
     head_pos: usize,
+    markers: std::vec::IntoIter<String>,
     next: usize,
     prefix: String,
     /// Every key that can match `prefix` starts with this.
@@ -6226,6 +6227,7 @@ impl CachedDirTail {
             listing,
             head,
             head_pos: 0,
+            markers: Default::default(),
             next: start,
             prefix: prefix.to_owned(),
             prefix_base,
@@ -6240,22 +6242,26 @@ impl CachedDirTail {
         out.clear();
         let keys = self.listing.keys();
         while out.len() < CACHED_TAIL_CHUNK {
-            let idx = if let Some(&idx) = self.head.get(self.head_pos) {
+            let head = self.head.get(self.head_pos).copied();
+            let key = head
+                .map(|idx| &keys[idx])
+                .or_else(|| keys.get(self.next).filter(|key| key.starts_with(self.prefix_base.as_str())));
+            // A marker can sort between a plain name and its children. Merge
+            // before advancing either cursor, including across chunk refills.
+            if let Some(marker) = self.markers.as_slice().first()
+                && key.is_none_or(|key| marker.as_str() < key.as_ref())
+            {
+                out.extend(self.markers.next());
+                continue;
+            }
+            let Some(key) = key else { break };
+            if head.is_some() {
                 self.head_pos += 1;
-                idx
-            } else if let Some(key) = keys.get(self.next) {
-                if !key.starts_with(self.prefix_base.as_str()) {
-                    self.next = keys.len();
-                    break;
-                }
-                self.next += 1;
-                self.next - 1
             } else {
-                break;
-            };
-            let key = &*keys[idx];
+                self.next += 1;
+            }
             if self.accepts(key) {
-                out.push(key.to_owned());
+                out.push(key.to_string());
             }
         }
         !out.is_empty()
@@ -16857,13 +16863,10 @@ impl LocalDisk {
                         multipart_dir_to_skip.clone().filter(|_| skip_current_dir_object),
                     )
                 });
-                if let Some(tail) = cached_tail.as_mut() {
-                    // The tail yields filtered, sorted directory names.
-                    tail.fill(&mut entries);
-                }
-
-                if entries.is_empty() {
-                    continue 'walk;
+                if let Some(tail) = &cached_tail {
+                    // Replay only raw markers through the ordinary filters so
+                    // the frame also retains their metadata and recursion rules.
+                    entries = tail.listing.markers.iter().map(ToString::to_string).collect();
                 }
 
                 // A prefix walk has already probed the plain key. A PUT can publish
@@ -16877,8 +16880,7 @@ impl LocalDisk {
                 let mut dir_objes = HashSet::new();
 
                 // First-level filtering
-                let first_level: &mut [String] = if cached_tail.is_some() { &mut [] } else { &mut entries };
-                for item in first_level.iter_mut() {
+                for item in &mut entries {
                     // check limit
                     if opts.limit > 0 && *objs_returned >= opts.limit {
                         return Ok(true);
@@ -16958,18 +16960,14 @@ impl LocalDisk {
                     }
                 }
 
-                if cached_tail.is_none() {
-                    entries.retain(|entry| !entry.is_empty());
-                    entries.sort_unstable();
-                }
+                entries.retain(|entry| !entry.is_empty());
+                entries.sort_unstable();
 
                 // Every entry left here is a directory. Compare it as the key prefix it
                 // stands for, slash included: "s-x" sorts after "s" as a name, but all
                 // of "s-x/..." sorts before "s/..." ('-' < '/'), so a scan resuming
                 // inside "s/" has to leave "s-x" out even though it comes later.
-                if let Some(forward) = forward_rest
-                    && cached_tail.is_none()
-                {
+                if let Some(forward) = forward_rest {
                     entries.retain(|entry| {
                         let key = if entry.ends_with(SLASH_SEPARATOR) {
                             std::borrow::Cow::Borrowed(entry.as_str())
@@ -16978,6 +16976,16 @@ impl LocalDisk {
                         };
                         key.as_ref() >= forward || forward.starts_with(key.as_ref())
                     });
+                }
+
+                if let Some(tail) = cached_tail.as_mut() {
+                    if !entries.is_empty() {
+                        tail.markers = std::mem::take(&mut entries).into_iter();
+                    }
+                    tail.fill(&mut entries);
+                }
+                if entries.is_empty() {
+                    continue 'walk;
                 }
 
                 ScanFrame {
