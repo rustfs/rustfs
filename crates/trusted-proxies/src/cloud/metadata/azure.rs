@@ -46,153 +46,12 @@ impl AzureMetadataFetcher {
     async fn get_metadata(&self, path: &str) -> Result<String, AppError> {
         let url = format!("{}/metadata/{}?api-version=2021-05-01", self.metadata_endpoint, path);
 
-        debug!(
-            event = "trusted_proxies.cloud_metadata",
-            component = "trusted_proxies",
-            subsystem = "azure_metadata",
+        read_metadata!(
+            self.client.get(&url).header("Metadata", "true"),
+            path = path,
             provider = "azure",
-            operation = "metadata_request",
-            path = %path,
-            "trusted proxy cloud metadata request started"
-        );
-
-        match self.client.get(&url).header("Metadata", "true").send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    let text = response
-                        .text()
-                        .await
-                        .map_err(|e| AppError::cloud(format!("Failed to read Azure metadata response: {}", e)))?;
-                    Ok(text)
-                } else {
-                    debug!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "azure_metadata",
-                        provider = "azure",
-                        operation = "metadata_request",
-                        path = %path,
-                        result = "http_error",
-                        status = %response.status(),
-                        "trusted proxy cloud metadata request failed"
-                    );
-                    Err(AppError::cloud(format!("Azure metadata API returned status: {}", response.status())))
-                }
-            }
-            Err(e) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "azure_metadata",
-                    provider = "azure",
-                    operation = "metadata_request",
-                    path = %path,
-                    result = "request_failed",
-                    error = %e,
-                    "trusted proxy cloud metadata request failed"
-                );
-                Err(AppError::cloud(format!("Azure metadata request failed: {}", e)))
-            }
-        }
-    }
-
-    /// Fetches Azure public IP ranges from the official Microsoft download source.
-    async fn fetch_azure_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
-        // Official Azure IP ranges download URL (periodically updated).
-        // See: https://www.microsoft.com/en-us/download/details.aspx?id=56519
-        let url =
-            "https://download.microsoft.com/download/7/1/D/71D86715-5596-4529-9B13-DA13A5DE5B63/ServiceTags_Public_20260126.json";
-
-        #[derive(Debug, Deserialize)]
-        struct AzureServiceTags {
-            values: Vec<AzureServiceTag>,
-        }
-
-        #[derive(Debug, Deserialize)]
-        struct AzureServiceTag {
-            name: String,
-            properties: AzureServiceTagProperties,
-        }
-
-        #[derive(Debug, Deserialize)]
-        struct AzureServiceTagProperties {
-            address_prefixes: Vec<String>,
-        }
-
-        debug!(
-            event = "trusted_proxies.cloud_metadata",
-            component = "trusted_proxies",
-            subsystem = "azure_metadata",
-            provider = "azure",
-            operation = "public_ip_ranges",
-            source = %url,
-            "trusted proxy cloud metadata request started"
-        );
-
-        match self.client.get(url).timeout(Duration::from_secs(10)).send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    let service_tags: AzureServiceTags = response
-                        .json()
-                        .await
-                        .map_err(|e| AppError::cloud(format!("Failed to parse Azure IP ranges JSON: {}", e)))?;
-
-                    let mut networks = Vec::new();
-
-                    for tag in service_tags.values {
-                        // Include general Azure datacenter ranges, excluding specific internal services.
-                        if tag.name.contains("Azure") && !tag.name.contains("ActiveDirectory") {
-                            for prefix in tag.properties.address_prefixes {
-                                if let Ok(network) = ipnetwork::IpNetwork::from_str(&prefix) {
-                                    networks.push(network);
-                                }
-                            }
-                        }
-                    }
-
-                    info!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "azure_metadata",
-                        provider = "azure",
-                        operation = "public_ip_ranges",
-                        source = "api",
-                        result = "loaded",
-                        range_count = networks.len(),
-                        "trusted proxy cloud metadata loaded"
-                    );
-                    Ok(networks)
-                } else {
-                    debug!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "azure_metadata",
-                        provider = "azure",
-                        operation = "public_ip_ranges",
-                        source = %url,
-                        result = "http_error",
-                        status = %response.status(),
-                        "trusted proxy cloud metadata request failed"
-                    );
-                    Ok(Vec::new())
-                }
-            }
-            Err(e) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "azure_metadata",
-                    provider = "azure",
-                    operation = "public_ip_ranges",
-                    source = %url,
-                    result = "request_failed",
-                    error = %e,
-                    "trusted proxy cloud metadata request failed"
-                );
-                // Fallback to hardcoded ranges if the download fails.
-                Self::default_azure_ranges()
-            }
-        }
+            label = "Azure",
+        )
     }
 
     /// Returns a set of default Azure IP ranges as a fallback.
@@ -367,8 +226,52 @@ impl CloudMetadataFetcher for AzureMetadataFetcher {
         }
     }
 
+    /// Fetches Azure public IP ranges from the official Microsoft download source.
     async fn fetch_public_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
-        self.fetch_azure_ip_ranges().await
+        // Official Azure IP ranges download URL (periodically updated).
+        // See: https://www.microsoft.com/en-us/download/details.aspx?id=56519
+        let url =
+            "https://download.microsoft.com/download/7/1/D/71D86715-5596-4529-9B13-DA13A5DE5B63/ServiceTags_Public_20260126.json";
+
+        #[derive(Debug, Deserialize)]
+        struct AzureServiceTags {
+            values: Vec<AzureServiceTag>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct AzureServiceTag {
+            name: String,
+            properties: AzureServiceTagProperties,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct AzureServiceTagProperties {
+            address_prefixes: Vec<String>,
+        }
+
+        download_public_ranges!(
+            self.client,
+            url,
+            provider = "azure",
+            label = "Azure",
+            http_error = Ok(Vec::new()),
+            request_error = Self::default_azure_ranges(),
+            |service_tags: AzureServiceTags| {
+                let mut networks = Vec::new();
+
+                for tag in service_tags.values {
+                    // Include general Azure datacenter ranges, excluding specific internal services.
+                    if tag.name.contains("Azure") && !tag.name.contains("ActiveDirectory") {
+                        for prefix in tag.properties.address_prefixes {
+                            if let Ok(network) = ipnetwork::IpNetwork::from_str(&prefix) {
+                                networks.push(network);
+                            }
+                        }
+                    }
+                }
+                networks
+            },
+        )
     }
 }
 
