@@ -1316,6 +1316,10 @@ struct V1LedgerRequest {
 }
 
 impl V1LedgerRequest {
+    fn is_admission(&self) -> bool {
+        matches!(self.command, V1LedgerCommand::Admit { .. })
+    }
+
     fn lock(&self) -> BoxFuture<'_, Result<Arc<NamespaceLockGuard>>> {
         Box::pin(async move {
             let object = self.data.ledger_object.as_str();
@@ -1425,7 +1429,6 @@ impl V1LedgerRequest {
 struct V1LedgerKey {
     store_id: Uuid,
     object: String,
-    admission: bool,
 }
 
 type V1LedgerLanes = HashMap<V1LedgerKey, Vec<V1LedgerRequest>>;
@@ -1436,6 +1439,11 @@ fn v1_ledger_lanes() -> std::sync::MutexGuard<'static, V1LedgerLanes> {
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+enum V1LedgerFollowers {
+    Queued(V1LedgerLane),
+    Detached(Vec<V1LedgerRequest>),
 }
 
 struct V1LedgerLane(Option<V1LedgerKey>);
@@ -1491,13 +1499,11 @@ fn enqueue_v1_ledger_request(
     metadata_guard: Option<Arc<NamespaceLockGuard>>,
     timeout: Duration,
 ) {
-    // Recovery can drop the ledger lock and probe operation owners. Keep
-    // that admission work independent of already admitted writers.
-    let admission = matches!(command, V1LedgerCommand::Admit { .. });
+    // All phases serialize on the same durable ledger. Share a save when
+    // they are already queued together; separate owner probes below.
     let key = V1LedgerKey {
         store_id: data.store.id,
         object: data.ledger_object.clone(),
-        admission,
     };
     let mut lanes = v1_ledger_lanes();
     let request = V1LedgerRequest {
@@ -1507,33 +1513,33 @@ fn enqueue_v1_ledger_request(
         submitted_at: Instant::now(),
         timeout,
     };
-    let lane = match lanes.entry(key) {
+    let followers = match lanes.entry(key) {
         Entry::Occupied(mut lane) if lane.get().len() < MAX_V1_LEDGER_BATCH - 1 => {
             lane.get_mut().push(request);
             return;
         }
-        Entry::Occupied(_) => None,
+        Entry::Occupied(_) => V1LedgerFollowers::Detached(Vec::new()),
         Entry::Vacant(lane) => {
             let key = lane.key().clone();
             lane.insert(Vec::new());
-            Some(V1LedgerLane(Some(key)))
+            V1LedgerFollowers::Queued(V1LedgerLane(Some(key)))
         }
     };
     drop(lanes);
-    spawn_v1_ledger(request, lane);
+    tokio::spawn(flush_v1_ledger(request, followers));
 }
 
-fn spawn_v1_ledger(request: V1LedgerRequest, lane: Option<V1LedgerLane>) {
-    tokio::spawn(flush_v1_ledger(request, lane));
-}
-
-fn flush_v1_ledger(leader: V1LedgerRequest, lane: Option<V1LedgerLane>) -> BoxFuture<'static, ()> {
+fn flush_v1_ledger(leader: V1LedgerRequest, followers: V1LedgerFollowers) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let mut leader = leader;
 
         // Join only operations already waiting on the ledger.
         let mut acquired = leader.lock().await;
-        let mut followers = lane.map_or_else(Vec::new, V1LedgerLane::drain).into_iter();
+        let mut followers = match followers {
+            V1LedgerFollowers::Queued(lane) => lane.drain(),
+            V1LedgerFollowers::Detached(waiting) => waiting,
+        }
+        .into_iter();
         let guard = loop {
             match acquired {
                 Err(err @ StorageError::Lock(rustfs_lock::error::LockError::Timeout { .. })) => {
@@ -1550,22 +1556,24 @@ fn flush_v1_ledger(leader: V1LedgerRequest, lane: Option<V1LedgerLane>) -> BoxFu
         let data = Arc::clone(&leader.data);
         let store = &data.store;
         let object = &data.ledger_object;
-        let admission = matches!(leader.command, V1LedgerCommand::Admit { .. });
+        let batch = std::iter::once(&leader).chain(followers.as_slice());
+        let admissions_only = batch.clone().all(V1LedgerRequest::is_admission);
+        let mixed = !admissions_only && batch.clone().any(V1LedgerRequest::is_admission);
         let authority = async {
             let guard = guard?;
-            if admission {
+            if admissions_only {
                 return reap_v1_ledger_locked(store, &data.bucket, object, guard, || {
                     // Recovery has a bounded quota per request. Preserve that
                     // recovery opportunity for each writer instead of charging
                     // the whole group against a single orphan sweep.
                     for request in followers.by_ref() {
-                        spawn_v1_ledger(request, None);
+                        tokio::spawn(flush_v1_ledger(request, V1LedgerFollowers::Detached(Vec::new())));
                     }
                 })
                 .await;
             }
-            let ledger = load_ledger_locked(Arc::clone(store), object).await?;
-            Ok((guard, Some(ledger)))
+            let ledger = load_v1_ledger_if_present(store, object).await?;
+            Ok((guard, ledger))
         }
         .instrument(data.diagnostic_span.clone())
         .await;
@@ -1578,6 +1586,30 @@ fn flush_v1_ledger(leader: V1LedgerRequest, lane: Option<V1LedgerLane>) -> BoxFu
                 return;
             }
         };
+
+        // Recovery must release the ledger lock before probing another
+        // operation. Finish updates under this lock and pass the admissions
+        // to normal recovery with their original deadlines.
+        if mixed
+            && ledger.as_ref().is_some_and(|ledger| {
+                ledger.reap_candidates(now_unix()).0.into_iter().any(|id| {
+                    !std::iter::once(&leader)
+                        .chain(followers.as_slice())
+                        .any(|request| request.data.operation_id == id && !request.data.operation_guard.is_lock_lost())
+                })
+            })
+        {
+            let (mut admissions, mut updates): (Vec<_>, Vec<_>) = std::iter::once(leader)
+                .chain(followers)
+                .partition(V1LedgerRequest::is_admission);
+            // An aged reservation may still have a live owner. Keep the
+            // admissions together until recovery actually finds an orphan
+            // or consumes its probe budget.
+            let first_admission = admissions.remove(0);
+            tokio::spawn(flush_v1_ledger(first_admission, V1LedgerFollowers::Detached(admissions)));
+            leader = updates.remove(0);
+            followers = updates.into_iter();
+        }
 
         let first_result = leader.apply(&mut ledger);
         let outcomes: Vec<_> = followers
@@ -4512,7 +4544,6 @@ mod tests {
         let key = V1LedgerKey {
             store_id: job.store.id,
             object: ledger_object(&job.bucket),
-            admission: true,
         };
         let mut requests = Vec::with_capacity(names.len());
         for (followers, name) in names.iter().enumerate() {
@@ -4631,6 +4662,92 @@ mod tests {
             }
         }
         assert_eq!((successes, faults), (1, 1));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_mixed_batch_shares_a_single_durable_save() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let first = quota_reservation(&job, 0, 2).await.expect("first reservation");
+        let Some(ReservationLedgerData::Single(data)) = first.ledger.as_ref() else {
+            panic!("first v1 reservation");
+        };
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_hold", get_lock_acquire_timeout())
+            .await
+            .expect("hold ledger while admission and commit queue together");
+        let admission = queue_v1_test_admissions(&job, &["next"])
+            .await
+            .pop()
+            .expect("queued admission");
+        let mark = enqueue_v1_ledger_update(
+            data,
+            LedgerUpdateKind::MarkCommitStarted,
+            first.metadata_guard.as_ref(),
+            get_lock_acquire_timeout(),
+        );
+        fail_next_quota_ledger_save_for_test();
+        drop(guard);
+        let (admission, mark) = tokio::join!(admission, mark);
+        assert!(matches!(admission.expect("admission task"), Err(StorageError::Unexpected)));
+        assert!(matches!(mark.expect("marker response"), Err(StorageError::Unexpected)));
+        let ledger = read_test_ledger(&job).await;
+        assert_eq!(ledger.accounted_usage, 12);
+        assert_eq!(ledger.reservations.len(), 1);
+        assert!(!ledger.reservations[&data.operation_id].commit_started);
+        first.abort().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_mixed_batch_keeps_unowned_recovery_independent_of_commit() {
+        let (_directories, job) = reconciliation_fixture(13).await;
+        job.run().await.expect("bootstrap");
+        let first = quota_reservation(&job, 0, 2).await.expect("first reservation");
+        let Some(ReservationLedgerData::Single(data)) = first.ledger.as_ref() else {
+            panic!("first v1 reservation");
+        };
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_hold", get_lock_acquire_timeout())
+            .await
+            .expect("hold ledger while seeding an orphan");
+        let mut ledger = read_test_ledger(&job).await;
+        let orphan = Uuid::new_v4();
+        ledger
+            .reserve(
+                orphan,
+                PersistedReservation {
+                    object: "abandoned".into(),
+                    new_size: 1,
+                    created_at: now_unix() - 60,
+                    ..data.reservation.clone()
+                },
+            )
+            .expect("reserve last byte");
+        save_ledger_locked(Arc::clone(&job.store), &object, &mut ledger, &guard)
+            .await
+            .expect("persist orphan");
+        let admission = queue_v1_test_admissions(&job, &["next"])
+            .await
+            .pop()
+            .expect("queued admission");
+        let mark = enqueue_v1_ledger_update(
+            data,
+            LedgerUpdateKind::MarkCommitStarted,
+            first.metadata_guard.as_ref(),
+            get_lock_acquire_timeout(),
+        );
+        fail_next_quota_ledger_save_for_test();
+        drop(guard);
+        assert!(matches!(mark.await.expect("marker response"), Err(StorageError::Unexpected)));
+        let next = admission.await.expect("admission task").expect("recover last byte");
+        let ledger = read_test_ledger(&job).await;
+        assert_eq!(ledger.accounted_usage, 13);
+        assert!(!ledger.reservations.contains_key(&orphan));
+        assert!(!ledger.reservations[&data.operation_id].commit_started);
+        next.abort().await;
+        first.abort().await;
     }
 
     #[tokio::test]
