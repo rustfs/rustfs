@@ -90,12 +90,15 @@ impl ObjectStore {
         })
     }
 
+    /// `deleted_at` is the time at which an earlier principal of this name was deleted, and the assignment with it. An edit
+    /// gets a later one.
     pub(crate) async fn binding_record(
         &self,
         name: &str,
         group: bool,
         edit: Option<&BindingEdit>,
         transaction: Option<&WriteCommitGuard>,
+        deleted_at: Option<OffsetDateTime>,
     ) -> Result<PolicyBindingRecord> {
         validate_iam_record_name(name)?;
         let mut opts = LoadMode::Locked.read_opts();
@@ -110,24 +113,22 @@ impl ObjectStore {
                 Error::ConfigNotFound => Error::NoSuchUser(name.to_owned()),
                 other => other,
             })?;
-        let owner_at = if group {
-            Self::decode_iam_config_strict::<GroupInfo>(&bytes)?.update_at
+        if group {
+            Self::decode_iam_config_strict::<GroupInfo>(&bytes)?;
         } else {
             let mut regular = Self::decode_iam_config_strict::<UserIdentity>(&bytes)?;
             validate_regular_user_identity(name, &mut regular)?;
             if regular.credentials.is_temp() || regular.credentials.is_service_account() {
                 return Err(Error::IAMActionNotAllowed);
             }
-            regular.update_at
-        };
+        }
         let principal_revision = metadata
             .data_dir
             .filter(|v| !v.is_nil())
             .ok_or_else(|| Error::other("missing principal generation"))?
             .into_bytes();
         let mapping = self.mapping_with_generation(name, group, edit, transaction).await?;
-        // Also later than the owner, who may have been made again after a deletion that took an earlier mapping along.
-        let edit_at = local_edit_stamp(mapping.as_ref().map(|(mapping, _)| mapping.update_at).max(owner_at));
+        let edit_at = local_edit_stamp(mapping.as_ref().map(|(mapping, _)| mapping.update_at).max(deleted_at));
         let (mapping_revision, policies) = match mapping {
             Some((mapping, generation)) => {
                 let mut policies = mapping.to_slice();

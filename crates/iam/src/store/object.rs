@@ -1606,7 +1606,7 @@ impl Store for ObjectStore {
         observed: Option<Option<&UserIdentity>>,
         source: Option<time::OffsetDateTime>,
         removed_at: Option<time::OffsetDateTime>,
-    ) -> Result<time::OffsetDateTime> {
+    ) -> Result<(time::OffsetDateTime, time::OffsetDateTime)> {
         self.delete_referenced_user(name, observed, source, removed_at).await
     }
 

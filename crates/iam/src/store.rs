@@ -65,6 +65,13 @@ pub(crate) fn order_edit(
     order
 }
 
+/// The time of the groups that lose a member because a user was deleted at `deleted_at`. That is ahead of the clock if a record
+/// of the user came from a site whose clock is. The groups must not follow it, or the peers ignore what administrators remove
+/// from them until then. The second of leeway gives the groups the same time on sites whose clocks differ slightly.
+pub(crate) fn member_loss_stamp(deleted_at: OffsetDateTime) -> OffsetDateTime {
+    deleted_at.min(OffsetDateTime::now_utc() + time::Duration::SECOND)
+}
+
 /// What decides between two policy mappings that have the same time. None at all wins.
 pub(crate) fn mapping_rank(policies: &str) -> (bool, BTreeSet<&str>) {
     let names: BTreeSet<&str> = policies.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
@@ -291,19 +298,20 @@ pub trait Store: Clone + Send + Sync + 'static {
         self.delete_shared_user_at(name, observed, None, None).await.map(|_| ())
     }
 
-    /// [`Self::delete_shared_user`] that returns the time of the deletion. The groups that lose the user get it as well.
+    /// [`Self::delete_shared_user`] that returns the time of the deletion, and the time that the groups got which lose the
+    /// user. A group with a later time keeps that.
     ///
-    /// For a replicated one that is `source`, the time at its source: the local clock would make the groups newer than
-    /// changes that the source made to them after the deletion and that arrive next. A deletion made here is later than all
+    /// For a replicated deletion the first is `source`, the time at its source. A deletion made here is later than all
     /// records that it removes, also than `removed_at`, the last change of those that the caller knows. A peer keeps what is
-    /// newer than the deletion.
+    /// newer than the deletion. The groups take the time of the deletion as far as [`member_loss_stamp`] lets them: the local
+    /// clock would make them newer than changes that the source made to them after the deletion and that arrive next.
     async fn delete_shared_user_at(
         &self,
         _name: &str,
         _observed: Option<Option<&UserIdentity>>,
         _source: Option<OffsetDateTime>,
         _removed_at: Option<OffsetDateTime>,
-    ) -> Result<OffsetDateTime> {
+    ) -> Result<(OffsetDateTime, OffsetDateTime)> {
         Err(crate::error::Error::IAMActionNotAllowed)
     }
 

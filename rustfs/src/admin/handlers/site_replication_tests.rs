@@ -925,6 +925,14 @@ async fn durable_iam_state_a_record_made_again_is_later_than_the_deletion_in_the
     assert!(made_at > ahead);
     assert!(iam.add_users_to_group(group, Vec::new()).await.expect("group") > ahead);
     assert!(iam.create_user(user, &request).await.expect("user") > ahead);
+    // The deletion took along what the earlier user had.
+    let (_, made_at) = iam
+        .new_service_account(user, None, NewServiceAccountOpts::default())
+        .await
+        .expect("account of the user");
+    assert!(made_at > ahead);
+    let attached_at = iam.policy_db_set(user, UserType::Reg, false, "readonly").await;
+    assert!(attached_at.expect("policy of the user") > ahead);
     clear_seeded_state().await;
 }
 
