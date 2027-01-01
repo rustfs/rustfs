@@ -1376,12 +1376,27 @@ impl V1LedgerRequest {
                 // A strict recount cannot seed over pending reservations, so it
                 // would only consume the retry interval. See scan_and_publish.
                 let recount_can_seed = data.store.single_pool() || ledger.reservations.is_empty();
-                let crosses_high_water = !denied && u128::from(current) * 10 < limit * 9 && expected * 10 >= limit * 9;
-                let pressure = recount_can_seed && ((denied && growth <= *quota_limit) || crosses_high_water);
+                let crosses = |percent: u128| u128::from(current) * 100 < limit * percent && expected * 100 >= limit * percent;
+                // Start the walk with headroom for small writes. If another PUT of
+                // this size would itself cross 90%, leave the walk to that crossing.
+                let early = crosses(75) && (expected + u128::from(growth)) * 10 < limit * 9;
+                let pressure = recount_can_seed && ((denied && growth <= *quota_limit) || (!denied && (early || crosses(90))));
                 if ledger.reconcile_required || pressure {
                     // A cancelled or unresolved PUT is not evidence of new settled growth.
                     let settled = ledger.settled_usage()?;
-                    reconcile(pressure.then_some((settled, *quota_limit)));
+                    reconcile(pressure.then(|| V1Pressure {
+                        settled,
+                        limit: *quota_limit,
+                        // A queued request must still have a reason to retry after
+                        // a different node has published a lower balance.
+                        retry_usage: if early {
+                            None
+                        } else if denied {
+                            Some(*quota_limit - growth + 1)
+                        } else {
+                            Some(*quota_limit - *quota_limit / 10)
+                        },
+                    }));
                 }
                 if denied {
                     return Err(StorageError::QuotaExceeded {
@@ -2047,6 +2062,18 @@ struct ReconcileControl {
     // Absent during a scan, after failure, and on controls written by older nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     published_v1_usage: Option<u64>,
+    // Only a successful early walk can leave one high-water retry available.
+    #[serde(default)]
+    early_v1_walk: bool,
+}
+
+#[derive(Clone, Copy)]
+struct V1Pressure {
+    settled: u64,
+    limit: u64,
+    // Minimum charge that still justifies a high-water or denial retry.
+    // The early crossing itself cannot consume that retry.
+    retry_usage: Option<u64>,
 }
 
 impl ReconcileControl {
@@ -2067,7 +2094,7 @@ struct ReconcileJob {
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
     sharded: Option<ShardedRecount>,
-    v1_pressure: Option<(u64, u64)>,
+    v1_pressure: Option<V1Pressure>,
 }
 
 #[derive(Clone)]
@@ -2187,10 +2214,21 @@ impl ReconcileJob {
         })
     }
 
+    fn early_v1_walk(&self) -> bool {
+        self.v1_pressure.is_some_and(|pressure| pressure.retry_usage.is_none())
+    }
+
     async fn has_new_v1_pressure(&self, control: &ReconcileControl) -> Result<bool> {
-        let Some((_, limit)) = self.v1_pressure.filter(|_| control.admits_new_pressure(self.v1_pressure)) else {
+        let Some(pressure) = self.v1_pressure else {
             return Ok(false);
         };
+        let retry_usage = pressure
+            .retry_usage
+            .filter(|_| control.early_v1_walk && control.published_v1_usage.is_some());
+        let new_growth = control.admits_new_pressure(Some((pressure.settled, pressure.limit)));
+        if retry_usage.is_none() && !new_growth {
+            return Ok(false);
+        }
         // Another node may have published a lower balance between admission
         // and ownership. Read it under owner -> ledger, outside the control lock.
         let object = ledger_object(&self.bucket);
@@ -2201,7 +2239,8 @@ impl ReconcileJob {
         };
         Ok(!guard.is_lock_lost()
             && ledger.matches(self.bucket_incarnation, self.quota_revision)
-            && control.admits_new_pressure(Some((ledger.settled_usage()?, limit))))
+            && (retry_usage.is_some_and(|minimum| ledger.accounted_usage >= minimum)
+                || (new_growth && control.admits_new_pressure(Some((ledger.settled_usage()?, pressure.limit))))))
     }
 
     fn run(&self) -> BoxFuture<'_, Result<()>> {
@@ -2258,6 +2297,7 @@ impl ReconcileJob {
                 quota_revision_unix_nanos: self.quota_revision.unix_timestamp_nanos(),
                 next_attempt_at: now.saturating_add(RECONCILE_RETRY_SECONDS),
                 published_v1_usage: None,
+                early_v1_walk: false,
             };
             // Persist the throttle before work, including bootstrap and failed scans.
             self.save_control(&control_object, &control, &guard, &owner).await?;
@@ -2278,6 +2318,7 @@ impl ReconcileJob {
                     Err(error) => return Err(error),
                 }
                 control.published_v1_usage = result.as_ref().ok().copied().flatten();
+                control.early_v1_walk = control.published_v1_usage.is_some() && self.early_v1_walk();
                 control.next_attempt_at = now_unix().saturating_add(RECONCILE_RETRY_SECONDS);
                 self.save_control(&control_object, &control, &guard, &owner).await?;
             }
@@ -2544,7 +2585,13 @@ impl ReconcileJob {
                         .accounted_usage
                         .checked_sub(base)
                         .ok_or(StorageError::PartMissingOrCorrupt)?;
-                    ledger.accounted_usage = usage.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
+                    // A speculative walk may have observed growth that is already
+                    // charged in this same fenced ledger. Keep that charge intact
+                    // when the walk finds no refund. Never ignore usage in excess
+                    // of the existing balance or change a regular recount.
+                    if !self.early_v1_walk() || usage < base || usage > ledger.accounted_usage {
+                        ledger.accounted_usage = usage.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
+                    }
                     ledger.scan_seed = None;
                     // A write after the seed may have shrunk a key the walk already read.
                     if ledger.writer_revision == writer_revision {
@@ -5538,6 +5585,7 @@ mod tests {
             "bucket_incarnation": Uuid::new_v4(), "quota_revision_unix_nanos": 42, "next_attempt_at": 90,
         }))
         .expect("legacy throttle");
+        assert!(!control.early_v1_walk);
         assert!(!control.admits_new_pressure(Some((100, 100))));
         control.published_v1_usage = Some(100);
         assert!(!control.admits_new_pressure(Some((100, 100))));
@@ -5581,7 +5629,11 @@ mod tests {
         let before = read_test_ledger(&job).await;
         // A delayed request had seen 80 charged bytes before the winning
         // owner's scan. It must recheck the new balance before walking again.
-        job.v1_pressure = Some((80, 100));
+        job.v1_pressure = Some(V1Pressure {
+            settled: 80,
+            limit: 100,
+            retry_usage: Some(90),
+        });
         job.run().await.expect("stale pressure");
         let after = read_test_ledger(&job).await;
         assert_eq!(after.writer_revision, before.writer_revision);
@@ -5628,13 +5680,7 @@ mod tests {
                 .expect("churn PUT below the live limit");
             delete_test_object(&job, &key).await;
             drain_reconciliation_scheduler(&job).await;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !read_test_ledger_synchronized(&job).await.reservations.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("settled PUT");
+            wait_for_v1_settlement(&job).await;
         }
         let usage = read_test_ledger_synchronized(&job).await.accounted_usage;
         // A recount may include the last PUT both as a live key and as pending growth.
@@ -5643,6 +5689,100 @@ mod tests {
             "deleted growth still charged after a new high-water crossing: {usage}"
         );
         assert!(matches!(quota_reservation(&job, 0, 91).await, Err(StorageError::QuotaExceeded { .. })));
+    }
+
+    async fn wait_for_v1_settlement(job: &ReconcileJob) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_test_ledger_synchronized(job).await.reservations.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("settled growth");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_churn_starts_recount_with_room_for_four_more_writes() {
+        let (_directories, job) = reconciliation_fixture_with_usage(64, 2, 0).await;
+        job.run().await.expect("bootstrap");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "removed", 42, &opts).await.expect("first PUT");
+        delete_test_object(&job, "removed").await;
+        wait_for_v1_settlement(&job).await;
+        assert_eq!(read_test_ledger_synchronized(&job).await.accounted_usage, 44);
+
+        // At 60/64 even a single background byte prevents the next 4-byte PUT.
+        // Start the walk at 48/64 while foreground traffic can still progress.
+        put_test_object(&job, "current", 4, &opts).await.expect("crossing PUT");
+        drain_reconciliation_scheduler(&job).await;
+        let usage = read_test_ledger_synchronized(&job).await.accounted_usage;
+        // The live PUT can also be pending at the scan seed.
+        assert!((6..=10).contains(&usage), "recount left deleted bytes charged at {usage}");
+        assert!(matches!(quota_reservation(&job, 0, 59).await, Err(StorageError::QuotaExceeded { .. })));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_early_walk_does_not_inflate_a_concurrently_updated_ledger() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "large", 60, &opts).await.expect("first PUT");
+        wait_for_v1_settlement(&job).await;
+        let pause = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforeScan);
+        put_test_object(&job, "small", 5, &opts).await.expect("early crossing");
+        pause.reached().await;
+        // This PUT is visible both to the walk and in growth since its seed.
+        put_test_object(&job, "during", 10, &opts).await.expect("concurrent PUT");
+        pause.0.release.notify_one();
+        drain_reconciliation_scheduler(&job).await;
+        drop(pause);
+        let ledger = read_test_ledger_synchronized(&job).await;
+        assert!(ledger.scan_seed.is_none());
+        assert_eq!(ledger.accounted_usage, 85, "early walk charged a concurrent PUT twice");
+        put_test_object(&job, "fits", 10, &opts).await.expect("still within the cap");
+        assert!(matches!(
+            put_test_object(&job, "over", 6, &opts).await,
+            Err(StorageError::QuotaExceeded { .. })
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_early_walk_does_not_spend_the_ninety_percent_retry() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "large", 60, &opts).await.expect("first PUT");
+        wait_for_v1_settlement(&job).await;
+        put_test_object(&job, "small", 5, &opts).await.expect("early crossing");
+        drain_reconciliation_scheduler(&job).await;
+        wait_for_v1_settlement(&job).await;
+        let charged = read_test_ledger_synchronized(&job).await.accounted_usage;
+        assert!((75..=80).contains(&charged));
+        let control = || async {
+            let bytes = read_config_no_lock(Arc::clone(&job.store), &job.control_object())
+                .await
+                .expect("control");
+            serde_json::from_slice::<ReconcileControl>(&bytes).expect("decode control")
+        };
+        assert!(control().await.early_v1_walk);
+        delete_test_object(&job, "large").await;
+        delete_test_object(&job, "small").await;
+
+        // Without expiring the cooldown, cross 90% after deleting the data
+        // that the earlier walk correctly counted at the time.
+        put_test_object(&job, "crossing", (90 - charged) as usize, &opts)
+            .await
+            .expect("high-water crossing");
+        drain_reconciliation_scheduler(&job).await;
+        let usage = read_test_ledger_synchronized(&job).await.accounted_usage;
+        assert!((20..=40).contains(&usage), "early walk blocked the high-water retry at {usage}");
+        assert!(!control().await.early_v1_walk);
+        put_test_object(&job, "next", 11, &opts)
+            .await
+            .expect("deleted usage reclaimed");
     }
 
     #[tokio::test]
@@ -5996,6 +6136,7 @@ mod tests {
             quota_revision_unix_nanos: 0,
             next_attempt_at: i64::MAX,
             published_v1_usage: None,
+            early_v1_walk: false,
         };
         crate::config::com::save_config(
             Arc::clone(&store),
