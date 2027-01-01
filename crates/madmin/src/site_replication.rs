@@ -1297,6 +1297,7 @@ pub struct SRRemoveReq {
     pub remove_all: bool,
     /// The deployments that `sites` names, as the site that sends the request to its peers knows them.
     /// A peer may know a site by another name. Older senders leave this out.
+    /// An operator removes sites by name only, and a request to do so is refused if it carries this.
     #[serde(
         rename = "removedDeploymentIDs",
         default,

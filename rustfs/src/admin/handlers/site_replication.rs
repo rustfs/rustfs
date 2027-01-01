@@ -8148,6 +8148,13 @@ impl Operation for SiteReplicationRemoveHandler {
         // would starve every bucket-operation hook in the meantime).
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
+        // Ids would overrule the names, and only those are validated below. This site derives the ids for its peers itself.
+        if !remove_req.removed_deployment_ids.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "removedDeploymentIDs is reserved for requests between sites; give the names of the sites in `sites`"
+            ));
+        }
         let admission_store =
             current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
         let (pending_remove, local_peer) =

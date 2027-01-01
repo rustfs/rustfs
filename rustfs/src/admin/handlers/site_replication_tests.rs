@@ -6401,6 +6401,100 @@ fn a_removal_sent_to_a_peer_goes_by_deployment_not_by_name() {
     assert_eq!(removed(&["c"], &[], "a-dep"), (1, vec!["a-dep".to_string(), "b-dep".to_string()]));
 }
 
+/// Stores a group of this site, called "a", with "b" and "c".
+async fn seed_three_site_group() {
+    publish_ready_iam_context().await;
+    let site = |id: String, name: &str| {
+        let peer = PeerInfo {
+            deployment_id: id.clone(),
+            ..peer(name, &format!("https://{name}.example:9000"))
+        };
+        (id, peer)
+    };
+    let local_id = current_deployment_id().unwrap_or_else(|| "a-dep".to_string());
+    save_site_replication_state(&SiteReplicationState {
+        name: "a".to_string(),
+        peers: BTreeMap::from([
+            site(local_id, "a"),
+            site("b-dep".to_string(), "b"),
+            site("c-dep".to_string(), "c"),
+        ]),
+        ..Default::default()
+    })
+    .await
+    .expect("seed state");
+}
+
+async fn stored_site_names() -> Vec<String> {
+    let state = load_site_replication_state().await.expect("reload state");
+    let mut names: Vec<String> = state.peers.into_values().map(|peer| peer.name).collect();
+    names.sort_unstable();
+    names
+}
+
+fn removal_request(path: &str, body: serde_json::Value) -> AdminRequest {
+    let root = rustfs_credentials::get_global_action_cred().expect("root credentials should be published");
+    crate::admin::operation::test_support::TestRequest::new(Method::PUT, path)
+        .credentials(&root.access_key, &root.secret_key, None)
+        .body(body.to_string())
+        .build()
+}
+
+/// Only the names of an operator's request are validated, so ids in it could remove another site than the one it names.
+#[test]
+#[serial]
+fn durable_iam_state_an_operator_removes_sites_by_name_only() {
+    crate::app::gating_test_env::run_large_stack_test("site-remove-operator-ids", || async {
+        seed_three_site_group().await;
+        let path = "/rustfs/admin/v3/site-replication/remove";
+
+        for id in ["c-dep", "unknown-dep"] {
+            let body = serde_json::json!({"sites": ["b"], "removedDeploymentIDs": [id]});
+            let err = SiteReplicationRemoveHandler {}
+                .call(removal_request(path, body), Params::new())
+                .await
+                .expect_err("an operator's request must not carry deployment ids");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            assert_eq!(stored_site_names().await, ["a", "b", "c"], "site b with the id {id}");
+            let state = load_site_replication_state().await.expect("reload state");
+            assert!(state.pending_remove.is_none(), "site b with the id {id}");
+        }
+
+        SiteReplicationRemoveHandler {}
+            .call(removal_request(path, serde_json::json!({"sites": ["b"]})), Params::new())
+            .await
+            .expect("remove a site by its name");
+        assert_eq!(stored_site_names().await, ["a", "c"]);
+        let state = load_site_replication_state().await.expect("reload state");
+        let pending = state.pending_remove.expect("no peer has confirmed the removal");
+        assert_eq!(pending.req.site_names, ["b"]);
+        assert_eq!(
+            pending.req.removed_deployment_ids,
+            ["b-dep"],
+            "the peers get the id that belongs to the name"
+        );
+        clear_seeded_state().await;
+    });
+}
+
+/// The sending site has derived the ids from the names that it knows, so they decide on the peer route.
+#[test]
+#[serial]
+fn durable_iam_state_a_peer_removes_sites_by_deployment_id() {
+    crate::app::gating_test_env::run_large_stack_test("site-remove-peer-ids", || async {
+        seed_three_site_group().await;
+        let body = serde_json::json!({"requestingDepID": "b-dep", "sites": ["b"], "removedDeploymentIDs": ["c-dep"]});
+        SRPeerRemoveHandler {}
+            .call(removal_request("/rustfs/admin/v3/site-replication/peer/remove", body), Params::new())
+            .await
+            .expect("a peer removes the site that it knows as b");
+        assert_eq!(stored_site_names().await, ["a", "b"]);
+        // The cleanup of the buckets goes on after the answer and holds this guard.
+        let _cleanup_done = SiteReplicationLifecycleGuard::acquire().await.expect("bucket cleanup ends");
+        clear_seeded_state().await;
+    });
+}
+
 /// A state file of an early version lists the peers under ids that it made up from their endpoints.
 #[test]
 fn a_removal_finds_a_peer_that_is_stored_under_a_derived_id() {
