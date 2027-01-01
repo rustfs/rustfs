@@ -494,7 +494,7 @@ pub mod default {
     use std::sync::LazyLock;
 
     use crate::policy::{
-        ActionSet, DEFAULT_VERSION, Effect, Functions, ResourceSet, Statement,
+        ActionSet, DEFAULT_VERSION, Effect, ResourceSet, Statement,
         action::{Action, AdminAction, KmsAction, S3Action, StsAction},
         resource::Resource,
     };
@@ -514,31 +514,32 @@ pub mod default {
     /// policies; an operator narrows a copy to `arn:aws:kms:::key/<key_id>` per workload.
     const ALL_KMS_KEYS: &str = "*";
 
-    /// A KMS statement allowing `actions` on every key.
-    fn kms_allow(actions: Vec<Action>) -> Statement {
+    fn canned_policy(statements: Vec<Statement>) -> Policy {
+        Policy {
+            id: "".into(),
+            version: DEFAULT_VERSION.into(),
+            statements,
+        }
+    }
+
+    fn allow(actions: Vec<Action>, resources: Vec<Resource>) -> Statement {
         Statement {
-            sid: "".into(),
             effect: Effect::Allow,
             actions: ActionSet(actions),
-            not_actions: ActionSet(Default::default()),
-            resources: ResourceSet(vec![Resource::Kms(ALL_KMS_KEYS.into())]),
-            conditions: Functions::default(),
+            resources: ResourceSet(resources),
             ..Default::default()
         }
+    }
+
+    /// A KMS statement allowing `actions` on every key.
+    fn kms_allow(actions: Vec<Action>) -> Statement {
+        allow(actions, vec![Resource::Kms(ALL_KMS_KEYS.into())])
     }
 
     /// The `sts:AssumeRole` grant every canned policy carries so an STS session may
     /// assume it.
     fn assume_role_allow() -> Statement {
-        Statement {
-            sid: "".into(),
-            effect: Effect::Allow,
-            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-            not_actions: ActionSet(Default::default()),
-            resources: ResourceSet(Default::default()),
-            conditions: Functions::default(),
-            ..Default::default()
-        }
+        allow(vec![Action::StsAction(StsAction::AssumeRoleAction)], Vec::new())
     }
 
     #[allow(clippy::incompatible_msrv)]
@@ -546,180 +547,65 @@ pub mod default {
         [
             (
                 "readwrite",
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::S3Action(S3Action::AllActions)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::S3("*".into())]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Default::default()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                    ],
-                },
+                canned_policy(vec![
+                    allow(vec![Action::S3Action(S3Action::AllActions)], vec![Resource::S3("*".into())]),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 "readonly",
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![
-                                Action::S3Action(S3Action::GetBucketLocationAction),
-                                Action::S3Action(S3Action::GetObjectAction),
-                                Action::S3Action(S3Action::GetBucketQuotaAction),
-                                Action::S3Action(S3Action::ListBucketAction),
-                                Action::S3Action(S3Action::ListAllMyBucketsAction),
-                            ]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::S3("*".into())]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Default::default()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                    ],
-                },
+                canned_policy(vec![
+                    allow(
+                        vec![
+                            Action::S3Action(S3Action::GetBucketLocationAction),
+                            Action::S3Action(S3Action::GetObjectAction),
+                            Action::S3Action(S3Action::GetBucketQuotaAction),
+                            Action::S3Action(S3Action::ListBucketAction),
+                            Action::S3Action(S3Action::ListAllMyBucketsAction),
+                        ],
+                        vec![Resource::S3("*".into())],
+                    ),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 "writeonly",
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::S3Action(S3Action::PutObjectAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::S3("*".into())]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Default::default()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                    ],
-                },
+                canned_policy(vec![
+                    allow(vec![Action::S3Action(S3Action::PutObjectAction)], vec![Resource::S3("*".into())]),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 "diagnostics",
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![
-                                Action::AdminAction(AdminAction::ProfilingAdminAction),
-                                Action::AdminAction(AdminAction::TraceAdminAction),
-                                Action::AdminAction(AdminAction::ConsoleLogAdminAction),
-                                Action::AdminAction(AdminAction::ServerInfoAdminAction),
-                                Action::AdminAction(AdminAction::TopLocksAdminAction),
-                                Action::AdminAction(AdminAction::HealthInfoAdminAction),
-                                Action::AdminAction(AdminAction::PrometheusAdminAction),
-                                Action::AdminAction(AdminAction::BandwidthMonitorAction),
-                            ]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::S3("*".into())]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Default::default()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                    ],
-                },
+                canned_policy(vec![
+                    allow(
+                        vec![
+                            Action::AdminAction(AdminAction::ProfilingAdminAction),
+                            Action::AdminAction(AdminAction::TraceAdminAction),
+                            Action::AdminAction(AdminAction::ConsoleLogAdminAction),
+                            Action::AdminAction(AdminAction::ServerInfoAdminAction),
+                            Action::AdminAction(AdminAction::TopLocksAdminAction),
+                            Action::AdminAction(AdminAction::HealthInfoAdminAction),
+                            Action::AdminAction(AdminAction::PrometheusAdminAction),
+                            Action::AdminAction(AdminAction::BandwidthMonitorAction),
+                        ],
+                        vec![Resource::S3("*".into())],
+                    ),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 "consoleAdmin",
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::AdminAction(AdminAction::AllAdminActions)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Vec::new()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::KmsAction(KmsAction::AllActions)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Vec::new()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::S3Action(S3Action::AllActions)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::S3("*".into())]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::S3ExpressAction(crate::policy::action::S3ExpressAction::AllActions)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(vec![Resource::All]),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                        Statement {
-                            sid: "".into(),
-                            effect: Effect::Allow,
-                            actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
-                            not_actions: ActionSet(Default::default()),
-                            resources: ResourceSet(Vec::new()),
-                            conditions: Functions::default(),
-                            ..Default::default()
-                        },
-                    ],
-                },
+                canned_policy(vec![
+                    allow(vec![Action::AdminAction(AdminAction::AllAdminActions)], Vec::new()),
+                    allow(vec![Action::KmsAction(KmsAction::AllActions)], Vec::new()),
+                    allow(vec![Action::S3Action(S3Action::AllActions)], vec![Resource::S3("*".into())]),
+                    allow(
+                        vec![Action::S3ExpressAction(crate::policy::action::S3ExpressAction::AllActions)],
+                        vec![Resource::All],
+                    ),
+                    assume_role_allow(),
+                ]),
             ),
             // KMS role templates. They deliberately carry no S3 or admin grants, so an
             // operator combines one with a data-plane policy ("readwrite,KMSKeyUser").
@@ -731,54 +617,42 @@ pub mod default {
             // shares kms:Configure with backend configuration, so it stays there too.
             (
                 KMS_KEY_ADMINISTRATOR,
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        // Separation of duties: a key administrator governs a key's
-                        // lifecycle but is never able to encrypt or decrypt with it.
-                        kms_allow(vec![
-                            Action::KmsAction(KmsAction::DescribeKeyAction),
-                            Action::KmsAction(KmsAction::ListKeysAction),
-                            Action::KmsAction(KmsAction::EnableKeyAction),
-                            Action::KmsAction(KmsAction::DisableKeyAction),
-                            Action::KmsAction(KmsAction::RotateKeyAction),
-                            Action::KmsAction(KmsAction::DeleteKeyAction),
-                        ]),
-                        assume_role_allow(),
-                    ],
-                },
+                canned_policy(vec![
+                    // Separation of duties: a key administrator governs a key's
+                    // lifecycle but is never able to encrypt or decrypt with it.
+                    kms_allow(vec![
+                        Action::KmsAction(KmsAction::DescribeKeyAction),
+                        Action::KmsAction(KmsAction::ListKeysAction),
+                        Action::KmsAction(KmsAction::EnableKeyAction),
+                        Action::KmsAction(KmsAction::DisableKeyAction),
+                        Action::KmsAction(KmsAction::RotateKeyAction),
+                        Action::KmsAction(KmsAction::DeleteKeyAction),
+                    ]),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 KMS_KEY_USER,
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        // The two actions the SSE-KMS data path evaluates, plus the
-                        // metadata read a client needs to tell which key it is using.
-                        kms_allow(vec![
-                            Action::KmsAction(KmsAction::GenerateDataKeyAction),
-                            Action::KmsAction(KmsAction::DecryptAction),
-                            Action::KmsAction(KmsAction::DescribeKeyAction),
-                        ]),
-                        assume_role_allow(),
-                    ],
-                },
+                canned_policy(vec![
+                    // The two actions the SSE-KMS data path evaluates, plus the
+                    // metadata read a client needs to tell which key it is using.
+                    kms_allow(vec![
+                        Action::KmsAction(KmsAction::GenerateDataKeyAction),
+                        Action::KmsAction(KmsAction::DecryptAction),
+                        Action::KmsAction(KmsAction::DescribeKeyAction),
+                    ]),
+                    assume_role_allow(),
+                ]),
             ),
             (
                 KMS_AUDITOR,
-                Policy {
-                    id: "".into(),
-                    version: DEFAULT_VERSION.into(),
-                    statements: vec![
-                        kms_allow(vec![
-                            Action::KmsAction(KmsAction::DescribeKeyAction),
-                            Action::KmsAction(KmsAction::ListKeysAction),
-                        ]),
-                        assume_role_allow(),
-                    ],
-                },
+                canned_policy(vec![
+                    kms_allow(vec![
+                        Action::KmsAction(KmsAction::DescribeKeyAction),
+                        Action::KmsAction(KmsAction::ListKeysAction),
+                    ]),
+                    assume_role_allow(),
+                ]),
             ),
         ]
     });
