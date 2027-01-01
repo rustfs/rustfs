@@ -8397,32 +8397,48 @@ async fn a_start_that_nobody_comes_back_to_is_given_up_unless_the_target_names_i
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn a_canceled_site_resync_does_not_wait_for_a_damaged_bucket() {
+    use crate::admin::storage_api::config::{delete_admin_config, save_admin_config};
     let env = site_resync_env("site_resync_damaged").await;
-    let bucket = "damaged-bucket-metadata";
-    let arn = admitted_site_resync_run(&env, bucket, "run").await;
-    let mut intact = metadata_sys::get_config_from_disk(bucket)
-        .await
-        .expect("read the bucket metadata");
-    crate::admin::storage_api::config::save_admin_config(env.ecstore.clone(), &intact.save_file_path(), b"damaged".to_vec())
-        .await
-        .expect("damage the bucket metadata");
+    for (bucket, loses_incarnation) in [("damaged-bucket-metadata", false), ("lost-bucket-incarnation", true)] {
+        let arn = admitted_site_resync_run(&env, bucket, "run").await;
+        let mut intact = metadata_sys::get_config_from_disk(bucket)
+            .await
+            .expect("read the bucket metadata");
+        let incarnation_path = format!("buckets/{bucket}/.bucket-incarnation");
+        if loses_incarnation {
+            // This node still has the incarnation in its cache.
+            delete_admin_config(env.ecstore.clone(), &incarnation_path)
+                .await
+                .expect("lose the bucket incarnation");
+        } else {
+            save_admin_config(env.ecstore.clone(), &intact.save_file_path(), b"damaged".to_vec())
+                .await
+                .expect("damage the bucket metadata");
+        }
 
-    let mut status = recorded_site_resync(bucket, &arn);
-    status.op_type = SITE_REPL_RESYNC_CANCEL.to_string();
-    let status = refresh_site_resync_status_at(status, &PeerInfo::default(), OffsetDateTime::now_utc()).await;
-    assert_eq!(status.buckets[0].status, "failed", "{}", status.buckets[0].err_detail);
-    assert_eq!(status.state, "failed");
-    assert_eq!(
-        saved_site_resync_run(bucket, &arn).await.resync_status,
-        replication::ResyncStatusType::ResyncCanceled
-    );
+        let refused = start_site_bucket_resync(bucket, &arn, "another").await;
+        assert_eq!(refused.status, "failed", "{bucket}: {}", refused.err_detail);
+        let mut status = recorded_site_resync(bucket, &arn);
+        status.op_type = SITE_REPL_RESYNC_CANCEL.to_string();
+        let status = refresh_site_resync_status_at(status, &PeerInfo::default(), OffsetDateTime::now_utc()).await;
+        assert_eq!(status.buckets[0].status, "failed", "{bucket}: {}", status.buckets[0].err_detail);
+        assert_eq!(status.state, "failed", "{bucket}");
+        assert_eq!(
+            saved_site_resync_run(bucket, &arn).await.resync_status,
+            replication::ResyncStatusType::ResyncCanceled,
+            "{bucket}"
+        );
 
-    intact
-        .save_with_store(env.ecstore.clone())
-        .await
-        .expect("repair the bucket metadata");
-    let next = start_site_bucket_resync(bucket, &arn, "next").await;
-    assert_eq!(next.status, "running", "{}", next.err_detail);
+        intact
+            .save_with_store(env.ecstore.clone())
+            .await
+            .expect("repair the bucket metadata");
+        save_admin_config(env.ecstore.clone(), &incarnation_path, intact.bucket_incarnation_id.as_bytes().to_vec())
+            .await
+            .expect("repair the bucket incarnation");
+        let next = start_site_bucket_resync(bucket, &arn, "next").await;
+        assert_eq!(next.status, "running", "{bucket}: {}", next.err_detail);
+    }
 }
 
 /// rustfs/backlog#2489: the resync manifest picks the derived rule's

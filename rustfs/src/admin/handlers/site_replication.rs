@@ -6233,6 +6233,17 @@ fn site_bucket_resync_error_can_pass(err: &StorageError) -> bool {
     replication::resync_start_conflict_id(err).is_none() && replication::is_transient_bucket_resync_error(err)
 }
 
+/// The reason why the metadata of a bucket could not be locked. The lock reports a missing incarnation like a read that may
+/// succeed later, so the stored metadata tells whether it is damaged.
+fn site_bucket_resync_lock_error(bucket: &str, err: StorageError) -> BoxFuture<'_, StorageError> {
+    Box::pin(async move {
+        match metadata_sys::get_config_from_disk(bucket).await {
+            Err(stored) if !site_bucket_resync_error_can_pass(&stored) => stored,
+            _ => err,
+        }
+    })
+}
+
 /// The result of a start or a cancel of the run `resync_id` that met `err`. The bucket stays `pending` if a later request
 /// can still do it, and is given up otherwise.
 fn unfinished_site_bucket_resync<'a>(
@@ -6308,9 +6319,8 @@ fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id:
         let transaction_guard = match metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await {
             Ok(guard) => guard,
             Err(err) => {
-                bucket_status = unfinished_site_bucket_resync(bucket_status, resync_id, &err).await;
-                bucket_status.err_detail = "replication target metadata transaction lock is unavailable".to_string();
-                return bucket_status;
+                let err = site_bucket_resync_lock_error(bucket, err).await;
+                return unfinished_site_bucket_resync(bucket_status, resync_id, &err).await;
             }
         };
 
@@ -6411,7 +6421,10 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
         };
         let expected_incarnation_id = match metadata_sys::capture_bucket_metadata_incarnation(bucket).await {
             Ok(incarnation_id) => incarnation_id,
-            Err(err) => return unfinished_site_bucket_resync(bucket_status, resync_id, &err).await,
+            Err(err) => {
+                let err = site_bucket_resync_lock_error(bucket, err).await;
+                return unfinished_site_bucket_resync(bucket_status, resync_id, &err).await;
+            }
         };
         let targets_guard = lock_bucket_targets_metadata(bucket).await;
 
