@@ -148,6 +148,7 @@ impl RealScenario {
 
     fn commit_request(&self, base: &TableEntry, candidate: &str, commit_id: &str) -> TableCommitRequest {
         TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: self.fixture.bucket.clone(),
             namespace: NAMESPACE.into(),
             table: TABLE.into(),

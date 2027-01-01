@@ -90,6 +90,7 @@ where
             }
         }
 
+        let mut proven_superseded_drifted = BTreeSet::<(&str, &str)>::new();
         for (table_id, entry) in &active {
             let Some(commits) = logs.get(table_id) else {
                 continue;
@@ -117,6 +118,11 @@ where
                         recovery.reason,
                     )));
                 }
+                if recovery.recovery_state == TableCommitRecoveryState::Superseded
+                    && recovery.idempotency_index_status == TableCommitIdempotencyIndexStatus::Stale
+                {
+                    proven_superseded_drifted.insert((table_id.as_str(), commit.commit_id.as_str()));
+                }
             }
         }
 
@@ -124,19 +130,33 @@ where
         // would miss an index whose commit record disappeared. Dropped-table
         // history can remain in object backing; retain valid paired records
         // without inventing a current pointer or comparing a rename tombstone.
+        let receipts_match = |table_id: &str, commit: &CommitLogEntry, indexed: &CommitLogEntry| {
+            indexed == commit
+                || (self.paths.scope == CatalogScope::Table
+                    && proven_superseded_drifted.contains(&(table_id, commit.commit_id.as_str()))
+                    && crate::commit::staged_idempotency_has_only_timestamp_drift(commit, indexed))
+        };
         for (table_id, commits) in &logs {
             for commit in commits.values() {
                 let Some(key) = commit.idempotency_key.as_ref() else {
                     continue;
                 };
-                if indexes.get(table_id).and_then(|records| records.get(key)) != Some(commit) {
+                if !indexes
+                    .get(table_id)
+                    .and_then(|records| records.get(key))
+                    .is_some_and(|indexed| receipts_match(table_id, commit, indexed))
+                {
                     return Err(backup_commit_recovery_required("commit log has no identical idempotency receipt"));
                 }
             }
         }
         for (table_id, records) in &indexes {
             for indexed in records.values() {
-                if logs.get(table_id).and_then(|commits| commits.get(&indexed.commit_id)) != Some(indexed) {
+                if !logs
+                    .get(table_id)
+                    .and_then(|commits| commits.get(&indexed.commit_id))
+                    .is_some_and(|commit| receipts_match(table_id, commit, indexed))
+                {
                     return Err(backup_commit_recovery_required("idempotency receipt has no identical commit log"));
                 }
             }

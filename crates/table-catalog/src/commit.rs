@@ -231,16 +231,42 @@ pub fn table_commit_recovery_entry_from_history(
 ) -> TableCommitRecoveryEntry {
     let mut entry = table_commit_recovery_entry(table, commit_log, idempotency_commit, history.proves_committed(commit_log));
     if entry.recovery_state == TableCommitRecoveryState::ManualReview
-        && matches!(
+        && (matches!(
             entry.idempotency_index_status,
             TableCommitIdempotencyIndexStatus::NotRequired | TableCommitIdempotencyIndexStatus::Matches
-        )
+        ) || (!history.vector_entry
+            && table.version == TABLE_CATALOG_ENTRY_VERSION
+            && table.vector_head_binding.is_none()
+            && entry.idempotency_index_status == TableCommitIdempotencyIndexStatus::Stale
+            && idempotency_commit.is_some_and(|indexed| staged_idempotency_has_only_timestamp_drift(commit_log, indexed))))
         && let Some(winner) = history.proven_superseding_commit(commit_log)
     {
         entry.recovery_state = TableCommitRecoveryState::Superseded;
         entry.reason = format!("staged request lost CAS to reachable committed successor {}", winner.commit_id);
     }
     entry
+}
+
+pub(crate) fn staged_idempotency_has_only_timestamp_drift(commit_log: &CommitLogEntry, indexed: &CommitLogEntry) -> bool {
+    if commit_log.version != TABLE_CATALOG_ENTRY_VERSION
+        || commit_log.vector_commit_binding.is_some()
+        || commit_log.vector_resource_mutation.is_some()
+        || !matches!(commit_log.status, CommitLogStatus::Staged)
+        || !matches!(indexed.status, CommitLogStatus::Staged)
+        || !commit_logs_share_recovery_payload(indexed, commit_log)
+        || indexed.created_at != commit_log.created_at
+    {
+        return false;
+    }
+    let Some(commit_updated_at) = parse_table_catalog_update_time(commit_log.updated_at.as_deref()) else {
+        return false;
+    };
+    match indexed.updated_at.as_deref() {
+        None => true,
+        Some(raw) => {
+            parse_table_catalog_update_time(Some(raw)).is_some_and(|indexed_updated_at| indexed_updated_at < commit_updated_at)
+        }
+    }
 }
 
 pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitLogEntry) -> bool {
@@ -255,6 +281,7 @@ pub fn commit_logs_share_recovery_payload(left: &CommitLogEntry, right: &CommitL
         && left.new_version_token == right.new_version_token
         && left.previous_metadata_location == right.previous_metadata_location
         && left.new_metadata_location == right.new_metadata_location
+        && left.request_fingerprint == right.request_fingerprint
         && left.requirements == right.requirements
         && left.writer == right.writer
 }
@@ -594,7 +621,19 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
         encoding.number(u64::from(version));
     }
     encoding.bytes(prepared.legacy_requirements())?;
+    // Preserve existing prepared digests, including all persisted Vector bindings.
+    if let Some(fingerprint) = prepared.request_fingerprint() {
+        encoding.text(fingerprint)?;
+    }
     Ok(CatalogRequestDigest::from_bytes(encoding.0.finalize().into()))
+}
+
+/// Missing fingerprints are compatible during rolling upgrades; two present fingerprints must agree.
+pub fn optional_request_fingerprints_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
 }
 
 pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCatalogCommit, table_id: &str) -> bool {
@@ -606,7 +645,8 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
         && log.expected_version_token == request.expected_version_token
         && log.previous_metadata_location == request.expected_metadata_location
         && log.new_metadata_location == request.new_metadata_location
-        && log.writer == request.writer;
+        && log.writer == request.writer
+        && optional_request_fingerprints_compatible(log.request_fingerprint.as_deref(), prepared.request_fingerprint());
     if !fields_match {
         return false;
     }
@@ -625,6 +665,7 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
                     .vector_resource_mutation()
                     .map_or(2, VectorResourceMutationBinding::entry_version)
                 && log.vector_resource_mutation.as_ref() == prepared.vector_resource_mutation()
+                && log.request_fingerprint.is_none()
                 && log.requirements.is_empty()
                 && VectorCommitBindingV1::from_prepared(prepared).ok().as_ref() == log.vector_commit_binding.as_ref()
         }
@@ -643,6 +684,7 @@ pub struct CatalogCommitFields {
     pub expected_metadata_location: String,
     pub new_metadata_location: String,
     pub writer: Option<String>,
+    pub request_fingerprint: Option<String>,
 }
 impl CatalogCommitFields {
     pub fn from_prepared(prepared: &PreparedCatalogCommit) -> Self {
@@ -662,6 +704,7 @@ impl CatalogCommitFields {
                 .to_string(),
             new_metadata_location: prepared.candidate_metadata().object_key().as_str().to_string(),
             writer: prepared.writer().map(str::to_string),
+            request_fingerprint: prepared.request_fingerprint().map(str::to_owned),
         }
     }
 
@@ -856,6 +899,10 @@ impl<'a> CatalogCommitInput<'a> {
                     && log.previous_metadata_location == fields.expected_metadata_location
                     && log.new_metadata_location == fields.new_metadata_location
                     && log.writer == fields.writer
+                    && optional_request_fingerprints_compatible(
+                        log.request_fingerprint.as_deref(),
+                        fields.request_fingerprint.as_deref(),
+                    )
                     && compatibility.matches_values(&log.requirements)
             }
         }

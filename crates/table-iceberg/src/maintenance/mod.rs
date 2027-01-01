@@ -19,6 +19,7 @@ mod object;
 mod periodic;
 mod periodic_runtime;
 mod planner;
+pub(crate) mod post_commit_cleanup;
 mod recovery;
 
 pub use compaction::*;
@@ -28,6 +29,7 @@ pub use periodic_runtime::{
     IcebergPeriodicMaintenanceRuntimeExt, PeriodicMaintenanceConfig, PeriodicMaintenanceRuntime, finish_owned_pass,
 };
 pub use planner::*;
+pub use post_commit_cleanup::*;
 pub use recovery::*;
 
 pub fn validate_table_snapshot_expiration_config(config: &TableSnapshotExpirationConfig) -> TableCatalogStoreResult<()> {
