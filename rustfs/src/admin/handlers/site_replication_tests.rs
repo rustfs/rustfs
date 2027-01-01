@@ -10198,6 +10198,53 @@ fn site_resync_read_ignores_progress_for_another_target_bucket_or_run() {
     ));
 }
 
+/// A bucket ends with the run that took its target. A run that is not known to have come later may only hold the target
+/// until this one is admitted, so the bucket stays open.
+#[test]
+fn site_resync_read_ends_a_bucket_only_for_a_run_that_came_later() {
+    let (_, status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    let created = OffsetDateTime::from_unix_timestamp(1_000).expect("creation time");
+    let before = Some(created - time::Duration::SECOND);
+    let after = Some(created + time::Duration::SECOND);
+    let observe = |recorded: &str, name: &str, resync_status, start_time| {
+        let mut bucket = ResyncBucketStatus {
+            status: recorded.into(),
+            ..status.buckets[0].clone()
+        };
+        let mut live = replication::BucketReplicationResyncStatus::default();
+        live.targets_map.insert(
+            bucket.target_arn.clone(),
+            replication::TargetReplicationResyncStatus {
+                resync_id: "run-2".into(),
+                bucket: name.into(),
+                resync_status,
+                start_time,
+                ..Default::default()
+            },
+        );
+        let changed = observe_open_site_resync_bucket(&mut bucket, "run-1", Some(created), &live);
+        assert_eq!(changed, bucket.status != recorded);
+        assert_eq!(bucket.completed_at.is_some(), changed);
+        (bucket.status, bucket.updated_at)
+    };
+    let active = replication::ResyncStatusType::ResyncPending;
+    let ended = replication::ResyncStatusType::ResyncCompleted;
+    for recorded in ["pending", "running"] {
+        for (state, start, updated) in [
+            (active, after, after),
+            (ended, after, after),
+            (ended, None, Some(OffsetDateTime::UNIX_EPOCH)),
+        ] {
+            assert_eq!(observe(recorded, "photos", state, start), ("failed".to_string(), updated));
+        }
+        for (state, start) in [(active, before), (active, None), (ended, before)] {
+            assert_eq!(observe(recorded, "photos", state, start).0, recorded);
+        }
+        assert_eq!(observe(recorded, "other", active, after).0, recorded);
+    }
+    assert_eq!(observe("conflict", "photos", active, after).0, "conflict");
+}
+
 #[test]
 fn site_resync_read_uses_observed_progress_without_changing_the_snapshot_clock() {
     let (_, mut status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");

@@ -9,7 +9,7 @@ use super::{
     AdminAction, AdminRequest, AdminResponse, ApiError, BucketOperations, BucketOptions, Operation, Params, PeerInfo, S3Error,
     S3Result, SITE_REPL_RESYNC_CANCEL, SITE_REPL_RESYNC_START, SRResyncOpStatus, SiteReplicationLifecycleGuard,
     SiteReplicationState, app_context_from_envelope, cancel_recorded_site_bucket_resync, current_deployment_id,
-    current_replication_pool_handle, load_site_replication_state, observe_site_resync_bucket, owned_json_response,
+    current_replication_pool_handle, load_site_replication_state, observe_open_site_resync_bucket, owned_json_response,
     persist_site_resync_status, read_site_resync_status, recorded_site_resync_status, reject_site_replicator_on_public_admin,
     settle_site_bucket_resync_start, site_bucket_resync_manifest_entry, site_bucket_resync_preceded, site_resync_is_active,
     start_site_bucket_resync, summarize_peer_error_detail, summarize_site_resync_progress, summarize_site_resync_status,
@@ -237,8 +237,6 @@ async fn cancel(store: &Arc<ECStore>, state: &SiteReplicationState, local: &str,
     let (peer, mut status) = recorded_site_resync_status(state.clone(), local, run)?;
     let previous = snapshot(state, local, &peer)?;
     let pool = current_replication_pool_handle().ok_or_else(unavailable)?;
-    // Unlike GET, cancellation cannot proceed on a recorded snapshot when
-    // a target has since been claimed by a different bucket resync.
     let mut changed = false;
     let created = status.created_at;
     for bucket in &mut status.buckets {
@@ -249,15 +247,19 @@ async fn cancel(store: &Arc<ECStore>, state: &SiteReplicationState, local: &str,
             .get_bucket_resync_status(&bucket.bucket)
             .await
             .map_err(|_| unavailable())?;
+        if observe_open_site_resync_bucket(bucket, run, created, &live) {
+            status.updated_at = status.updated_at.max(bucket.updated_at);
+            changed = true;
+            continue;
+        }
+        // Unlike GET, cancellation cannot proceed on a recorded snapshot while
+        // a different bucket resync works on a target and is not known to have
+        // come later. An open bucket passes once that resync has ended.
         if live.targets_map.get(&bucket.target_arn).is_some_and(|target| {
             (!target.resync_id.is_empty() && target.resync_id != run && !site_bucket_resync_preceded(target, created))
                 || (!target.bucket.is_empty() && target.bucket != bucket.bucket)
         }) {
             return Err(etag_mismatch());
-        }
-        if observe_site_resync_bucket(bucket, run, &live) {
-            status.updated_at = status.updated_at.max(bucket.updated_at);
-            changed = true;
         }
     }
     if changed {

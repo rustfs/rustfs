@@ -35,6 +35,45 @@ fn fixture() -> SRResyncOpStatus {
     status
 }
 
+/// Saves `status` as the site resync from `local` to the site `remote`.
+async fn save_site_state(local: &str, status: &SRResyncOpStatus) -> SiteReplicationState {
+    let mut state = SiteReplicationState::default();
+    for (id, endpoint) in [
+        (local, "http://local.example.test:9000"),
+        ("remote", "http://remote.example.test:9000"),
+    ] {
+        state.peers.insert(
+            id.to_owned(),
+            PeerInfo {
+                deployment_id: id.to_owned(),
+                endpoint: endpoint.to_owned(),
+                ..Default::default()
+            },
+        );
+    }
+    state.resync_status.insert("remote".to_owned(), status.clone());
+    save_site_replication_state(&state).await.expect("seed the site state");
+    load_site_replication_state().await.expect("read the site state")
+}
+
+/// Drives `plan` like a request that holds the lock of its attempt.
+async fn drive(store: Arc<ECStore>, mut plan: Plan) -> Plan {
+    with_config_object_write_lock(store, "site-resync-v5-test.lock".to_owned(), move |guard| {
+        Box::pin(async move { plan.drive(&guard).await.map(|()| plan) })
+    })
+    .await
+    .expect("lock the attempt")
+    .expect("drive the plan")
+}
+
+fn bucket_states(status: &SRResyncOpStatus) -> Vec<(&str, &str)> {
+    status
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.bucket.as_str(), bucket.status.as_str()))
+        .collect()
+}
+
 #[test]
 fn exact_site_and_bucket_selection_is_unambiguous_and_canonical() {
     let parse = |value| serde_json::from_value::<Create>(value).unwrap().command();
@@ -200,12 +239,7 @@ async fn a_bucket_that_cannot_be_started_at_the_create_does_not_keep_the_run_ope
         let locked = acquire_bucket_metadata_transaction_lock(bucket)
             .await
             .expect("lock the bucket metadata");
-        let plan = with_config_object_write_lock(env.ecstore.clone(), "site-resync-v5-test.lock".to_owned(), move |guard| {
-            Box::pin(async move { plan.drive(&guard).await.map(|()| plan) })
-        })
-        .await
-        .expect("lock the attempt")
-        .expect("drive the create");
+        let plan = drive(env.ecstore.clone(), plan).await;
         drop(locked);
 
         for bucket in &plan.status.buckets {
@@ -222,6 +256,69 @@ async fn a_bucket_that_cannot_be_started_at_the_create_does_not_keep_the_run_ope
         assert_eq!(recorded.resync_status["remote"].state, "failed");
     });
     temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
+}
+
+/// This API records the progress of a bucket only when it starts or cancels one, so another run can take the target of a
+/// bucket that the record still has open. The bucket ends with that. Otherwise the operation would stay active for good: a
+/// cancel would be refused as out of date, and so would be a new operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_later_run_ends_its_bucket_and_the_others_can_still_be_canceled() {
+    let env = site_resync_env("site_resync_v5_superseded").await;
+    let store = &env.ecstore;
+    let local = current_deployment_id().expect("deployment ID");
+    let read = async |run: &str| {
+        let (peer, mut status) = read_site_resync_status(run).await.expect("read the run");
+        let (_, page, _) = first_page(store.id, &peer, &mut status).expect("show the run");
+        (status, page["etag"].as_str().expect("entity tag").to_owned())
+    };
+    let created = OffsetDateTime::now_utc() - time::Duration::SECOND;
+    let mut status = fixture();
+    let run = status.resync_id.clone();
+    let recorded = status.buckets.remove(0);
+    let (taken, open) = ("taken-by-a-later-run", "still-open");
+    for (bucket, saved) in [(taken, "later"), (open, run.as_str())] {
+        let target_arn = admitted_site_resync_run(&env, bucket, saved).await;
+        status.buckets.push(ResyncBucketStatus {
+            bucket: bucket.to_owned(),
+            target_arn,
+            ..recorded.clone()
+        });
+    }
+
+    // A run that is at work and may be the older one does not show what became of the bucket.
+    status.created_at = Some(OffsetDateTime::now_utc() + time::Duration::HOUR);
+    let state = save_site_state(&local, &status).await;
+    let (shown, tag) = read(&run).await;
+    assert_eq!(bucket_states(&shown), [(open, "pending"), (taken, "running")]);
+    let Err(error) = cancel(store, &state, &local, &run, &tag).await else {
+        panic!("the other run may be the older one");
+    };
+    assert_eq!(error.code().as_str(), "EtagMismatch");
+
+    status.created_at = Some(created);
+    let state = save_site_state(&local, &status).await;
+    let (shown, tag) = read(&run).await;
+    assert_eq!(bucket_states(&shown), [(open, "pending"), (taken, "failed")]);
+    let plan = cancel(store, &state, &local, &run, &tag)
+        .await
+        .expect("cancel with the tag of the read");
+    let plan = drive(store.clone(), plan).await;
+    assert_eq!(bucket_states(&plan.status), [(open, "canceled"), (taken, "failed")]);
+    assert_eq!(plan.status.state, "failed");
+    let later = saved_site_resync_run(taken, &status.buckets[0].target_arn).await;
+    assert_eq!(later.resync_id, "later");
+    assert_eq!(later.resync_status, ResyncStatusType::ResyncPending);
+
+    // No cancel is needed if nothing else is open.
+    status.buckets.truncate(1);
+    let state = save_site_state(&local, &status).await;
+    let (shown, _) = read(&run).await;
+    assert_eq!(shown.state, "failed");
+    let next = create(store, &state, &local, "remote".to_owned(), Some(vec![taken.to_owned()]))
+        .await
+        .expect("create the next run");
+    assert_eq!(next.status.generation, status.generation + 1);
 }
 
 proptest! {

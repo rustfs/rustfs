@@ -6550,6 +6550,57 @@ fn observe_site_resync_bucket(
     true
 }
 
+/// Ends the record of an open bucket whose target a later run has taken, so that the operation does not wait for a run that
+/// is gone. The saved state holds one run for a target, and another is admitted only after that one has ended. Nothing of
+/// the operation is therefore at work there, whether its own run was replaced or never admitted.
+///
+/// The start of the other run and `created_at` may come from the clocks of two nodes. Their order is right as long as these
+/// clocks differ by less than the time between the two events. Otherwise a bucket that only waits for its start ends as
+/// `failed`, or a bucket stays open until a cancel after the end of the other run. Neither touches the other run. An ended
+/// run without a known order counts as later, as it does in [`refresh_site_resync_status_at`].
+fn supersede_site_resync_bucket(
+    bucket: &mut ResyncBucketStatus,
+    resync_id: &str,
+    created_at: Option<OffsetDateTime>,
+    live: &replication::BucketReplicationResyncStatus,
+) -> bool {
+    let Some(run) = live.targets_map.get(&bucket.target_arn) else {
+        return false;
+    };
+    let came_later = if site_bucket_resync_is_active(run.resync_status) {
+        run.start_time
+            .zip(created_at)
+            .is_some_and(|(started, created)| started > created)
+    } else {
+        !site_bucket_resync_preceded(run, created_at)
+    };
+    if !matches!(bucket.status.as_str(), "pending" | "running" | "started")
+        || run.resync_id.is_empty()
+        || run.resync_id == resync_id
+        || (!run.bucket.is_empty() && run.bucket != bucket.bucket)
+        || !came_later
+    {
+        return false;
+    }
+    bucket.status = "failed".to_string();
+    bucket.err_detail = "recorded resync operation was superseded by a later bucket resync".to_string();
+    // Not the current time: every read has to return the same snapshot.
+    bucket.updated_at = bucket.updated_at.max(run.start_time);
+    bucket.completed_at = bucket.updated_at;
+    true
+}
+
+/// Brings the record of an open bucket up to date with the saved resync state. The read and the cancel of the v5 admin API
+/// both use this: a cancel is accepted only if it computes the entity tag that the read returned.
+fn observe_open_site_resync_bucket(
+    bucket: &mut ResyncBucketStatus,
+    resync_id: &str,
+    created_at: Option<OffsetDateTime>,
+    live: &replication::BucketReplicationResyncStatus,
+) -> bool {
+    observe_site_resync_bucket(bucket, resync_id, live) || supersede_site_resync_bucket(bucket, resync_id, created_at, live)
+}
+
 /// Read one site run without admitting, recovering or persisting bucket work.
 /// Only recorded progress timestamps contribute to the returned snapshot.
 pub(super) async fn read_site_resync_status(resync_id: &str) -> S3Result<(String, SRResyncOpStatus)> {
@@ -6570,7 +6621,7 @@ pub(super) async fn read_site_resync_status(resync_id: &str) -> S3Result<(String
             .get_bucket_resync_status(&bucket.bucket)
             .await
             .map_err(|_| s3_error!(ServiceUnavailable, "site resync progress is unavailable"))?;
-        if observe_site_resync_bucket(bucket, resync_id, &live) {
+        if observe_open_site_resync_bucket(bucket, resync_id, status.created_at, &live) {
             status.updated_at = status.updated_at.max(bucket.updated_at);
             changed = true;
         }
