@@ -47,6 +47,7 @@ fn entry() -> TableEntry {
         updated_at: None,
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
     }
 }

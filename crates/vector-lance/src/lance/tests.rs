@@ -915,6 +915,7 @@ async fn catalog_fixture_with_layout(legacy: bool) -> CatalogFixture {
     .unwrap();
     let resource = resource_identity();
     let mut entry = TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -2437,6 +2438,7 @@ async fn distance_catalog_fixture(metric: super::VectorDistanceMetric, dimension
     .unwrap();
     let resource = resource_identity();
     let mut entry = TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,

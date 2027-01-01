@@ -3932,7 +3932,10 @@ async fn rest_idempotency_executor_handles_concurrency_transient_5xx_ttl_and_buc
 #[tokio::test]
 #[serial_test::serial]
 async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_advertised_endpoints() {
-    temp_env::async_with_vars([(crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("object"))], async {
+    temp_env::async_with_vars([
+        (crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("object")),
+        (crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, Some("true")),
+    ], async {
         let (_temp_dir, _disks, object_store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
         object_store
             .make_bucket("warehouse", &MakeBucketOptions::default())
@@ -5011,7 +5014,7 @@ async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_adverti
             serde_json::from_slice::<serde_json::Value>(&rgb2).unwrap()
         );
 
-        // Endpoint 7: DropTable -> 204 + replay 204, query mismatch (`?purgeRequested=true`) -> 422, fresh `?purgeRequested=true` -> 406 + replay 406.
+        // Endpoint 7: DropTable -> 204 + replay 204, query mismatch (`?purgeRequested=true`) -> 422, fresh `?purgeRequested=true` -> 204 + replay 204.
         let k_drop_tbl = "550e8400-e29b-41d4-a716-000000000007";
         for _ in 0..2 {
             let dt = call_op(
@@ -5040,32 +5043,21 @@ async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_adverti
         .expect_err("reusing DropTable key with different purgeRequested query must return 422");
         assert_eq!(purge_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
 
-        let k_purge_406 = "550e8400-e29b-41d4-a716-000000000406";
+        let k_purge = "550e8400-e29b-41d4-a716-000000000406";
         for _ in 0..2 {
-            let purge_err = call_op(
+            let purged = call_op(
                 &DROP_TABLE_HANDLER,
                 "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
                 Method::DELETE,
                 "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas?purgeRequested=true".to_string(),
                 (admin_ak, admin_sk),
-                vec![k_purge_406],
+                vec![k_purge],
                 None,
             )
             .await
-            .expect_err("purgeRequested=true returns and replays 406");
-            assert_eq!(purge_err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNSUPPORTED_OPERATION.into()));
+            .expect("purgeRequested=true succeeds and replays");
+            assert_eq!(purged.into_parts().0, StatusCode::NO_CONTENT);
         }
-        call_op(
-            &DROP_TABLE_HANDLER,
-            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-            Method::DELETE,
-            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
-            (admin_ak, admin_sk),
-            vec![],
-            None,
-        )
-        .await
-        .expect("drop staged_ctas");
 
         // Endpoints 9, 10, 11: CreateView (200), ReplaceView (200), DropView (204).
         let k_view_create = "550e8400-e29b-41d4-a716-000000000009";

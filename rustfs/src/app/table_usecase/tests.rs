@@ -2110,6 +2110,7 @@ fn list_tables_response_uses_rest_identifier_shape() {
     let namespace = crate::table_catalog::Namespace::parse("analytics.daily_events").expect("namespace should parse");
     let response = list_tables_response_from_entries(
         vec![crate::table_catalog::TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,
@@ -2395,6 +2396,7 @@ async fn rest_list_pagination_covers_namespaces_tables_and_views() {
             updated_at: None,
         });
         store.tables.lock().await.push(crate::table_catalog::TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,
@@ -2583,6 +2585,7 @@ async fn table_exists_status_uses_head_rest_semantics() {
 
     store
         .create_table(crate::table_catalog::TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,
@@ -6130,6 +6133,7 @@ async fn rolling_upgrade_initial_publication_fences_old_and_new_data_plane_write
             .expect("data-file discovery should succeed")
     );
     let entry = crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -7348,6 +7352,354 @@ async fn rename_request_cancellation_finishes_the_persisted_bucket_fence() {
         .await
         .expect("subsequent ordinary rename succeeds");
     assert!(store.load_table("warehouse", "analytics", "events").await.unwrap().is_some());
+}
+
+async fn keyed_table_purge(backend: &TestTableCatalogObjectBackend, scope: &str, key: &str) -> S3Result<()> {
+    use crate::app::table_usecase::idempotency::{
+        RestMutationRequestDescriptor, RestMutationResponsePayload, execute_catalog_mutation_with_purge_target,
+    };
+    use crate::table_catalog::{ConfiguredTableCatalogStore, ObjectTableCatalogStore};
+    let bucket = "warehouse";
+    let caller = trusted_table_commit_backend(backend);
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    let store = ConfiguredTableCatalogStore::ObjectBacked(ObjectTableCatalogStore::new(backend.clone()));
+    let descriptor = RestMutationRequestDescriptor {
+        operation_label: "table drop",
+        idempotency_key: Some(key.to_string()),
+        warehouse: bucket.to_string(),
+        principal_scope: scope.to_string(),
+        method: "DELETE",
+        canonical_operation_path: "/namespaces/analytics/tables/events".into(),
+        canonical_query: "purgeRequested=true".into(),
+        body_for_fingerprint: None,
+        supervise_without_idempotency: true,
+    };
+    execute_catalog_mutation_with_purge_target(
+        store,
+        descriptor,
+        Some((namespace.public_name(), "events".to_string())),
+        move |store, target| async move {
+            purge_table_in_store(&store, &caller, bucket, &namespace, "events", target.as_deref()).await?;
+            Ok(RestMutationResponsePayload::EmptyNoContent)
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn explicit_table_purge_retry_after_lost_receipt_never_targets_recreated_table() {
+    use crate::table_catalog::{ObjectTableCatalogStore, TableCatalogObjectBackend, TableCatalogStore};
+
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "warehouse";
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    let table = crate::table_catalog::IdentifierSegment::parse("events").expect("table");
+    let current = crate::table_catalog::default_table_metadata_file_path(&namespace, &table, "00001.metadata.json");
+    seed_object_table_for_metadata_maintenance(&store, &backend, bucket, &namespace, &table, current.clone()).await;
+    backend
+        .put_json(bucket, &current, serde_json::json!({"table-uuid": "table-uuid", "snapshots": []}))
+        .await;
+    let mut replacement = store
+        .load_table(bucket, "analytics", "events")
+        .await
+        .expect("read")
+        .expect("table");
+    let scope = "a".repeat(64);
+    let key = "550e8400-e29b-41d4-a716-000000000407";
+    let receipt = store.paths.rest_idempotency_entry_path(bucket, &scope, key);
+    let purge = || keyed_table_purge(&backend, &scope, key);
+    // First write binds the table. Lose the second write, after its deletion.
+    backend.fail_put_attempt(store.catalog_bucket(), &receipt, 2).await;
+    purge().await.expect("purge succeeds despite a lost final receipt");
+    assert!(backend.read_object(bucket, &current).await.expect("read").is_none());
+    assert_eq!(backend.put_attempt_count(store.catalog_bucket(), &receipt).await, 2);
+
+    replacement.table_id = "second-table".into();
+    replacement.table_uuid = "second-uuid".into();
+    replacement.warehouse_location = "s3://warehouse/tables/second-table".into();
+    store.create_table(replacement.clone()).await.expect("recreate");
+    backend
+        .put_json(bucket, &current, serde_json::json!({"table-uuid": "second-uuid", "snapshots": []}))
+        .await;
+    let before = backend
+        .read_object(bucket, &current)
+        .await
+        .expect("replacement data")
+        .expect("metadata");
+    let error = purge().await.expect_err("stale request cannot purge the replacement");
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    let reloaded = store
+        .load_table(bucket, "analytics", "events")
+        .await
+        .expect("reload")
+        .expect("new table");
+    assert_eq!(reloaded.table_uuid, replacement.table_uuid);
+    assert_eq!(
+        backend
+            .read_object(bucket, &current)
+            .await
+            .expect("data")
+            .expect("replacement"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn explicit_table_purge_keeps_its_identity_until_commit_cleanup_finishes() {
+    use crate::table_catalog::{ConfiguredTableCatalogStore, TableCatalogObjectBackend, TableCatalogStore};
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "warehouse";
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    let table = crate::table_catalog::IdentifierSegment::parse("events").expect("table");
+    let version = |name| crate::table_catalog::default_table_metadata_file_path(&namespace, &table, name);
+    let current = version("00002.metadata.json");
+    let previous = version("00001.metadata.json");
+    let loser = version("loser.metadata.json");
+    seed_object_table_for_metadata_maintenance(&store, &backend, bucket, &namespace, &table, current.clone()).await;
+    for key in [&previous, &current, &loser] {
+        backend
+            .put_json(bucket, key, serde_json::json!({"table-uuid": "table-uuid", "snapshots": []}))
+            .await;
+    }
+    for (id, target, token) in [("winner", &current, "token-v1"), ("loser", &loser, "token-loser")] {
+        let log = store.paths.commit_log_entry_path(bucket, "table-id", id);
+        backend
+            .put_json(
+                store.catalog_bucket(),
+                &log,
+                serde_json::json!({
+                    "version": crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION, "commit_id": id,
+                    "table_id": "table-id", "operation": "append", "expected_version_token": "token-v0",
+                    "new_version_token": token, "previous_metadata_location": previous, "new_metadata_location": target,
+                    "status": "STAGED", "requirements": []
+                }),
+            )
+            .await;
+    }
+    let winner = store.paths.commit_log_entry_path(bucket, "table-id", "winner");
+    backend.fail_delete_attempt(store.catalog_bucket(), &winner, 1).await;
+    let configured = ConfiguredTableCatalogStore::ObjectBacked(store.clone());
+    let caller = trusted_table_commit_backend(&backend);
+    purge_table_in_store(&configured, &caller, bucket, &namespace, "events", None)
+        .await
+        .expect_err("injected history failure");
+    assert!(backend.read_object(bucket, &previous).await.expect("previous").is_none());
+    assert!(backend.read_object(bucket, &current).await.expect("current").is_none());
+    assert!(backend.read_object(bucket, &loser).await.expect("CAS loser").is_some());
+    let recovered = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let (tombstone, _) = recovered
+        .read_table_with_etag_unlocked(bucket, &namespace, &table)
+        .await
+        .expect("read pending table")
+        .expect("reserved name");
+    assert_eq!(tombstone.state, crate::table_catalog::TableCatalogEntryState::Deleting);
+    assert!(tombstone.purge.is_some());
+    recovered
+        .drop_namespace(bucket, "analytics")
+        .await
+        .expect_err("purge must protect the namespace");
+    let mut replacement = tombstone.clone();
+    replacement.purge = None;
+    replacement.state = crate::table_catalog::TableCatalogEntryState::Active;
+    replacement.table_id = "other-table".into();
+    replacement.table_uuid = "other-uuid".into();
+    recovered
+        .create_table(replacement)
+        .await
+        .expect_err("name must remain reserved");
+    let configured = ConfiguredTableCatalogStore::ObjectBacked(recovered.clone());
+    purge_table_in_store(&configured, &caller, bucket, &namespace, "events", None)
+        .await
+        .expect("history cleanup retry");
+    assert!(
+        backend
+            .read_object(store.catalog_bucket(), &winner)
+            .await
+            .expect("read receipt")
+            .is_none()
+    );
+    assert!(
+        backend
+            .read_object(bucket, &loser)
+            .await
+            .expect("unpublished version")
+            .is_some()
+    );
+    recovered
+        .drop_namespace(bucket, "analytics")
+        .await
+        .expect("namespace released");
+}
+
+#[tokio::test]
+async fn explicit_table_purge_resumes_only_the_authorized_snapshot_graph() {
+    use crate::table_catalog::{ConfiguredTableCatalogStore, TableCatalogObjectBackend, TableCatalogStore};
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "warehouse";
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    let table = crate::table_catalog::IdentifierSegment::parse("events").expect("table");
+    let current = crate::table_catalog::default_table_metadata_file_path(&namespace, &table, "00002.metadata.json");
+    seed_object_table_for_metadata_maintenance(&store, &backend, bucket, &namespace, &table, current.clone()).await;
+    let key = "tables/table-id/data/part.parquet";
+    let unrelated = "tables/table-id/data/keep.parquet";
+    let list = "tables/table-id/metadata/snap-10.avro";
+    let manifest = "tables/table-id/metadata/manifest-snap-10.avro";
+    seed_test_snapshot_manifest(
+        &backend,
+        bucket,
+        &format!("s3://warehouse/{list}"),
+        10,
+        1,
+        &[(&format!("s3://warehouse/{key}"), 0, 1, 10, 1)],
+    )
+    .await;
+    backend.put_bytes(bucket, unrelated, vec![11]).await;
+    backend
+        .put_json(
+            bucket,
+            &current,
+            serde_json::json!({
+                "table-uuid": "table-uuid",
+                "snapshots": [{"snapshot-id": 10, "manifest-list": format!("s3://warehouse/{list}")}]
+            }),
+        )
+        .await;
+    let configured = ConfiguredTableCatalogStore::ObjectBacked(store.clone());
+    let caller = trusted_table_commit_backend(&backend);
+    purge_table_in_store(&configured, &caller, bucket, &namespace, "events", Some("previous-table"))
+        .await
+        .expect_err("a pending idempotency receipt must never purge the new owner");
+    let old = TableCommitObjectBackend::rolling_upgrade(backend.clone());
+    purge_table_in_store(&configured, &old, bucket, &namespace, "events", None)
+        .await
+        .expect_err("fleet gate");
+    let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let restricted = TableCommitObjectBackend::test(backend.clone(), calls.clone(), Some(key.to_owned()));
+    purge_table_in_store(&configured, &restricted, bucket, &namespace, "events", None)
+        .await
+        .expect_err("delete denied");
+    assert!(
+        calls
+            .lock()
+            .await
+            .iter()
+            .any(|(object, action)| object == key && *action == S3Action::DeleteObjectAction)
+    );
+    for object in [&*current, list, manifest, key, unrelated] {
+        assert!(backend.read_object(bucket, object).await.expect("read before drop").is_some(), "{object}");
+    }
+    // A lost acknowledgement leaves the frozen plan durable. A plain DROP
+    // cannot cancel it and a newly written object must not join it.
+    let entry = store
+        .load_table(bucket, "analytics", "events")
+        .await
+        .expect("read")
+        .expect("table");
+    let index = crate::table_catalog::table_warehouse_index_entry(&entry).expect("warehouse index");
+    let index_key = store.paths.warehouse_index_entry_path(bucket, &index.warehouse_object_prefix);
+    let mut different = index.clone();
+    different.table_id = "other-table".into();
+    backend
+        .put_json(store.catalog_bucket(), &index_key, serde_json::json!(different))
+        .await;
+    purge_table_in_store(&configured, &caller, bucket, &namespace, "events", None)
+        .await
+        .expect_err("a conflicting warehouse reservation must stop all deletes");
+    for object in [&*current, list, manifest, key, unrelated] {
+        assert!(backend.read_object(bucket, object).await.expect("read").is_some());
+    }
+    backend
+        .put_json(store.catalog_bucket(), &index_key, serde_json::json!(index))
+        .await;
+
+    let first = [&*current, list, manifest, key].into_iter().min().expect("first planned key");
+    let prior = backend
+        .read_object(bucket, first)
+        .await
+        .expect("read old revision")
+        .expect("first object");
+    let scope = "b".repeat(64);
+    let retry = || keyed_table_purge(&backend, &scope, "550e8400-e29b-41d4-a716-000000000408");
+    backend.fail_after_next_delete(bucket, first).await;
+    retry().await.expect_err("ambiguous delete");
+    assert!(
+        backend
+            .read_object(bucket, first)
+            .await
+            .expect("lost acknowledgement")
+            .is_none()
+    );
+    store
+        .drop_table(bucket, "analytics", "events")
+        .await
+        .expect_err("explicit retry required");
+    assert!(
+        store
+            .load_table(bucket, "analytics", "events")
+            .await
+            .expect("normal read")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .purge_target_table_id(bucket, "analytics", "events")
+            .await
+            .expect("resume identity")
+            .as_deref(),
+        Some("table-id")
+    );
+    // Normal access during an interrupted purge must retain the warehouse
+    // reservation, including the repair-on-read and index-miss paths.
+    let owner = store
+        .resolve_table_data_plane_resource(bucket, unrelated)
+        .await
+        .expect("lookup");
+    let reserved = backend
+        .read_object(store.catalog_bucket(), &index_key)
+        .await
+        .expect("read index");
+    let mut other = entry.clone();
+    other.table = "replacement".into();
+    other.table_id = "other-table".into();
+    other.table_uuid = "other-uuid".into();
+    let overlap = store.ensure_table_warehouse_location_available(&other).await;
+    assert!(reserved.is_some(), "repair removed a pending purge's warehouse index");
+    assert_eq!(owner.expect("reserved resource").table_id, entry.table_id);
+    assert!(matches!(overlap, Err(crate::table_catalog::TableCatalogStoreError::Conflict(_))));
+    backend.put_bytes(bucket, first, prior.data).await;
+    let replacement = backend
+        .read_object(bucket, first)
+        .await
+        .expect("replacement")
+        .expect("new body");
+    assert_eq!(replacement.etag, prior.etag);
+    assert_ne!(replacement.body_revision, prior.body_revision);
+    retry().await.expect_err("replacement must be protected");
+    assert!(backend.read_object(bucket, first).await.expect("replacement").is_some());
+    backend.delete_object(bucket, first).await.expect("remove test replacement");
+    retry().await.expect("resume purge");
+    retry().await.expect("replay successful purge");
+    for object in [&*current, list, manifest, key] {
+        assert!(backend.read_object(bucket, object).await.expect("read after purge").is_none(), "{object}");
+    }
+    assert!(
+        backend
+            .read_object(bucket, unrelated)
+            .await
+            .expect("unrelated file")
+            .is_some()
+    );
+    assert!(
+        store
+            .load_table(bucket, "analytics", "events")
+            .await
+            .expect("table lookup")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -15074,6 +15426,7 @@ fn table_metadata_location_for_catalog_accepts_only_the_table_bucket() {
 
 fn table_entry_for_credentials() -> crate::table_catalog::TableEntry {
     crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -16248,6 +16601,7 @@ async fn seed_object_table_for_metadata_maintenance(
         .expect("namespace entry should seed");
     store
         .create_table(crate::table_catalog::TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,
@@ -16538,6 +16892,7 @@ async fn load_table_rejects_invalid_persisted_metadata() {
 #[test]
 fn table_format_upgrade_accepts_historical_v1_metadata_and_rejects_downgrade() {
     let entry = crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,

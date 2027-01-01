@@ -431,6 +431,12 @@ define_table_catalog_store! {
 
     async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>>;
 
+    /// Bind a purge retry without making a partially deleted table visible to readers.
+    async fn purge_target_table_id(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<String>> {
+        Ok(self.load_table(table_bucket, namespace, table).await?.map(|entry| entry.table_id))
+    }
+
+
     async fn rename_table(
         &self,
         table_bucket: &str,
@@ -981,6 +987,7 @@ impl TableCatalogLockGuard {
 
 #[derive(Clone, Default)]
 pub struct TableCatalogObjectMutationFence {
+    expected_bucket_incarnation: Option<Uuid>,
     signals: Vec<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
 }
 
@@ -988,6 +995,7 @@ impl TableCatalogObjectMutationFence {
     pub fn from_signals(signals: impl IntoIterator<Item = Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>>) -> Self {
         Self {
             signals: signals.into_iter().flatten().collect(),
+            expected_bucket_incarnation: None,
         }
     }
 
@@ -1055,6 +1063,13 @@ pub(crate) fn catalog_list_next_continuation(
         ));
     }
     Ok(Some(next))
+}
+
+/// Plans and reauthorizes an explicit purge while the catalog holds the
+/// table and bucket publication locks. Implementations must prove ownership.
+#[async_trait::async_trait]
+pub trait TablePurgePlanner: Sync {
+    async fn prepare(&self, entry: &TableEntry) -> TableCatalogStoreResult<BTreeMap<String, TablePurgeObject>>;
 }
 
 #[async_trait::async_trait]
@@ -1568,6 +1583,11 @@ impl TableCatalogObjectPaths {
     }
 
     fn validate_table_entry(&self, entry: &TableEntry) -> TableCatalogStoreResult<()> {
+        if entry.purge.is_some() && (self.scope != CatalogScope::Table || entry.state != TableCatalogEntryState::Deleting) {
+            return Err(TableCatalogStoreError::Invalid(
+                "purge inventory requires a deleting Iceberg table".into(),
+            ));
+        }
         if self.scope == CatalogScope::Table {
             return validate_table_entry_version_and_id(entry);
         }
@@ -2523,6 +2543,7 @@ where
             return Err(TableCatalogStoreError::Internal("catalog delete has no namespace owner".to_string()));
         }
         let mut options = ObjectOptions {
+            expected_bucket_incarnation_id: fence.expected_bucket_incarnation,
             no_lock: true,
             http_preconditions: Some(HTTPPreconditions {
                 if_match: Some(expected_etag.to_string()),

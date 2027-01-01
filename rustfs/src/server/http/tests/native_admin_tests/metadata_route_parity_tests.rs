@@ -211,6 +211,7 @@ async fn seed_table_bucket(env: &rustfs_test_utils::TestECStoreEnv) {
             table: "orders".to_owned(),
             table_id: "table-id".to_owned(),
             table_uuid: uuid::Uuid::new_v4().to_string(),
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,

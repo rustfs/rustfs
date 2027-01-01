@@ -286,7 +286,7 @@ pub struct RestDropTableHandler {}
 
 #[async_trait::async_trait]
 impl Operation for RestDropTableHandler {
-    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let warehouse = warehouse_from_params(&params)?;
         let namespace = namespace_from_params(&params)?;
         let table = table_name_from_params(&params)?;
@@ -295,8 +295,12 @@ impl Operation for RestDropTableHandler {
         let principal_scope = principal.idempotency_principal_scope();
         let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         let purge_requested = rest_purge_requested_from_query(req.uri())?;
+        if purge_requested {
+            install_table_catalog_s3_request_info(&mut req, &principal)?;
+        }
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let store = table_catalog_store_from_envelope(req.envelope())?;
+        let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
+        let store = table_catalog_store_from_backend(metadata_backend.clone())?;
         let descriptor = RestMutationRequestDescriptor {
             operation_label: "table drop",
             idempotency_key,
@@ -306,20 +310,26 @@ impl Operation for RestDropTableHandler {
             canonical_operation_path: format!("/namespaces/{}/tables/{table}", namespace.public_name()),
             canonical_query: format!("purgeRequested={purge_requested}"),
             body_for_fingerprint: None,
-            supervise_without_idempotency: false,
+            supervise_without_idempotency: purge_requested,
         };
-        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
-            if purge_requested {
-                return Err(iceberg_rest_error(
-                    ICEBERG_ERROR_UNSUPPORTED_OPERATION,
-                    StatusCode::NOT_ACCEPTABLE,
-                    "purgeRequested=true is not supported",
-                ));
-            }
-            drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
-            Ok(RestMutationResponsePayload::EmptyNoContent)
-        })
-        .await
+        let purge_target = purge_requested.then(|| (namespace.public_name(), table.clone()));
+        let payload = crate::app::table_usecase::idempotency::execute_catalog_mutation_with_purge_target(
+            store,
+            descriptor,
+            purge_target,
+            move |store, target| async move {
+                if purge_requested {
+                    let caller = TableCommitObjectBackend::for_request(metadata_backend, req);
+                    let result = purge_table_in_store(&store, &caller, &warehouse, &namespace, &table, target.as_deref()).await;
+                    caller.finish(result).await?;
+                } else {
+                    drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
+                }
+                Ok(RestMutationResponsePayload::EmptyNoContent)
+            },
+        )
+        .await?;
+        payload_into_admin_response(payload)
     }
 }
 
