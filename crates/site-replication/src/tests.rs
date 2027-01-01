@@ -5424,23 +5424,24 @@ async fn a_bucket_deletion_names_its_sender_on_the_wire_only() {
             .expect("first delivery");
 
         let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
-        for path in [&recorded, &make] {
+        let replayed = replayed_bucket_delete_path(&recorded, None);
+        for path in [&replayed, &make] {
             let body = serde_json::json!({});
             let sent = send_retry_request_if_peer_current(&TEST_HOST, &target, &transport, path, "access", "secret", body).await;
             assert!(sent.expect("replay"), "the peer is a member");
         }
-        recorded
+        (recorded, replayed)
     };
     let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
-    let recorded = RETRY_CONFIG
+    let (recorded, replayed) = RETRY_CONFIG
         .scope(retry_config(&target, &endpoint, 1), temp_env::async_with_vars(loopback, deliver))
         .await;
 
     assert!(!recorded.contains("origin="), "{recorded}");
-    let deletion = format!("PUT {recorded}&origin={} HTTP/1.1", local.deployment_id);
+    let deletion = |path: &str| format!("PUT {path}&origin={} HTTP/1.1", local.deployment_id);
     assert_eq!(
         *requests.lock().expect("recorded requests"),
-        [deletion.clone(), deletion, format!("PUT {make} HTTP/1.1")]
+        [deletion(&recorded), deletion(&replayed), format!("PUT {make} HTTP/1.1")]
     );
 }
 

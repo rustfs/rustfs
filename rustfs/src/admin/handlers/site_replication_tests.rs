@@ -619,7 +619,7 @@ fn every_setting_that_a_user_can_make_keeps_a_bucket() {
         metadata
             .update_config_at(config, document.as_bytes().to_vec(), updated_at)
             .expect(config);
-        has_settings_since(&metadata, since)
+        metadata.has_settings_since(since)
     };
     let later = since + time::Duration::seconds(1);
     for (config, document) in [
@@ -663,7 +663,7 @@ fn every_setting_that_a_user_can_make_keeps_a_bucket() {
     let mut metadata = BucketMetadata::new("photos");
     metadata.replication_config_xml = b"<ReplicationConfiguration/>".to_vec();
     metadata.replication_config_updated_at = later;
-    assert!(!has_settings_since(&metadata, since), "replication.xml");
+    assert!(!metadata.has_settings_since(since), "replication.xml");
 }
 
 /// Puts this site in a group. A test acts as a peer of it with the credentials.
@@ -694,19 +694,17 @@ async fn replay_bucket_deletion(
     recreated_at: Option<OffsetDateTime>,
 ) -> S3Result<AdminResponse> {
     let text = |at: OffsetDateTime| at.format(&time::format_description::well_known::Rfc3339).expect("time");
-    let mut query = form_urlencoded::Serializer::new(String::new());
-    query
-        .append_pair("bucket", bucket)
-        .append_pair("operation", SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE)
-        .append_pair("deletedAt", &text(deleted_at));
-    if let Some(recreated_at) = recreated_at {
-        query.append_pair("recreatedAt", &text(recreated_at));
-    }
-    let uri = format!("/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}", query.finish());
-    let request = crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
-        .credentials(&peer.access_key, &peer.secret_key, None)
-        .body("{}".to_string())
-        .build();
+    let request = {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair("bucket", bucket)
+            .append_pair("operation", SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE)
+            .append_pair("deletedAt", &text(deleted_at));
+        if let Some(recreated_at) = recreated_at {
+            query.append_pair("recreatedAt", &text(recreated_at));
+        }
+        peer_request(peer, &format!("bucketOperations?{}", query.finish()), "{}".to_string())
+    };
     SRPeerBucketOpsHandler {}.call(request, Params::new()).await
 }
 
@@ -728,8 +726,9 @@ async fn a_replayed_bucket_deletion_keeps_a_bucket_with_a_new_default_retention(
         metadata_sys::update(bucket, "object-lock.xml", document.into_bytes())
     };
     set_object_lock("").await.expect("what the replay of a creation writes");
+    let stored = metadata_sys::get_config_from_disk(bucket).await.expect("metadata");
     assert!(
-        !bucket_has_settings_since(bucket, deleted_at).await.expect("metadata"),
+        !stored.has_settings_since(deleted_at),
         "Object Lock without a rule is no setting of a user"
     );
     set_object_lock("<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule>")
@@ -784,6 +783,79 @@ async fn a_replayed_bucket_deletion_keeps_a_bucket_that_a_third_site_uses_again(
     clear_seeded_state().await;
 }
 
+/// The replay finds the old bucket. While it waits for its turn, that one is deleted and a new one made.
+#[tokio::test]
+#[serial]
+async fn a_replayed_bucket_deletion_keeps_a_bucket_that_is_made_again_meanwhile() {
+    use crate::storage_api::site_replication::{NamespaceLocking as _, get_lock_acquire_timeout};
+    let peer = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let bucket = "made-again-during-the-replay";
+    let options = MakeBucketOptions::default();
+    store.make_bucket(bucket, &options).await.expect("old bucket");
+    let deleted_at = OffsetDateTime::now_utc();
+
+    let fence = store
+        .new_ns_lock(bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
+        .await
+        .expect("lock")
+        .get_write_lock(get_lock_acquire_timeout())
+        .await
+        .expect("first lock of a deletion");
+    let mut replay = tokio::spawn(async move { replay_bucket_deletion(&peer, bucket, deleted_at, None).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut replay).await.is_err(),
+        "the replay waits for the lock"
+    );
+    store
+        .delete_bucket_with_notification_under_publication_lock(bucket, false)
+        .await
+        .expect("delete the old bucket");
+    store.make_bucket(bucket, &options).await.expect("new bucket");
+    drop(fence);
+
+    replay
+        .await
+        .expect("replay")
+        .expect("the peer has nothing left to delete here");
+    store
+        .get_bucket_info(bucket, &BucketOptions::default())
+        .await
+        .expect("the new bucket stays");
+    clear_seeded_state().await;
+}
+
+/// Without its time a deletion is carried out on whatever bucket has the name.
+#[tokio::test]
+#[serial]
+async fn a_bucket_deletion_with_an_unreadable_time_is_refused() {
+    let peer = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let bucket = "deleted-at-an-unreadable-time";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("bucket");
+    for operation in [
+        "delete-bucket",
+        "force-delete-bucket",
+        SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE,
+    ] {
+        let route = format!("bucketOperations?bucket={bucket}&operation={operation}&deletedAt=yesterday");
+        let request = peer_request(&peer, &route, "{}".to_string());
+        let err = SRPeerBucketOpsHandler {}
+            .call(request, Params::new())
+            .await
+            .expect_err("unreadable time");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{operation}");
+    }
+    store
+        .get_bucket_info(bucket, &BucketOptions::default())
+        .await
+        .expect("the bucket stays");
+    clear_seeded_state().await;
+}
+
 /// Lets a third site, `site-c`, join the group of [`join_group_as_seen_by_a_peer`].
 async fn add_third_site_to_the_group() {
     update_site_replication_state(|state| {
@@ -815,12 +887,21 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
     let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
     let deletion = |operation: &str, bucket: &str, origin: Option<&str>| {
         let origin = origin.map(|origin| format!("&origin={origin}")).unwrap_or_default();
-        let route = format!("bucketOperations?bucket={bucket}&operation={operation}{origin}");
+        let deleted_at = match operation {
+            SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE => "&deletedAt=2999-01-01T00:00:00Z",
+            _ => "",
+        };
+        let route = format!("bucketOperations?bucket={bucket}&operation={operation}{deleted_at}{origin}");
         let request = peer_request(&credentials, &route, "{}".to_string());
         async move { SRPeerBucketOpsHandler {}.call(request, Params::new()).await }
     };
 
-    for operation in ["delete-bucket", "force-delete-bucket", "purge-deleted-bucket"] {
+    for operation in [
+        "delete-bucket",
+        "force-delete-bucket",
+        "purge-deleted-bucket",
+        SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE,
+    ] {
         add_third_site_to_the_group().await;
         let bucket = format!("sender-left-{operation}");
         let options = MakeBucketOptions::default();
