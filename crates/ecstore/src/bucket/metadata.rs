@@ -2015,6 +2015,14 @@ impl BucketMetadata {
     }
 }
 
+/// The error for stored metadata that cannot be used. Its kind tells it apart from a read that may succeed later.
+fn damaged_metadata_error<E>(error: E) -> Error
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 pub(crate) async fn load_bucket_incarnation(api: Arc<ECStore>, bucket: &str) -> Result<Option<Uuid>> {
     let path = format!("{BUCKET_META_PREFIX}/{bucket}/{BUCKET_INCARNATION_FILE}");
     let data = match read_config_preserve_empty(api, &path).await {
@@ -2022,10 +2030,10 @@ pub(crate) async fn load_bucket_incarnation(api: Arc<ECStore>, bucket: &str) -> 
         Err(Error::ConfigNotFound) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let incarnation =
-        Uuid::from_slice(&data).map_err(|err| Error::other(format!("persisted bucket incarnation is invalid: {err}")))?;
+    let incarnation = Uuid::from_slice(&data)
+        .map_err(|err| damaged_metadata_error(format!("persisted bucket incarnation is invalid: {err}")))?;
     if incarnation.is_nil() {
-        return Err(Error::other("persisted bucket incarnation is nil"));
+        return Err(damaged_metadata_error("persisted bucket incarnation is nil"));
     }
     Ok(Some(incarnation))
 }
@@ -2104,7 +2112,7 @@ async fn load_bucket_metadata_inner(
         }
         if let Some(incarnation) = incarnation {
             if !bm.bucket_incarnation_id.is_nil() && bm.bucket_incarnation_id != incarnation {
-                return Err(Error::other("bucket incarnation sidecar does not match bucket metadata"));
+                return Err(damaged_metadata_error("bucket incarnation sidecar does not match bucket metadata"));
             }
             bm.bucket_incarnation_id = incarnation;
             bm.bucket_incarnation_sidecar = true;
@@ -2115,7 +2123,7 @@ async fn load_bucket_metadata_inner(
                 && (bm.is_uncommitted_creation_intent()
                     || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
             if !allow_missing_sidecar {
-                return Err(Error::other(MissingIncarnationSidecar(bucket.to_owned())));
+                return Err(damaged_metadata_error(MissingIncarnationSidecar(bucket.to_owned())));
             }
             bm.bucket_incarnation_sidecar = false;
         }
@@ -2152,11 +2160,9 @@ async fn read_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> Result<BucketM
 
     let data = read_config_preserve_empty(api, &file_path).await?;
 
-    BucketMetadata::check_header(&data)?;
-
-    let bm = BucketMetadata::unmarshal(&data[4..])?;
-
-    Ok(bm)
+    BucketMetadata::check_header(&data)
+        .and_then(|()| BucketMetadata::unmarshal(&data[4..]))
+        .map_err(|err| damaged_metadata_error(std::io::Error::from(err)))
 }
 fn _write_time<S>(t: &OffsetDateTime, s: S) -> std::result::Result<S::Ok, S::Error>
 where

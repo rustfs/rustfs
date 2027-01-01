@@ -8392,6 +8392,39 @@ async fn a_start_that_nobody_comes_back_to_is_given_up_unless_the_target_names_i
     temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
 }
 
+/// Damaged metadata does not come right by itself. A cancelled operation that waited for it would keep every other bucket
+/// from being resynced. The run of the damaged bucket must end as well, or it would block the bucket once it is repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_canceled_site_resync_does_not_wait_for_a_damaged_bucket() {
+    let env = site_resync_env("site_resync_damaged").await;
+    let bucket = "damaged-bucket-metadata";
+    let arn = admitted_site_resync_run(&env, bucket, "run").await;
+    let mut intact = metadata_sys::get_config_from_disk(bucket)
+        .await
+        .expect("read the bucket metadata");
+    crate::admin::storage_api::config::save_admin_config(env.ecstore.clone(), &intact.save_file_path(), b"damaged".to_vec())
+        .await
+        .expect("damage the bucket metadata");
+
+    let mut status = recorded_site_resync(bucket, &arn);
+    status.op_type = SITE_REPL_RESYNC_CANCEL.to_string();
+    let status = refresh_site_resync_status_at(status, &PeerInfo::default(), OffsetDateTime::now_utc()).await;
+    assert_eq!(status.buckets[0].status, "failed", "{}", status.buckets[0].err_detail);
+    assert_eq!(status.state, "failed");
+    assert_eq!(
+        saved_site_resync_run(bucket, &arn).await.resync_status,
+        replication::ResyncStatusType::ResyncCanceled
+    );
+
+    intact
+        .save_with_store(env.ecstore.clone())
+        .await
+        .expect("repair the bucket metadata");
+    let next = start_site_bucket_resync(bucket, &arn, "next").await;
+    assert_eq!(next.status, "running", "{}", next.err_detail);
+}
+
 /// rustfs/backlog#2489: the resync manifest picks the derived rule's
 /// target, never an operator target to the same peer; without a derived
 /// rule it falls back to the same-name shape.

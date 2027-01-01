@@ -9434,6 +9434,56 @@ mod tests {
         assert!(err.to_string().contains("sidecar is missing"));
     }
 
+    /// A caller that repeats a failed read has to give up on a bucket whose stored metadata stays unusable.
+    #[tokio::test]
+    async fn damaged_bucket_metadata_is_told_apart_from_a_failed_read() {
+        use crate::config::com::{read_config_preserve_empty, save_config};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "damaged-metadata";
+        let mut metadata = BucketMetadata::new(bucket);
+        metadata
+            .save_with_store(store.clone())
+            .await
+            .expect("persist metadata without sidecar");
+        let metadata_path = metadata.save_file_path();
+        let sidecar_path = format!(
+            "{}/{bucket}/{}",
+            crate::disk::BUCKET_META_PREFIX,
+            crate::bucket::metadata::BUCKET_INCARNATION_FILE
+        );
+        let intact = read_config_preserve_empty(store.clone(), &metadata_path)
+            .await
+            .expect("read the stored metadata");
+        let incarnation = metadata.bucket_incarnation_id.as_bytes().to_vec();
+
+        for (damage, stored, sidecar) in [
+            ("no sidecar", intact.clone(), None),
+            ("invalid sidecar", intact.clone(), Some(vec![1; 15])),
+            ("nil sidecar", intact.clone(), Some(Uuid::nil().as_bytes().to_vec())),
+            ("sidecar of another bucket", intact.clone(), Some(Uuid::new_v4().as_bytes().to_vec())),
+            ("empty metadata", Vec::new(), Some(incarnation.clone())),
+            ("unknown format", b"damaged".to_vec(), Some(incarnation.clone())),
+            ("truncated metadata", intact[..intact.len() / 2].to_vec(), Some(incarnation)),
+        ] {
+            save_config(store.clone(), &metadata_path, stored)
+                .await
+                .expect("store the metadata");
+            if let Some(sidecar) = sidecar {
+                save_config(store.clone(), &sidecar_path, sidecar)
+                    .await
+                    .expect("store the sidecar");
+            }
+            let error = load_bucket_metadata_parse(store.clone(), bucket, false)
+                .await
+                .expect_err(damage);
+            assert!(
+                matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData),
+                "{damage}: {error:?}"
+            );
+        }
+    }
+
     /// rustfs/rustfs#8003: the legacy migration writes the incarnation sidecar
     /// before `.metadata.bin`. A crash or lost namespace lease between the two
     /// left every pre-existing bucket answering 500 on every request, with no
