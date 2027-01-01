@@ -44,7 +44,7 @@ use rustfs_policy::{
     arn::ARN,
     auth::{self, UserIdentity, is_secret_key_valid, jwt_sign},
     format::Format,
-    policy::{Policy, PolicyDoc, canonical_policy_json, default::DEFAULT_POLICIES, iam_policy_claim_name_sa},
+    policy::{Policy, PolicyDoc, default::DEFAULT_POLICIES, iam_policy_claim_name_sa},
 };
 use rustfs_utils::{get_env_opt_str, path::path_join_buf};
 use serde::{Deserialize, Serialize};
@@ -1218,7 +1218,7 @@ where
     async fn update_service_account_inner(
         &self,
         name: &str,
-        opts: UpdateServiceAccountOpts,
+        mut opts: UpdateServiceAccountOpts,
         source: Option<OffsetDateTime>,
         allow_past_expiration: bool,
     ) -> Result<OffsetDateTime> {
@@ -1236,11 +1236,12 @@ where
             WriteOrder::Write(updated_at) => updated_at,
             WriteOrder::Superseded(stored) => return Ok(stored),
         };
+        // With equal times what arrives is taken, see `order_edit`. Only a disabled account stays disabled.
+        if source.is_some() && ui.update_at == source && ui.credentials.status == auth::ACCOUNT_OFF {
+            opts.status = None;
+        }
 
         let u = Self::updated_service_account(name, ui.credentials.clone(), opts, updated_at, allow_past_expiration)?;
-        if source.is_some() && ui.update_at == source && service_account_rank(&ui) > service_account_rank(&u) {
-            return Ok(updated_at);
-        }
         self.api
             .save_derived_identity(&u.credentials.access_key, UserType::Svc, u.clone(), &self.cache, Some(&ui))
             .await?;
@@ -3671,24 +3672,6 @@ fn last_change_of_user(cache: &CacheState, name: &str) -> Option<OffsetDateTime>
     let accounts = cache.users.values().filter(|user| user.credentials.parent_user == name);
     let accounts = accounts.filter_map(|account| account.update_at).max();
     user.max(mapping).max(groups).max(accounts)
-}
-
-/// What decides between two versions of a service account that have the same time. A disabled one wins.
-fn service_account_rank(account: &UserIdentity) -> impl Ord {
-    let credentials = &account.credentials;
-    // Each site encodes the policy anew, with its sets in no fixed order.
-    let policy = get_claims_from_token_with_secret_allow_expired(&credentials.session_token, &credentials.secret_key)
-        .ok()
-        .and_then(|claims| serde_json::from_str(claims.get(SESSION_POLICY_NAME_EXTRACTED)?.as_str()?).ok())
-        .map(canonical_policy_json);
-    (
-        credentials.status != auth::ACCOUNT_ON,
-        credentials.secret_key.clone(),
-        policy,
-        credentials.expiration.map(OffsetDateTime::unix_timestamp),
-        credentials.name.clone().unwrap_or_default(),
-        credentials.description.clone().unwrap_or_default(),
-    )
 }
 
 fn filter_policies(cache: &Cache, policy_name: &str, bucket_name: &str) -> (String, Policy) {

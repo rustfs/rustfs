@@ -826,6 +826,64 @@ async fn durable_iam_state_a_deletion_wins_over_a_change_with_the_same_time_in_b
     clear_seeded_state().await;
 }
 
+/// This site missed a change of the secret. The next change names the status or name only, but gives the whole record its time.
+/// The snapshot that the other site still has to send carries the right secret under the same time.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_snapshot_repairs_a_secret_that_was_missed_here() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let status = rustfs_madmin::AccountStatus::Enabled;
+    // The old secret sorts after the new one.
+    let (old, new) = ("z-missed-old-secret", "a-missed-new-secret");
+    let (user, account) = ("sr-missed-user", "sr-missed-account");
+    let complete_account = |secret: &str, minutes| {
+        let mut item = sr_service_account_create_item(user, account, "on", at(minutes));
+        let create = item.svc_acc_change.as_mut().and_then(|change| change.create.as_mut());
+        create.expect("create item").secret_key = secret.to_string();
+        item
+    };
+    let renamed_account = SRIAMItem {
+        svc_acc_change: Some(SRSvcAccChange {
+            update: Some(rustfs_madmin::SRSvcAccUpdate {
+                access_key: account.to_string(),
+                name: "renamed".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..sr_item("service-account", at(2))
+    };
+
+    for item in [
+        sr_user_item(user, Some(user_req(old, status.clone())), at(0)),
+        complete_account(old, 0),
+        sr_user_item(user, Some(user_req("", status.clone())), at(2)),
+        renamed_account,
+    ] {
+        apply_iam_item(item).await.expect("change from the other site");
+    }
+    for name in [user, account] {
+        let stored = iam.get_user(name).await.expect("identity");
+        assert_eq!((stored.credentials.secret_key.as_str(), stored.update_at), (old, Some(at(2))), "{name}");
+    }
+
+    for item in [
+        sr_user_item(user, Some(user_req(new, status)), at(2)),
+        complete_account(new, 2),
+    ] {
+        apply_iam_item(item).await.expect("snapshot of the other site");
+    }
+    for name in [user, account] {
+        let stored = iam.get_user(name).await.expect("identity");
+        assert_eq!((stored.credentials.secret_key.as_str(), stored.update_at), (new, Some(at(2))), "{name}");
+    }
+    clear_seeded_state().await;
+}
+
 /// The deletion was made through another node or before a restart, so only the site state has its time.
 #[tokio::test]
 #[serial]
