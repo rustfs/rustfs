@@ -177,6 +177,13 @@ fn verify_node_mutation_body<T: CanonicalMutationBody>(request: &Request<T>, ope
         .map_err(|err| Status::permission_denied(format!("{operation} authentication failed: {err}")))
 }
 
+fn parse_bucket_incarnation(bytes: &[u8]) -> Result<Uuid, Status> {
+    Uuid::from_slice(bytes)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))
+}
+
 fn require_incarnation_body_digest<T>(request: &Request<T>) -> Result<(), Status> {
     if request
         .metadata()
@@ -1848,6 +1855,23 @@ fn observe_scoped_dirty_usage_ack<'a>(
     })
 }
 
+// Tonic's async trait returns a boxed future. Box the native disk handler directly so
+// it stays lazy and owns the request without an extra async state machine.
+// Keep RPC-specific checks in explicit methods.
+macro_rules! delegate_disk_rpcs {
+    ($($method:ident($input:ty) -> $output:ty => $handler:ident;)+) => {
+        $(
+            fn $method<'node, 'rpc>(&'node self, request: Request<$input>) -> BoxFuture<'rpc, Result<Response<$output>, Status>>
+            where
+                'node: 'rpc,
+                Self: 'rpc,
+            {
+                Box::pin(self.$handler(request))
+            }
+        )+
+    };
+}
+
 #[tonic::async_trait]
 impl Node for NodeService {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
@@ -1911,13 +1935,7 @@ impl Node for NodeService {
     ) -> Result<Response<HealBucketResponse>, Status> {
         require_incarnation_body_digest(&request)?;
         verify_node_signal_body(&request, "heal bucket at incarnation")?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_heal_bucket(request).await
     }
 
@@ -1939,26 +1957,43 @@ impl Node for NodeService {
         self.handle_delete_bucket(request).await
     }
 
-    async fn read_all(&self, request: Request<ReadAllRequest>) -> Result<Response<ReadAllResponse>, Status> {
-        self.handle_read_all(request).await
-    }
-
-    async fn write_all(&self, request: Request<WriteAllRequest>) -> Result<Response<WriteAllResponse>, Status> {
-        self.handle_write_all(request).await
-    }
-
-    async fn write_format_control(
-        &self,
-        request: Request<WriteFormatControlRequest>,
-    ) -> Result<Response<WriteAllResponse>, Status> {
-        self.handle_write_format_control(request).await
-    }
-
-    async fn compare_and_update_file(
-        &self,
-        request: Request<CompareAndUpdateFileRequest>,
-    ) -> Result<Response<CompareAndUpdateFileResponse>, Status> {
-        self.handle_compare_and_update_file(request).await
+    delegate_disk_rpcs! {
+        read_all(ReadAllRequest) -> ReadAllResponse => handle_read_all;
+        write_all(WriteAllRequest) -> WriteAllResponse => handle_write_all;
+        write_format_control(WriteFormatControlRequest) -> WriteAllResponse => handle_write_format_control;
+        compare_and_update_file(CompareAndUpdateFileRequest) -> CompareAndUpdateFileResponse => handle_compare_and_update_file;
+        verify_file(VerifyFileRequest) -> VerifyFileResponse => handle_verify_file;
+        read_parts(ReadPartsRequest) -> ReadPartsResponse => handle_read_parts;
+        check_parts(CheckPartsRequest) -> CheckPartsResponse => handle_check_parts;
+        prepare_part_transaction(PreparePartTransactionRequest) -> PreparePartTransactionResponse
+            => handle_prepare_part_transaction;
+        rename_part(RenamePartRequest) -> RenamePartResponse => handle_rename_part;
+        recover_delete_transaction(RecoverDeleteTransactionRequest) -> RecoverDeleteTransactionResponse
+            => handle_recover_delete_transaction;
+        settle_part_transaction(SettlePartTransactionRequest) -> SettlePartTransactionResponse => handle_settle_part_transaction;
+        rename_file(RenameFileRequest) -> RenameFileResponse => handle_rename_file;
+        write(WriteRequest) -> WriteResponse => handle_write;
+        list_dir(ListDirRequest) -> ListDirResponse => handle_list_dir;
+        recover_multipart_source(RecoverMultipartSourceRequest) -> RecoverMultipartSourceResponse
+            => handle_recover_multipart_source;
+        pool_meta_native_recovery(PoolMetaNativeRecoveryRequest) -> PoolMetaNativeRecoveryResponse
+            => handle_pool_meta_native_recovery;
+        make_volumes(MakeVolumesRequest) -> MakeVolumesResponse => handle_make_volumes;
+        make_volume(MakeVolumeRequest) -> MakeVolumeResponse => handle_make_volume;
+        list_volumes(ListVolumesRequest) -> ListVolumesResponse => handle_list_volumes;
+        stat_volume(StatVolumeRequest) -> StatVolumeResponse => handle_stat_volume;
+        delete_paths(DeletePathsRequest) -> DeletePathsResponse => handle_delete_paths;
+        renew_snapshot_lease(SnapshotLeaseRenewRequest) -> SnapshotLeaseResponse => handle_renew_snapshot_lease;
+        read_metadata(ReadMetadataRequest) -> ReadMetadataResponse => handle_read_metadata;
+        update_metadata(UpdateMetadataRequest) -> UpdateMetadataResponse => handle_update_metadata;
+        read_version(ReadVersionRequest) -> ReadVersionResponse => handle_read_version;
+        batch_read_version(BatchReadVersionRequest) -> BatchReadVersionResponse => handle_batch_read_version;
+        read_xl(ReadXlRequest) -> ReadXlResponse => handle_read_xl;
+        guarded_delete_versions(GuardedDeleteVersionsRequest) -> DeleteVersionsResponse => handle_guarded_delete_versions;
+        delete_versions(DeleteVersionsRequest) -> DeleteVersionsResponse => handle_delete_versions;
+        read_multiple(ReadMultipleRequest) -> ReadMultipleResponse => handle_read_multiple;
+        delete_volume(DeleteVolumeRequest) -> DeleteVolumeResponse => handle_delete_volume;
+        disk_info(DiskInfoRequest) -> DiskInfoResponse => handle_disk_info;
     }
 
     async fn delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
@@ -1970,57 +2005,8 @@ impl Node for NodeService {
 
     async fn delete_at_incarnation(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete(request).await
-    }
-
-    async fn verify_file(&self, request: Request<VerifyFileRequest>) -> Result<Response<VerifyFileResponse>, Status> {
-        self.handle_verify_file(request).await
-    }
-    async fn read_parts(&self, request: Request<ReadPartsRequest>) -> Result<Response<ReadPartsResponse>, Status> {
-        self.handle_read_parts(request).await
-    }
-    async fn check_parts(&self, request: Request<CheckPartsRequest>) -> Result<Response<CheckPartsResponse>, Status> {
-        self.handle_check_parts(request).await
-    }
-
-    async fn prepare_part_transaction(
-        &self,
-        request: Request<PreparePartTransactionRequest>,
-    ) -> Result<Response<PreparePartTransactionResponse>, Status> {
-        self.handle_prepare_part_transaction(request).await
-    }
-
-    async fn rename_part(&self, request: Request<RenamePartRequest>) -> Result<Response<RenamePartResponse>, Status> {
-        self.handle_rename_part(request).await
-    }
-
-    async fn recover_delete_transaction(
-        &self,
-        request: Request<RecoverDeleteTransactionRequest>,
-    ) -> Result<Response<RecoverDeleteTransactionResponse>, Status> {
-        self.handle_recover_delete_transaction(request).await
-    }
-
-    async fn settle_part_transaction(
-        &self,
-        request: Request<SettlePartTransactionRequest>,
-    ) -> Result<Response<SettlePartTransactionResponse>, Status> {
-        self.handle_settle_part_transaction(request).await
-    }
-
-    async fn rename_file(&self, request: Request<RenameFileRequest>) -> Result<Response<RenameFileResponse>, Status> {
-        self.handle_rename_file(request).await
-    }
-
-    async fn write(&self, request: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
-        self.handle_write(request).await
     }
 
     type WriteStreamStream = ResponseStream<WriteResponse>;
@@ -2033,10 +2019,6 @@ impl Node for NodeService {
     type ReadAtStream = ResponseStream<ReadAtResponse>;
     async fn read_at(&self, _request: Request<Streaming<ReadAtRequest>>) -> Result<Response<Self::ReadAtStream>, Status> {
         Err(unimplemented_rpc("read_at"))
-    }
-
-    async fn list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {
-        self.handle_list_dir(request).await
     }
 
     type WalkDirStream = ResponseStream<WalkDirResponse>;
@@ -2198,25 +2180,12 @@ impl Node for NodeService {
         self.handle_rename_data(request, false, false, true).await
     }
 
-    async fn recover_multipart_source(
-        &self,
-        request: Request<RecoverMultipartSourceRequest>,
-    ) -> Result<Response<RecoverMultipartSourceResponse>, Status> {
-        self.handle_recover_multipart_source(request).await
-    }
-
     async fn rename_data_at_incarnation(
         &self,
         request: Request<RenameDataRequest>,
     ) -> Result<Response<RenameDataResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_rename_data(request, false, false, false).await
     }
 
@@ -2249,32 +2218,6 @@ impl Node for NodeService {
             .await
     }
 
-    async fn pool_meta_native_recovery(
-        &self,
-        request: Request<PoolMetaNativeRecoveryRequest>,
-    ) -> Result<Response<PoolMetaNativeRecoveryResponse>, Status> {
-        self.handle_pool_meta_native_recovery(request).await
-    }
-
-    async fn make_volumes(&self, request: Request<MakeVolumesRequest>) -> Result<Response<MakeVolumesResponse>, Status> {
-        self.handle_make_volumes(request).await
-    }
-
-    async fn make_volume(&self, request: Request<MakeVolumeRequest>) -> Result<Response<MakeVolumeResponse>, Status> {
-        self.handle_make_volume(request).await
-    }
-
-    async fn list_volumes(&self, request: Request<ListVolumesRequest>) -> Result<Response<ListVolumesResponse>, Status> {
-        self.handle_list_volumes(request).await
-    }
-
-    async fn stat_volume(&self, request: Request<StatVolumeRequest>) -> Result<Response<StatVolumeResponse>, Status> {
-        self.handle_stat_volume(request).await
-    }
-
-    async fn delete_paths(&self, request: Request<DeletePathsRequest>) -> Result<Response<DeletePathsResponse>, Status> {
-        self.handle_delete_paths(request).await
-    }
     async fn acquire_snapshot_lease(
         &self,
         request: Request<SnapshotLeaseRequest>,
@@ -2287,12 +2230,6 @@ impl Node for NodeService {
     ) -> Result<Response<SnapshotLeaseResponse>, Status> {
         self.handle_acquire_snapshot_lease(request, true).await
     }
-    async fn renew_snapshot_lease(
-        &self,
-        request: Request<SnapshotLeaseRenewRequest>,
-    ) -> Result<Response<SnapshotLeaseResponse>, Status> {
-        self.handle_renew_snapshot_lease(request).await
-    }
     async fn release_snapshot_lease(
         &self,
         request: Request<SnapshotLeaseReleaseRequest>,
@@ -2304,13 +2241,6 @@ impl Node for NodeService {
         request: Request<SnapshotLeaseReleaseRequest>,
     ) -> Result<Response<SnapshotLeaseMutationResponse>, Status> {
         self.handle_release_snapshot_lease(request, true).await
-    }
-    async fn read_metadata(&self, request: Request<ReadMetadataRequest>) -> Result<Response<ReadMetadataResponse>, Status> {
-        self.handle_read_metadata(request).await
-    }
-
-    async fn update_metadata(&self, request: Request<UpdateMetadataRequest>) -> Result<Response<UpdateMetadataResponse>, Status> {
-        self.handle_update_metadata(request).await
     }
 
     async fn write_metadata(&self, request: Request<WriteMetadataRequest>) -> Result<Response<WriteMetadataResponse>, Status> {
@@ -2325,29 +2255,8 @@ impl Node for NodeService {
         request: Request<WriteMetadataRequest>,
     ) -> Result<Response<WriteMetadataResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_write_metadata(request).await
-    }
-
-    async fn read_version(&self, request: Request<ReadVersionRequest>) -> Result<Response<ReadVersionResponse>, Status> {
-        self.handle_read_version(request).await
-    }
-
-    async fn batch_read_version(
-        &self,
-        request: Request<BatchReadVersionRequest>,
-    ) -> Result<Response<BatchReadVersionResponse>, Status> {
-        self.handle_batch_read_version(request).await
-    }
-
-    async fn read_xl(&self, request: Request<ReadXlRequest>) -> Result<Response<ReadXlResponse>, Status> {
-        self.handle_read_xl(request).await
     }
 
     async fn delete_version(&self, request: Request<DeleteVersionRequest>) -> Result<Response<DeleteVersionResponse>, Status> {
@@ -2362,13 +2271,7 @@ impl Node for NodeService {
         request: Request<DeleteVersionRequest>,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete_version(request, disk::DeleteVersionRpc::Ordinary).await
     }
 
@@ -2377,38 +2280,9 @@ impl Node for NodeService {
         request: Request<DeleteVersionRequest>,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete_version(request, disk::DeleteVersionRpc::RetiredMarker)
             .await
-    }
-
-    async fn guarded_delete_versions(
-        &self,
-        request: Request<GuardedDeleteVersionsRequest>,
-    ) -> Result<Response<DeleteVersionsResponse>, Status> {
-        self.handle_guarded_delete_versions(request).await
-    }
-
-    async fn delete_versions(&self, request: Request<DeleteVersionsRequest>) -> Result<Response<DeleteVersionsResponse>, Status> {
-        self.handle_delete_versions(request).await
-    }
-
-    async fn read_multiple(&self, request: Request<ReadMultipleRequest>) -> Result<Response<ReadMultipleResponse>, Status> {
-        self.handle_read_multiple(request).await
-    }
-
-    async fn delete_volume(&self, request: Request<DeleteVolumeRequest>) -> Result<Response<DeleteVolumeResponse>, Status> {
-        self.handle_delete_volume(request).await
-    }
-
-    async fn disk_info(&self, request: Request<DiskInfoRequest>) -> Result<Response<DiskInfoResponse>, Status> {
-        self.handle_disk_info(request).await
     }
 
     async fn lock(&self, request: Request<GenerallyLockRequest>) -> Result<Response<GenerallyLockResponse>, Status> {
