@@ -244,6 +244,11 @@ fn write_bin_field<W: Write>(wr: &mut W, key: &str, val: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn write_time_field<W: Write>(wr: &mut W, key: &str, value: OffsetDateTime) -> Result<()> {
+    rmp::encode::write_str(wr, key)?;
+    write_msgp_time(wr, value)
+}
+
 pub const BUCKET_METADATA_FILE: &str = ".metadata.bin";
 pub const BUCKET_INCARNATION_FILE: &str = ".bucket-incarnation";
 pub const BUCKET_METADATA_FORMAT: u16 = 1;
@@ -1467,8 +1472,7 @@ impl BucketMetadata {
         rmp::encode::write_str(wr, "Name")?;
         rmp::encode::write_str(wr, &self.name)?;
 
-        rmp::encode::write_str(wr, "Created")?;
-        write_msgp_time(wr, self.created)?;
+        write_time_field(wr, "Created", self.created)?;
 
         rmp::encode::write_str(wr, "LockEnabled")?;
         rmp::encode::write_bool(wr, self.lock_enabled)?;
@@ -1490,28 +1494,17 @@ impl BucketMetadata {
         write_bin_field(wr, "BucketTargetsConfigJSON", &self.bucket_targets_config_json)?;
         write_bin_field(wr, "BucketTargetsConfigMetaJSON", &self.bucket_targets_config_meta_json)?;
 
-        rmp::encode::write_str(wr, "PolicyConfigUpdatedAt")?;
-        write_msgp_time(wr, self.policy_config_updated_at)?;
-        rmp::encode::write_str(wr, "ObjectLockConfigUpdatedAt")?;
-        write_msgp_time(wr, self.object_lock_config_updated_at)?;
-        rmp::encode::write_str(wr, "EncryptionConfigUpdatedAt")?;
-        write_msgp_time(wr, self.encryption_config_updated_at)?;
-        rmp::encode::write_str(wr, "TaggingConfigUpdatedAt")?;
-        write_msgp_time(wr, self.tagging_config_updated_at)?;
-        rmp::encode::write_str(wr, "QuotaConfigUpdatedAt")?;
-        write_msgp_time(wr, self.quota_config_updated_at)?;
-        rmp::encode::write_str(wr, "ReplicationConfigUpdatedAt")?;
-        write_msgp_time(wr, self.replication_config_updated_at)?;
-        rmp::encode::write_str(wr, "VersioningConfigUpdatedAt")?;
-        write_msgp_time(wr, self.versioning_config_updated_at)?;
-        rmp::encode::write_str(wr, "LifecycleConfigUpdatedAt")?;
-        write_msgp_time(wr, self.lifecycle_config_updated_at)?;
-        rmp::encode::write_str(wr, "NotificationConfigUpdatedAt")?;
-        write_msgp_time(wr, self.notification_config_updated_at)?;
-        rmp::encode::write_str(wr, "BucketTargetsConfigUpdatedAt")?;
-        write_msgp_time(wr, self.bucket_targets_config_updated_at)?;
-        rmp::encode::write_str(wr, "BucketTargetsConfigMetaUpdatedAt")?;
-        write_msgp_time(wr, self.bucket_targets_config_meta_updated_at)?;
+        write_time_field(wr, "PolicyConfigUpdatedAt", self.policy_config_updated_at)?;
+        write_time_field(wr, "ObjectLockConfigUpdatedAt", self.object_lock_config_updated_at)?;
+        write_time_field(wr, "EncryptionConfigUpdatedAt", self.encryption_config_updated_at)?;
+        write_time_field(wr, "TaggingConfigUpdatedAt", self.tagging_config_updated_at)?;
+        write_time_field(wr, "QuotaConfigUpdatedAt", self.quota_config_updated_at)?;
+        write_time_field(wr, "ReplicationConfigUpdatedAt", self.replication_config_updated_at)?;
+        write_time_field(wr, "VersioningConfigUpdatedAt", self.versioning_config_updated_at)?;
+        write_time_field(wr, "LifecycleConfigUpdatedAt", self.lifecycle_config_updated_at)?;
+        write_time_field(wr, "NotificationConfigUpdatedAt", self.notification_config_updated_at)?;
+        write_time_field(wr, "BucketTargetsConfigUpdatedAt", self.bucket_targets_config_updated_at)?;
+        write_time_field(wr, "BucketTargetsConfigMetaUpdatedAt", self.bucket_targets_config_meta_updated_at)?;
 
         // RustFS extensions
         write_bin_field(wr, "CorsConfigXML", &self.cors_config_xml)?;
@@ -1526,30 +1519,18 @@ impl BucketMetadata {
         write_bin_field(wr, "OnDemandMigrationConfigJSON", &self.on_demand_migration_config_json)?;
         write_bin_field(wr, "EtagConfigJSON", &self.etag_config_json)?;
         write_bin_field(wr, "EngineConfigJSON", &self.engine_config_json)?;
-        rmp::encode::write_str(wr, "CorsConfigUpdatedAt")?;
-        write_msgp_time(wr, self.cors_config_updated_at)?;
-        rmp::encode::write_str(wr, "LoggingConfigUpdatedAt")?;
-        write_msgp_time(wr, self.logging_config_updated_at)?;
-        rmp::encode::write_str(wr, "WebsiteConfigUpdatedAt")?;
-        write_msgp_time(wr, self.website_config_updated_at)?;
-        rmp::encode::write_str(wr, "AccelerateConfigUpdatedAt")?;
-        write_msgp_time(wr, self.accelerate_config_updated_at)?;
-        rmp::encode::write_str(wr, "RequestPaymentConfigUpdatedAt")?;
-        write_msgp_time(wr, self.request_payment_config_updated_at)?;
-        rmp::encode::write_str(wr, "PublicAccessBlockConfigUpdatedAt")?;
-        write_msgp_time(wr, self.public_access_block_config_updated_at)?;
-        rmp::encode::write_str(wr, "BucketAclConfigUpdatedAt")?;
-        write_msgp_time(wr, self.bucket_acl_config_updated_at)?;
-        rmp::encode::write_str(wr, "TableBucketConfigUpdatedAt")?;
-        write_msgp_time(wr, self.table_bucket_config_updated_at)?;
-        rmp::encode::write_str(wr, "DurabilityConfigUpdatedAt")?;
-        write_msgp_time(wr, self.durability_config_updated_at)?;
-        rmp::encode::write_str(wr, "OnDemandMigrationConfigUpdatedAt")?;
-        write_msgp_time(wr, self.on_demand_migration_config_updated_at)?;
-        rmp::encode::write_str(wr, "EtagConfigUpdatedAt")?;
-        write_msgp_time(wr, self.etag_config_updated_at)?;
-        rmp::encode::write_str(wr, "EngineConfigUpdatedAt")?;
-        write_msgp_time(wr, self.engine_config_updated_at)?;
+        write_time_field(wr, "CorsConfigUpdatedAt", self.cors_config_updated_at)?;
+        write_time_field(wr, "LoggingConfigUpdatedAt", self.logging_config_updated_at)?;
+        write_time_field(wr, "WebsiteConfigUpdatedAt", self.website_config_updated_at)?;
+        write_time_field(wr, "AccelerateConfigUpdatedAt", self.accelerate_config_updated_at)?;
+        write_time_field(wr, "RequestPaymentConfigUpdatedAt", self.request_payment_config_updated_at)?;
+        write_time_field(wr, "PublicAccessBlockConfigUpdatedAt", self.public_access_block_config_updated_at)?;
+        write_time_field(wr, "BucketAclConfigUpdatedAt", self.bucket_acl_config_updated_at)?;
+        write_time_field(wr, "TableBucketConfigUpdatedAt", self.table_bucket_config_updated_at)?;
+        write_time_field(wr, "DurabilityConfigUpdatedAt", self.durability_config_updated_at)?;
+        write_time_field(wr, "OnDemandMigrationConfigUpdatedAt", self.on_demand_migration_config_updated_at)?;
+        write_time_field(wr, "EtagConfigUpdatedAt", self.etag_config_updated_at)?;
+        write_time_field(wr, "EngineConfigUpdatedAt", self.engine_config_updated_at)?;
         if commit_record_present {
             rmp::encode::write_str(wr, "BucketCreationCommitted")?;
             rmp::encode::write_bool(wr, self.bucket_creation_committed && !self.bucket_retirement_committed)?;
@@ -1598,77 +1579,35 @@ impl BucketMetadata {
     }
 
     pub(crate) fn default_timestamps(&mut self) {
-        if self.policy_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.policy_config_updated_at = self.created
-        }
-        if self.encryption_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.encryption_config_updated_at = self.created
-        }
+        let default_if_unset = |timestamp: &mut OffsetDateTime| {
+            if *timestamp == OffsetDateTime::UNIX_EPOCH {
+                *timestamp = self.created;
+            }
+        };
 
-        if self.tagging_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.tagging_config_updated_at = self.created
-        }
-        if self.object_lock_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.object_lock_config_updated_at = self.created
-        }
-        if self.quota_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.quota_config_updated_at = self.created
-        }
-
-        if self.replication_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.replication_config_updated_at = self.created
-        }
-
-        if self.versioning_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.versioning_config_updated_at = self.created
-        }
-
-        if self.lifecycle_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.lifecycle_config_updated_at = self.created
-        }
-        if self.notification_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.notification_config_updated_at = self.created
-        }
-
-        if self.bucket_targets_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.bucket_targets_config_updated_at = self.created
-        }
-        if self.bucket_targets_config_meta_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.bucket_targets_config_meta_updated_at = self.created
-        }
-        if self.public_access_block_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.public_access_block_config_updated_at = self.created
-        }
-        if self.logging_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.logging_config_updated_at = self.created
-        }
-        if self.website_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.website_config_updated_at = self.created
-        }
-        if self.accelerate_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.accelerate_config_updated_at = self.created
-        }
-        if self.request_payment_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.request_payment_config_updated_at = self.created
-        }
-        if self.bucket_acl_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.bucket_acl_config_updated_at = self.created
-        }
-        if self.table_bucket_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.table_bucket_config_updated_at = self.created
-        }
-        if self.durability_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.durability_config_updated_at = self.created
-        }
-        if self.on_demand_migration_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.on_demand_migration_config_updated_at = self.created
-        }
-        if self.etag_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.etag_config_updated_at = self.created
-        }
-        if self.engine_config_updated_at == OffsetDateTime::UNIX_EPOCH {
-            self.engine_config_updated_at = self.created
-        }
+        // Legacy CORS timestamps keep the epoch sentinel.
+        default_if_unset(&mut self.policy_config_updated_at);
+        default_if_unset(&mut self.encryption_config_updated_at);
+        default_if_unset(&mut self.tagging_config_updated_at);
+        default_if_unset(&mut self.object_lock_config_updated_at);
+        default_if_unset(&mut self.quota_config_updated_at);
+        default_if_unset(&mut self.replication_config_updated_at);
+        default_if_unset(&mut self.versioning_config_updated_at);
+        default_if_unset(&mut self.lifecycle_config_updated_at);
+        default_if_unset(&mut self.notification_config_updated_at);
+        default_if_unset(&mut self.bucket_targets_config_updated_at);
+        default_if_unset(&mut self.bucket_targets_config_meta_updated_at);
+        default_if_unset(&mut self.public_access_block_config_updated_at);
+        default_if_unset(&mut self.logging_config_updated_at);
+        default_if_unset(&mut self.website_config_updated_at);
+        default_if_unset(&mut self.accelerate_config_updated_at);
+        default_if_unset(&mut self.request_payment_config_updated_at);
+        default_if_unset(&mut self.bucket_acl_config_updated_at);
+        default_if_unset(&mut self.table_bucket_config_updated_at);
+        default_if_unset(&mut self.durability_config_updated_at);
+        default_if_unset(&mut self.on_demand_migration_config_updated_at);
+        default_if_unset(&mut self.etag_config_updated_at);
+        default_if_unset(&mut self.engine_config_updated_at);
     }
 
     /// Replace one config payload and stamp its `*_config_updated_at` with the

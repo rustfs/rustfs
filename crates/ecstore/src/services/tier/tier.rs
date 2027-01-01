@@ -2879,14 +2879,61 @@ fn replaced_tier_destinations(
     Ok(replaced)
 }
 
-fn encode_tier_backend_identity(
-    tier_type: &str,
-    endpoint: &str,
-    bucket: &str,
-    prefix: &str,
-    region: &str,
-    routing_account: &str,
-) -> io::Result<TierDestinationId> {
+fn tier_backend_identity(config: &TierConfig) -> io::Result<TierDestinationId> {
+    let missing_payload = || io::Error::other("tier backend identity payload is missing");
+
+    // Persist explicit wire names. Most backends route directly by these four fields.
+    macro_rules! direct_location {
+        ($name:literal, $field:ident) => {{
+            let backend = config.$field.as_ref().ok_or_else(missing_payload)?;
+            (
+                $name,
+                backend.endpoint.as_str(),
+                backend.bucket.as_str(),
+                backend.prefix.as_str(),
+                backend.region.as_str(),
+                "",
+            )
+        }};
+    }
+
+    let wasabi_endpoint;
+    let (tier_type, endpoint, bucket, prefix, region, routing_account) = match config.tier_type {
+        TierType::S3 => direct_location!("s3", s3),
+        TierType::Wasabi => {
+            let backend = config.wasabi.as_ref().ok_or_else(missing_payload)?;
+            wasabi_endpoint = backend.canonical_endpoint()?;
+            (
+                "s3",
+                wasabi_endpoint.as_str(),
+                backend.bucket.as_str(),
+                backend.prefix.as_str(),
+                backend.region.as_str(),
+                "",
+            )
+        }
+        TierType::RustFS => direct_location!("rustfs", rustfs),
+        TierType::MinIO => direct_location!("minio", minio),
+        TierType::Aliyun => direct_location!("aliyun", aliyun),
+        TierType::Tencent => direct_location!("tencent", tencent),
+        TierType::Huaweicloud => direct_location!("huaweicloud", huaweicloud),
+        TierType::Azure => {
+            let backend = config.azure.as_ref().ok_or_else(missing_payload)?;
+            let native = config.is_native_azure();
+            (
+                if native { "azure-blob-v1" } else { "azure" },
+                backend.endpoint.as_str(),
+                backend.bucket.as_str(),
+                backend.prefix.as_str(),
+                if native { "" } else { backend.region.as_str() },
+                backend.access_key.as_str(),
+            )
+        }
+        TierType::GCS => direct_location!("gcs", gcs),
+        TierType::R2 => direct_location!("r2", r2),
+        TierType::Unsupported => return Err(missing_payload()),
+    };
+    let prefix = normalized_tier_prefix(&config.tier_type, prefix);
     let encoded = rmp_serde::to_vec(&(
         TIER_BACKEND_IDENTITY_VERSION,
         tier_type,
@@ -2898,121 +2945,6 @@ fn encode_tier_backend_identity(
     ))
     .map_err(|err| io::Error::other(format!("serialize tier backend identity failed: {err}")))?;
     Ok(Sha256::digest(encoded).into())
-}
-
-fn tier_backend_identity(config: &TierConfig) -> io::Result<TierDestinationId> {
-    if matches!(config.tier_type, TierType::Wasabi) {
-        let wasabi = config
-            .wasabi
-            .as_ref()
-            .ok_or_else(|| io::Error::other("tier backend identity payload is missing"))?;
-        return encode_tier_backend_identity(
-            "s3",
-            &wasabi.canonical_endpoint()?,
-            &wasabi.bucket,
-            normalized_tier_prefix(&config.tier_type, &wasabi.prefix),
-            &wasabi.region,
-            "",
-        );
-    }
-
-    let (tier_type, endpoint, bucket, prefix, region, routing_account) = match config.tier_type {
-        TierType::S3 => config.s3.as_ref().map(|value| {
-            (
-                "s3",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Wasabi => None,
-        TierType::RustFS => config.rustfs.as_ref().map(|value| {
-            (
-                "rustfs",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::MinIO => config.minio.as_ref().map(|value| {
-            (
-                "minio",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Aliyun => config.aliyun.as_ref().map(|value| {
-            (
-                "aliyun",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Tencent => config.tencent.as_ref().map(|value| {
-            (
-                "tencent",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Huaweicloud => config.huaweicloud.as_ref().map(|value| {
-            (
-                "huaweicloud",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Azure => config.azure.as_ref().map(|value| {
-            (
-                if config.is_native_azure() { "azure-blob-v1" } else { "azure" },
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                if config.is_native_azure() { "" } else { value.region.as_str() },
-                value.access_key.as_str(),
-            )
-        }),
-        TierType::GCS => config.gcs.as_ref().map(|value| {
-            (
-                "gcs",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::R2 => config.r2.as_ref().map(|value| {
-            (
-                "r2",
-                value.endpoint.as_str(),
-                value.bucket.as_str(),
-                value.prefix.as_str(),
-                value.region.as_str(),
-                "",
-            )
-        }),
-        TierType::Unsupported => None,
-    }
-    .ok_or_else(|| io::Error::other("tier backend identity payload is missing"))?;
-    let prefix = normalized_tier_prefix(&config.tier_type, prefix);
-    encode_tier_backend_identity(tier_type, endpoint, bucket, prefix, region, routing_account)
 }
 
 pub(crate) fn tier_destination_id_from_metadata(metadata: &HashMap<String, String>) -> io::Result<Option<TierDestinationId>> {
