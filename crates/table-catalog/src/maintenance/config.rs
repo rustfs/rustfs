@@ -321,6 +321,23 @@ impl VectorMaintenanceDiscoveryBudget {
                 .is_ok()
     }
 
+    /// Charge one catalog read. Only existing jobs can interrupt preparation.
+    /// Resolve a completed error outside the cancellation window.
+    pub(super) async fn read_target_input<T>(
+        &self,
+        existing_job: bool,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<Option<T>>>,
+    ) -> TableCatalogStoreResult<Option<T>> {
+        if !self.try_start_call() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            result = read => result,
+            _ = self.cancellation.cancelled(), if existing_job => Ok(None),
+        }
+    }
+
     pub fn stopped(&self) -> bool {
         self.cancellation.is_cancelled() || Instant::now() >= self.deadline || self.remaining_calls() == 0
     }
@@ -851,6 +868,31 @@ impl VectorMaintenanceControl {
             return Err(VectorMaintenanceBudgetError::Stopped);
         }
         Ok(())
+    }
+
+    /// Only interrupt a pending read before a claim. A finished catalog error
+    /// must still go through the bounded bucket retirement check.
+    pub(super) async fn read_catalog_input<T>(
+        &self,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<T>>,
+    ) -> Result<TableCatalogStoreResult<T>, VectorMaintenanceBudgetError> {
+        self.check_admission()?;
+        let value = tokio::select! {
+            biased;
+            result = read => result,
+            _ = self.stop_new_work.cancelled() => return Err(VectorMaintenanceBudgetError::Stopped),
+        };
+        if value.is_ok() {
+            self.check_admission()?;
+        }
+        Ok(value)
+    }
+
+    pub(super) async fn read_for_admission<T>(
+        &self,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<T>>,
+    ) -> Result<T, VectorMaintenanceExecutionError> {
+        Ok(self.read_catalog_input(read).await??)
     }
 
     pub fn reserve_memory(&self, bytes: u64) -> Result<Arc<VectorMaintenanceMemoryReservation>, VectorMaintenanceBudgetError> {

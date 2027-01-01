@@ -378,6 +378,7 @@ mod tests {
             error: None,
             integrity: None,
             encrypted_etag: false,
+            content_digest: None,
         };
         info.parts = Arc::new(vec![part(Some(HashMap::new()))]);
         assert!(!object_has_checksums(&info, &headers), "empty part checksum map");

@@ -29,8 +29,7 @@
 //!     management listener serves signed APIs independently of the static UI.
 
 use crate::common::{
-    AdminTransport, RustFSTestEnvironment, admin_create_user_via, build_test_s3_config, init_logging, local_http_client,
-    signed_request_with_client,
+    RustFSTestEnvironment, admin_request, build_test_s3_config, init_logging, local_http_client, signed_request_with_client,
 };
 use aws_sdk_s3::{Client, error::ProvideErrorMetadata, presigning::PresigningConfig, primitives::ByteStream};
 use reqwest::{StatusCode, header};
@@ -239,15 +238,17 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
 
     let reader = "console-denied-reader";
     let reader_secret = uuid::Uuid::new_v4().to_string();
-    admin_create_user_via(
-        AdminTransport::Signed,
+    // This compatibility scenario deliberately runs without a V5 listener.
+    let (status, _) = admin_request(
         &console_base,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-user?accessKey={reader}"),
+        Some(serde_json::json!({"secretKey":reader_secret,"status":"enabled"}).to_string()),
         &env.access_key,
         &env.secret_key,
-        reader,
-        &reader_secret,
     )
     .await?;
+    assert!(status.is_success(), "legacy reader setup failed with {status}");
     let denied_reader = Client::from_conf(build_test_s3_config(&console_base, reader, &reader_secret, None, "console-smoke"));
     let denied = denied_reader
         .get_object()

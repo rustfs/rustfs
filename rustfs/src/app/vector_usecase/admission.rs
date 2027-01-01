@@ -52,13 +52,20 @@ impl AdminReadContext {
     }
 
     fn resolve(envelope: &RequestEnvelope, bucket: &str, index: &str, method: &'static str) -> S3Result<Self> {
+        if envelope.method() != http::Method::POST
+            || envelope.uri().query().is_some()
+            || envelope.uri().path() != format!("/rustfs/admin/v5/vectorBuckets/{bucket}/indexes/{index}/vectors:{method}")
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        Self::from_signed_admin(envelope)
+    }
+
+    fn from_signed_admin(envelope: &RequestEnvelope) -> S3Result<Self> {
         if envelope.verified_sigv4().is_none()
             || envelope.verified_presigned().is_some()
             || envelope.credentials().is_none()
             || envelope.service() != Some("s3")
-            || envelope.method() != http::Method::POST
-            || envelope.uri().query().is_some()
-            || envelope.uri().path() != format!("/rustfs/admin/v5/vectorBuckets/{bucket}/indexes/{index}/vectors:{method}")
             || rustfs_keystone::KEYSTONE_CREDENTIALS
                 .try_with(Option::is_some)
                 .unwrap_or(false)
@@ -89,9 +96,46 @@ pub(crate) async fn check_vector_keys(
     keys: Vec<String>,
 ) -> S3Result<Vec<bool>> {
     let context = AdminReadContext::resolve(envelope, bucket, index, "checkKeys")?;
-    let service = &context.service;
     let input = dto::GetVectorsInput::for_key_check(bucket, index, keys).map_err(admin_read_error)?;
-    let request = Request::GetVectors(input);
+    execute_admin_read(context, envelope, Request::GetVectors(input), |request, response| {
+        let (Request::GetVectors(input), Response::GetVectors(output)) = (request, response) else {
+            return Err(unavailable());
+        };
+        key_presence(input.keys, output)
+    })
+    .await
+}
+
+/// Use native service authorization, directory pagination and public bucket names.
+pub(crate) async fn list_vector_buckets_for_admin(
+    envelope: &RequestEnvelope,
+    prefix: Option<String>,
+    next_token: Option<String>,
+    size: usize,
+) -> S3Result<dto::ListVectorBucketsOutput> {
+    if envelope.method() != http::Method::GET || envelope.uri().path() != "/rustfs/admin/v5/bucketSummaries" {
+        return Err(s3_error!(AccessDenied));
+    }
+    let context = AdminReadContext::from_signed_admin(envelope)?;
+    let request = Request::ListVectorBuckets(dto::ListVectorBucketsInput {
+        prefix,
+        next_token,
+        max_results: Some(i32::try_from(size).map_err(|_| s3_error!(InvalidArgument))?),
+    });
+    execute_admin_read(context, envelope, request, |_, response| match response {
+        Response::ListVectorBuckets(page) => Ok(page),
+        _ => Err(unavailable()),
+    })
+    .await
+}
+
+async fn execute_admin_read<T>(
+    context: AdminReadContext,
+    envelope: &RequestEnvelope,
+    request: Request,
+    project: impl FnOnce(Request, Response) -> Result<T, ProtocolError>,
+) -> S3Result<T> {
+    let service = &context.service;
     let verified = VerifiedVectorRequest {
         server: service.server.clone(),
         envelope: envelope.fork_for_authorization(),
@@ -110,10 +154,7 @@ pub(crate) async fn check_vector_keys(
                 return Err(unavailable());
             }
             let (response, _) = execution?;
-            let (Request::GetVectors(input), Response::GetVectors(output)) = (request, response) else {
-                return Err(unavailable());
-            };
-            key_presence(input.keys, output)
+            project(request, response)
         }
         .await;
         complete_audit(audit, result.as_ref().err());

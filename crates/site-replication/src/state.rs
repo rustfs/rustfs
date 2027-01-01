@@ -28,6 +28,25 @@ pub const SITE_REPLICATION_EDIT_ORIGIN_QUERY: &str = "editOrigin";
 
 pub const SITE_REPLICATION_EDIT_GENERATION_QUERY: &str = "editGeneration";
 
+/// A single IAM mutation can own the state fence. A missing mapping
+/// revision selects deletion of the account rather than its policy binding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingIamRemoval {
+    pub user: String,
+    pub principal: [u8; 16],
+    pub mapping: Option<[u8; 16]>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started: OffsetDateTime,
+}
+
+impl PendingIamRemoval {
+    /// A cleared mapping has its own durable generation. Both an unchanged
+    /// revision and a replacement owner must suppress the old intent.
+    pub fn cleared_binding(&self, principal: [u8; 16], mapping: Option<[u8; 16]>, empty: bool) -> bool {
+        self.principal == principal && empty && self.mapping.zip(mapping).is_some_and(|(old, new)| old != new)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SiteReplicationState {
     pub name: String,
@@ -72,6 +91,9 @@ pub struct SiteReplicationState {
     /// drain never derives deletions from a cross-site diff.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub iam_deletion_replays: Vec<SiteReplicationIamDeletionReplay>,
+    /// Resolve this intent against the durable IAM revision before sending any deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_iam_removal: Option<PendingIamRemoval>,
     #[serde(default)]
     pub sync_state_initialized: bool,
     /// Fencing token for peer-edit delivery, allocated inside the state

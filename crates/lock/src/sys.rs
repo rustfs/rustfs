@@ -334,7 +334,6 @@ pub trait LockClock: Send + Sync + Clone + std::fmt::Debug + 'static {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProdLockClock;
 
-#[cfg(not(feature = "dst"))]
 impl LockClock for ProdLockClock {
     #[inline(always)]
     fn now_system(&self) -> SystemTime {
@@ -343,64 +342,14 @@ impl LockClock for ProdLockClock {
 
     #[inline(always)]
     fn now_instant(&self) -> LockInstant {
-        tokio::time::Instant::now()
-    }
-
-    #[inline(always)]
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-
-    #[inline(always)]
-    async fn sleep_until(&self, deadline: LockInstant) {
-        tokio::time::sleep_until(deadline).await;
-    }
-
-    #[inline(always)]
-    async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        tokio::time::timeout(duration, fut).await.map_err(|_| ())
-    }
-
-    #[inline(always)]
-    async fn timeout_at<F, T>(&self, deadline: LockInstant, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        tokio::time::timeout_at(deadline, fut).await.map_err(|_| ())
-    }
-
-    #[inline(always)]
-    fn gen_uuid_v4(&self) -> Uuid {
-        Uuid::new_v4()
-    }
-
-    #[inline(always)]
-    fn next_u64(&self) -> u64 {
-        rand::rng().random()
-    }
-
-    #[inline(always)]
-    fn gen_range_u64(&self, low: u64, high_inclusive: u64) -> u64 {
-        if high_inclusive <= low {
-            return low;
+        #[cfg(not(feature = "dst"))]
+        {
+            tokio::time::Instant::now()
         }
-        rand::rng().random_range(low..=high_inclusive)
-    }
-}
-
-#[cfg(feature = "dst")]
-impl LockClock for ProdLockClock {
-    #[inline(always)]
-    fn now_system(&self) -> SystemTime {
-        SystemTime::now()
-    }
-
-    #[inline(always)]
-    fn now_instant(&self) -> LockInstant {
-        LockInstant::Prod(tokio::time::Instant::now())
+        #[cfg(feature = "dst")]
+        {
+            LockInstant::Prod(tokio::time::Instant::now())
+        }
     }
 
     #[inline(always)]
@@ -410,6 +359,9 @@ impl LockClock for ProdLockClock {
 
     #[inline(always)]
     async fn sleep_until(&self, deadline: LockInstant) {
+        #[cfg(not(feature = "dst"))]
+        tokio::time::sleep_until(deadline).await;
+        #[cfg(feature = "dst")]
         match deadline {
             LockInstant::Prod(inst) => tokio::time::sleep_until(inst).await,
             LockInstant::Sim(_) => {
@@ -431,6 +383,11 @@ impl LockClock for ProdLockClock {
     where
         F: Future<Output = T> + Send,
     {
+        #[cfg(not(feature = "dst"))]
+        {
+            tokio::time::timeout_at(deadline, fut).await.map_err(|_| ())
+        }
+        #[cfg(feature = "dst")]
         match deadline {
             LockInstant::Prod(inst) => tokio::time::timeout_at(inst, fut).await.map_err(|_| ()),
             LockInstant::Sim(_) => {
@@ -956,134 +913,77 @@ impl LockRuntime {
     }
 }
 
-#[cfg(not(feature = "dst"))]
-impl LockClock for LockRuntime {
-    #[inline(always)]
-    fn now_system(&self) -> SystemTime {
-        ProdLockClock.now_system()
-    }
-
-    #[inline(always)]
-    fn now_instant(&self) -> LockInstant {
-        ProdLockClock.now_instant()
-    }
-
-    #[inline(always)]
-    async fn sleep(&self, duration: Duration) {
-        ProdLockClock.sleep(duration).await;
-    }
-
-    #[inline(always)]
-    async fn sleep_until(&self, deadline: LockInstant) {
-        ProdLockClock.sleep_until(deadline).await;
-    }
-
-    #[inline(always)]
-    async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        ProdLockClock.timeout(duration, fut).await
-    }
-
-    #[inline(always)]
-    async fn timeout_at<F, T>(&self, deadline: LockInstant, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        ProdLockClock.timeout_at(deadline, fut).await
-    }
-
-    #[inline(always)]
-    fn gen_uuid_v4(&self) -> Uuid {
-        ProdLockClock.gen_uuid_v4()
-    }
-
-    #[inline(always)]
-    fn next_u64(&self) -> u64 {
-        ProdLockClock.next_u64()
-    }
-
-    #[inline(always)]
-    fn gen_range_u64(&self, low: u64, high_inclusive: u64) -> u64 {
-        ProdLockClock.gen_range_u64(low, high_inclusive)
-    }
+// Keep the production call direct. Simulation selects the clock before
+// building a timer or drawing from the node's random stream.
+macro_rules! dispatch_lock_clock {
+    ($runtime:expr, $($call:tt)+) => {{
+        #[cfg(not(feature = "dst"))]
+        {
+            ProdLockClock.$($call)+
+        }
+        #[cfg(feature = "dst")]
+        match $runtime {
+            LockRuntime::Prod => ProdLockClock.$($call)+,
+            LockRuntime::Dst(clock) => clock.$($call)+,
+        }
+    }};
 }
 
-#[cfg(feature = "dst")]
 impl LockClock for LockRuntime {
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn now_system(&self) -> SystemTime {
-        match self {
-            Self::Prod => ProdLockClock.now_system(),
-            Self::Dst(clock) => clock.now_system(),
-        }
+        dispatch_lock_clock!(self, now_system())
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn now_instant(&self) -> LockInstant {
-        match self {
-            Self::Prod => ProdLockClock.now_instant(),
-            Self::Dst(clock) => clock.now_instant(),
-        }
+        dispatch_lock_clock!(self, now_instant())
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn sleep(&self, duration: Duration) {
-        match self {
-            Self::Prod => ProdLockClock.sleep(duration).await,
-            Self::Dst(clock) => clock.sleep(duration).await,
-        }
+        dispatch_lock_clock!(self, sleep(duration).await);
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn sleep_until(&self, deadline: LockInstant) {
-        match self {
-            Self::Prod => ProdLockClock.sleep_until(deadline).await,
-            Self::Dst(clock) => clock.sleep_until(deadline).await,
-        }
+        dispatch_lock_clock!(self, sleep_until(deadline).await);
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
     where
         F: Future<Output = T> + Send,
     {
-        match self {
-            Self::Prod => ProdLockClock.timeout(duration, fut).await,
-            Self::Dst(clock) => clock.timeout(duration, fut).await,
-        }
+        dispatch_lock_clock!(self, timeout(duration, fut).await)
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn timeout_at<F, T>(&self, deadline: LockInstant, fut: F) -> std::result::Result<T, ()>
     where
         F: Future<Output = T> + Send,
     {
-        match self {
-            Self::Prod => ProdLockClock.timeout_at(deadline, fut).await,
-            Self::Dst(clock) => clock.timeout_at(deadline, fut).await,
-        }
+        dispatch_lock_clock!(self, timeout_at(deadline, fut).await)
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn gen_uuid_v4(&self) -> Uuid {
-        match self {
-            Self::Prod => ProdLockClock.gen_uuid_v4(),
-            Self::Dst(clock) => clock.gen_uuid_v4(),
-        }
+        dispatch_lock_clock!(self, gen_uuid_v4())
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn next_u64(&self) -> u64 {
-        match self {
-            Self::Prod => ProdLockClock.next_u64(),
-            Self::Dst(clock) => clock.next_u64(),
-        }
+        dispatch_lock_clock!(self, next_u64())
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn gen_range_u64(&self, low: u64, high_inclusive: u64) -> u64 {
-        match self {
-            Self::Prod => ProdLockClock.gen_range_u64(low, high_inclusive),
-            Self::Dst(clock) => clock.gen_range_u64(low, high_inclusive),
-        }
+        dispatch_lock_clock!(self, gen_range_u64(low, high_inclusive))
     }
 }
 

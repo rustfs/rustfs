@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids};
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_object::WriteCompletion,
+use crate::admin::handlers::operation_claims_v5::{
+    TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    write_bounded_operation_record,
 };
 use rustfs_s3_types::s3_error;
 
@@ -64,28 +64,18 @@ impl Key {
     }
 
     pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Record, String)>> {
-        let (raw, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_BYTES,
-        )
+        read_bounded_operation_record(store, &self.path(), MAX_BYTES, unavailable, |record: &Record| {
+            if record.version != 1
+                || record.key != self
+                || record.instance.is_nil()
+                || !record.matches_method()
+                || check_valid_bucket_name_strict(&record.bucket).is_err()
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(value) => value,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let record: Record = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-        if record.version != 1
-            || record.key != self
-            || record.instance.is_nil()
-            || !record.matches_method()
-            || check_valid_bucket_name_strict(&record.bucket).is_err()
-        {
-            return Err(unavailable());
-        }
-        Ok(Some((record, info.etag.filter(|etag| !etag.is_empty()).ok_or_else(unavailable)?)))
     }
 }
 
@@ -144,21 +134,8 @@ impl Record {
     }
 
     async fn save(&self, store: &Arc<ECStore>, existing: Option<String>) -> S3Result<()> {
-        let data = serde_json::to_vec(self).map_err(|_| unavailable())?;
-        if data.len() > MAX_BYTES {
-            return Err(unavailable());
-        }
-        let options = StorageObjectOptions {
-            max_parity: true,
-            write_completion: WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: existing.is_none().then(|| "*".to_owned()),
-                if_match: existing,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        com::save_config_with_opts_quiet(store.clone(), &self.key.path(), data, &options)
+        let conditions = record_write_preconditions(existing);
+        write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_BYTES)
             .await
             .map_err(|_| unavailable())
     }

@@ -48,6 +48,10 @@ use rustfs_config::{HEAL_SUB_SYS, SCANNER_SUB_SYS};
 use rustfs_filemeta::MetacacheReader;
 use rustfs_iam::store::UserType;
 use rustfs_lock::LockClient;
+use rustfs_madmin::health::{
+    get_cpus, get_mem_info, get_os_info, get_partitions, get_proc_info, get_sys_config, get_sys_errors, get_sys_services,
+};
+use rustfs_madmin::net::get_net_info;
 use rustfs_protos::{
     CanonicalMutationBody,
     models::{PingBody, PingBodyBuilder},
@@ -101,6 +105,36 @@ const TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE: i32 = 0;
 const TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE: i32 = 1;
 const TIER_MUTATION_FAILURE_CLASS_AMBIGUOUS_WIRE: i32 = 2;
 
+// These notifications have distinct protobuf types with the same three fields.
+// Only a missing runtime sets the control-plane code, even if an operation
+// returns the same error text.
+macro_rules! notification_reply {
+    ($response:ident, not_initialized) => {
+        Response::new($response {
+            success: false,
+            error_info: Some("errServerNotInitialized".to_string()),
+            error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
+        })
+    };
+    ($response:ident, error = $error:expr) => {
+        Response::new($response {
+            success: false,
+            error_info: Some(($error).to_string()),
+            error_code: None,
+        })
+    };
+    ($response:ident, result = $result:expr) => {
+        match $result {
+            Ok(()) => Response::new($response {
+                success: true,
+                error_info: None,
+                error_code: None,
+            }),
+            Err(err) => notification_reply!($response, error = err),
+        }
+    };
+}
+
 fn signal_service_response(success: bool, error_info: Option<String>) -> Response<SignalServiceResponse> {
     Response::new(SignalServiceResponse {
         success,
@@ -141,6 +175,13 @@ fn verify_node_mutation_body<T: CanonicalMutationBody>(request: &Request<T>, ope
         .map_err(|_| Status::invalid_argument(format!("{operation} request length cannot be represented")))?;
     verify_tonic_mutation_body_digest(request, &canonical_body)
         .map_err(|err| Status::permission_denied(format!("{operation} authentication failed: {err}")))
+}
+
+fn parse_bucket_incarnation(bytes: &[u8]) -> Result<Uuid, Status> {
+    Uuid::from_slice(bytes)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))
 }
 
 fn require_incarnation_body_digest<T>(request: &Request<T>) -> Result<(), Status> {
@@ -968,7 +1009,7 @@ fn execute_heal_control_envelope_with_manager<'a>(
 
         // Reject invalid targets before replay admission or forceStart can mutate
         // task ownership. Both local and forwarded starts use this boundary.
-        if let rustfs_protos::heal_control::ExecutableCommand::Start { request } = &command {
+        if let rustfs_protos::heal_control::ExecutableCommand::Start { request, .. } = &command {
             validate_admin_heal_control_start(request, endpoints)?;
         }
 
@@ -998,8 +1039,8 @@ fn execute_heal_control_envelope_with_manager<'a>(
         let processor = rustfs_heal::HealChannelProcessor::new(manager.clone());
         let remaining = heal_control_remaining(expires_at_unix_ms, now)?;
         let outcome = match command {
-            rustfs_protos::heal_control::ExecutableCommand::Start { request } => {
-                let receipt = timeout(remaining, processor.execute_start_request(request))
+            rustfs_protos::heal_control::ExecutableCommand::Start { request, require_new } => {
+                let receipt = timeout(remaining, processor.execute_start_with_admission(request, require_new))
                     .await
                     .map_err(|_| Status::deadline_exceeded("heal control start expired before admission"))?
                     .map_err(|_| Status::internal("heal control start admission failed"))?;
@@ -1814,9 +1855,27 @@ fn observe_scoped_dirty_usage_ack<'a>(
     })
 }
 
+// Tonic's async trait returns a boxed future. Box the native disk handler directly so
+// it stays lazy and owns the request without an extra async state machine.
+// Keep RPC-specific checks in explicit methods.
+macro_rules! delegate_disk_rpcs {
+    ($($method:ident($input:ty) -> $output:ty => $handler:ident;)+) => {
+        $(
+            fn $method<'node, 'rpc>(&'node self, request: Request<$input>) -> BoxFuture<'rpc, Result<Response<$output>, Status>>
+            where
+                'node: 'rpc,
+                Self: 'rpc,
+            {
+                Box::pin(self.$handler(request))
+            }
+        )+
+    };
+}
+
 #[tonic::async_trait]
 impl Node for NodeService {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        let observe_worker = request.metadata().contains_key(ServerContextSlot::VECTOR_WORKER_HEADER);
         let ping_req = request.into_inner();
         if ping_req.body.is_empty() {
             debug!(
@@ -1849,10 +1908,17 @@ impl Node for NodeService {
 
         let finished_data = fbb.finished_data();
 
-        Ok(Response::new(PingResponse {
+        let mut response = Response::new(PingResponse {
             version: 1,
             body: Bytes::copy_from_slice(finished_data),
-        }))
+        });
+        if observe_worker && let Some(state) = self.server_ctx.as_ref().and_then(|slot| slot.vector_worker_status()) {
+            response.metadata_mut().insert(
+                ServerContextSlot::VECTOR_WORKER_HEADER,
+                tonic::metadata::MetadataValue::from_static(state),
+            );
+        }
+        Ok(response)
     }
 
     async fn heal_bucket(&self, request: Request<HealBucketRequest>) -> Result<Response<HealBucketResponse>, Status> {
@@ -1869,13 +1935,7 @@ impl Node for NodeService {
     ) -> Result<Response<HealBucketResponse>, Status> {
         require_incarnation_body_digest(&request)?;
         verify_node_signal_body(&request, "heal bucket at incarnation")?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_heal_bucket(request).await
     }
 
@@ -1897,26 +1957,43 @@ impl Node for NodeService {
         self.handle_delete_bucket(request).await
     }
 
-    async fn read_all(&self, request: Request<ReadAllRequest>) -> Result<Response<ReadAllResponse>, Status> {
-        self.handle_read_all(request).await
-    }
-
-    async fn write_all(&self, request: Request<WriteAllRequest>) -> Result<Response<WriteAllResponse>, Status> {
-        self.handle_write_all(request).await
-    }
-
-    async fn write_format_control(
-        &self,
-        request: Request<WriteFormatControlRequest>,
-    ) -> Result<Response<WriteAllResponse>, Status> {
-        self.handle_write_format_control(request).await
-    }
-
-    async fn compare_and_update_file(
-        &self,
-        request: Request<CompareAndUpdateFileRequest>,
-    ) -> Result<Response<CompareAndUpdateFileResponse>, Status> {
-        self.handle_compare_and_update_file(request).await
+    delegate_disk_rpcs! {
+        read_all(ReadAllRequest) -> ReadAllResponse => handle_read_all;
+        write_all(WriteAllRequest) -> WriteAllResponse => handle_write_all;
+        write_format_control(WriteFormatControlRequest) -> WriteAllResponse => handle_write_format_control;
+        compare_and_update_file(CompareAndUpdateFileRequest) -> CompareAndUpdateFileResponse => handle_compare_and_update_file;
+        verify_file(VerifyFileRequest) -> VerifyFileResponse => handle_verify_file;
+        read_parts(ReadPartsRequest) -> ReadPartsResponse => handle_read_parts;
+        check_parts(CheckPartsRequest) -> CheckPartsResponse => handle_check_parts;
+        prepare_part_transaction(PreparePartTransactionRequest) -> PreparePartTransactionResponse
+            => handle_prepare_part_transaction;
+        rename_part(RenamePartRequest) -> RenamePartResponse => handle_rename_part;
+        recover_delete_transaction(RecoverDeleteTransactionRequest) -> RecoverDeleteTransactionResponse
+            => handle_recover_delete_transaction;
+        settle_part_transaction(SettlePartTransactionRequest) -> SettlePartTransactionResponse => handle_settle_part_transaction;
+        rename_file(RenameFileRequest) -> RenameFileResponse => handle_rename_file;
+        write(WriteRequest) -> WriteResponse => handle_write;
+        list_dir(ListDirRequest) -> ListDirResponse => handle_list_dir;
+        recover_multipart_source(RecoverMultipartSourceRequest) -> RecoverMultipartSourceResponse
+            => handle_recover_multipart_source;
+        pool_meta_native_recovery(PoolMetaNativeRecoveryRequest) -> PoolMetaNativeRecoveryResponse
+            => handle_pool_meta_native_recovery;
+        make_volumes(MakeVolumesRequest) -> MakeVolumesResponse => handle_make_volumes;
+        make_volume(MakeVolumeRequest) -> MakeVolumeResponse => handle_make_volume;
+        list_volumes(ListVolumesRequest) -> ListVolumesResponse => handle_list_volumes;
+        stat_volume(StatVolumeRequest) -> StatVolumeResponse => handle_stat_volume;
+        delete_paths(DeletePathsRequest) -> DeletePathsResponse => handle_delete_paths;
+        renew_snapshot_lease(SnapshotLeaseRenewRequest) -> SnapshotLeaseResponse => handle_renew_snapshot_lease;
+        read_metadata(ReadMetadataRequest) -> ReadMetadataResponse => handle_read_metadata;
+        update_metadata(UpdateMetadataRequest) -> UpdateMetadataResponse => handle_update_metadata;
+        read_version(ReadVersionRequest) -> ReadVersionResponse => handle_read_version;
+        batch_read_version(BatchReadVersionRequest) -> BatchReadVersionResponse => handle_batch_read_version;
+        read_xl(ReadXlRequest) -> ReadXlResponse => handle_read_xl;
+        guarded_delete_versions(GuardedDeleteVersionsRequest) -> DeleteVersionsResponse => handle_guarded_delete_versions;
+        delete_versions(DeleteVersionsRequest) -> DeleteVersionsResponse => handle_delete_versions;
+        read_multiple(ReadMultipleRequest) -> ReadMultipleResponse => handle_read_multiple;
+        delete_volume(DeleteVolumeRequest) -> DeleteVolumeResponse => handle_delete_volume;
+        disk_info(DiskInfoRequest) -> DiskInfoResponse => handle_disk_info;
     }
 
     async fn delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
@@ -1928,57 +2005,8 @@ impl Node for NodeService {
 
     async fn delete_at_incarnation(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete(request).await
-    }
-
-    async fn verify_file(&self, request: Request<VerifyFileRequest>) -> Result<Response<VerifyFileResponse>, Status> {
-        self.handle_verify_file(request).await
-    }
-    async fn read_parts(&self, request: Request<ReadPartsRequest>) -> Result<Response<ReadPartsResponse>, Status> {
-        self.handle_read_parts(request).await
-    }
-    async fn check_parts(&self, request: Request<CheckPartsRequest>) -> Result<Response<CheckPartsResponse>, Status> {
-        self.handle_check_parts(request).await
-    }
-
-    async fn prepare_part_transaction(
-        &self,
-        request: Request<PreparePartTransactionRequest>,
-    ) -> Result<Response<PreparePartTransactionResponse>, Status> {
-        self.handle_prepare_part_transaction(request).await
-    }
-
-    async fn rename_part(&self, request: Request<RenamePartRequest>) -> Result<Response<RenamePartResponse>, Status> {
-        self.handle_rename_part(request).await
-    }
-
-    async fn recover_delete_transaction(
-        &self,
-        request: Request<RecoverDeleteTransactionRequest>,
-    ) -> Result<Response<RecoverDeleteTransactionResponse>, Status> {
-        self.handle_recover_delete_transaction(request).await
-    }
-
-    async fn settle_part_transaction(
-        &self,
-        request: Request<SettlePartTransactionRequest>,
-    ) -> Result<Response<SettlePartTransactionResponse>, Status> {
-        self.handle_settle_part_transaction(request).await
-    }
-
-    async fn rename_file(&self, request: Request<RenameFileRequest>) -> Result<Response<RenameFileResponse>, Status> {
-        self.handle_rename_file(request).await
-    }
-
-    async fn write(&self, request: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
-        self.handle_write(request).await
     }
 
     type WriteStreamStream = ResponseStream<WriteResponse>;
@@ -1991,10 +2019,6 @@ impl Node for NodeService {
     type ReadAtStream = ResponseStream<ReadAtResponse>;
     async fn read_at(&self, _request: Request<Streaming<ReadAtRequest>>) -> Result<Response<Self::ReadAtStream>, Status> {
         Err(unimplemented_rpc("read_at"))
-    }
-
-    async fn list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {
-        self.handle_list_dir(request).await
     }
 
     type WalkDirStream = ResponseStream<WalkDirResponse>;
@@ -2156,25 +2180,12 @@ impl Node for NodeService {
         self.handle_rename_data(request, false, false, true).await
     }
 
-    async fn recover_multipart_source(
-        &self,
-        request: Request<RecoverMultipartSourceRequest>,
-    ) -> Result<Response<RecoverMultipartSourceResponse>, Status> {
-        self.handle_recover_multipart_source(request).await
-    }
-
     async fn rename_data_at_incarnation(
         &self,
         request: Request<RenameDataRequest>,
     ) -> Result<Response<RenameDataResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_rename_data(request, false, false, false).await
     }
 
@@ -2207,32 +2218,6 @@ impl Node for NodeService {
             .await
     }
 
-    async fn pool_meta_native_recovery(
-        &self,
-        request: Request<PoolMetaNativeRecoveryRequest>,
-    ) -> Result<Response<PoolMetaNativeRecoveryResponse>, Status> {
-        self.handle_pool_meta_native_recovery(request).await
-    }
-
-    async fn make_volumes(&self, request: Request<MakeVolumesRequest>) -> Result<Response<MakeVolumesResponse>, Status> {
-        self.handle_make_volumes(request).await
-    }
-
-    async fn make_volume(&self, request: Request<MakeVolumeRequest>) -> Result<Response<MakeVolumeResponse>, Status> {
-        self.handle_make_volume(request).await
-    }
-
-    async fn list_volumes(&self, request: Request<ListVolumesRequest>) -> Result<Response<ListVolumesResponse>, Status> {
-        self.handle_list_volumes(request).await
-    }
-
-    async fn stat_volume(&self, request: Request<StatVolumeRequest>) -> Result<Response<StatVolumeResponse>, Status> {
-        self.handle_stat_volume(request).await
-    }
-
-    async fn delete_paths(&self, request: Request<DeletePathsRequest>) -> Result<Response<DeletePathsResponse>, Status> {
-        self.handle_delete_paths(request).await
-    }
     async fn acquire_snapshot_lease(
         &self,
         request: Request<SnapshotLeaseRequest>,
@@ -2245,12 +2230,6 @@ impl Node for NodeService {
     ) -> Result<Response<SnapshotLeaseResponse>, Status> {
         self.handle_acquire_snapshot_lease(request, true).await
     }
-    async fn renew_snapshot_lease(
-        &self,
-        request: Request<SnapshotLeaseRenewRequest>,
-    ) -> Result<Response<SnapshotLeaseResponse>, Status> {
-        self.handle_renew_snapshot_lease(request).await
-    }
     async fn release_snapshot_lease(
         &self,
         request: Request<SnapshotLeaseReleaseRequest>,
@@ -2262,13 +2241,6 @@ impl Node for NodeService {
         request: Request<SnapshotLeaseReleaseRequest>,
     ) -> Result<Response<SnapshotLeaseMutationResponse>, Status> {
         self.handle_release_snapshot_lease(request, true).await
-    }
-    async fn read_metadata(&self, request: Request<ReadMetadataRequest>) -> Result<Response<ReadMetadataResponse>, Status> {
-        self.handle_read_metadata(request).await
-    }
-
-    async fn update_metadata(&self, request: Request<UpdateMetadataRequest>) -> Result<Response<UpdateMetadataResponse>, Status> {
-        self.handle_update_metadata(request).await
     }
 
     async fn write_metadata(&self, request: Request<WriteMetadataRequest>) -> Result<Response<WriteMetadataResponse>, Status> {
@@ -2283,29 +2255,8 @@ impl Node for NodeService {
         request: Request<WriteMetadataRequest>,
     ) -> Result<Response<WriteMetadataResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_write_metadata(request).await
-    }
-
-    async fn read_version(&self, request: Request<ReadVersionRequest>) -> Result<Response<ReadVersionResponse>, Status> {
-        self.handle_read_version(request).await
-    }
-
-    async fn batch_read_version(
-        &self,
-        request: Request<BatchReadVersionRequest>,
-    ) -> Result<Response<BatchReadVersionResponse>, Status> {
-        self.handle_batch_read_version(request).await
-    }
-
-    async fn read_xl(&self, request: Request<ReadXlRequest>) -> Result<Response<ReadXlResponse>, Status> {
-        self.handle_read_xl(request).await
     }
 
     async fn delete_version(&self, request: Request<DeleteVersionRequest>) -> Result<Response<DeleteVersionResponse>, Status> {
@@ -2320,13 +2271,7 @@ impl Node for NodeService {
         request: Request<DeleteVersionRequest>,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete_version(request, disk::DeleteVersionRpc::Ordinary).await
     }
 
@@ -2335,38 +2280,9 @@ impl Node for NodeService {
         request: Request<DeleteVersionRequest>,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
         require_incarnation_body_digest(&request)?;
-        if Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .is_none()
-        {
-            return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
-        }
+        parse_bucket_incarnation(&request.get_ref().bucket_incarnation_id)?;
         self.handle_delete_version(request, disk::DeleteVersionRpc::RetiredMarker)
             .await
-    }
-
-    async fn guarded_delete_versions(
-        &self,
-        request: Request<GuardedDeleteVersionsRequest>,
-    ) -> Result<Response<DeleteVersionsResponse>, Status> {
-        self.handle_guarded_delete_versions(request).await
-    }
-
-    async fn delete_versions(&self, request: Request<DeleteVersionsRequest>) -> Result<Response<DeleteVersionsResponse>, Status> {
-        self.handle_delete_versions(request).await
-    }
-
-    async fn read_multiple(&self, request: Request<ReadMultipleRequest>) -> Result<Response<ReadMultipleResponse>, Status> {
-        self.handle_read_multiple(request).await
-    }
-
-    async fn delete_volume(&self, request: Request<DeleteVolumeRequest>) -> Result<Response<DeleteVolumeResponse>, Status> {
-        self.handle_delete_volume(request).await
-    }
-
-    async fn disk_info(&self, request: Request<DiskInfoRequest>) -> Result<Response<DiskInfoResponse>, Status> {
-        self.handle_disk_info(request).await
     }
 
     async fn lock(&self, request: Request<GenerallyLockRequest>) -> Result<Response<GenerallyLockResponse>, Status> {
@@ -2416,39 +2332,87 @@ impl Node for NodeService {
         self.handle_server_info(_request).await
     }
 
-    async fn get_cpus(&self, _request: Request<GetCpusRequest>) -> Result<Response<GetCpusResponse>, Status> {
-        self.handle_get_cpus(_request).await
+    async fn get_cpus(&self, request: Request<GetCpusRequest>) -> Result<Response<GetCpusResponse>, Status> {
+        drop(request);
+        let (success, cpus, error_info) = health::encode_info(&get_cpus());
+        Ok(Response::new(GetCpusResponse {
+            success,
+            cpus,
+            error_info,
+        }))
     }
 
-    async fn get_net_info(&self, _request: Request<GetNetInfoRequest>) -> Result<Response<GetNetInfoResponse>, Status> {
-        self.handle_get_net_info(_request).await
+    async fn get_net_info(&self, request: Request<GetNetInfoRequest>) -> Result<Response<GetNetInfoResponse>, Status> {
+        drop(request);
+        let (success, net_info, error_info) = health::collect_local_info(|addr| get_net_info(addr, "")).await;
+        Ok(Response::new(GetNetInfoResponse {
+            success,
+            net_info,
+            error_info,
+        }))
     }
 
-    async fn get_partitions(&self, _request: Request<GetPartitionsRequest>) -> Result<Response<GetPartitionsResponse>, Status> {
-        self.handle_get_partitions(_request).await
+    async fn get_partitions(&self, request: Request<GetPartitionsRequest>) -> Result<Response<GetPartitionsResponse>, Status> {
+        drop(request);
+        let (success, partitions, error_info) = health::encode_info(&get_partitions());
+        Ok(Response::new(GetPartitionsResponse {
+            success,
+            partitions,
+            error_info,
+        }))
     }
 
-    async fn get_os_info(&self, _request: Request<GetOsInfoRequest>) -> Result<Response<GetOsInfoResponse>, Status> {
-        self.handle_get_os_info(_request).await
+    async fn get_os_info(&self, request: Request<GetOsInfoRequest>) -> Result<Response<GetOsInfoResponse>, Status> {
+        drop(request);
+        let (success, os_info, error_info) = health::encode_info(&get_os_info());
+        Ok(Response::new(GetOsInfoResponse {
+            success,
+            os_info,
+            error_info,
+        }))
     }
 
     async fn get_se_linux_info(
         &self,
-        _request: Request<GetSeLinuxInfoRequest>,
+        request: Request<GetSeLinuxInfoRequest>,
     ) -> Result<Response<GetSeLinuxInfoResponse>, Status> {
-        self.handle_get_se_linux_info(_request).await
+        drop(request);
+        let (success, sys_services, error_info) = health::collect_local_info(get_sys_services).await;
+        Ok(Response::new(GetSeLinuxInfoResponse {
+            success,
+            sys_services,
+            error_info,
+        }))
     }
 
-    async fn get_sys_config(&self, _request: Request<GetSysConfigRequest>) -> Result<Response<GetSysConfigResponse>, Status> {
-        self.handle_get_sys_config(_request).await
+    async fn get_sys_config(&self, request: Request<GetSysConfigRequest>) -> Result<Response<GetSysConfigResponse>, Status> {
+        drop(request);
+        let (success, sys_config, error_info) = health::collect_local_info(get_sys_config).await;
+        Ok(Response::new(GetSysConfigResponse {
+            success,
+            sys_config,
+            error_info,
+        }))
     }
 
-    async fn get_sys_errors(&self, _request: Request<GetSysErrorsRequest>) -> Result<Response<GetSysErrorsResponse>, Status> {
-        self.handle_get_sys_errors(_request).await
+    async fn get_sys_errors(&self, request: Request<GetSysErrorsRequest>) -> Result<Response<GetSysErrorsResponse>, Status> {
+        drop(request);
+        let (success, sys_errors, error_info) = health::collect_local_info(get_sys_errors).await;
+        Ok(Response::new(GetSysErrorsResponse {
+            success,
+            sys_errors,
+            error_info,
+        }))
     }
 
-    async fn get_mem_info(&self, _request: Request<GetMemInfoRequest>) -> Result<Response<GetMemInfoResponse>, Status> {
-        self.handle_get_mem_info(_request).await
+    async fn get_mem_info(&self, request: Request<GetMemInfoRequest>) -> Result<Response<GetMemInfoResponse>, Status> {
+        drop(request);
+        let (success, mem_info, error_info) = health::collect_local_info(get_mem_info).await;
+        Ok(Response::new(GetMemInfoResponse {
+            success,
+            mem_info,
+            error_info,
+        }))
     }
 
     async fn get_metrics(&self, request: Request<GetMetricsRequest>) -> Result<Response<GetMetricsResponse>, Status> {
@@ -2459,8 +2423,14 @@ impl Node for NodeService {
         self.handle_get_live_events(request).await
     }
 
-    async fn get_proc_info(&self, _request: Request<GetProcInfoRequest>) -> Result<Response<GetProcInfoResponse>, Status> {
-        self.handle_get_proc_info(_request).await
+    async fn get_proc_info(&self, request: Request<GetProcInfoRequest>) -> Result<Response<GetProcInfoResponse>, Status> {
+        drop(request);
+        let (success, proc_info, error_info) = health::collect_local_info(get_proc_info).await;
+        Ok(Response::new(GetProcInfoResponse {
+            success,
+            proc_info,
+            error_info,
+        }))
     }
 
     async fn start_profiling(
@@ -2549,34 +2519,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
-            return Ok(Response::new(DeletePolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("policy name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeletePolicyResponse, error = "policy name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(DeletePolicyResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeletePolicyResponse, not_initialized));
         };
 
         let resp = iam_sys.delete_policy(&policy, false).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeletePolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeletePolicyResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeletePolicyResponse, result = resp))
     }
 
     async fn load_policy(&self, request: Request<LoadPolicyRequest>) -> Result<Response<LoadPolicyResponse>, Status> {
@@ -2589,34 +2540,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
-            return Ok(Response::new(LoadPolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("policy name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyResponse, error = "policy name is missing"));
         }
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadPolicyResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadPolicyResponse, not_initialized));
         };
 
         let resp = iam_sys.load_policy(&policy).instrument(span.clone()).await;
         debug!(target: "rustfs_diag_iam_policy", parent: &span, ok = resp.is_ok(), "LoadPolicy handler finished");
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadPolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadPolicyResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadPolicyResponse, result = resp))
     }
 
     async fn load_policy_mapping(
@@ -2627,40 +2559,17 @@ impl Node for NodeService {
         let request = request.into_inner();
         let user_or_group = request.user_or_group;
         if user_or_group.is_empty() {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("user_or_group name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, error = "user_or_group name is missing"));
         }
         let Some(user_type) = UserType::from_u64(request.user_type) else {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("invalid user type".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, error = "invalid user type"));
         };
         let is_group = request.is_group;
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, not_initialized));
         };
         let resp = iam_sys.load_policy_mapping(&user_or_group, user_type, is_group).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadPolicyMappingResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadPolicyMappingResponse, result = resp))
     }
 
     async fn delete_user(&self, request: Request<DeleteUserRequest>) -> Result<Response<DeleteUserResponse>, Status> {
@@ -2668,35 +2577,16 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(DeleteUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeleteUserResponse, error = "access_key name is missing"));
         }
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(DeleteUserResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeleteUserResponse, not_initialized));
         };
 
         // The sender already committed the deletion. A delayed notification
         // must never delete an account recreated under the same name.
         let resp = iam_sys.refresh_user_revision(&access_key, None).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeleteUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeleteUserResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeleteUserResponse, result = resp))
     }
 
     async fn delete_service_account(
@@ -2707,11 +2597,7 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeleteServiceAccountResponse, error = "access_key name is missing"));
         }
         let Some(iam_sys) = self
             .context
@@ -2719,27 +2605,12 @@ impl Node for NodeService {
             .map(|context| context.iam().handle())
             .or_else(runtime_sources::current_iam_handle)
         else {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeleteServiceAccountResponse, not_initialized));
         };
         // This legacy RPC is a cache notification. Reloading shared state keeps a
         // delayed delete notification from removing a recreated service account.
         let resp = iam_sys.load_service_account(&access_key).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeleteServiceAccountResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeleteServiceAccountResponse, result = resp))
     }
 
     async fn load_user(&self, request: Request<LoadUserRequest>) -> Result<Response<LoadUserResponse>, Status> {
@@ -2748,37 +2619,17 @@ impl Node for NodeService {
         let access_key = request.access_key;
         let temp = request.temp;
         if access_key.is_empty() {
-            return Ok(Response::new(LoadUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadUserResponse, error = "access_key name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadUserResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadUserResponse, not_initialized));
         };
 
         let user_type = if temp { UserType::Sts } else { UserType::Reg };
 
         let resp = iam_sys.load_user(&access_key, user_type).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-
-        Ok(Response::new(LoadUserResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadUserResponse, result = resp))
     }
 
     async fn load_service_account(
@@ -2789,35 +2640,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadServiceAccountResponse, error = "access_key name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadServiceAccountResponse, not_initialized));
         };
 
         let resp = iam_sys.load_service_account(&access_key).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-
-        Ok(Response::new(LoadServiceAccountResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadServiceAccountResponse, result = resp))
     }
 
     async fn load_group(&self, request: Request<LoadGroupRequest>) -> Result<Response<LoadGroupResponse>, Status> {
@@ -2825,34 +2656,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let group = request.group;
         if group.is_empty() {
-            return Ok(Response::new(LoadGroupResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("group name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadGroupResponse, error = "group name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadGroupResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadGroupResponse, not_initialized));
         };
 
         let resp = iam_sys.load_group(&group).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadGroupResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadGroupResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadGroupResponse, result = resp))
     }
 
     async fn reload_site_replication_config(
@@ -2861,24 +2673,10 @@ impl Node for NodeService {
     ) -> Result<Response<ReloadSiteReplicationConfigResponse>, Status> {
         verify_node_mutation_body(&request, "reload site replication config")?;
         let Some(_store) = self.resolve_object_store() else {
-            return Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(ReloadSiteReplicationConfigResponse, not_initialized));
         };
-        match reload_site_replication_runtime_state().await {
-            Ok(()) => Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                error_code: None,
-                success: true,
-                error_info: None,
-            })),
-            Err(err) => Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            })),
-        }
+        let resp = reload_site_replication_runtime_state().await;
+        Ok(notification_reply!(ReloadSiteReplicationConfigResponse, result = resp))
     }
 
     async fn signal_service(&self, request: Request<SignalServiceRequest>) -> Result<Response<SignalServiceResponse>, Status> {
@@ -5053,6 +4851,29 @@ mod tests {
                 task_id,
                 admission: rustfs_protos::heal_control::Admission::Accepted,
             } if task_id == canonical_token
+        ));
+
+        let exclusive_id = uuid::Uuid::new_v4().to_string();
+        let exclusive =
+            rustfs_protos::heal_control::Envelope::start_with_admission(start(exclusive_id.clone()), metadata(), true).unwrap();
+        let wire = execute_heal_control_envelope_with_manager(
+            exclusive,
+            coordinator_epoch,
+            Some(Arc::clone(&manager)),
+            &heal_control_test_endpoints_with_coordinator("node-d", true),
+        )
+        .await
+        .unwrap();
+        let outcome = rustfs_protos::heal_control::decode_result(&wire)
+            .unwrap()
+            .into_outcome(&exclusive_id, coordinator_epoch)
+            .unwrap();
+        let rustfs_protos::heal_control::Outcome::Start { admission, .. } = outcome else {
+            panic!("expected exclusive start")
+        };
+        assert!(matches!(
+            admission.into_heal_admission_result(),
+            rustfs_heal_contracts::heal_channel::HealAdmissionResult::Dropped(_)
         ));
 
         let duplicate_id = uuid::Uuid::new_v4().to_string();
@@ -8173,6 +7994,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ping_reports_vector_drain_until_the_worker_finishes_on_this_server() {
+        let slot = super::ServerContextSlot::new();
+        let service = super::make_server_for_slot(slot.clone());
+        let other = super::make_server_for_slot(super::ServerContextSlot::new());
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let owner = slot.track_vector_worker(&stopping);
+        let header = super::ServerContextSlot::VECTOR_WORKER_HEADER;
+        let probe = || {
+            let mut request = Request::new(PingRequest {
+                version: 1,
+                body: Bytes::new(),
+            });
+            request
+                .metadata_mut()
+                .insert(header, tonic::metadata::MetadataValue::from_static("observe"));
+            request
+        };
+        let plain = Request::new(PingRequest {
+            version: 1,
+            body: Bytes::new(),
+        });
+        assert!(!service.ping(plain).await.unwrap().metadata().contains_key(header));
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "running");
+        stopping.cancel();
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "draining");
+        assert!(!other.ping(probe()).await.unwrap().metadata().contains_key(header));
+        drop(owner);
+        assert!(!service.ping(probe()).await.unwrap().metadata().contains_key(header));
+    }
+
+    #[tokio::test]
     async fn test_ping_success() {
         let service = create_test_node_service();
 
@@ -9002,7 +8854,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_recovery_exists_rpc_reports_exact_key_evidence_without_mutation() {
+    async fn delete_recovery_rpc_reports_scoped_evidence_without_mutation() {
         use crate::storage::storage_api::{DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
         let fixture = target_rpc_fixture().await;
         let set = fixture
@@ -9093,6 +8945,52 @@ mod tests {
                 rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcReply>(&response.result).expect("decode evidence reply"),
                 DeleteRecoveryRpcReply::Evidence { present } if present == expected
             ));
+        }
+        for (prefix, expected) in [("obj", true), ("object/", false), ("other", false), ("", true)] {
+            let mut cursor = None;
+            let mut keys = std::collections::BTreeSet::new();
+            loop {
+                let mut request = Request::new(RecoverDeleteTransactionRequest {
+                    disk: configured.endpoint().to_string(),
+                    volume: volume.to_owned(),
+                    protocol_version: 1,
+                    operation: rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::DiscoverPrefix {
+                        prefix: prefix.to_owned(),
+                        cursor,
+                        limit: 1,
+                    })
+                    .expect("encode prefix request")
+                    .into(),
+                });
+                let body = rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref())
+                    .expect("canonical prefix request");
+                set_tonic_canonical_body_digest(&mut request, &body).expect("prefix digest");
+                mark_v2_authenticated(&mut request);
+                let response = service
+                    .recover_delete_transaction(request)
+                    .await
+                    .expect("prefix RPC response")
+                    .into_inner();
+                assert!(response.success, "prefix RPC failed: {:?}", response.error);
+                let DeleteRecoveryRpcReply::Discovered(page) =
+                    rustfs_protos::decode_delete_recovery_payload(&response.result).expect("decode discovery reply")
+                else {
+                    panic!("unexpected prefix reply")
+                };
+                keys.extend(page.transactions.into_iter().map(|id| id.object));
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                keys,
+                if expected {
+                    std::collections::BTreeSet::from(["object".to_owned()])
+                } else {
+                    Default::default()
+                }
+            );
         }
         assert_eq!(
             disk.read_all(volume, &record).await.expect("read retained evidence"),
@@ -12962,6 +12860,64 @@ mod tests {
             maintenance_generation,
             "rejected metadata reloads must not advance scanner maintenance activity"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn load_bucket_metadata_of_a_table_bucket_drains_ordinary_writes_before_answering() {
+        use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("reload-drain-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let service =
+            super::make_server_for_slot(crate::storage::authorization::tests::fixture::server_context(Arc::clone(&store)));
+        let reload = || {
+            service.load_bucket_metadata(Request::new(LoadBucketMetadataRequest {
+                bucket: bucket.clone(),
+                scanner_maintenance_change: true,
+            }))
+        };
+        let admission = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(&store, &bucket).await;
+
+        // An ordinary bucket's reload does not wait for its writes.
+        let ordinary = tokio::time::timeout(std::time::Duration::from_secs(2), reload())
+            .await
+            .expect("an ordinary bucket's reload must not wait for its writes")
+            .expect("rpc should reply");
+        assert!(ordinary.into_inner().success);
+
+        // A table bucket's reload records the scanner change, then waits for the earlier write.
+        crate::app::table_usecase::bucket_config::enable_table_bucket_marker(store.as_ref(), &bucket)
+            .await
+            .expect("publish the table marker");
+        let generation = rustfs_scanner::scanner_maintenance_generation();
+        let draining = reload();
+        tokio::pin!(draining);
+        tokio::select! {
+            _ = &mut draining => panic!("a table bucket's reload must wait for the admitted ordinary-bucket write"),
+            _ = async {
+                while rustfs_scanner::scanner_maintenance_generation() == generation {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("the reload should record the scanner change first"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut draining)
+                .await
+                .is_err(),
+            "a table bucket's reload must wait for the admitted ordinary-bucket write"
+        );
+        drop(admission);
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(5), draining)
+            .await
+            .expect("the reload should answer once the write finishes")
+            .expect("rpc should reply")
+            .into_inner();
+        assert!(drained.success, "{:?}", drained.error_info);
     }
 
     #[tokio::test]

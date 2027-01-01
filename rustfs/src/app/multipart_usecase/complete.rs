@@ -684,6 +684,14 @@ impl DefaultMultipartUsecase {
                 None
             };
 
+        if envelope.admin_publication_id.is_some() {
+            envelope.apply_admin_publication(opts.eval_metadata.get_or_insert_with(HashMap::new));
+            opts.admin_publication_id = envelope.admin_publication_id;
+            if envelope.admin_upload_settlement {
+                // The upload receipt owns this event. Retain request auditing.
+                helper = helper.suppress_event();
+            }
+        }
         let requested_part_number = opts.part_number.unwrap_or(0);
         let complete_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);

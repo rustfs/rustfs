@@ -178,6 +178,16 @@ fn object_transfer_binds_deployment_caller_id_and_all_input_fields() {
 }
 
 #[test]
+fn object_transfer_unbound_receipt_preserves_the_original_record_shape() {
+    let row = record();
+    let stored = serde_json::to_value(&row).unwrap();
+    assert!(stored["plan"].is_object());
+    assert!(stored["plan"].get("sourceRevision").is_none());
+    assert!(stored["plan"].get("destinationBucketEtag").is_none());
+    assert!(serde_json::from_value::<Receipt>(stored).unwrap() == row);
+}
+
+#[test]
 fn object_transfer_receipt_fits_full_length_keys_and_round_trips_the_selected_generation() {
     let mut row = record();
     row.plan.source.bucket = "a".repeat(63);
@@ -186,6 +196,8 @@ fn object_transfer_receipt_fits_full_length_keys_and_round_trips_the_selected_ge
     row.plan.destination.object = "字".repeat(341) + "+";
     row.plan.source.version_id = Some(Uuid::new_v4().to_string());
     row.plan.expected_source_content_etag = Some("\"".repeat(128));
+    row.plan.source_revision = Some("a".repeat(64));
+    row.plan.destination_bucket_etag = Some(format!("\"{}\"", "b".repeat(64)));
     row.size = 5 * 1024_u64.pow(4);
     row.upload_id = Some("a".repeat(128));
     row.destination_version = Some(Uuid::new_v4().to_string());
@@ -257,6 +269,23 @@ proptest! {
                 prop_assert!(size <= max * 10_000);
             }
             Err(_) => prop_assert!(size > max * 10_000),
+        }
+    }
+}
+
+#[test]
+fn transfer_binds_source_and_destination_conditions_without_treating_them_as_etags() {
+    let base: Plan = serde_json::from_value(input()).expect("plain transfer");
+    for field in ["sourceRevision", "destinationBucketEtag"] {
+        let mut body = input();
+        body[field] = json!("generation-1");
+        let guarded: Plan = serde_json::from_value(body.clone()).expect("conditional transfer");
+        guarded.validate().expect("opaque condition");
+        assert!(guarded != base);
+        assert_eq!(guarded.expected_source_content_etag, base.expected_source_content_etag);
+        for malformed in [json!(null), json!(""), json!("a ".repeat(100)), json!(1)] {
+            body[field] = malformed;
+            assert!(!serde_json::from_value::<Plan>(body.clone()).is_ok_and(|plan| plan.validate().is_ok()));
         }
     }
 }

@@ -1030,31 +1030,15 @@ fn finish(audit: &KmsAdminAudit, operation: KmsAdminOperation, action: &str, bun
 }
 
 pub fn register_kms_backup_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/backup").as_str(),
-        AdminOperation(&KmsBackupStatusHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/backup").as_str(),
-        AdminOperation(&KmsBackupHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/restore/dry-run").as_str(),
-        AdminOperation(&KmsRestoreDryRunHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/restore").as_str(),
-        AdminOperation(&KmsRestoreHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/restore/abort").as_str(),
-        AdminOperation(&KmsRestoreAbortHandler {}),
-    )?;
+    for (method, path, operation) in [
+        (Method::GET, "/v3/kms/backup", AdminOperation(&KmsBackupStatusHandler {})),
+        (Method::POST, "/v3/kms/backup", AdminOperation(&KmsBackupHandler {})),
+        (Method::POST, "/v3/kms/restore/dry-run", AdminOperation(&KmsRestoreDryRunHandler {})),
+        (Method::POST, "/v3/kms/restore", AdminOperation(&KmsRestoreHandler {})),
+        (Method::POST, "/v3/kms/restore/abort", AdminOperation(&KmsRestoreAbortHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

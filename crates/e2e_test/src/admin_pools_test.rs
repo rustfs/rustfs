@@ -32,13 +32,15 @@ async fn single_drive_pools_list_succeeds_without_enabling_decommission_status()
     env.start_rustfs_server(vec![]).await?;
 
     let management = env.management_url()?;
-    let list = "/rustfs/admin/v3/pools/list";
+    let list = "/rustfs/admin/v5/pools?view=DETAIL";
     let (status, _) = admin_request(&env.url, Method::GET, list, None, &env.access_key, &env.secret_key).await?;
     assert_eq!(status, StatusCode::NOT_FOUND, "pool operations must not use S3");
 
     let (status, body) = admin_request(&management, Method::GET, list, None, &env.access_key, &env.secret_key).await?;
     assert_eq!(status, StatusCode::OK, "pools list failed: {body}");
-    let pools: Vec<PoolListItem> = serde_json::from_str(&body)?;
+    let mut inventory: serde_json::Value = serde_json::from_str(&body)?;
+    assert!(inventory["snapshotEtag"].as_str().is_some_and(|etag| !etag.is_empty()));
+    let pools: Vec<PoolListItem> = serde_json::from_value(inventory["pools"].take())?;
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].id, 0);
     assert_eq!(pools[0].cmdline, env.temp_dir);
@@ -47,7 +49,7 @@ async fn single_drive_pools_list_succeeds_without_enabling_decommission_status()
     let (status, body) = admin_request(
         &management,
         Method::GET,
-        "/rustfs/admin/v3/decommission/status",
+        "/rustfs/admin/v5/decommissions?view=DETAIL",
         None,
         &env.access_key,
         &env.secret_key,
@@ -58,7 +60,9 @@ async fn single_drive_pools_list_succeeds_without_enabling_decommission_status()
         StatusCode::NOT_IMPLEMENTED,
         "decommission status changed for a single pool: {body}"
     );
-    assert!(body.contains("NotImplemented"), "unexpected decommission error body: {body}");
+    let failure: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(failure["error"]["status"], "UNIMPLEMENTED", "{body}");
+    assert_eq!(failure["error"]["details"][0]["reason"], "NOT_IMPLEMENTED", "{body}");
 
     Ok(())
 }

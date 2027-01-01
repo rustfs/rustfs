@@ -19,7 +19,28 @@ pub const TABLE_REGISTRATION_READ_CONCURRENCY: usize = 8;
 const TABLE_MAINTENANCE_RENAME_MAX_OBJECTS: usize = 4096;
 const TABLE_MAINTENANCE_SCHEDULER_HISTORY_MAX_OBJECTS: usize = 4096;
 
+// BucketHandle caps names at 63 bytes and region at 255 bytes. Canonical
+// empty records fit below 4 KiB even with six-byte JSON escaping.
+const MAX_EMPTY_VECTOR_REGISTRATION_BYTES: usize = 8 * 1024;
+
 type OptionalTaggedEntry<T> = Option<(T, Option<String>)>;
+
+fn decode_catalog_entry<T: DeserializeOwned>(
+    object: &str,
+    data: Option<TableCatalogObject>,
+) -> TableCatalogStoreResult<OptionalTaggedEntry<T>> {
+    let Some(object_data) = data else {
+        return Ok(None);
+    };
+
+    let entry = serde_json::from_slice(&object_data.data)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to parse catalog entry {object}: {err}")))?;
+    Ok(Some((entry, object_data.etag)))
+}
+
+fn table_not_found(table_bucket: &str, namespace: &Namespace, table: &str) -> TableCatalogStoreError {
+    TableCatalogStoreError::NotFound(format!("table {table_bucket}/{}/{table}", namespace.public_name()))
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -422,6 +443,16 @@ pub fn table_warehouse_index_state_ready(
         ));
     }
     Ok(state.version == TABLE_WAREHOUSE_INDEX_STATE_VERSION && state.state == TableCatalogEntryState::Active)
+}
+
+fn maintenance_control_status(config: &TableMaintenanceConfig) -> Option<(TableMetadataMaintenanceJobStatus, &'static str)> {
+    if !config.background_enabled {
+        Some((TableMetadataMaintenanceJobStatus::Disabled, "background maintenance is disabled"))
+    } else if config.worker_paused {
+        Some((TableMetadataMaintenanceJobStatus::Paused, "background maintenance worker is paused"))
+    } else {
+        None
+    }
 }
 
 struct ActiveNamespaceEvidence {
@@ -932,6 +963,67 @@ where
 
     pub fn catalog_bucket(&self) -> &'static str {
         RUSTFS_META_BUCKET
+    }
+
+    async fn put_table_bucket_inner(
+        &self,
+        mut entry: TableBucketEntry,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<()> {
+        self.validate_store_bucket_entry(&entry)?;
+        let (_permits, fence) = self.table_bucket_write_permits(&entry.table_bucket, publication).await?;
+        let object = self.paths.table_bucket_entry_path(&entry.table_bucket);
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        if let Some((current, _)) = self.read_table_bucket_with_etag_unlocked(&entry.table_bucket).await? {
+            if current.active_rename_id.is_some() {
+                return Err(TableCatalogStoreError::Unavailable(format!(
+                    "table bucket {} has an active table rename",
+                    entry.table_bucket
+                )));
+            }
+            entry.updated_at = Some(next_table_catalog_update_time(current.updated_at.as_deref()));
+        }
+        self.write_entry_unlocked_with_fence(
+            self.catalog_bucket(),
+            &object,
+            &entry,
+            TableCatalogPutPrecondition::Any,
+            _guard.write_commit_guards(),
+            publication.map(|_| &fence),
+        )
+        .await
+    }
+
+    // Publication acquires the backup permits before the bucket lock. Taking
+    // them again here would wait behind a backup queued on our own permits.
+    async fn table_bucket_write_permits(
+        &self,
+        table_bucket: &str,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<(Vec<TableCatalogLockGuard>, TableCatalogObjectMutationFence)> {
+        let migration_permit = publication.and_then(|publication| publication.catalog_migration_read_permit_status());
+        let mut fence = match publication {
+            Some(publication) => {
+                if !publication.holds_table_bucket(table_bucket) || migration_permit == Some(false) {
+                    return Err(TableCatalogStoreError::Unavailable("table bucket publication lease lost".to_string()));
+                }
+                publication.object_mutation_fence().ok_or_else(|| {
+                    TableCatalogStoreError::Unavailable("table bucket publication requires a storage fence".to_string())
+                })?
+            }
+            None => TableCatalogObjectMutationFence::default(),
+        };
+        let mut permits = Vec::new();
+        if migration_permit == Some(true) {
+            self.reject_legacy_catalog_global_state().await?;
+            self.ensure_object_backed_catalog_write_permit_after_lock(table_bucket)
+                .await?;
+        } else {
+            permits.push(self.acquire_table_bucket_registry_write_permit().await?);
+            permits.push(self.acquire_object_backed_catalog_write_permit(table_bucket).await?);
+        }
+        fence.extend_signals(permits.iter().map(TableCatalogLockGuard::lock_lost_signal));
+        Ok((permits, fence))
     }
 
     pub(super) fn acquire_table_bucket_registry_write_permit(
@@ -1913,8 +2005,9 @@ where
     where
         T: DeserializeOwned + 'a,
     {
-        self.read_entry_with(bucket, object, |backend, bucket, object| {
-            Box::pin(async move { backend.read_object(bucket, object).await })
+        Box::pin(async move {
+            let data = self.backend.read_object(bucket, object).await?;
+            decode_catalog_entry(object, data)
         })
     }
 
@@ -1926,36 +2019,9 @@ where
     where
         T: DeserializeOwned + 'a,
     {
-        self.read_entry_with(bucket, object, |backend, bucket, object| {
-            Box::pin(async move { backend.read_object_unlocked(bucket, object).await })
-        })
-    }
-
-    fn read_entry_with<'a, T, F>(
-        &'a self,
-        bucket: &'a str,
-        object: &'a str,
-        read_object: F,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<OptionalTaggedEntry<T>>>
-    where
-        T: DeserializeOwned + 'a,
-        F: FnOnce(
-                &'a B,
-                &'a str,
-                &'a str,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = TableCatalogStoreResult<Option<TableCatalogObject>>> + Send + 'a>,
-            > + Send
-            + 'a,
-    {
         Box::pin(async move {
-            let Some(object_data) = read_object(&self.backend, bucket, object).await? else {
-                return Ok(None);
-            };
-
-            let entry = serde_json::from_slice(&object_data.data)
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to parse catalog entry {object}: {err}")))?;
-            Ok(Some((entry, object_data.etag)))
+            let data = self.backend.read_object_unlocked(bucket, object).await?;
+            decode_catalog_entry(object, data)
         })
     }
 
@@ -2181,19 +2247,24 @@ where
         })
     }
 
-    fn table_data_plane_read_version<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<String>> {
+    fn table_data_plane_read_version<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(String, TableCatalogEntryState)>> {
         Box::pin(async move {
             let Some((entry, etag)) = self.table_rename_read_snapshot(table_bucket).await? else {
                 return Err(TableCatalogStoreError::Internal(format!(
                     "object-backed catalog has no entry for table-enabled bucket {table_bucket}"
                 )));
             };
-            if entry.state != TableCatalogEntryState::Active {
+            // An enabling bucket cannot hold tables yet, so it resolves like an active bucket
+            // without tables: ordinary keys stay usable and reserved metadata stays protected.
+            if !matches!(entry.state, TableCatalogEntryState::Active | TableCatalogEntryState::Enabling) {
                 return Err(TableCatalogStoreError::Internal(format!(
                     "table-enabled bucket {table_bucket} has an inactive object-backed catalog entry"
                 )));
             }
-            Ok(etag)
+            Ok((etag, entry.state))
         })
     }
 
@@ -2758,6 +2829,7 @@ where
     fn write_warehouse_index_state_unlocked<'a>(
         &'a self,
         table_bucket: &'a str,
+        fence: &'a TableCatalogObjectMutationFence,
         write_guards: Vec<WriteCommitGuard>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
@@ -2766,12 +2838,13 @@ where
                 table_bucket: table_bucket.to_string(),
                 state: TableCatalogEntryState::Active,
             };
-            self.write_entry_unlocked(
+            self.write_entry_unlocked_with_fence(
                 self.catalog_bucket(),
                 &self.paths.warehouse_index_state_path(table_bucket),
                 &state,
                 TableCatalogPutPrecondition::Any,
                 write_guards,
+                Some(fence),
             )
             .await
         })
@@ -3353,7 +3426,9 @@ where
                             }
                             &mut deleted
                         }
-                        TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting => {
+                        TableCatalogEntryState::Renaming
+                        | TableCatalogEntryState::Deleting
+                        | TableCatalogEntryState::Enabling => {
                             unreachable!("transient indexes are rejected above")
                         }
                     };
@@ -3392,32 +3467,38 @@ where
                 return Ok(None);
             }
             self.with_catalog_restore_read(table_bucket, async {
-                let read_version = self.table_data_plane_read_version(table_bucket).await?;
-                let resource = if self.read_warehouse_index_state(table_bucket).await? {
-                    self.resolve_table_data_plane_resource_with_scan(table_bucket, object, false)
-                        .await
-                } else {
-                    let indexed = self
-                        .resolve_table_data_plane_resource_from_index(table_bucket, object, false)
-                        .await?;
-                    let scanned = self
-                        .scan_table_data_plane_resource_for_index_miss(table_bucket, object, false)
-                        .await?;
-                    match indexed {
-                        TableWarehouseIndexResolution::Active(resource) if scanned.as_ref() != Some(&resource) => {
-                            Err(TableCatalogStoreError::Unavailable(
-                                "warehouse index changed during authorization lookup".to_string(),
-                            ))
-                        }
-                        TableWarehouseIndexResolution::Deleted(tombstone) => Ok(scanned.or(Some(tombstone))),
-                        _ => Ok(scanned),
-                    }
-                }?;
+                let (read_version, _) = self.table_data_plane_read_version(table_bucket).await?;
+                let resource = self.lookup_table_resource_read_only(table_bucket, object).await?;
                 self.finish_table_rename_read(table_bucket, Some(&read_version)).await?;
                 Ok(resource)
             })
             .await
         })
+    }
+
+    async fn lookup_table_resource_read_only(
+        &self,
+        table_bucket: &str,
+        object: &str,
+    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
+        if self.read_warehouse_index_state(table_bucket).await? {
+            self.resolve_table_data_plane_resource_with_scan(table_bucket, object, false)
+                .await
+        } else {
+            let indexed = self
+                .resolve_table_data_plane_resource_from_index(table_bucket, object, false)
+                .await?;
+            let scanned = self
+                .scan_table_data_plane_resource_for_index_miss(table_bucket, object, false)
+                .await?;
+            match indexed {
+                TableWarehouseIndexResolution::Active(resource) if scanned.as_ref() != Some(&resource) => Err(
+                    TableCatalogStoreError::Unavailable("warehouse index changed during authorization lookup".to_string()),
+                ),
+                TableWarehouseIndexResolution::Deleted(tombstone) => Ok(scanned.or(Some(tombstone))),
+                _ => Ok(scanned),
+            }
+        }
     }
 
     fn resolve_table_data_plane_resource_with_scan<'a>(
@@ -3553,7 +3634,31 @@ where
         mode: TableWarehouseIndexBackfillMode,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            // Take the migration permit before the bucket guard and the index lock.
+            // A data-plane caller may already hold publication, even exclusively.
+            // Pin the entry itself on that path so retirement still waits for us.
+            let migration = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            let bucket_guard = match mode {
+                TableWarehouseIndexBackfillMode::ScanAllTables => {
+                    let guard = self.acquire_table_maintenance_publication_permit(table_bucket).await?;
+                    self.require_table_bucket(table_bucket).await?;
+                    guard
+                }
+                TableWarehouseIndexBackfillMode::InitializeIfNeeded => {
+                    let path = self.paths.table_bucket_entry_path(table_bucket);
+                    let guard = self.backend.acquire_read_lock(self.catalog_bucket(), &path).await?;
+                    if self
+                        .read_table_bucket_with_etag_unlocked(table_bucket)
+                        .await?
+                        .is_none_or(|(entry, _)| entry.state != TableCatalogEntryState::Active)
+                    {
+                        return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
+                    }
+                    guard
+                }
+            };
+            let fence =
+                TableCatalogObjectMutationFence::from_signals([migration.lock_lost_signal(), bucket_guard.lock_lost_signal()]);
             let state_object = self.paths.warehouse_index_state_path(table_bucket);
             let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &state_object).await?;
             let index_ready = self.read_warehouse_index_state_unlocked(table_bucket).await?;
@@ -3596,7 +3701,7 @@ where
                 )
                 .await?;
             }
-            self.write_warehouse_index_state_unlocked(table_bucket, _guard.write_commit_guards())
+            self.write_warehouse_index_state_unlocked(table_bucket, &fence, _guard.write_commit_guards())
                 .await
         })
     }
@@ -3622,21 +3727,31 @@ where
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(TableEntry, String)>>> {
         let table_path = self.paths.table_entry_path(table_bucket, namespace, table);
         Box::pin(async move {
-            let Some((entry, etag)) = self.read_entry::<TableEntry>(self.catalog_bucket(), &table_path).await? else {
-                return Ok(None);
-            };
-            validate_table_entry_object(&self.paths, &table_path, &entry)?;
-            if self.paths.scope == CatalogScope::Vector
-                && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
-                    != Some(self.vector_bucket_for(table_bucket)?)
-            {
-                return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
-            }
-            let Some(etag) = etag else {
-                return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
-            };
-            Ok(Some((entry, etag)))
+            let data = self.read_entry(self.catalog_bucket(), &table_path).await?;
+            self.validate_table_read(table_bucket, &table_path, data)
         })
+    }
+
+    fn validate_table_read(
+        &self,
+        table_bucket: &str,
+        table_path: &str,
+        data: OptionalTaggedEntry<TableEntry>,
+    ) -> TableCatalogStoreResult<Option<(TableEntry, String)>> {
+        let Some((entry, etag)) = data else {
+            return Ok(None);
+        };
+        validate_table_entry_object(&self.paths, table_path, &entry)?;
+        if self.paths.scope == CatalogScope::Vector
+            && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
+                != Some(self.vector_bucket_for(table_bucket)?)
+        {
+            return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
+        }
+        let Some(etag) = etag else {
+            return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
+        };
+        Ok(Some((entry, etag)))
     }
 
     fn load_table_entry<'a>(
@@ -3757,23 +3872,8 @@ where
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(TableEntry, String)>>> {
         let table_path = self.paths.table_entry_path(table_bucket, namespace, table);
         Box::pin(async move {
-            let Some((entry, etag)) = self
-                .read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &table_path)
-                .await?
-            else {
-                return Ok(None);
-            };
-            validate_table_entry_object(&self.paths, &table_path, &entry)?;
-            if self.paths.scope == CatalogScope::Vector
-                && CatalogHead::from_vector_entry(&entry)?.resource_identity().vector_bucket()
-                    != Some(self.vector_bucket_for(table_bucket)?)
-            {
-                return Err(TableCatalogStoreError::Conflict("stored Vector table identity changed".to_string()));
-            }
-            let Some(etag) = etag else {
-                return Err(TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")));
-            };
-            Ok(Some((entry, etag)))
+            let data = self.read_entry_unlocked(self.catalog_bucket(), &table_path).await?;
+            self.validate_table_read(table_bucket, &table_path, data)
         })
     }
 
@@ -4359,12 +4459,7 @@ where
             let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
             let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
             let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(table_bucket, &namespace, table.as_str()));
             };
 
             let commit_logs_with_paths = self.read_table_commit_logs(&entry).await?;
@@ -4412,12 +4507,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_table_maintenance_config_for_entry(&entry).await
@@ -4458,12 +4548,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
@@ -4528,12 +4613,7 @@ where
             let namespace = parse_namespace_for_store(namespace)?;
             let table = parse_table_for_store(table)?;
             let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(table_bucket, &namespace, table.as_str()));
             };
 
             self.put_table_maintenance_config_for_entry(&entry, config).await
@@ -4598,12 +4678,7 @@ where
                 .read_table_with_etag(&report.job.table_bucket, &namespace, &table)
                 .await?
             else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    report.job.table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(&report.job.table_bucket, &namespace, table.as_str()));
             };
             self.put_table_metadata_maintenance_report_for_entry(report, &entry).await
         })
@@ -4670,12 +4745,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
 
                 self.get_table_metadata_maintenance_report_for_entry_unlocked(
@@ -4759,12 +4829,7 @@ where
                 let namespace = parse_namespace_for_store(namespace)?;
                 let table = parse_table_for_store(table)?;
                 let Some((entry, _)) = self.read_table_with_etag(table_bucket, &namespace, &table).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "table {}/{}/{}",
-                        table_bucket,
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
+                    return Err(table_not_found(table_bucket, &namespace, table.as_str()));
                 };
                 self.get_table_maintenance_scheduler_report_for_entry_at(&entry, now).await
             })
@@ -5160,68 +5225,16 @@ where
         })
     }
 
-    pub fn table_metadata_maintenance_scheduler_preflight<'a>(
+    // A live queue entry blocks a new schedule but is work the worker can claim.
+    // Expire stale leases before either caller can start another job.
+    fn active_table_maintenance_job<'a>(
         &'a self,
         context: TableMaintenancePreflightContext<'a>,
-        scheduler_id: &'a str,
+        lease_timeout_seconds: u64,
         now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<Box<TableMetadataMaintenanceReport>>>> {
         Box::pin(async move {
-            self.table_metadata_maintenance_scheduler_preflight_with_publication(context, scheduler_id, now, effective, None)
-                .await
-        })
-    }
-
-    pub(super) fn table_metadata_maintenance_scheduler_preflight_with_publication<'a>(
-        &'a self,
-        context: TableMaintenancePreflightContext<'a>,
-        scheduler_id: &'a str,
-        now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
-        Box::pin(async move {
-            if !effective.config.background_enabled {
-                let report = self
-                    .put_table_metadata_maintenance_scheduler_control_report(
-                        TableMaintenanceSchedulerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            scheduler_id: scheduler_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Disabled,
-                            reason: "background maintenance is disabled",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
-            }
-            if effective.config.worker_paused {
-                let report = self
-                    .put_table_metadata_maintenance_scheduler_control_report(
-                        TableMaintenanceSchedulerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            scheduler_id: scheduler_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Paused,
-                            reason: "background maintenance worker is paused",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
-            }
-
-            if let Some(current) = self
+            let Some(mut current) = self
                 .get_table_metadata_maintenance_report_for_entry_unlocked(
                     context.table_bucket,
                     context.namespace,
@@ -5230,43 +5243,79 @@ where
                     MAINTENANCE_JOB_ALIAS_CURRENT,
                 )
                 .await?
-            {
-                if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Running) {
-                    if table_maintenance_job_lease_is_active(&current.job, effective.config.worker_lease_timeout_seconds, now) {
-                        return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
+            else {
+                return Ok(None);
+            };
+
+            let (reason, action) = match current.job.status {
+                TableMetadataMaintenanceJobStatus::Running => {
+                    if table_maintenance_job_lease_is_active(&current.job, lease_timeout_seconds, now) {
+                        return Ok(Some(Box::new(current)));
                     }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance worker lease expired",
-                        TableMaintenanceAuditAction::WorkerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Queued) {
-                    if table_maintenance_scheduler_lease_is_active(
-                        &current.job,
-                        effective.config.worker_lease_timeout_seconds,
-                        now,
-                    ) {
-                        return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance scheduler lease expired",
-                        TableMaintenanceAuditAction::SchedulerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if table_maintenance_job_retry_is_pending(&current.job, now) {
-                    return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
+                    ("maintenance worker lease expired", TableMaintenanceAuditAction::WorkerLeaseExpired)
                 }
+                TableMetadataMaintenanceJobStatus::Queued => {
+                    if table_maintenance_scheduler_lease_is_active(&current.job, lease_timeout_seconds, now) {
+                        return Ok(Some(Box::new(current)));
+                    }
+                    ("maintenance scheduler lease expired", TableMaintenanceAuditAction::SchedulerLeaseExpired)
+                }
+                _ if table_maintenance_job_retry_is_pending(&current.job, now) => return Ok(Some(Box::new(current))),
+                _ => return Ok(None),
+            };
+            let before_status = Some(current.job.status.clone());
+            let before_quarantined_object_count = Some(current.job.quarantined_object_count);
+            current.job.status = TableMetadataMaintenanceJobStatus::Failed;
+            current.job.failure_reason = Some(reason.to_string());
+            current.job.finished_at = Some(maintenance_timestamp(now));
+            refresh_table_maintenance_report_recommended_actions(&mut current);
+            push_table_maintenance_audit_event(
+                &mut current,
+                now,
+                TableMaintenanceAuditActor::Scheduler,
+                action,
+                Some(reason.to_string()),
+                before_status,
+                before_quarantined_object_count,
+            );
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&current, context.entry, None)
+                .await?;
+            Ok(None)
+        })
+    }
+
+    pub fn table_metadata_maintenance_scheduler_preflight<'a>(
+        &'a self,
+        context: TableMaintenancePreflightContext<'a>,
+        scheduler_id: &'a str,
+        now: OffsetDateTime,
+        effective: TableMaintenanceEffectiveConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
+        Box::pin(async move {
+            if let Some((status, reason)) = maintenance_control_status(&effective.config) {
+                let report = self
+                    .put_table_metadata_maintenance_scheduler_control_report(TableMaintenanceSchedulerControlReport {
+                        table_bucket: context.table_bucket,
+                        namespace: context.namespace,
+                        table: context.table,
+                        entry: context.entry,
+                        scheduler_id: scheduler_id.to_string(),
+                        effective: &effective,
+                        status,
+                        reason,
+                        now,
+                    })
+                    .await?;
+                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
             }
 
-            Ok(TableMaintenanceSchedulerPreflight::Ready(effective))
+            let current = self
+                .active_table_maintenance_job(context, effective.config.worker_lease_timeout_seconds, now)
+                .await?;
+            match current {
+                Some(report) => Ok(TableMaintenanceSchedulerPreflight::Complete(report)),
+                None => Ok(TableMaintenanceSchedulerPreflight::Ready(effective)),
+            }
         })
     }
 
@@ -5278,108 +5327,32 @@ where
         effective: TableMaintenanceEffectiveConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceWorkerPreflight>> {
         Box::pin(async move {
-            self.table_metadata_maintenance_worker_preflight_with_publication(context, worker_id, now, effective, None)
-                .await
-        })
-    }
-
-    pub(super) fn table_metadata_maintenance_worker_preflight_with_publication<'a>(
-        &'a self,
-        context: TableMaintenancePreflightContext<'a>,
-        worker_id: &'a str,
-        now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceWorkerPreflight>> {
-        Box::pin(async move {
-            if !effective.config.background_enabled {
+            if let Some((status, reason)) = maintenance_control_status(&effective.config) {
                 let report = self
-                    .put_table_metadata_maintenance_worker_control_report(
-                        TableMaintenanceWorkerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            worker_id: worker_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Disabled,
-                            reason: "background maintenance is disabled",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(report)));
-            }
-            if effective.config.worker_paused {
-                let report = self
-                    .put_table_metadata_maintenance_worker_control_report(
-                        TableMaintenanceWorkerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            worker_id: worker_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Paused,
-                            reason: "background maintenance worker is paused",
-                            now,
-                        },
-                        publication,
-                    )
+                    .put_table_metadata_maintenance_worker_control_report(TableMaintenanceWorkerControlReport {
+                        table_bucket: context.table_bucket,
+                        namespace: context.namespace,
+                        table: context.table,
+                        entry: context.entry,
+                        worker_id: worker_id.to_string(),
+                        effective: &effective,
+                        status,
+                        reason,
+                        now,
+                    })
                     .await?;
                 return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(report)));
             }
 
-            if let Some(current) = self
-                .get_table_metadata_maintenance_report_for_entry_unlocked(
-                    context.table_bucket,
-                    context.namespace,
-                    context.table,
-                    &context.entry.table_id,
-                    MAINTENANCE_JOB_ALIAS_CURRENT,
-                )
-                .await?
-            {
-                if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Running) {
-                    if table_maintenance_job_lease_is_active(&current.job, effective.config.worker_lease_timeout_seconds, now) {
-                        return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(current)));
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance worker lease expired",
-                        TableMaintenanceAuditAction::WorkerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Queued) {
-                    if table_maintenance_scheduler_lease_is_active(
-                        &current.job,
-                        effective.config.worker_lease_timeout_seconds,
-                        now,
-                    ) {
-                        return Ok(TableMaintenanceWorkerPreflight::Ready {
-                            effective,
-                            queued: Some(Box::new(current)),
-                        });
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance scheduler lease expired",
-                        TableMaintenanceAuditAction::SchedulerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if table_maintenance_job_retry_is_pending(&current.job, now) {
-                    return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(current)));
+            let current = self
+                .active_table_maintenance_job(context, effective.config.worker_lease_timeout_seconds, now)
+                .await?;
+            match current {
+                Some(report) if !matches!(report.job.status, TableMetadataMaintenanceJobStatus::Queued) => {
+                    Ok(TableMaintenanceWorkerPreflight::Complete(report))
                 }
+                queued => Ok(TableMaintenanceWorkerPreflight::Ready { effective, queued }),
             }
-
-            Ok(TableMaintenanceWorkerPreflight::Ready { effective, queued: None })
         })
     }
 
@@ -5428,12 +5401,7 @@ where
                 .read_table_with_etag_unlocked(heartbeat.table_bucket, &namespace, &table)
                 .await?
             else {
-                return Err(TableCatalogStoreError::NotFound(format!(
-                    "table {}/{}/{}",
-                    heartbeat.table_bucket,
-                    namespace.public_name(),
-                    table.as_str()
-                )));
+                return Err(table_not_found(heartbeat.table_bucket, &namespace, table.as_str()));
             };
             self.heartbeat_table_metadata_maintenance_job_for_entry(&entry, heartbeat, now)
                 .await
@@ -5445,19 +5413,6 @@ where
         entry: &'a TableEntry,
         heartbeat: TableMaintenanceHeartbeatRef<'a>,
         now: OffsetDateTime,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        Box::pin(async move {
-            self.heartbeat_table_metadata_maintenance_job_for_entry_with_publication(entry, heartbeat, now, None)
-                .await
-        })
-    }
-
-    pub(super) fn heartbeat_table_metadata_maintenance_job_for_entry_with_publication<'a>(
-        &'a self,
-        entry: &'a TableEntry,
-        heartbeat: TableMaintenanceHeartbeatRef<'a>,
-        now: OffsetDateTime,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
             let namespace = parse_namespace_for_store(&entry.namespace)?;
@@ -5505,38 +5460,7 @@ where
                 Some(TableMetadataMaintenanceJobStatus::Running),
                 before_quarantined_object_count,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
-                .await?;
-            Ok(report)
-        })
-    }
-
-    fn expire_table_maintenance_job<'a>(
-        &'a self,
-        mut report: TableMetadataMaintenanceReport,
-        entry: &'a TableEntry,
-        now: OffsetDateTime,
-        reason: &'a str,
-        action: TableMaintenanceAuditAction,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        Box::pin(async move {
-            let before_status = Some(report.job.status.clone());
-            let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-            report.job.status = TableMetadataMaintenanceJobStatus::Failed;
-            report.job.failure_reason = Some(reason.to_string());
-            report.job.finished_at = Some(maintenance_timestamp(now));
-            refresh_table_maintenance_report_recommended_actions(&mut report);
-            push_table_maintenance_audit_event(
-                &mut report,
-                now,
-                TableMaintenanceAuditActor::Scheduler,
-                action,
-                Some(reason.to_string()),
-                before_status,
-                before_quarantined_object_count,
-            );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, None)
                 .await?;
             Ok(report)
         })
@@ -5545,7 +5469,6 @@ where
     fn put_table_metadata_maintenance_scheduler_control_report<'a>(
         &'a self,
         control: TableMaintenanceSchedulerControlReport<'a>,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
             let timestamp = maintenance_timestamp(control.now);
@@ -5617,7 +5540,7 @@ where
                 None,
                 None,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, None)
                 .await?;
             Ok(report)
         })
@@ -5626,7 +5549,6 @@ where
     fn put_table_metadata_maintenance_worker_control_report<'a>(
         &'a self,
         control: TableMaintenanceWorkerControlReport<'a>,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
             let timestamp = maintenance_timestamp(control.now);
@@ -5698,7 +5620,7 @@ where
                 None,
                 None,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, None)
                 .await?;
             Ok(report)
         })
@@ -5710,6 +5632,10 @@ impl<B> TableCatalogStore for ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.backend.owner()
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         self.with_catalog_restore_read(table_bucket, async {
             let object = self.paths.table_bucket_entry_path(table_bucket);
@@ -5723,29 +5649,16 @@ where
         .await
     }
 
-    async fn put_table_bucket(&self, mut entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        self.validate_store_bucket_entry(&entry)?;
-        let _registry_guard = self.acquire_table_bucket_registry_write_permit().await?;
-        let _migration_guard = self.acquire_object_backed_catalog_write_permit(&entry.table_bucket).await?;
-        let object = self.paths.table_bucket_entry_path(&entry.table_bucket);
-        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
-        if let Some((current, _)) = self.read_table_bucket_with_etag_unlocked(&entry.table_bucket).await? {
-            if current.active_rename_id.is_some() {
-                return Err(TableCatalogStoreError::Unavailable(format!(
-                    "table bucket {} has an active table rename",
-                    entry.table_bucket
-                )));
-            }
-            entry.updated_at = Some(next_table_catalog_update_time(current.updated_at.as_deref()));
-        }
-        self.write_entry_unlocked(
-            self.catalog_bucket(),
-            &object,
-            &entry,
-            TableCatalogPutPrecondition::Any,
-            _guard.write_commit_guards(),
-        )
-        .await
+    async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+        self.put_table_bucket_inner(entry, None).await
+    }
+
+    async fn put_table_bucket_with_publication(
+        &self,
+        entry: TableBucketEntry,
+        publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        self.put_table_bucket_inner(entry, Some(publication)).await
     }
 
     async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
@@ -5769,6 +5682,50 @@ where
             _guard.write_commit_guards(),
         )
         .await
+    }
+
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        self.with_catalog_restore_read(table_bucket, async {
+            Ok(self
+                .read_table_bucket_with_etag_unlocked(table_bucket)
+                .await?
+                .map(|(entry, etag)| (entry, Some(etag))))
+        })
+        .await
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        let (_permits, fence) = self.table_bucket_write_permits(table_bucket, publication).await?;
+        let object = self.paths.table_bucket_entry_path(table_bucket);
+        // Enablement, disablement and a re-enablement write the entry under this same lock, so
+        // an entry written again after `expected_version` was read stays as it is.
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        let Some((mut entry, etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
+            return Ok(false);
+        };
+        if entry.state != TableCatalogEntryState::Enabling || expected_version != Some(etag.as_str()) {
+            return Ok(false);
+        }
+        entry.state = TableCatalogEntryState::Active;
+        entry.updated_at = Some(next_table_catalog_update_time(entry.updated_at.as_deref()));
+        self.write_entry_unlocked_with_fence(
+            self.catalog_bucket(),
+            &object,
+            &entry,
+            TableCatalogPutPrecondition::IfMatch(etag),
+            _guard.write_commit_guards(),
+            Some(&fence),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
@@ -6463,9 +6420,11 @@ where
             return Ok(None);
         }
         self.with_catalog_restore_read(table_bucket, async {
-            let read_version = self.table_data_plane_read_version(table_bucket).await?;
+            let (read_version, state) = self.table_data_plane_read_version(table_bucket).await?;
 
-            let resource = if self.read_warehouse_index_state(table_bucket).await? {
+            let resource = if state == TableCatalogEntryState::Enabling {
+                self.lookup_table_resource_read_only(table_bucket, object).await
+            } else if self.read_warehouse_index_state(table_bucket).await? {
                 self.resolve_table_data_plane_resource_with_scan(table_bucket, object, true)
                     .await
             } else {
@@ -6501,7 +6460,7 @@ where
             return Ok(None);
         }
         self.with_catalog_restore_read(table_bucket, async {
-            let read_version = self.table_data_plane_read_version(table_bucket).await?;
+            let (read_version, _) = self.table_data_plane_read_version(table_bucket).await?;
             let entries = self.list_all_table_entries(table_bucket).await?;
             let resource = table_metadata_data_plane_resource_from_entries(&entries, table_bucket, object)?;
             self.finish_table_rename_read(table_bucket, Some(&read_version)).await?;
@@ -6550,12 +6509,7 @@ where
         }
         let _publication_completion = TableCommitPublicationCompletion::new(&publication);
         let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
-            return Err(TableCatalogStoreError::NotFound(format!(
-                "table {}/{}/{}",
-                table_bucket,
-                namespace.public_name(),
-                table.as_str()
-            )));
+            return Err(table_not_found(table_bucket, &namespace, table.as_str()));
         };
         let mutation_fence = publication.object_mutation_fence().unwrap_or_default();
         // A rename source tombstone can still share its table ID with a live destination.
@@ -7383,9 +7337,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         &request.commit_id,
                         &request.operation,
                         commit_started,
-                        Err(TableCatalogStoreError::Conflict(
-                            "current table version token does not match expected token".to_string(),
-                        )),
+                        Err(TableCatalogStoreError::version_token_conflict()),
                     );
                 }
                 if current.metadata_location != request.expected_metadata_location {
@@ -8107,6 +8059,35 @@ fn validate_vector_delete_intent_object(
         ));
     }
     Ok(())
+}
+
+pub(super) fn canonical_vector_bucket_v2(bucket: &BucketHandle) -> TableCatalogStoreResult<TableBucketEntry> {
+    let storage_name = bucket.storage_bucket_id().as_str();
+    Ok(TableBucketEntry {
+        vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
+        version: 2,
+        table_bucket: storage_name.into(),
+        catalog_type: "s3vectors".into(),
+        warehouse_root: format!("s3://{storage_name}/"),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        active_rename_id: None,
+        created_at: None,
+        updated_at: None,
+    })
+}
+
+pub(super) fn canonical_vector_namespace_v1(bucket: &BucketHandle, namespace: &Namespace) -> NamespaceEntry {
+    NamespaceEntry {
+        version: 1,
+        table_bucket: bucket.storage_bucket_id().as_str().into(),
+        namespace: namespace.public_name(),
+        namespace_id: namespace.storage_id(),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        created_at: None,
+        updated_at: None,
+    }
 }
 
 fn initial_vector_entry(
@@ -9231,9 +9212,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         execution: CatalogCleanupExecution,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            // BucketHandle caps names at 63 bytes and region at 255 bytes. Canonical
-            // empty records fit below 4 KiB even with six-byte JSON escaping.
-            const MAX_EMPTY_REGISTRATION_BYTES: usize = 8 * 1024;
             if self.paths.scope != CatalogScope::Vector || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
             {
                 return Err(TableCatalogStoreError::Conflict(
@@ -9266,28 +9244,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let namespace =
                     Namespace::parse("indexes").map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
                 let namespace_path = self.paths.namespace_entry_path(storage_name, &namespace);
-                let expected_parent = TableBucketEntry {
-                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                    version: 2,
-                    table_bucket: storage_name.into(),
-                    catalog_type: "s3vectors".into(),
-                    warehouse_root: format!("s3://{storage_name}/"),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    active_rename_id: None,
-                    created_at: None,
-                    updated_at: None,
-                };
-                let expected_namespace = NamespaceEntry {
-                    version: 1,
-                    table_bucket: storage_name.into(),
-                    namespace: namespace.public_name(),
-                    namespace_id: namespace.storage_id(),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_parent = canonical_vector_bucket_v2(bucket)?;
+                let expected_namespace = canonical_vector_namespace_v1(bucket, &namespace);
                 let mut parent_etag = None;
                 let mut namespace_etag = None;
                 let mut cursor: Option<String> = None;
@@ -9317,19 +9275,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             TableCatalogStoreError::Invalid("Vector deletion Catalog record has no ETag".into())
                         })?;
                         if object.key == parent_path {
-                            let (parent, current_etag) = self
-                                .read_entry_with::<TableBucketEntry, _>(
+                            let data = self
+                                .backend
+                                .read_object_unlocked_limited(
                                     self.catalog_bucket(),
                                     &parent_path,
-                                    |backend, bucket, object| {
-                                        Box::pin(async move {
-                                            backend
-                                                .read_object_unlocked_limited(bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                                                .await
-                                        })
-                                    },
+                                    MAX_EMPTY_VECTOR_REGISTRATION_BYTES,
                                 )
-                                .await?
+                                .await?;
+                            let (parent, current_etag) = decode_catalog_entry::<TableBucketEntry>(&parent_path, data)?
                                 .ok_or_else(|| {
                                     TableCatalogStoreError::Conflict(
                                         "Vector parent disappeared during deletion preparation".into(),
@@ -9347,19 +9301,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             }
                             parent_etag = Some(etag);
                         } else if object.key == namespace_path {
-                            let (entry, current_etag) = self
-                                .read_entry_with::<NamespaceEntry, _>(
+                            let data = self
+                                .backend
+                                .read_object_unlocked_limited(
                                     self.catalog_bucket(),
                                     &namespace_path,
-                                    |backend, bucket, object| {
-                                        Box::pin(async move {
-                                            backend
-                                                .read_object_unlocked_limited(bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                                                .await
-                                        })
-                                    },
+                                    MAX_EMPTY_VECTOR_REGISTRATION_BYTES,
                                 )
-                                .await?
+                                .await?;
+                            let (entry, current_etag) = decode_catalog_entry::<NamespaceEntry>(&namespace_path, data)?
                                 .ok_or_else(|| {
                                     TableCatalogStoreError::Conflict(
                                         "Vector namespace disappeared during deletion preparation".into(),
@@ -9421,7 +9371,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         lifecycle: Arc<BucketIncarnationFenceGuard>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<VectorMaintenanceResourceV1>>> {
         Box::pin(async move {
-            const MAX_EMPTY_REGISTRATION_BYTES: usize = 8 * 1024;
             if self.paths.scope != CatalogScope::Vector || self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket
             {
                 return Err(TableCatalogStoreError::Conflict(
@@ -9439,30 +9388,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let namespace = Namespace::parse("indexes").map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let namespace_path = self.paths.namespace_entry_path(storage_name, &namespace);
 
-            let parent_present = if let Some((parent, _)) = self
-                .read_entry_with::<TableBucketEntry, _>(self.catalog_bucket(), &parent_path, |backend, meta_bucket, object| {
-                    Box::pin(async move {
-                        backend
-                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                            .await
-                    })
-                })
-                .await?
-            {
+            let data = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &parent_path, MAX_EMPTY_VECTOR_REGISTRATION_BYTES)
+                .await?;
+            let parent_present = if let Some((parent, _)) = decode_catalog_entry::<TableBucketEntry>(&parent_path, data)? {
                 validate_table_bucket_entry_object(&self.paths, &parent_path, &parent)?;
                 self.validate_store_bucket_entry(&parent)?;
-                let expected_parent = TableBucketEntry {
-                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                    version: 2,
-                    table_bucket: storage_name.into(),
-                    catalog_type: "s3vectors".into(),
-                    warehouse_root: format!("s3://{storage_name}/"),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    active_rename_id: None,
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_parent = canonical_vector_bucket_v2(bucket)?;
                 if parent != expected_parent {
                     return Err(TableCatalogStoreError::Conflict(
                         "Vector parent differs from canonical empty registration".into(),
@@ -9473,30 +9406,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 false
             };
 
-            if let Some((entry, _)) = self
-                .read_entry_with::<NamespaceEntry, _>(self.catalog_bucket(), &namespace_path, |backend, meta_bucket, object| {
-                    Box::pin(async move {
-                        backend
-                            .read_object_limited(meta_bucket, object, MAX_EMPTY_REGISTRATION_BYTES)
-                            .await
-                    })
-                })
-                .await?
-            {
+            let data = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &namespace_path, MAX_EMPTY_VECTOR_REGISTRATION_BYTES)
+                .await?;
+            if let Some((entry, _)) = decode_catalog_entry::<NamespaceEntry>(&namespace_path, data)? {
                 if !parent_present {
                     return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
                 }
                 validate_namespace_entry_object(&self.paths, &namespace_path, &entry)?;
-                let expected_namespace = NamespaceEntry {
-                    version: 1,
-                    table_bucket: storage_name.into(),
-                    namespace: namespace.public_name(),
-                    namespace_id: namespace.storage_id(),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected_namespace = canonical_vector_namespace_v1(bucket, &namespace);
                 if entry != expected_namespace {
                     return Err(TableCatalogStoreError::Conflict(
                         "Vector namespace differs from canonical empty registration".into(),
@@ -9744,18 +9663,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     fence.extend_signals([parent_lock.lock_lost_signal()]);
                     fence.ensure_held()?;
                     self.backend.revalidate_bucket_handle(bucket).await?;
-                    let parent = TableBucketEntry {
-                        vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                        version: 2,
-                        table_bucket: bucket.storage_bucket_id().as_str().into(),
-                        catalog_type: "s3vectors".into(),
-                        warehouse_root: format!("s3://{}/", bucket.storage_bucket_id().as_str()),
-                        state: TableCatalogEntryState::Active,
-                        properties: BTreeMap::new(),
-                        active_rename_id: None,
-                        created_at: None,
-                        updated_at: None,
-                    };
+                    let parent = canonical_vector_bucket_v2(bucket)?;
                     match self
                         .read_table_bucket_with_etag_unlocked(bucket.storage_bucket_id().as_str())
                         .await?
@@ -9796,16 +9704,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .await?;
                     fence.extend_signals([namespace_lock.lock_lost_signal()]);
                     fence.ensure_held()?;
-                    let entry = NamespaceEntry {
-                        version: 1,
-                        table_bucket: bucket.storage_bucket_id().as_str().into(),
-                        namespace: namespace.public_name(),
-                        namespace_id: namespace.storage_id(),
-                        state: TableCatalogEntryState::Active,
-                        properties: BTreeMap::new(),
-                        created_at: None,
-                        updated_at: None,
-                    };
+                    let entry = canonical_vector_namespace_v1(bucket, &namespace);
                     match self
                         .read_entry_unlocked::<NamespaceEntry>(self.catalog_bucket(), &namespace_path)
                         .await?

@@ -18,7 +18,7 @@
 //! They validate Vault bootstrap, admin API flows, encryption modes, and
 //! multipart upload behaviour.
 
-use crate::common::{TEST_BUCKET, init_logging};
+use crate::common::{TEST_BUCKET, admin_ok, admin_request, init_logging};
 use tracing::{error, info};
 
 use super::common::{
@@ -288,6 +288,87 @@ async fn test_vault_kms_multipart_upload() -> Result<(), Box<dyn std::error::Err
 
 #[tokio::test]
 async fn test_vault_kms_key_operations() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use serde_json::{Value, json};
+    init_logging();
+    let context = VaultKmsTestContext::start(VaultTestEnvironment::new().await?).await?;
+    let env = context.base_env();
+    let tags = json!([
+        {"key":"algorithm","value":"AES-256"},
+        {"key":"created_by","value":"e2e_test"},
+        {"key":"name","value":"test-vault-key-crud"},
+        {"key":"test_type","value":"crud"}
+    ]);
+    let id = super::common::create_key(env, "Test key for CRUD operations", Some(tags.clone())).await?;
+    let name = format!("kmsKeys/{id}");
+    let path = format!("/rustfs/admin/v5/{name}");
+    let key: Value = serde_json::from_str(&admin_ok(env, http::Method::GET, &path, None).await?)?;
+    assert_eq!(key["name"], name);
+    assert_eq!(key["keyUsage"], "ENCRYPT_DECRYPT");
+    assert_eq!(key["state"], "ENABLED");
+    assert_eq!(key["tags"], tags);
+    let listed: Value = serde_json::from_str(&admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?)?;
+    let row = listed["kmsKeys"]
+        .as_array()
+        .and_then(|keys| keys.iter().find(|k| k["name"] == name))
+        .ok_or("created key not listed")?;
+    assert_eq!(row["tags"], tags);
+
+    let etag = key["etag"].as_str().filter(|v| !v.is_empty()).ok_or("missing revision")?;
+    for days in [6, 31] {
+        let (status, _) = admin_request(
+            &env.management_url()?,
+            http::Method::POST,
+            &format!("{path}:scheduleDeletion"),
+            Some(json!({"etag":etag,"pendingWindowInDays":days}).to_string()),
+            &env.access_key,
+            &env.secret_key,
+        )
+        .await?;
+        assert_eq!(status, http::StatusCode::BAD_REQUEST);
+    }
+    admin_ok(
+        env,
+        http::Method::POST,
+        &format!("{path}:scheduleDeletion"),
+        Some(json!({"etag":etag,"pendingWindowInDays":7}).to_string()),
+    )
+    .await?;
+    let pending: Value = serde_json::from_str(&admin_ok(env, http::Method::GET, &path, None).await?)?;
+    assert_eq!(pending["state"], "PENDING_DELETION");
+    let revision = pending["etag"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("missing pending revision")?;
+    assert_ne!(revision, etag);
+    let (status, _) = admin_request(
+        &env.management_url()?,
+        http::Method::POST,
+        &format!("{path}:destroy"),
+        Some(json!({"etag":revision,"confirmKeyId":id}).to_string()),
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?;
+    assert_eq!(status, http::StatusCode::PRECONDITION_FAILED);
+    let unchanged: Value = serde_json::from_str(&admin_ok(env, http::Method::GET, &path, None).await?)?;
+    assert_eq!(unchanged["state"], "PENDING_DELETION");
+    assert_eq!(unchanged["etag"], revision);
+    admin_ok(
+        env,
+        http::Method::POST,
+        &format!("{path}:cancelDeletion"),
+        Some(json!({"etag":revision}).to_string()),
+    )
+    .await?;
+    let restored: Value = serde_json::from_str(&admin_ok(env, http::Method::GET, &path, None).await?)?;
+    assert_eq!(restored["state"], "ENABLED");
+    assert_eq!(restored["tags"], tags);
+    Ok(())
+}
+
+/// Preserve the legacy tag map, query parameters and deletion error responses.
+#[tokio::test]
+async fn legacy_v3_vault_kms_key_operations() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
     info!("Starting Vault KMS key operations test (CRUD)");
 

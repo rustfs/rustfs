@@ -392,6 +392,10 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
                 ));
             }
 
+            // A backup fence excludes new transitions but does not drain ordinary
+            // writers. Never replace a pending bucket, even when replaying a plan.
+            self.ensure_backup_target_ready(table_bucket, true).await?;
+
             // Restore publishes authoritative entries directly; require rollback to those entries
             // before changing them. A completed restore's receipt may still be replayed above.
             if self.read_table_directory_state(table_bucket).await?.is_some() {
@@ -717,6 +721,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
             let guards = self.acquire_object_backup_fence(table_bucket).await?;
             let fence = Self::object_backup_mutation_fence(&guards);
             fence.ensure_held()?;
+            self.ensure_backup_target_ready(table_bucket, false).await?;
             let backup_path = self.paths.catalog_backup_path(table_bucket, backup_id);
             let artifact = self
                 .backend
@@ -878,6 +883,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
             let guards = self.acquire_object_backup_fence(table_bucket).await?;
             let fence = Self::object_backup_mutation_fence(&guards);
             fence.ensure_held()?;
+            self.ensure_backup_target_ready(table_bucket, false).await?;
             self.ensure_no_active_restore(table_bucket).await?;
 
             let existing = self

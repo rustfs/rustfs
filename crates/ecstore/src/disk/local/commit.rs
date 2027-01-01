@@ -1224,6 +1224,7 @@ impl LocalDisk {
                         Box::new(fi_moved),
                     ));
                 }
+                super::admin_publication::protect(&publication_root_owned, &xlmeta, Some(version_id))?;
                 let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
                     old_destination_file.is_some(),
                     dst_meta_unparsable,
@@ -1734,6 +1735,7 @@ impl LocalDisk {
                         dst_parent_owned.as_path()
                     };
                     let version_id = fi_moved.version_id.unwrap_or_default();
+                    super::admin_publication::protect(&publication_root_owned, &xlmeta, Some(version_id))?;
                     let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
                         !destination_was_absent,
                         dst_meta_unparsable,
@@ -2064,6 +2066,7 @@ impl LocalDisk {
             };
 
             let version_id = fi.version_id.unwrap_or_default();
+            super::admin_publication::protect_async(self, &xlmeta, Some(version_id)).await?;
             let (old_current_size, old_current_source_checked, old_current_source) =
                 observe_old_current(has_dst_buf.is_some(), dst_meta_unparsable, &xlmeta, dst_volume, dst_path, version_id);
             let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
@@ -2693,6 +2696,7 @@ impl LocalDisk {
                 }
 
                 let version_id = fi.version_id.unwrap_or_default();
+                super::admin_publication::protect(&publication_root_for_commit, &xlmeta, Some(version_id))?;
                 let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
                     has_dst_buf.is_some(),
                     dst_meta_unparsable,

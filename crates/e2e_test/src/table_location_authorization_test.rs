@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-async fn set_policy(env: &RustFSTestEnvironment, user: &str, policy: Value) -> TestResult {
+async fn create_and_attach_policy(env: &RustFSTestEnvironment, user: &str, policy: Value) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
         &env.admin_url(),
@@ -154,13 +154,13 @@ async fn location_claim_preserves_other_users_objects_after_drop_and_restart() -
         "Action": "admin:CreateTable",
         "Resource": format!("arn:aws:s3:::{bucket}/namespaces/lab")
     });
-    set_policy(
+    create_and_attach_policy(
         &env,
         &creator.0,
         json!({"Version": "2012-10-17", "Statement": [create_statement.clone()]}),
     )
     .await?;
-    set_policy(
+    create_and_attach_policy(
         &env,
         &reader.0,
         json!({"Version": "2012-10-17", "Statement": [{
@@ -220,10 +220,10 @@ async fn location_claim_preserves_other_users_objects_after_drop_and_restart() -
     get_object(&env, &root, bucket, &managed_key, StatusCode::OK).await?;
 
     // Explicit adoption is scoped to a physical prefix and does not grant S3 access.
-    set_policy(
+    crate::common::update_iam_policy(
         &env,
         &creator.0,
-        json!({"Version": "2012-10-17", "Statement": [
+        &json!({"Version": "2012-10-17", "Statement": [
             create_statement.clone(),
             {"Effect": "Allow", "Action": "admin:ClaimTableLocation", "Resource": format!("arn:aws:s3:::{bucket}/authorized")}
         ]}),
@@ -238,10 +238,10 @@ async fn location_claim_preserves_other_users_objects_after_drop_and_restart() -
     get_object(&env, &reader, bucket, "authorized/known.txt", StatusCode::FORBIDDEN).await?;
     // Existing updates retain their permissions; relocation and re-registration
     // require a prefix grant even when the caller can access every S3 object.
-    set_policy(
+    crate::common::update_iam_policy(
         &env,
         &creator.0,
-        json!({"Version": "2012-10-17", "Statement": [
+        &json!({"Version": "2012-10-17", "Statement": [
             create_statement,
             {"Effect": "Allow", "Action": "admin:RegisterTable", "Resource": [
                 format!("arn:aws:s3:::{bucket}/namespaces/lab"),
@@ -339,10 +339,10 @@ async fn location_claim_preserves_other_users_objects_after_drop_and_restart() -
     )
     .await?;
     catalog_request(&env, &root, Method::GET, &format!("{catalog}/staged"), None, StatusCode::NOT_FOUND).await?;
-    set_policy(
+    crate::common::update_iam_policy(
         &env,
         &creator.0,
-        json!({"Version": "2012-10-17", "Statement": [
+        &json!({"Version": "2012-10-17", "Statement": [
             {"Effect": "Allow", "Action": "admin:CreateTable", "Resource": format!("arn:aws:s3:::{bucket}/namespaces/lab")},
             {"Effect": "Allow", "Action": "admin:CommitTable", "Resource": format!("arn:aws:s3:::{bucket}/namespaces/lab/tables/staged")},
             {"Effect": "Allow", "Action": "admin:ClaimTableLocation", "Resource": format!("arn:aws:s3:::{bucket}/stage-owned")},

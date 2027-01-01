@@ -216,3 +216,215 @@ fn admin_v5_entries_resumes_sparse_filtered_pages_and_rejects_foreign_cursors() 
         assert_eq!(error["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_entries_include_actions_enforces_sse_tags_and_quiet_probes() {
+    use crate::app::storage_api::test::sse::{RecordingKmsKeyAuthorizer, TestAuthorizationHooks, sse_kms_object_metadata};
+    use rustfs_policy::policy::action::KmsAction;
+    use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct DenialLogCounter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DenialLogCounter {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().target().contains("authorization") && *event.metadata().level() <= tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    crate::app::gating_test_env::run_isolated_root_test("admin-entries-actions-sse-tags", || async {
+        const MGMT_PATH: &str = "/rustfs/admin/buckets/admin-v5-entries/objectEntries";
+        const CONTRACT: &str = "x-rustfs-admin-contract";
+
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+
+        let put_tagged = |key: &str, mut user_defined: std::collections::HashMap<String, String>, security: &str| {
+            let store = env.ecstore.clone();
+            let key = key.to_owned();
+            user_defined.insert(AMZ_OBJECT_TAGGING.to_owned(), format!("security={security}"));
+            async move {
+                store
+                    .put_object(
+                        BUCKET,
+                        &key,
+                        &mut StoragePutObjReader::from_vec(b"payload".to_vec()),
+                        &StorageObjectOptions {
+                            user_defined,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        put_tagged("scope/public.txt", Default::default(), "public").await;
+        put_tagged("scope/private.txt", Default::default(), "private").await;
+        put_tagged("scope/nested/child.txt", Default::default(), "public").await;
+        put_tagged(
+            "scope/ssec.bin",
+            [
+                ("x-amz-server-side-encryption-customer-algorithm".to_owned(), "AES256".to_owned()),
+                (
+                    "x-amz-server-side-encryption-customer-key-md5".to_owned(),
+                    "AAAAAAAAAAAAAAAAAAAAAA==".to_owned(),
+                ),
+            ]
+            .into(),
+            "public",
+        )
+        .await;
+        put_tagged("scope/kms.bin", sse_kms_object_metadata(), "public").await;
+
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let attach = |user: &'static str, policy: serde_json::Value| {
+            let iam = iam.clone();
+            async move {
+                iam.set_policy(user, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+            }
+        };
+
+        // Least-privilege user: can list only with delimiter=/, read only security=public objects,
+        // no GetBucketVersioning, and no recursive ListBucket (so prefix_actions probe is denied).
+        attach(
+            "info-unrelated",
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:ListBucket"],
+                        "Resource": format!("arn:aws:s3:::{BUCKET}"),
+                        "Condition": {"StringEquals": {"s3:delimiter": "/"}}
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObject"],
+                        "Resource": format!("arn:aws:s3:::{BUCKET}/scope/*"),
+                        "Condition": {"StringEquals": {"s3:ExistingObjectTag/security": "public"}}
+                    }
+                ]
+            }),
+        )
+        .await;
+
+        // Tags-only user: can list and GetObjectTagging, but not GetObject.
+        attach(
+            "info-no-policy",
+            json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:ListBucket"],
+                        "Resource": format!("arn:aws:s3:::{BUCKET}")
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObjectTagging"],
+                        "Resource": format!("arn:aws:s3:::{BUCKET}/scope/*")
+                    }
+                ]
+            }),
+        )
+        .await;
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+
+        let list_entries = |user: &str, hooks: Option<TestAuthorizationHooks>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::HOST, HeaderValue::from_static(HOST));
+            headers.insert(CONTRACT, HeaderValue::from_static("distributed-v2"));
+            let mut req = signed_request_with_headers(
+                Signed::Header,
+                Method::GET,
+                MGMT_PATH,
+                "delimiter=%2F&includeActions=true&prefix=scope%2F",
+                user,
+                USER_SECRET,
+                headers,
+            );
+            if let Some(hooks) = hooks {
+                req.extensions_mut().insert(hooks);
+            }
+            answer(edge.clone(), req)
+        };
+
+        let actions_for = |response: &serde_json::Value, key: &str| -> Vec<String> {
+            response["objectEntries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["object"] == key)
+                .unwrap_or_else(|| panic!("missing entry {key} in {response}"))["allowedActions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let denial_warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(DenialLogCounter(Arc::clone(&denial_warnings)));
+        let deny_kms = RecordingKmsKeyAuthorizer::new(false);
+        let denied_kms_resp = list_entries(
+            "info-unrelated",
+            Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: deny_kms.clone(),
+            }),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        let body = v5_json(denied_kms_resp, StatusCode::OK);
+        assert_eq!(body["versioning"]["state"], "PERMISSION_DENIED");
+        assert_eq!(body["prefixActions"], json!([{"prefix": "scope/nested/", "allowedActions": []}]));
+        assert_eq!(actions_for(&body, "scope/public.txt"), vec!["DOWNLOAD", "INSPECT", "PREVIEW"]);
+        assert_eq!(actions_for(&body, "scope/private.txt"), Vec::<String>::new());
+        assert_eq!(actions_for(&body, "scope/ssec.bin"), Vec::<String>::new());
+        assert_eq!(actions_for(&body, "scope/kms.bin"), vec!["INSPECT"]);
+        assert_eq!(deny_kms.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_owned())]);
+        assert_eq!(
+            denial_warnings.load(Ordering::Relaxed),
+            0,
+            "versioning, prefix_actions, and per-object capability probes must suppress denial WARN logs"
+        );
+
+        let allow_kms = RecordingKmsKeyAuthorizer::new(true);
+        let allowed_kms_body = v5_json(
+            list_entries(
+                "info-unrelated",
+                Some(TestAuthorizationHooks {
+                    enforced: true,
+                    authorizer: allow_kms.clone(),
+                }),
+            )
+            .await,
+            StatusCode::OK,
+        );
+        assert_eq!(actions_for(&allowed_kms_body, "scope/kms.bin"), vec!["DOWNLOAD", "INSPECT", "PREVIEW"]);
+        assert_eq!(actions_for(&allowed_kms_body, "scope/ssec.bin"), Vec::<String>::new());
+        assert_eq!(allow_kms.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_owned())]);
+
+        let tags_warnings = Arc::new(AtomicUsize::new(0));
+        let tags_subscriber = tracing_subscriber::registry().with(DenialLogCounter(Arc::clone(&tags_warnings)));
+        let tags_only_body = v5_json(
+            list_entries("info-no-policy", None).with_subscriber(tags_subscriber).await,
+            StatusCode::OK,
+        );
+        assert_eq!(actions_for(&tags_only_body, "scope/public.txt"), vec!["INSPECT"]);
+        assert_eq!(actions_for(&tags_only_body, "scope/ssec.bin"), Vec::<String>::new());
+        assert_eq!(tags_warnings.load(Ordering::Relaxed), 0);
+    });
+}

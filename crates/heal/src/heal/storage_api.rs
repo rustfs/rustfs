@@ -58,7 +58,11 @@ pub(crate) use rustfs_ecstore::api::notification::{
     new_global_notification_sys as ecstore_new_global_notification_sys,
     start_remote_version_state_fleet_probe as ecstore_start_remote_version_state_fleet_probe,
 };
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::object::WriteCompletion;
 pub(crate) use rustfs_ecstore::api::runtime::local_disk_map_read as ecstore_local_disk_map_read;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::set_disk::test_util::{HEAL_READ_TIMEOUT, OverwriteRollbackProof};
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::storage::init_local_disks as ecstore_init_local_disks;
 pub(crate) use rustfs_ecstore::api::storage::{

@@ -309,36 +309,19 @@ fn kms_delete_key_actions() -> Vec<Action> {
 }
 
 pub fn register_kms_key_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys").as_str(),
-        AdminOperation(&CreateKmsKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/delete").as_str(),
-        AdminOperation(&DeleteKmsKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/cancel-deletion").as_str(),
-        AdminOperation(&CancelKmsKeyDeletionHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys").as_str(),
-        AdminOperation(&ListKmsKeysHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/{key_id}").as_str(),
-        AdminOperation(&DescribeKmsKeyHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/kms/keys", AdminOperation(&CreateKmsKeyHandler {})),
+        (Method::DELETE, "/v3/kms/keys/delete", AdminOperation(&DeleteKmsKeyHandler {})),
+        (
+            Method::POST,
+            "/v3/kms/keys/cancel-deletion",
+            AdminOperation(&CancelKmsKeyDeletionHandler {}),
+        ),
+        (Method::GET, "/v3/kms/keys", AdminOperation(&ListKmsKeysHandler {})),
+        (Method::GET, "/v3/kms/keys/{key_id}", AdminOperation(&DescribeKmsKeyHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

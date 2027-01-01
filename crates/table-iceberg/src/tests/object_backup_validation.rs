@@ -26,6 +26,33 @@ mod maintenance_store;
 mod reference_revalidation_store;
 
 #[tokio::test]
+async fn restore_cannot_replace_an_enabling_table_bucket() {
+    let (backend, backup, _) = backup_fixture().await;
+    let store = ObjectTableCatalogStore::new(backend);
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry).await.expect("begin enablement");
+
+    let result = store
+        .restore_object_catalog_backup_with_id("analytics", &backup.backup_id, None, true, Some("pending-bucket"))
+        .await;
+    assert!(matches!(result, Err(TableCatalogStoreError::Conflict(_))), "{result:?}");
+    let entry = store
+        .get_table_bucket("analytics")
+        .await
+        .expect("read bucket")
+        .expect("bucket exists");
+    assert_eq!(entry.state, TableCatalogEntryState::Enabling);
+    assert!(
+        store
+            .read_object_catalog_restore_state("analytics")
+            .await
+            .expect("read barrier")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn restore_request_cancellation_before_replacement_delete_resumes_the_original_plan() {
     let (backend, backup, metadata_path) = backup_fixture().await;
     let store = ObjectTableCatalogStore::new(backend.clone());

@@ -10,7 +10,6 @@ use super::super::{
     set_pending_endpoint_refresh,
 };
 use super::*;
-use crate::admin::handlers::admin_v5::single_node_deployment;
 use http::Uri;
 use rustfs_s3_types::s3_error;
 use rustfs_site_replication::admin_endpoint::SiteAdminEndpoint;
@@ -346,10 +345,24 @@ impl Update {
             let result = receipt.replay(digest).await?;
             return self.response(&req, &store, &result).await;
         }
-        if !single_node_deployment(&store) || !deployment_methods(&req, &store).await.contains(&key.method.name()) {
+        let _lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
+        super::super::removal::with_removal_admission(store.clone(), move || async move {
+            self.execute_locked(req, store, guard, digest).await
+        })
+        .await
+    }
+
+    async fn execute_locked(
+        self,
+        req: AdminRequest,
+        store: Arc<ECStore>,
+        guard: WriteCommitGuard,
+        digest: [u8; 32],
+    ) -> S3Result<Value> {
+        let key = self.key;
+        if !deployment_methods(&req, &store).await.contains(&key.method.name()) {
             return Err(unavailable());
         }
-        let _lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
         let local = current_deployment_id()
             .filter(|id| id == &store.id.to_string())
             .ok_or_else(unavailable)?;

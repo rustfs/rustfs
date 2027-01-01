@@ -250,20 +250,8 @@ impl HealTask {
             "Heal bucket stage entered"
         );
         let heal_opts = HealOpts {
-            recursive: self.options.recursive,
-            dry_run: self.options.dry_run,
-            remove: if self.options.recursive {
-                false
-            } else {
-                self.options.remove_corrupted
-            },
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            remove: !self.options.recursive && self.options.remove_corrupted,
+            ..self.options.to_storage_opts()
         };
 
         let recovery_opts = HealOpts {
@@ -505,15 +493,8 @@ impl HealTask {
     async fn heal_cluster_pool_metadata(&self) -> Result<()> {
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
             remove: false,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
 
         let heal_result = self
@@ -630,15 +611,7 @@ impl HealTask {
 
         let heal_opts = HealOpts {
             recursive: false,
-            dry_run: self.options.dry_run,
-            remove: self.options.remove_corrupted,
-            recreate: self.options.recreate_missing,
-            scan_mode: self.options.scan_mode,
-            update_parity: self.options.update_parity,
-            no_lock: self.options.no_lock,
-            read_repair: false,
-            pool: self.options.pool_index,
-            set: self.options.set_index,
+            ..self.options.to_storage_opts()
         };
 
         let erasure_set_scopes = self
@@ -658,6 +631,10 @@ impl HealTask {
         };
 
         for (set_disk_id, heal_opts) in listing_scopes {
+            let emit_corrupt_entries = heal_opts.remove
+                && !heal_opts.dry_run
+                && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal);
+            let discard_only_inline_retry = emit_corrupt_entries && self.storage.heal_erasure_set_is_single_drive(&heal_opts);
             let bucket_incarnation_id = match traversal_incarnation_id {
                 Some(expected) => {
                     self.await_with_control(self.storage.validate_bucket_incarnation(bucket, Some(expected)))
@@ -708,6 +685,7 @@ impl HealTask {
                                     prefix,
                                     continuation_token.as_deref(),
                                     false,
+                                    emit_corrupt_entries,
                                 ))
                                 .await
                             } else {
@@ -785,7 +763,7 @@ impl HealTask {
                     let error = if age_exhausted {
                         Some(Error::other("heal object retry age exhausted"))
                     } else {
-                        match self
+                        let heal_attempt = self
                             .await_with_control(async {
                                 match traversal_incarnation_id {
                                     Some(expected) => {
@@ -806,12 +784,62 @@ impl HealTask {
                                     }
                                 }
                             })
-                            .await
-                        {
+                            .await;
+                        let corrupt_attempt = match &heal_attempt {
+                            Err(Error::Storage(StorageError::FileCorrupt)) => true,
+                            Ok(storage_result) => {
+                                matches!(storage_result.error.as_ref(), Some(Error::Storage(StorageError::FileCorrupt)))
+                            }
+                            _ => false,
+                        };
+                        let heal_attempt = if discard_only_inline_retry && item.version_id.is_some() && corrupt_attempt {
+                            // The listing keeps only the metadata block, so a damaged inline payload is
+                            // first observed here. Retry only the whole-index discard path so a healthy
+                            // sibling or decodable latest version can never be mutated by this recovery.
+                            let retry = self
+                                .await_with_control(async {
+                                    match bucket_incarnation_id {
+                                        Some(expected) => {
+                                            self.storage
+                                                .discard_corrupt_single_drive_index_at_incarnation(
+                                                    bucket, object, expected, &heal_opts,
+                                                )
+                                                .await
+                                        }
+                                        None => {
+                                            self.storage
+                                                .discard_corrupt_single_drive_index_with_receipt(bucket, object, &heal_opts)
+                                                .await
+                                        }
+                                    }
+                                })
+                                .await;
+                            match retry {
+                                Ok(Some(result)) if result.error.is_none() && result.corrupt_index_discarded => {
+                                    identity.version_id = None;
+                                    Ok(result)
+                                }
+                                Ok(Some(result)) => match result.error {
+                                    Some(err) => Err(err),
+                                    None => heal_attempt,
+                                },
+                                Err(err @ (Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout)) => {
+                                    Err(err)
+                                }
+                                Err(err) if err.is_recoverable_object_heal() => Err(err),
+                                Ok(None) | Err(_) => heal_attempt,
+                            }
+                        } else {
+                            heal_attempt
+                        };
+                        match heal_attempt {
                             Ok(storage_result) if storage_result.error.is_none() => {
                                 match unavailable_recreate_error(&storage_result.item, &heal_opts) {
                                     Some(error) => Some(error),
                                     None => {
+                                        if storage_result.corrupt_index_discarded {
+                                            identity.version_id = None;
+                                        }
                                         #[cfg(test)]
                                         super::pause_storage_receipt(&self.id).await;
                                         recorded_authoritative_outcome =

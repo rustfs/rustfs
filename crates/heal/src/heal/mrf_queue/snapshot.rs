@@ -285,6 +285,10 @@ pub(super) enum PublicationFault {
     #[cfg(unix)]
     LockContention,
     Defer(tokio::sync::mpsc::UnboundedSender<DeferredCas>),
+    DeferWhen(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tokio::sync::mpsc::UnboundedSender<DeferredCas>,
+    ),
     DeferHistory(tokio::sync::mpsc::UnboundedSender<DeferredCas>),
     LoseAck,
 }
@@ -558,6 +562,22 @@ async fn cas_replace_expected(
         file.try_lock().expect("hold CAS lock after staging");
         file
     });
+    #[cfg(test)]
+    if let Some(PublicationFault::DeferWhen(armed, sender)) = &fault
+        && armed.load(Ordering::Acquire)
+    {
+        assert!(
+            sender
+                .send(DeferredCas {
+                    disk: disk.clone(),
+                    path: path.to_owned(),
+                    expected,
+                    replacement,
+                })
+                .is_ok()
+        );
+        return Err(SnapshotError::Disk(EcstoreDiskError::Timeout));
+    }
     #[cfg(test)]
     if let Some(PublicationFault::Defer(sender) | PublicationFault::DeferHistory(sender)) = &fault {
         assert!(

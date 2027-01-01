@@ -18,19 +18,14 @@
 //! bounded RustFS admin speedtest endpoint. It never reads or writes customer
 //! objects and keeps deployment credentials local to the invoking process.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Read, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -38,8 +33,8 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -51,76 +46,37 @@ pub const MAX_CLIENT_TRAFFIC_BYTES: u64 = 1_048_576;
 pub const MAX_CLIENT_BANDWIDTH_BYTES_PER_SECOND: u64 = 1_048_576;
 pub const MAX_CLIENT_RESULT_BYTES: usize = 262_144;
 
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const CLIENT_SPEEDTEST_PATH: &str = "/rustfs/admin/media/v5/speedTest";
 const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
-const OUTPUT_MODE: u32 = 0o600;
 
-static CLIENT_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, CLIENT_COLLECTOR_ACTIVE, ClientPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOperation {
-    GetObject,
-    PutObject,
-}
-
-impl ClientOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetObject => "GET_OBJECT",
-            Self::PutObject => "PUT_OBJECT",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOperation {
+        GetObject => "GET_OBJECT",
+        PutObject => "PUT_OBJECT",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl ClientOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ClientReasonCode {
-    Complete,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl ClientReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum ClientReasonCode {
+        Complete => "COMPLETE",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -136,95 +92,7 @@ pub enum ClientTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetParameters {
-    pub operation: ClientOperation,
-    pub requested_bytes: u64,
-    pub duration_millis: u64,
-    pub concurrency: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetUnits {
-    pub bytes: &'static str,
-    pub duration: &'static str,
-    pub latency: &'static str,
-    pub operation_count: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ClientOsFamily,
-    architecture: ClientArchitecture,
-    build_features: Vec<String>,
-}
-
-impl ClientProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ClientOsFamily::current(),
-            architecture: ClientArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum ClientOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ClientOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ClientArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ClientArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(ClientProvenance, ClientOsFamily, ClientArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalClientConsent {
@@ -254,78 +122,32 @@ pub struct ClientPerformanceRequest {
     pub provenance: ClientProvenance,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientPerformanceData {
-    pub operation: ClientOperation,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub duration_millis: u64,
-    pub error_count: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    provenance: ClientProvenance,
-    coverage: ClientCoverage,
-    data: Option<ClientPerformanceData>,
-}
-
-impl ClientDiagnosticResult {
-    pub fn outcome(&self) -> ClientOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> ClientReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&ClientPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    ClientDiagnosticResult(request: &ClientPerformanceRequest) {
+        schema_version: CLIENT_SCHEMA_VERSION,
+        tool_id: CLIENT_TOOL_ID,
+        capability: CLIENT_CAPABILITY,
+        outcome: ClientOutcome,
+        reason_code: ClientReasonCode,
+        provenance: ClientProvenance,
+        coverage: ClientCoverage { requested_units: 1, unit: "WINDOW" },
+        data: ClientPerformanceData,
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientTargetResult {
-    pub target_alias: String,
-    pub outcome: ClientOutcome,
-    pub reason_code: ClientTargetReasonCode,
-    pub parameters: ClientTargetParameters,
-    pub units: ClientTargetUnits,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub latency_micros: Option<u64>,
-    pub duration_millis: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClientMeasurement {
-    pub result: ClientDiagnosticResult,
-    pub target: ClientTargetResult,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientProbeMeasurement {
-    pub transferred_bytes: u64,
-    pub duration: Duration,
-    pub latency: Duration,
+super::performance::define_transfer_measurement! {
+    ClientMeasurement(ClientPerformanceRequest, ClientProbeMeasurement) {
+        result: ClientDiagnosticResult,
+        data: ClientPerformanceData,
+        operation: ClientOperation,
+        outcome: ClientOutcome,
+        reason_code: ClientReasonCode,
+        target: ClientTargetResult {
+            reason_code: ClientTargetReasonCode,
+            parameters: ClientTargetParameters,
+            units: ClientTargetUnits,
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,24 +350,9 @@ struct ClientDevnullResponse {
     rx_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedClientExport {
-    pub artifact_uid: String,
-    pub outcome: ClientOutcome,
-    pub reason_code: ClientReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedClientExport, ClientOutcome, ClientReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedClientExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedClientExport);
 
 #[derive(Debug, Error)]
 pub enum ClientPerformanceError {
@@ -589,6 +396,8 @@ pub enum ClientPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+artifact::impl_export_errors!(ClientPerformanceError);
+
 pub fn measure_client<'a>(
     request: &'a ClientPerformanceRequest,
     probe: &'a impl ClientProbe,
@@ -596,13 +405,7 @@ pub fn measure_client<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ClientMeasurement, ClientPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if CLIENT_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ClientPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -659,11 +462,7 @@ pub fn sign_client_export(
     if result_json.is_empty() || result_json.len() > MAX_CLIENT_RESULT_BYTES {
         return Err(ClientPerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = ClientEnvelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -676,33 +475,14 @@ pub fn sign_client_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: ClientPayload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).map_err(|_| ClientPerformanceError::LimitExceeded)?,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| ClientPerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(ClientPerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(ClientPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ClientPerformanceError::LimitExceeded);
     }
@@ -734,44 +514,13 @@ pub fn save_signed_client_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(ClientPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(ClientPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ClientPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(ClientPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(ClientPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedClientExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| ClientPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_client_limits(duration: Duration, traffic_bytes: u64) -> Result<(), ClientPerformanceError> {
@@ -797,56 +546,12 @@ pub fn validate_client_limits(duration: Duration, traffic_bytes: u64) -> Result<
 }
 
 pub fn read_protected_client_credential(path: &Path) -> Result<Zeroizing<String>, ClientPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(ClientPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ClientPerformanceError::InvalidCredential);
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(ClientPerformanceError::Io)?;
-        let opened = file.metadata().map_err(ClientPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(ClientPerformanceError::InvalidCredential);
-        }
-        read_credential_value(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = File::open(path).map_err(ClientPerformanceError::Io)?;
-        read_credential_value(&mut file)
-    }
-}
+    use super::credential;
 
-fn read_credential_value(reader: &mut impl Read) -> Result<Zeroizing<String>, ClientPerformanceError> {
-    let mut bytes = Vec::with_capacity(256);
-    reader
-        .take(4_097)
-        .read_to_end(&mut bytes)
-        .map_err(ClientPerformanceError::Io)?;
-    if bytes.is_empty() || bytes.len() > 4_096 || bytes.contains(&0) {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    let value = String::from_utf8(bytes).map_err(|_| ClientPerformanceError::InvalidCredential)?;
-    if value.is_empty() || value.len() > 4_096 || value.trim() != value {
-        return Err(ClientPerformanceError::InvalidCredential);
-    }
-    Ok(Zeroizing::new(value))
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
+    credential::read_transfer(path).map_err(|err| match err {
+        credential::Error::Invalid => ClientPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => ClientPerformanceError::Io(err),
+    })
 }
 
 impl ClientPerformanceRequest {
@@ -857,23 +562,7 @@ impl ClientPerformanceRequest {
         if self.capability != CLIENT_CAPABILITY {
             return Err(ClientPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(ClientPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(ClientPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(ClientPerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(ClientPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, ClientPerformanceError)?;
         validate_client_limits(self.duration, self.traffic_bytes)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
@@ -897,83 +586,6 @@ impl ClientPerformanceRequest {
     }
 }
 
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        CLIENT_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
-fn success_measurement(request: &ClientPerformanceRequest, sample: ClientProbeMeasurement) -> ClientMeasurement {
-    let duration_millis = elapsed_millis(sample.duration);
-    let data = ClientPerformanceData {
-        operation: request.operation,
-        transferred_bytes: sample.transferred_bytes,
-        completed_operations: 1,
-        duration_millis,
-        error_count: 0,
-    };
-    ClientMeasurement {
-        result: result(
-            request,
-            ClientOutcome::Succeeded,
-            ClientReasonCode::Complete,
-            duration_millis,
-            1,
-            Some(data),
-        ),
-        target: ClientTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome: ClientOutcome::Succeeded,
-            reason_code: ClientTargetReasonCode::Complete,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: sample.transferred_bytes,
-            completed_operations: 1,
-            latency_micros: Some(elapsed_micros(sample.latency)),
-            duration_millis,
-        },
-    }
-}
-
-fn failed_measurement(
-    request: &ClientPerformanceRequest,
-    elapsed: Duration,
-    target_reason: ClientTargetReasonCode,
-) -> ClientMeasurement {
-    let reason = match target_reason {
-        ClientTargetReasonCode::EndpointUnavailable => ClientReasonCode::SourceUnavailable,
-        ClientTargetReasonCode::PermissionDenied => ClientReasonCode::PermissionDenied,
-        _ => ClientReasonCode::CollectionFailed,
-    };
-    terminal_measurement(request, ClientOutcome::Failed, reason, target_reason, elapsed)
-}
-
-fn terminal_measurement(
-    request: &ClientPerformanceRequest,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    target_reason: ClientTargetReasonCode,
-    elapsed: Duration,
-) -> ClientMeasurement {
-    let duration_millis = elapsed_millis_allow_zero(elapsed);
-    ClientMeasurement {
-        result: result(request, outcome, reason_code, duration_millis, 0, None),
-        target: ClientTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome,
-            reason_code: target_reason,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: 0,
-            completed_operations: 0,
-            latency_micros: None,
-            duration_millis,
-        },
-    }
-}
-
 fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
     match error {
         ClientProbeError::EndpointUnavailable => ClientTargetReasonCode::EndpointUnavailable,
@@ -983,122 +595,6 @@ fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
         ClientProbeError::Cancelled => ClientTargetReasonCode::Cancelled,
         ClientProbeError::ProtocolFailure => ClientTargetReasonCode::ProtocolFailure,
     }
-}
-
-fn target_parameters(request: &ClientPerformanceRequest) -> ClientTargetParameters {
-    ClientTargetParameters {
-        operation: request.operation,
-        requested_bytes: request.traffic_bytes,
-        duration_millis: elapsed_millis_allow_zero(request.duration),
-        concurrency: 1,
-    }
-}
-
-fn target_units() -> ClientTargetUnits {
-    ClientTargetUnits {
-        bytes: "BYTE",
-        duration: "MILLISECOND",
-        latency: "MICROSECOND",
-        operation_count: "OPERATION",
-    }
-}
-
-fn result(
-    request: &ClientPerformanceRequest,
-    outcome: ClientOutcome,
-    reason_code: ClientReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<ClientPerformanceData>,
-) -> ClientDiagnosticResult {
-    ClientDiagnosticResult {
-        schema_version: CLIENT_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: CLIENT_TOOL_ID,
-        capability: CLIENT_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: ClientCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: ClientPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientPayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClientSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, ClientPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| ClientPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| ClientPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&ClientSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| ClientPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, ClientPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| ClientPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(ClientPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| ClientPerformanceError::Encoding)
 }
 
 fn deployment_endpoint(value: &str) -> Result<Url, ClientPerformanceError> {
@@ -1138,18 +634,6 @@ fn proxy_url(value: &str) -> Result<Url, ClientPerformanceError> {
     Ok(url)
 }
 
-fn elapsed_millis(duration: Duration) -> u64 {
-    elapsed_millis_allow_zero(duration).max(1)
-}
-
-fn elapsed_millis_allow_zero(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
-}
-
-fn elapsed_micros(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
-}
-
 fn unix_now() -> Result<i64, ClientPerformanceError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1169,30 +653,5 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ClientPerformanceError
         Err(ClientPerformanceError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
-fn map_create_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ClientPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ClientPerformanceError::AlreadyExists
-    } else {
-        ClientPerformanceError::Io(error)
     }
 }

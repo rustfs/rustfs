@@ -704,9 +704,11 @@ impl OidcSys {
                     .ok_or_else(|| "invalid Console session claims".to_owned())
             })
             .transpose()?;
+        // Jiff truncates toward zero. Console sessions use the containing Unix second.
+        let iat = verified.issue_time();
         let console = ConsoleSession {
             client_id: config.client_id.clone(),
-            issued_at: verified.issue_time().timestamp(),
+            issued_at: iat.as_second() - i64::from(iat.subsec_nanosecond() < 0),
             sid,
         };
         Ok((claims, console, session, raw_jwt))

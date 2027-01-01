@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::store::object::{canonical_vector_bucket_v2, canonical_vector_namespace_v1};
 #[cfg(test)]
 use std::cmp::Ordering;
 
@@ -535,34 +536,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let namespace = Namespace::parse("indexes").map_err(|e| maintenance_error(&e.to_string()))?;
             let (kind, resource, details) = if key == self.paths.table_bucket_entry_path(storage) {
                 let parent: TableBucketEntry = decode_source(object)?;
-                let expected = TableBucketEntry {
-                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                    version: 2,
-                    table_bucket: storage.into(),
-                    catalog_type: "s3vectors".into(),
-                    warehouse_root: format!("s3://{storage}/"),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    active_rename_id: None,
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected = canonical_vector_bucket_v2(bucket)?;
                 if parent != expected {
                     return Err(evidence_error("Catalog parent differs from its exact canonical Vector binding"));
                 }
                 (Kind::BucketEntry, None, None)
             } else if key == self.paths.namespace_entry_path(storage, &namespace) {
                 let entry: NamespaceEntry = decode_source(object)?;
-                let expected = NamespaceEntry {
-                    version: 1,
-                    table_bucket: storage.into(),
-                    namespace: namespace.public_name(),
-                    namespace_id: namespace.storage_id(),
-                    state: TableCatalogEntryState::Active,
-                    properties: BTreeMap::new(),
-                    created_at: None,
-                    updated_at: None,
-                };
+                let expected = canonical_vector_namespace_v1(bucket, &namespace);
                 if entry != expected {
                     return Err(evidence_error("Catalog namespace differs from its canonical Vector registration"));
                 }

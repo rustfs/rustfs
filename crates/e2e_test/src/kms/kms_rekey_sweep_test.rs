@@ -20,58 +20,51 @@
 //! against the Local backend, which supports no rewrap at all.
 
 use super::common::{
-    LocalKMSTestEnvironment, VAULT_KEY_NAME, VAULT_TOKEN, VAULT_TRANSIT_PATH, VAULT_URL, VaultTestEnvironment, kms_admin_request,
-    start_kms, wait_for_kms_ready,
+    LocalKMSTestEnvironment, VAULT_KEY_NAME, VAULT_TRANSIT_PATH, VaultTestEnvironment, kms_admin_request, start_kms,
+    wait_for_kms_ready,
 };
-use crate::common::{TEST_BUCKET, admin_ok, init_logging, local_http_client};
+use crate::common::{RustFSTestEnvironment, TEST_BUCKET, admin_ok, admin_request, init_logging, local_http_client};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketVersioningStatus, ServerSideEncryption, VersioningConfiguration};
 use std::time::Duration;
 use tracing::info;
 
-async fn rekey_status(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    let body = kms_admin_request(
-        base_url,
-        http::Method::GET,
-        "/rustfs/admin/v3/kms/keys/rekey/status",
-        None,
-        access_key,
-        secret_key,
-    )
-    .await?;
-    Ok(serde_json::from_str(&body)?)
+// Rotate at the provider to create out-of-date envelopes before the RustFS sweep.
+// Transit does not implement the conditional KV2 rotation API.
+async fn rotate_transit_fixture(vault: &VaultTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    local_http_client()
+        .post(format!("{}/v1/{VAULT_TRANSIT_PATH}/keys/{VAULT_KEY_NAME}/rotate", vault.vault_url))
+        .header("X-Vault-Token", &vault.vault_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
-/// Start a sweep and poll it to a terminal state.
+/// Bind every progress read to the admitted operation, including partial completion.
 async fn run_rekey_to_completion(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-    request_body: &str,
+    env: &RustFSTestEnvironment,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    let started = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/rekey",
-        Some(request_body),
-        access_key,
-        secret_key,
-    )
-    .await?;
-
+    let body = serde_json::json!({"buckets":[TEST_BUCKET],"requestId":uuid::Uuid::new_v4()});
+    let started = admin_ok(env, http::Method::POST, "/rustfs/admin/v5/kms:rekey", Some(body.to_string())).await?;
     let started: serde_json::Value = serde_json::from_str(&started)?;
-    let job_id = started["job_id"].as_str().ok_or("sweep start omitted job ID")?;
+    let operation = started["name"].as_str().ok_or("sweep start omitted operation")?;
+    let id = operation
+        .strip_prefix("operations/kms-rekey-")
+        .ok_or("unexpected sweep operation")?;
+    uuid::Uuid::parse_str(id)?;
     for _ in 0..120 {
-        let status = rekey_status(base_url, access_key, secret_key).await?;
-        assert_eq!(status["job_id"], job_id);
-        if status["state"] != "running" {
-            return Ok(status);
+        let body = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms/rekeyStatus?view=FULL", None).await?;
+        let status: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(status["operation"], operation);
+        match status["progress"]["state"].as_str() {
+            Some("RUNNING") => tokio::time::sleep(Duration::from_millis(500)).await,
+            Some("SUCCEEDED" | "PARTIAL") => {
+                assert_eq!(status["details"]["buckets"], serde_json::json!([TEST_BUCKET]));
+                return Ok(status);
+            }
+            _ => return Err("unexpected rekey state".into()),
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     Err("rekey sweep did not reach a terminal state in time".into())
 }
@@ -93,9 +86,6 @@ async fn kms_rekey_sweep_rewraps_rotated_envelopes_and_converges() -> Result<(),
     info!("Testing the bulk rekey sweep against Vault Transit");
 
     let env = running_vault().await?;
-    let base_url = env.base_env.management_url()?;
-    let access_key = env.base_env.access_key.clone();
-    let secret_key = env.base_env.secret_key.clone();
 
     let s3_client = env.base_env.create_s3_client();
     env.base_env.create_test_bucket(TEST_BUCKET).await?;
@@ -127,27 +117,22 @@ async fn kms_rekey_sweep_rewraps_rotated_envelopes_and_converges() -> Result<(),
 
     // Rotate the master key so the stored envelopes fall behind Vault's
     // latest version.
-    kms_admin_request(
-        &base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/rotate",
-        Some(&format!(r#"{{"key_id":"{VAULT_KEY_NAME}"}}"#)),
-        &access_key,
-        &secret_key,
-    )
-    .await?;
-
-    let status =
-        run_rekey_to_completion(&base_url, &access_key, &secret_key, &format!(r#"{{"buckets":["{TEST_BUCKET}"]}}"#)).await?;
-    assert_eq!(status["state"], "completed", "first sweep must complete: {status}");
-    assert_eq!(status["failed"], 0, "no object may fail: {status}");
+    rotate_transit_fixture(&env).await?;
+    let status = run_rekey_to_completion(&env.base_env).await?;
+    assert_eq!(status["progress"]["state"], "SUCCEEDED", "first sweep must complete: {status}");
+    let details = &status["details"];
+    assert_eq!(details["failed"], "0", "no object may fail: {status}");
     assert_eq!(
-        status["rewrapped"],
-        encrypted_keys.len(),
+        details["rewrapped"],
+        encrypted_keys.len().to_string(),
         "every rotated envelope must be rewrapped: {status}"
     );
     assert!(
-        status["not_applicable"].as_u64().unwrap_or(0) >= 1,
+        details["notApplicable"]
+            .as_str()
+            .ok_or("missing notApplicable")?
+            .parse::<u64>()?
+            >= 1,
         "the plaintext object must be reported not applicable: {status}"
     );
 
@@ -159,14 +144,14 @@ async fn kms_rekey_sweep_rewraps_rotated_envelopes_and_converges() -> Result<(),
     }
 
     // Convergence: a second sweep finds everything current and writes nothing.
-    let status =
-        run_rekey_to_completion(&base_url, &access_key, &secret_key, &format!(r#"{{"buckets":["{TEST_BUCKET}"]}}"#)).await?;
-    assert_eq!(status["state"], "completed", "second sweep must complete: {status}");
-    assert_eq!(status["rewrapped"], 0, "a converged sweep must write nothing: {status}");
-    assert_eq!(status["failed"], 0, "{status}");
+    let status = run_rekey_to_completion(&env.base_env).await?;
+    assert_eq!(status["progress"]["state"], "SUCCEEDED", "second sweep must complete: {status}");
+    let details = &status["details"];
+    assert_eq!(details["rewrapped"], "0", "a converged sweep must write nothing: {status}");
+    assert_eq!(details["failed"], "0", "{status}");
     assert_eq!(
-        status["already_current"],
-        encrypted_keys.len(),
+        details["alreadyCurrent"],
+        encrypted_keys.len().to_string(),
         "every envelope must now be current: {status}"
     );
 
@@ -181,7 +166,6 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
     init_logging();
     let vault = running_vault().await?;
     let env = &vault.base_env;
-    let base_url = env.management_url()?;
     let client = env.create_s3_client();
     env.create_test_bucket(TEST_BUCKET).await?;
     client
@@ -208,13 +192,7 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
             .send()
             .await?;
         versions.push((put.version_id().ok_or("SSE-KMS put omitted version ID")?.to_owned(), bytes));
-        admin_ok(
-            env,
-            http::Method::POST,
-            "/rustfs/admin/v3/kms/keys/rotate",
-            Some(serde_json::json!({"key_id": VAULT_KEY_NAME}).to_string()),
-        )
-        .await?;
+        rotate_transit_fixture(&vault).await?;
     }
     assert_ne!(versions[0].0, versions[1].0);
 
@@ -225,27 +203,19 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
         [(2, 1, 1, 0, "PARTIAL"), (1, 0, 1, 1, "SUCCEEDED"), (3, 0, 0, 2, "SUCCEEDED")]
     {
         local_http_client()
-            .post(format!("{VAULT_URL}/v1/{VAULT_TRANSIT_PATH}/keys/{VAULT_KEY_NAME}/config"))
-            .header("X-Vault-Token", VAULT_TOKEN)
+            .post(format!("{}/v1/{VAULT_TRANSIT_PATH}/keys/{VAULT_KEY_NAME}/config", vault.vault_url))
+            .header("X-Vault-Token", &vault.vault_token)
             .json(&serde_json::json!({"min_decryption_version": minimum}))
             .send()
             .await?
             .error_for_status()?;
-        let status = run_rekey_to_completion(
-            &base_url,
-            &env.access_key,
-            &env.secret_key,
-            &format!(r#"{{"buckets":["{TEST_BUCKET}"]}}"#),
-        )
-        .await?;
-        assert_eq!(status["state"], "completed");
-        assert_eq!(status["scanned"], 2);
-        assert_eq!(status["failed"], failed);
-        assert_eq!(status["rewrapped"], rewrapped);
-        assert_eq!(status["already_current"], already_current);
-
-        let job_id = status["job_id"].as_str().ok_or("sweep missing job ID")?;
-        let name = format!("operations/kms-rekey-{job_id}");
+        let status = run_rekey_to_completion(env).await?;
+        assert_eq!(status["progress"]["state"], state);
+        assert_eq!(status["progress"]["completed"], "2");
+        assert_eq!(status["details"]["failed"], failed.to_string());
+        assert_eq!(status["details"]["rewrapped"], rewrapped.to_string());
+        assert_eq!(status["details"]["alreadyCurrent"], already_current.to_string());
+        let name = status["operation"].as_str().ok_or("missing operation")?.to_owned();
         assert!(operations.insert(name.clone()), "each recovery attempt must have a fresh operation");
         let summary: serde_json::Value =
             serde_json::from_str(&admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms/rekeyStatus", None).await?)?;
@@ -276,7 +246,7 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
     }
 
     // No old key version or warm cache may mask a failed metadata write.
-    admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/clear-cache", None).await?;
+    super::common::clear_cache(env).await?;
     for (version, bytes) in versions {
         let get = client
             .get_object()
@@ -299,6 +269,27 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn kms_rekey_v5_requires_a_backend_with_rewrap_support() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    kms_env.start_rustfs_for_local_kms().await?;
+    kms_env.wait_for_kms_ready().await?;
+    let env = &kms_env.base_env;
+    let (status, _) = admin_request(
+        &env.management_url()?,
+        http::Method::POST,
+        "/rustfs/admin/v5/kms:rekey",
+        Some(serde_json::json!({"buckets":[TEST_BUCKET],"requestId":uuid::Uuid::new_v4()}).to_string()),
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?;
+    assert_eq!(status, http::StatusCode::PRECONDITION_FAILED);
+    Ok(())
+}
+
+// Retain the V3 refusal status for legacy clients.
 #[tokio::test]
 async fn kms_rekey_refuses_a_backend_without_rewrap_support() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rustfs_config::server_config::{KV, KVS};
+use super::kv;
+use rustfs_config::server_config::KVS;
 use rustfs_config::{
     ENABLE_KEY, EnableState,
     oidc::{
@@ -28,105 +29,25 @@ use std::sync::LazyLock;
 /// Default KVS for OIDC identity provider settings.
 pub static DEFAULT_IDENTITY_OPENID_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
-        KV {
-            key: ENABLE_KEY.to_owned(),
-            value: EnableState::Off.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_CONFIG_URL.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_ISSUER.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_CLIENT_ID.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_CLIENT_SECRET.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: OIDC_SCOPES.to_owned(),
-            value: OIDC_DEFAULT_SCOPES.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_OTHER_AUDIENCES.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_REDIRECT_URI.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_REDIRECT_URI_DYNAMIC.to_owned(),
-            value: EnableState::On.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_CLAIM_NAME.to_owned(),
-            value: OIDC_DEFAULT_CLAIM_NAME.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_CLAIM_PREFIX.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_ROLE_POLICY.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_DISPLAY_NAME.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_GROUPS_CLAIM.to_owned(),
-            value: OIDC_DEFAULT_GROUPS_CLAIM.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_ALLOWED_GROUPS.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_ALLOWED_GROUPS_CLAIM.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_ROLES_CLAIM.to_owned(),
-            value: OIDC_DEFAULT_ROLES_CLAIM.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_EMAIL_CLAIM.to_owned(),
-            value: OIDC_DEFAULT_EMAIL_CLAIM.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_USERNAME_CLAIM.to_owned(),
-            value: OIDC_DEFAULT_USERNAME_CLAIM.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OIDC_HIDE_FROM_UI.to_owned(),
-            value: EnableState::Off.to_string(),
-            hidden_if_empty: false,
-        },
+        kv(ENABLE_KEY, EnableState::Off.to_string(), false),
+        kv(OIDC_CONFIG_URL, "", false),
+        kv(OIDC_ISSUER, "", false),
+        kv(OIDC_CLIENT_ID, "", false),
+        kv(OIDC_CLIENT_SECRET, "", true),
+        kv(OIDC_SCOPES, OIDC_DEFAULT_SCOPES, false),
+        kv(OIDC_OTHER_AUDIENCES, "", false),
+        kv(OIDC_REDIRECT_URI, "", false),
+        kv(OIDC_REDIRECT_URI_DYNAMIC, EnableState::On.to_string(), false),
+        kv(OIDC_CLAIM_NAME, OIDC_DEFAULT_CLAIM_NAME, false),
+        kv(OIDC_CLAIM_PREFIX, "", false),
+        kv(OIDC_ROLE_POLICY, "", false),
+        kv(OIDC_DISPLAY_NAME, "", false),
+        kv(OIDC_GROUPS_CLAIM, OIDC_DEFAULT_GROUPS_CLAIM, false),
+        kv(OIDC_ALLOWED_GROUPS, "", false),
+        kv(OIDC_ALLOWED_GROUPS_CLAIM, "", false),
+        kv(OIDC_ROLES_CLAIM, OIDC_DEFAULT_ROLES_CLAIM, false),
+        kv(OIDC_EMAIL_CLAIM, OIDC_DEFAULT_EMAIL_CLAIM, false),
+        kv(OIDC_USERNAME_CLAIM, OIDC_DEFAULT_USERNAME_CLAIM, false),
+        kv(OIDC_HIDE_FROM_UI, EnableState::Off.to_string(), false),
     ])
 });
