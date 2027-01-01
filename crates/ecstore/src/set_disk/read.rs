@@ -1158,6 +1158,42 @@ impl SetDisks {
     /// peers become ready. Refresh those slots before taking the GET metadata
     /// snapshot, without waiting for the periodic reconnect loop.
     pub(crate) async fn get_disks_for_data_read(&self) -> Vec<Option<DiskStore>> {
+        self.get_disks_for_read_snapshot(false).await
+    }
+
+    pub(crate) async fn startup_write_quorum_available(&self) -> Result<bool> {
+        let disks = self.get_disks_for_read_snapshot(true).await;
+        // Pool metadata CAS uses max parity. Resolve the same layout as PUT;
+        // this admission check never replaces the writer's own quorum check.
+        let layout = super::resolve_write_layout(
+            &self.storage_class_config_snapshot(),
+            self.pool_index,
+            disks.len(),
+            self.default_parity_count,
+            None,
+            true,
+        )?;
+        let ready = async {
+            let mut checks = disks
+                .iter()
+                .flatten()
+                .map(|disk| disk.is_online())
+                .collect::<FuturesUnordered<_>>();
+            let mut online = 0;
+            while let Some(available) = checks.next().await {
+                online += usize::from(available);
+                if online >= layout.write_quorum {
+                    return true;
+                }
+            }
+            false
+        };
+        Ok(tokio::time::timeout(crate::disk::disk_store::get_drive_active_check_timeout(), ready)
+            .await
+            .unwrap_or(false))
+    }
+
+    async fn get_disks_for_read_snapshot(&self, startup_writer: bool) -> Vec<Option<DiskStore>> {
         {
             let disks = self.disks.read().await;
             if !disks
@@ -1178,7 +1214,11 @@ impl SetDisks {
             // Lock order: read_reconnect -> disks. Only this bounded probe sweep
             // holds read_reconnect across I/O; disks guards never cross I/O.
             let mut last_attempt = self.read_reconnect.lock().await;
-            if last_attempt.is_some_and(|at| at.elapsed() < crate::disk::health_state::get_drive_returning_probe_interval()) {
+            // A failed or cancelled GET sweep cannot certify an empty slot
+            // for startup. Recheck only slots still missing under this lock.
+            if !startup_writer
+                && last_attempt.is_some_and(|at| at.elapsed() < crate::disk::health_state::get_drive_returning_probe_interval())
+            {
                 return false;
             }
             let current = self.disks.read().await;
