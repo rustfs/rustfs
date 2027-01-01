@@ -19,7 +19,7 @@ use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt, replication_target_arn_deployment_id};
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result, is_err_strict_volume_not_found};
 use super::replication_filemeta_boundary::{
@@ -539,6 +539,7 @@ async fn take_back_marker(
     version: Uuid,
     history: &[ObjectInfo],
     metadata: &BucketMetadata,
+    unchanged: &BTreeMap<String, DeleteRetryTarget>,
 ) -> Result<bool> {
     let entry = &record.entry;
     if !entry.delete_marker || entry.version_id.is_some() || history.iter().any(|info| info.version_id == Some(version)) {
@@ -562,21 +563,34 @@ async fn take_back_marker(
         event_type: REPLICATE_HEAL_DELETE.to_string(),
         ..Default::default()
     };
-    let configured = configured_target_arns(metadata);
+    let log_retained = |arn: &str, reason: &str| {
+        warn!(
+            event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION,
+            bucket = %entry.bucket,
+            object = %entry.object,
+            version_id = %version,
+            arn = %arn,
+            reason,
+            "Retaining a removed delete marker until it is known whether the target holds it"
+        );
+    };
     let (mut targets, mut done) = (Vec::new(), true);
-    for (arn, recorded) in &record.targets {
-        if !configured.contains(arn) || !replicates_marker_removal(metadata, &entry.object, version, arn) {
+    for (arn, recorded) in unchanged {
+        if !replicates_marker_removal(metadata, &entry.object, version, arn) {
             continue;
         }
-        let Some(client) = ReplicationTargetStore::remote_target_client(&entry.bucket, arn).await else {
+        // The client of this node can be older than the definition. It says
+        // nothing about the target that got the marker.
+        let client = ReplicationTargetStore::remote_target_client(&entry.bucket, arn)
+            .await
+            .filter(|client| delete_retry_target_matches(recorded, client));
+        let Some(client) = client else {
+            log_retained(arn, "target_client_unavailable");
             done = false;
             continue;
         };
-        // A site peer can move to another address. Its ARN names the site.
-        let is_same_site = replication_target_arn_deployment_id(arn).is_some_and(|site| site == client.site_peer_deployment_id);
-        if !is_same_site && !delete_retry_target_matches(recorded, &client) {
-            continue;
-        }
         // Without an older version here the marker must not leave a target before
         // the versions below it. Another target may keep those. A site peer gives
         // them up as well, once no forced delete is owed to it.
@@ -594,17 +608,7 @@ async fn take_back_marker(
             Some(true) => targets.push(arn.clone()),
             Some(false) => {}
             None => {
-                warn!(
-                    event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                    bucket = %entry.bucket,
-                    object = %entry.object,
-                    version_id = %version,
-                    arn = %arn,
-                    reason = "target_version_probe_inconclusive",
-                    "Retaining a removed delete marker until the target answers whether it holds it"
-                );
+                log_retained(arn, "target_version_probe_inconclusive");
                 done = false;
             }
         }
@@ -659,6 +663,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
         .new_ns_lock(&record.entry.bucket, &path::encode_dir_object(&record.entry.object))
         .await?;
     let configured = configured_target_arns(&metadata);
+    let unchanged = unchanged_targets(record, &configured, &metadata);
     let read = async || -> Result<(NamespaceLockGuard, Vec<ObjectInfo>)> {
         let object = namespace.get_read_lock(ReplicationLockTiming::acquire_timeout()).await?;
         let mut opts = opts.clone();
@@ -676,9 +681,9 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     let search = match current_source(record, &history)? {
         Some(source) => {
             let delete = reconstruct(record, source);
-            purge_matches_content(&delete, source, &record.targets, &configured, previous_version(&history, source)).await
+            purge_matches_content(&delete, source, &unchanged, previous_version(&history, source)).await
         }
-        None => return take_back_marker(&store, record, version, &history, &metadata).await,
+        None => return take_back_marker(&store, record, version, &history, &metadata, &unchanged).await,
     };
     let object = if search {
         let (object, current) = read().await?;
@@ -689,10 +694,9 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     };
     drop(opts);
     let Some(source) = current_source(record, &history)? else {
-        return take_back_marker(&store, record, version, &history, &metadata).await;
+        return take_back_marker(&store, record, version, &history, &metadata, &unchanged).await;
     };
     let mut delete = reconstruct(record, source);
-    let unchanged = unchanged_targets(record, &configured, &metadata);
     let (targets, conflicted) = replay_targets(record, &delete, &configured, &unchanged);
     if targets.is_empty() {
         return if conflicted {
