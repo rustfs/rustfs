@@ -80,5 +80,9 @@ pub const ICEBERG_REF_MIN_SNAPSHOTS_TO_KEEP_FIELD: &str = "min-snapshots-to-keep
 pub const ICEBERG_REF_MAX_SNAPSHOT_AGE_MS_FIELD: &str = "max-snapshot-age-ms";
 pub const ICEBERG_REF_MAX_REF_AGE_MS_FIELD: &str = "max-ref-age-ms";
 
+fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
+    TableCatalogStoreError::Invalid(message.into())
+}
+
 #[cfg(test)]
 mod tests;

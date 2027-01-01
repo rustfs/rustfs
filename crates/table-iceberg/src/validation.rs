@@ -52,7 +52,7 @@ pub fn table_metadata_commit_state(
 
 pub fn decode_table_metadata_json(metadata_location: &str, data: &[u8]) -> TableCatalogStoreResult<serde_json::Value> {
     if data.len() > TABLE_METADATA_JSON_MAX_SIZE {
-        return Err(TableCatalogStoreError::Invalid(format!(
+        return Err(invalid(format!(
             "table metadata {metadata_location} exceeds the maximum encoded size of {TABLE_METADATA_JSON_MAX_SIZE} bytes"
         )));
     }
@@ -68,11 +68,11 @@ pub fn decode_table_metadata_json(metadata_location: &str, data: &[u8]) -> Table
         .map_err(|_| TableCatalogStoreError::Internal("table metadata size limit is invalid".to_string()))?;
     let mut decoder = flate2::read::GzDecoder::new(data).take(decoded_limit);
     let mut decoded = Vec::new();
-    decoder.read_to_end(&mut decoded).map_err(|err| {
-        TableCatalogStoreError::Invalid(format!("failed to decompress table metadata {metadata_location}: {err}"))
-    })?;
+    decoder
+        .read_to_end(&mut decoded)
+        .map_err(|err| invalid(format!("failed to decompress table metadata {metadata_location}: {err}")))?;
     if decoded.len() > TABLE_METADATA_JSON_MAX_SIZE {
-        return Err(TableCatalogStoreError::Invalid(format!(
+        return Err(invalid(format!(
             "table metadata {metadata_location} exceeds the maximum decoded size of {TABLE_METADATA_JSON_MAX_SIZE} bytes"
         )));
     }
@@ -81,11 +81,9 @@ pub fn decode_table_metadata_json(metadata_location: &str, data: &[u8]) -> Table
 
 fn parse_table_metadata_json(metadata_location: &str, data: &[u8]) -> TableCatalogStoreResult<serde_json::Value> {
     let metadata = serde_json::from_slice::<serde_json::Value>(data)
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to parse table metadata {metadata_location}: {err}")))?;
+        .map_err(|err| invalid(format!("failed to parse table metadata {metadata_location}: {err}")))?;
     if !metadata.is_object() {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "table metadata {metadata_location} must be a JSON object"
-        )));
+        return Err(invalid(format!("table metadata {metadata_location} must be a JSON object")));
     }
     Ok(metadata)
 }
@@ -110,16 +108,14 @@ pub fn validate_commit_metadata_digest(
             continue;
         }
         if expected_digest.is_some() {
-            return Err(TableCatalogStoreError::Invalid(
-                "commit contains duplicate metadata digest requirements".to_string(),
-            ));
+            return Err(invalid("commit contains duplicate metadata digest requirements"));
         }
         expected_digest = Some(
             requirement
                 .get("sha256")
                 .and_then(serde_json::Value::as_str)
                 .filter(|digest| rustfs_utils::crypto::is_sha256_checksum(digest))
-                .ok_or_else(|| TableCatalogStoreError::Invalid("commit metadata digest is invalid".to_string()))?,
+                .ok_or_else(|| invalid("commit metadata digest is invalid"))?,
         );
     }
     let Some(expected_digest) = expected_digest else {
@@ -152,7 +148,7 @@ pub fn table_metadata_uuid(metadata: &serde_json::Value) -> TableCatalogStoreRes
         .get("table-uuid")
         .and_then(serde_json::Value::as_str)
         .filter(|uuid| !uuid.is_empty())
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata is missing table-uuid".to_string()))
+        .ok_or_else(|| invalid("table metadata is missing table-uuid"))
 }
 
 pub fn table_metadata_location(metadata: &serde_json::Value) -> TableCatalogStoreResult<&str> {
@@ -160,7 +156,7 @@ pub fn table_metadata_location(metadata: &serde_json::Value) -> TableCatalogStor
         .get("location")
         .and_then(serde_json::Value::as_str)
         .filter(|location| !location.is_empty())
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata is missing location".to_string()))
+        .ok_or_else(|| invalid("table metadata is missing location"))
 }
 
 pub fn table_metadata_format_version(metadata: &serde_json::Value) -> TableCatalogStoreResult<u16> {
@@ -168,9 +164,8 @@ pub fn table_metadata_format_version(metadata: &serde_json::Value) -> TableCatal
         .get("format-version")
         .and_then(serde_json::Value::as_u64)
         .filter(|version| *version > 0)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata is missing format-version".to_string()))?;
-    let version = u16::try_from(version)
-        .map_err(|_| TableCatalogStoreError::Invalid("table metadata format-version is too large".to_string()))?;
+        .ok_or_else(|| invalid("table metadata is missing format-version"))?;
+    let version = u16::try_from(version).map_err(|_| invalid("table metadata format-version is too large"))?;
     if !(1..=2).contains(&version) {
         return Err(TableCatalogStoreError::Unsupported(format!(
             "unsupported Iceberg table format-version: {version}"
@@ -184,16 +179,16 @@ fn normalize_v1_table_metadata_update_fields(metadata: &mut serde_json::Value) -
         let mut schema = metadata
             .get("schema")
             .cloned()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
         schema
             .as_object_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema must be an object".to_string()))?
+            .ok_or_else(|| invalid("Iceberg v1 schema must be an object"))?
             .entry("schema-id".to_string())
             .or_insert_with(|| serde_json::Value::from(0));
         let schema_id = schema
             .get("schema-id")
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema-id must be an integer".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 schema-id must be an integer"))?;
         let object = metadata_object_mut(metadata)?;
         object.insert("schemas".to_string(), serde_json::json!([schema]));
         object.insert("current-schema-id".to_string(), serde_json::Value::from(schema_id));
@@ -207,7 +202,7 @@ fn normalize_v1_table_metadata_update_fields(metadata: &mut serde_json::Value) -
             .iter()
             .any(|schema| schema.get("schema-id").and_then(serde_json::Value::as_i64) == Some(schema_id))
         {
-            return Err(TableCatalogStoreError::Invalid("Iceberg v1 current schema does not exist".to_string()));
+            return Err(invalid("Iceberg v1 current schema does not exist"));
         }
         metadata_object_mut(metadata)?.insert("current-schema-id".to_string(), serde_json::Value::from(schema_id));
     }
@@ -216,18 +211,18 @@ fn normalize_v1_table_metadata_update_fields(metadata: &mut serde_json::Value) -
         let mut fields = metadata
             .get("partition-spec")
             .cloned()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing partition-spec".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing partition-spec"))?;
         let fields = fields
             .as_array_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 partition-spec must be an array".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 partition-spec must be an array"))?;
         for (index, field) in fields.iter_mut().enumerate() {
             let field_id = i32::try_from(index)
                 .ok()
                 .and_then(|index| 1000_i32.checked_add(index))
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 partition spec has too many fields".to_string()))?;
+                .ok_or_else(|| invalid("Iceberg v1 partition spec has too many fields"))?;
             field
                 .as_object_mut()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 partition spec fields must be objects".to_string()))?
+                .ok_or_else(|| invalid("Iceberg v1 partition spec fields must be objects"))?
                 .entry("field-id".to_string())
                 .or_insert_with(|| serde_json::Value::from(field_id));
         }
@@ -239,7 +234,7 @@ fn normalize_v1_table_metadata_update_fields(metadata: &mut serde_json::Value) -
             .last()
             .and_then(|spec| spec.get("spec-id"))
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 default partition spec does not exist".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 default partition spec does not exist"))?;
         metadata_object_mut(metadata)?.insert("default-spec-id".to_string(), serde_json::Value::from(default_spec_id));
     }
 
@@ -252,7 +247,7 @@ fn normalize_v1_table_metadata_update_fields(metadata: &mut serde_json::Value) -
             .last()
             .and_then(|order| order.get("order-id"))
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 default sort order does not exist".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 default sort order does not exist"))?;
         metadata_object_mut(metadata)?
             .insert("default-sort-order-id".to_string(), serde_json::Value::from(default_sort_order_id));
     }
@@ -291,7 +286,7 @@ pub fn synchronize_table_metadata_version_fields(metadata: &mut serde_json::Valu
                             .find(|schema| schema.get("schema-id").and_then(serde_json::Value::as_i64) == Some(schema_id))
                     })
                     .cloned()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 current schema does not exist".to_string()))?;
+                    .ok_or_else(|| invalid("Iceberg v1 current schema does not exist"))?;
                 metadata_object_mut(metadata)?.insert("schema".to_string(), schema);
             }
             if let Some(specs) = metadata.get("partition-specs").and_then(serde_json::Value::as_array)
@@ -314,9 +309,7 @@ pub fn synchronize_table_metadata_version_fields(metadata: &mut serde_json::Valu
                     })
                     .and_then(|spec| spec.get("fields"))
                     .cloned()
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("Iceberg v1 default partition spec does not exist".to_string())
-                    })?;
+                    .ok_or_else(|| invalid("Iceberg v1 default partition spec does not exist"))?;
                 metadata_object_mut(metadata)?.insert("partition-spec".to_string(), fields);
             }
         }
@@ -325,38 +318,35 @@ pub fn synchronize_table_metadata_version_fields(metadata: &mut serde_json::Valu
                 let mut schema = metadata
                     .get("schema")
                     .cloned()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+                    .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
                 schema
                     .as_object_mut()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema must be an object".to_string()))?
+                    .ok_or_else(|| invalid("Iceberg v1 schema must be an object"))?
                     .entry("schema-id".to_string())
                     .or_insert_with(|| serde_json::Value::from(0));
                 let schema_id = schema
                     .get("schema-id")
                     .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema-id must be an integer".to_string()))?;
+                    .ok_or_else(|| invalid("Iceberg v1 schema-id must be an integer"))?;
                 metadata_object_mut(metadata)?.insert("schemas".to_string(), serde_json::json!([schema]));
                 metadata_object_mut(metadata)?.insert("current-schema-id".to_string(), serde_json::Value::from(schema_id));
             }
             if metadata.get("partition-specs").is_none() {
-                let mut fields = metadata.get("partition-spec").cloned().ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing partition-spec".to_string())
-                })?;
+                let mut fields = metadata
+                    .get("partition-spec")
+                    .cloned()
+                    .ok_or_else(|| invalid("Iceberg v1 table metadata is missing partition-spec"))?;
                 let fields = fields
                     .as_array_mut()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 partition-spec must be an array".to_string()))?;
+                    .ok_or_else(|| invalid("Iceberg v1 partition-spec must be an array"))?;
                 for (index, field) in fields.iter_mut().enumerate() {
                     let field_id = i32::try_from(index)
                         .ok()
                         .and_then(|index| 1000_i32.checked_add(index))
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("Iceberg v1 partition spec has too many fields".to_string())
-                        })?;
+                        .ok_or_else(|| invalid("Iceberg v1 partition spec has too many fields"))?;
                     field
                         .as_object_mut()
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("Iceberg v1 partition spec fields must be objects".to_string())
-                        })?
+                        .ok_or_else(|| invalid("Iceberg v1 partition spec fields must be objects"))?
                         .entry("field-id".to_string())
                         .or_insert_with(|| serde_json::Value::from(field_id));
                 }
@@ -412,19 +402,17 @@ fn validate_table_history_logs(metadata: &serde_json::Value) -> TableCatalogStor
         };
         let entries = entries
             .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field} must be an array")))?;
+            .ok_or_else(|| invalid(format!("{field} must be an array")))?;
         for entry in entries {
             let entry = entry
                 .as_object()
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field} entries must be JSON objects")))?;
+                .ok_or_else(|| invalid(format!("{field} entries must be JSON objects")))?;
             if entry.get("timestamp-ms").and_then(serde_json::Value::as_i64).is_none() {
-                return Err(TableCatalogStoreError::Invalid(format!("{field} entries require integer timestamp-ms")));
+                return Err(invalid(format!("{field} entries require integer timestamp-ms")));
             }
             match field {
                 "snapshot-log" if entry.get("snapshot-id").and_then(serde_json::Value::as_i64).is_none() => {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "snapshot-log entries require integer snapshot-id".to_string(),
-                    ));
+                    return Err(invalid("snapshot-log entries require integer snapshot-id"));
                 }
                 "metadata-log"
                     if !entry
@@ -432,9 +420,7 @@ fn validate_table_history_logs(metadata: &serde_json::Value) -> TableCatalogStor
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|location| !location.is_empty()) =>
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "metadata-log entries require non-empty metadata-file".to_string(),
-                    ));
+                    return Err(invalid("metadata-log entries require non-empty metadata-file"));
                 }
                 _ => {}
             }
@@ -456,9 +442,7 @@ pub fn validate_table_metadata_transition(
     let current_last_column_id = require_metadata_i32(current_metadata, "last-column-id")?;
     let target_last_column_id = require_metadata_i32(target_metadata, "last-column-id")?;
     if target_last_column_id < current_last_column_id {
-        return Err(TableCatalogStoreError::Invalid(
-            "last-column-id must not decrease across table metadata commits".to_string(),
-        ));
+        return Err(invalid("last-column-id must not decrease across table metadata commits"));
     }
 
     let current_format_version = table_metadata_format_version(current_metadata)?;
@@ -466,16 +450,12 @@ pub fn validate_table_metadata_transition(
     let current_last_partition_id = table_metadata_last_partition_id(current_metadata, current_format_version)?;
     let target_last_partition_id = table_metadata_last_partition_id(target_metadata, target_format_version)?;
     if target_last_partition_id < current_last_partition_id {
-        return Err(TableCatalogStoreError::Invalid(
-            "last-partition-id must not decrease across table metadata commits".to_string(),
-        ));
+        return Err(invalid("last-partition-id must not decrease across table metadata commits"));
     }
     let current_last_sequence_number = table_metadata_last_sequence_number(current_metadata, current_format_version)?;
     let target_last_sequence_number = table_metadata_last_sequence_number(target_metadata, target_format_version)?;
     if target_last_sequence_number < current_last_sequence_number {
-        return Err(TableCatalogStoreError::Invalid(
-            "last-sequence-number must not decrease across table metadata commits".to_string(),
-        ));
+        return Err(invalid("last-sequence-number must not decrease across table metadata commits"));
     }
 
     validate_existing_partition_specs_unchanged(current_metadata, target_metadata)?;
@@ -493,16 +473,14 @@ pub fn validate_table_metadata_transition(
             && normalized_schema_definition(current_schema, *schema_id)?
                 != normalized_schema_definition(target_schema, *schema_id)?
         {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "existing schema {schema_id} must not be modified"
-            )));
+            return Err(invalid(format!("existing schema {schema_id} must not be modified")));
         }
     }
 
     let current_schema_id = table_metadata_current_schema_id(current_metadata, current_format_version)?;
     let current_schema = current_schemas
         .get(&current_schema_id)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("current table metadata schema does not exist".to_string()))?;
+        .ok_or_else(|| invalid("current table metadata schema does not exist"))?;
     let current_fields = validate_iceberg_schema_fields(current_schema, "current schema")?;
     for (target_schema_id, target_schema) in &target_schemas {
         if current_schemas.contains_key(target_schema_id) {
@@ -513,9 +491,7 @@ pub fn validate_table_metadata_transition(
             match current_fields.descriptors.get(field_id) {
                 Some(current_field) => validate_schema_field_evolution(*field_id, current_field, target_field)?,
                 None if *field_id <= current_last_column_id => {
-                    return Err(TableCatalogStoreError::Invalid(format!(
-                        "schema field {field_id} cannot reuse a previously assigned field id"
-                    )));
+                    return Err(invalid(format!("schema field {field_id} cannot reuse a previously assigned field id")));
                 }
                 None => {}
             }
@@ -539,7 +515,7 @@ fn normalized_sort_order_definitions(
         return if format_version == 1 {
             Ok(BTreeMap::from([(0, serde_json::json!({"order-id": 0, "fields": []}))]))
         } else {
-            Err(TableCatalogStoreError::Invalid("sort-orders must be an array".to_string()))
+            Err(invalid("sort-orders must be an array"))
         };
     };
     metadata_entries_by_id(sort_orders, "order-id", "sort order")
@@ -577,9 +553,7 @@ fn validate_existing_snapshots_unchanged(
             }
         }
         if current_snapshot != target_snapshot {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "existing snapshot {snapshot_id} must not be modified"
-            )));
+            return Err(invalid(format!("existing snapshot {snapshot_id} must not be modified")));
         }
     }
     Ok(())
@@ -594,7 +568,7 @@ fn validate_existing_metadata_entries_unchanged(
         if let Some(target_value) = target.get(id)
             && target_value != current_value
         {
-            return Err(TableCatalogStoreError::Invalid(format!("existing {label} {id} must not be modified")));
+            return Err(invalid(format!("existing {label} {id} must not be modified")));
         }
     }
     Ok(())
@@ -610,9 +584,7 @@ fn validate_existing_partition_specs_unchanged(
         if let Some(target_fields) = target.get(&spec_id)
             && target_fields != &current_fields
         {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "existing partition spec {spec_id} must not be modified"
-            )));
+            return Err(invalid(format!("existing partition spec {spec_id} must not be modified")));
         }
     }
     Ok(())
@@ -628,15 +600,15 @@ fn metadata_entries_by_id(
     }
     let values = value
         .as_array()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}s must be an array")))?;
+        .ok_or_else(|| invalid(format!("{label}s must be an array")))?;
     let mut entries = BTreeMap::new();
     for value in values {
         let id = value
             .get(id_field)
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} is missing {id_field}")))?;
+            .ok_or_else(|| invalid(format!("{label} is missing {id_field}")))?;
         if entries.insert(id, value.clone()).is_some() {
-            return Err(TableCatalogStoreError::Invalid(format!("duplicate {label} id {id}")));
+            return Err(invalid(format!("duplicate {label} id {id}")));
         }
     }
     Ok(entries)
@@ -646,7 +618,7 @@ fn normalized_schema_definition(schema: &serde_json::Value, schema_id: i64) -> T
     let mut schema = schema.clone();
     schema
         .as_object_mut()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("schema must be a JSON object".to_string()))?
+        .ok_or_else(|| invalid("schema must be a JSON object"))?
         .entry("schema-id".to_string())
         .or_insert_with(|| serde_json::Value::from(schema_id));
     Ok(schema)
@@ -660,7 +632,7 @@ fn table_metadata_last_partition_id(metadata: &serde_json::Value, format_version
     i32::try_from(field_count)
         .ok()
         .and_then(|field_count| 999_i32.checked_add(field_count))
-        .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 partition spec has too many fields".to_string()))
+        .ok_or_else(|| invalid("Iceberg v1 partition spec has too many fields"))
 }
 
 fn table_metadata_current_schema_id(metadata: &serde_json::Value, format_version: u16) -> TableCatalogStoreResult<i64> {
@@ -674,7 +646,7 @@ fn table_metadata_current_schema_id(metadata: &serde_json::Value, format_version
     metadata
         .get("current-schema-id")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("current-schema-id must be an integer".to_string()))
+        .ok_or_else(|| invalid("current-schema-id must be an integer"))
 }
 
 fn table_metadata_schemas_by_id(
@@ -683,35 +655,30 @@ fn table_metadata_schemas_by_id(
 ) -> TableCatalogStoreResult<BTreeMap<i64, &serde_json::Value>> {
     let mut schemas = BTreeMap::new();
     if let Some(values) = metadata.get("schemas") {
-        for schema in values
-            .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("schemas must be an array".to_string()))?
-        {
+        for schema in values.as_array().ok_or_else(|| invalid("schemas must be an array"))? {
             let schema_id = schema
                 .get("schema-id")
                 .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("schema-id must be an integer".to_string()))?;
+                .ok_or_else(|| invalid("schema-id must be an integer"))?;
             if schemas.insert(schema_id, schema).is_some() {
-                return Err(TableCatalogStoreError::Invalid(format!("duplicate schema id {schema_id}")));
+                return Err(invalid(format!("duplicate schema id {schema_id}")));
             }
         }
     }
     if format_version == 1 {
         let schema = metadata
             .get("schema")
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
         let schema_id = schema.get("schema-id").and_then(serde_json::Value::as_i64).unwrap_or(0);
         if let Some(known_schema) = schemas.get(&schema_id) {
             let mut normalized_schema = schema.clone();
             normalized_schema
                 .as_object_mut()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema must be an object".to_string()))?
+                .ok_or_else(|| invalid("Iceberg v1 schema must be an object"))?
                 .entry("schema-id".to_string())
                 .or_insert_with(|| serde_json::Value::from(schema_id));
             if *known_schema != &normalized_schema {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "Iceberg v1 current schema {schema_id} does not match schemas"
-                )));
+                return Err(invalid(format!("Iceberg v1 current schema {schema_id} does not match schemas")));
             }
         } else {
             schemas.insert(schema_id, schema);
@@ -740,32 +707,28 @@ pub fn validate_iceberg_statistics_file(
 ) -> TableCatalogStoreResult<i64> {
     let object = value
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} must be a JSON object")))?;
+        .ok_or_else(|| invalid(format!("{label} must be a JSON object")))?;
     let snapshot_id = object
         .get("snapshot-id")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.snapshot-id must be an integer")))?;
+        .ok_or_else(|| invalid(format!("{label}.snapshot-id must be an integer")))?;
     if !object
         .get("statistics-path")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|path| !path.is_empty())
     {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label}.statistics-path must be a non-empty string"
-        )));
+        return Err(invalid(format!("{label}.statistics-path must be a non-empty string")));
     }
     let file_size = statistics_non_negative_i64(object, "file-size-in-bytes", label)?;
     if matches!(kind, IcebergStatisticsFileKind::Table) {
         let footer_size = statistics_non_negative_i64(object, "file-footer-size-in-bytes", label)?;
         if footer_size > file_size {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "{label}.file-footer-size-in-bytes must not exceed file-size-in-bytes"
-            )));
+            return Err(invalid(format!("{label}.file-footer-size-in-bytes must not exceed file-size-in-bytes")));
         }
         let blobs = object
             .get("blob-metadata")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.blob-metadata must be an array")))?;
+            .ok_or_else(|| invalid(format!("{label}.blob-metadata must be an array")))?;
         for blob in blobs {
             validate_statistics_blob_metadata(blob, label)?;
         }
@@ -776,40 +739,32 @@ pub fn validate_iceberg_statistics_file(
 fn validate_statistics_blob_metadata(value: &serde_json::Value, label: &str) -> TableCatalogStoreResult<()> {
     let object = value
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.blob-metadata entries must be JSON objects")))?;
+        .ok_or_else(|| invalid(format!("{label}.blob-metadata entries must be JSON objects")))?;
     if !object
         .get("type")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|value| !value.is_empty())
     {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label}.blob-metadata type must be a non-empty string"
-        )));
+        return Err(invalid(format!("{label}.blob-metadata type must be a non-empty string")));
     }
     for field in ["snapshot-id", "sequence-number"] {
         if object.get(field).and_then(serde_json::Value::as_i64).is_none() {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "{label}.blob-metadata {field} must be an integer"
-            )));
+            return Err(invalid(format!("{label}.blob-metadata {field} must be an integer")));
         }
     }
     let fields = object
         .get("fields")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.blob-metadata fields must be an array")))?;
+        .ok_or_else(|| invalid(format!("{label}.blob-metadata fields must be an array")))?;
     if fields.iter().any(|field| field.as_i64().is_none()) {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label}.blob-metadata fields must contain integers"
-        )));
+        return Err(invalid(format!("{label}.blob-metadata fields must contain integers")));
     }
     if let Some(properties) = object.get("properties") {
         let properties = properties
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.blob-metadata properties must be a JSON object")))?;
+            .ok_or_else(|| invalid(format!("{label}.blob-metadata properties must be a JSON object")))?;
         if properties.values().any(|value| !value.is_string()) {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "{label}.blob-metadata property values must be strings"
-            )));
+            return Err(invalid(format!("{label}.blob-metadata property values must be strings")));
         }
     }
     Ok(())
@@ -823,9 +778,9 @@ fn statistics_non_negative_i64(
     let value = object
         .get(field)
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label}.{field} must be an integer")))?;
+        .ok_or_else(|| invalid(format!("{label}.{field} must be an integer")))?;
     if value < 0 {
-        return Err(TableCatalogStoreError::Invalid(format!("{label}.{field} must not be negative")));
+        return Err(invalid(format!("{label}.{field} must not be negative")));
     }
     Ok(value)
 }
@@ -849,14 +804,14 @@ pub fn table_statistics_object_references(
         };
         let values = values
             .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("table metadata field {field} must be an array")))?;
+            .ok_or_else(|| invalid(format!("table metadata field {field} must be an array")))?;
         for value in values {
             let snapshot_id = validate_iceberg_statistics_file(value, field, kind)?;
             let location = value
                 .get("statistics-path")
                 .and_then(serde_json::Value::as_str)
                 .filter(|location| !location.is_empty())
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field}.statistics-path must be a non-empty string")))?;
+                .ok_or_else(|| invalid(format!("{field}.statistics-path must be a non-empty string")))?;
             references.push(IcebergStatisticsObjectReference {
                 snapshot_id,
                 location: location.to_string(),
@@ -875,7 +830,7 @@ fn validate_table_statistics_references(
     let mut partition_statistics_snapshot_ids = BTreeSet::new();
     for reference in table_statistics_object_references(metadata)? {
         if !snapshot_ids.contains(&reference.snapshot_id) {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "{} references missing snapshot {}",
                 match reference.kind {
                     IcebergStatisticsFileKind::Table => "statistics",
@@ -889,7 +844,7 @@ fn validate_table_statistics_references(
             IcebergStatisticsFileKind::Partition => ("partition-statistics", &mut partition_statistics_snapshot_ids),
         };
         if !snapshot_ids_with_statistics.insert(reference.snapshot_id) {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "{field} contains duplicate entries for snapshot {}",
                 reference.snapshot_id
             )));
@@ -907,7 +862,7 @@ fn validate_supported_table_metadata_fields(metadata: &serde_json::Value) -> Tab
     match table_metadata_format_version(metadata)? {
         1 => {
             if !metadata.get("schema").is_some_and(serde_json::Value::is_object) {
-                return Err(TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()));
+                return Err(invalid("Iceberg v1 table metadata is missing schema"));
             }
             require_metadata_array(metadata, "partition-spec")?;
             if let Some(snapshots) = metadata.get("snapshots").and_then(serde_json::Value::as_array) {
@@ -917,9 +872,7 @@ fn validate_supported_table_metadata_fields(metadata: &serde_json::Value) -> Tab
                         .get("sequence-number")
                         .is_some_and(|sequence_number| sequence_number.as_i64() != Some(0))
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Iceberg v1 snapshot sequence-number must be zero when present".to_string(),
-                        ));
+                        return Err(invalid("Iceberg v1 snapshot sequence-number must be zero when present"));
                     }
                 }
             }
@@ -927,41 +880,35 @@ fn validate_supported_table_metadata_fields(metadata: &serde_json::Value) -> Tab
         2 => {
             let last_sequence_number = require_metadata_i64(metadata, "last-sequence-number")?;
             if last_sequence_number < 0 {
-                return Err(TableCatalogStoreError::Invalid("last-sequence-number must not be negative".to_string()));
+                return Err(invalid("last-sequence-number must not be negative"));
             }
             if require_metadata_array(metadata, "schemas")?.is_empty() {
-                return Err(TableCatalogStoreError::Invalid("table metadata schemas must not be empty".to_string()));
+                return Err(invalid("table metadata schemas must not be empty"));
             }
             require_metadata_i32(metadata, "current-schema-id")?;
             if require_metadata_array(metadata, "partition-specs")?.is_empty() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "table metadata partition-specs must not be empty".to_string(),
-                ));
+                return Err(invalid("table metadata partition-specs must not be empty"));
             }
             require_metadata_i32(metadata, "default-spec-id")?;
             require_metadata_i32(metadata, "last-partition-id")?;
             if require_metadata_array(metadata, "sort-orders")?.is_empty() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "table metadata sort-orders must not be empty".to_string(),
-                ));
+                return Err(invalid("table metadata sort-orders must not be empty"));
             }
             require_metadata_i32(metadata, "default-sort-order-id")?;
             if let Some(snapshots) = metadata.get("snapshots").and_then(serde_json::Value::as_array) {
                 for snapshot in snapshots {
                     validate_table_snapshot_fields(snapshot, 2)?;
                     let sequence_number = match snapshot.get("sequence-number") {
-                        Some(sequence_number) => sequence_number.as_i64().ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("Iceberg v2 snapshot sequence-number must be an integer".to_string())
-                        })?,
+                        Some(sequence_number) => sequence_number
+                            .as_i64()
+                            .ok_or_else(|| invalid("Iceberg v2 snapshot sequence-number must be an integer"))?,
                         None => {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "Iceberg v2 snapshot sequence-number is required".to_string(),
-                            ));
+                            return Err(invalid("Iceberg v2 snapshot sequence-number is required"));
                         }
                     };
                     if sequence_number < 0 || sequence_number > last_sequence_number {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Iceberg v2 snapshot sequence-number must be between zero and last-sequence-number".to_string(),
+                        return Err(invalid(
+                            "Iceberg v2 snapshot sequence-number must be between zero and last-sequence-number",
                         ));
                     }
                 }
@@ -987,29 +934,25 @@ pub fn validate_table_metadata_references(metadata: &serde_json::Value) -> Table
             .last()
             .is_some_and(|field_id| *field_id > last_column_id)
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "last-column-id must be non-negative and cover every assigned schema field id".to_string(),
-        ));
+        return Err(invalid("last-column-id must be non-negative and cover every assigned schema field id"));
     }
     let mut schema_ids = metadata_array_i32_ids(metadata, "schemas", "schema-id", "schema")?;
     if format_version == 1 && schema_ids.is_empty() {
         let schema = metadata
             .get("schema")
             .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
         let schema_id = match schema.get("schema-id") {
             Some(schema_id) => schema_id
                 .as_i64()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 schema-id must be an integer".to_string()))?,
+                .ok_or_else(|| invalid("Iceberg v1 schema-id must be an integer"))?,
             None => 0,
         };
         if schema_id < 0 {
-            return Err(TableCatalogStoreError::Invalid(format!("schema id {schema_id} must not be negative")));
+            return Err(invalid(format!("schema id {schema_id} must not be negative")));
         }
         if i32::try_from(schema_id).is_err() {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "schema id {schema_id} exceeds the signed 32-bit range"
-            )));
+            return Err(invalid(format!("schema id {schema_id} exceeds the signed 32-bit range")));
         }
         schema_ids.insert(schema_id);
     }
@@ -1027,9 +970,9 @@ pub fn validate_table_metadata_references(metadata: &serde_json::Value) -> Table
         Some(current_snapshot_id) => {
             let current_snapshot_id = current_snapshot_id
                 .as_i64()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("current-snapshot-id must be an integer".to_string()))?;
+                .ok_or_else(|| invalid("current-snapshot-id must be an integer"))?;
             if current_snapshot_id != -1 && !snapshot_ids.contains(&current_snapshot_id) {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "current snapshot {current_snapshot_id} does not exist in table metadata"
                 )));
             }
@@ -1038,22 +981,20 @@ pub fn validate_table_metadata_references(metadata: &serde_json::Value) -> Table
         None => None,
     };
     if let Some(refs) = metadata.get("refs").filter(|value| !value.is_null()) {
-        let refs = refs
-            .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("refs must be an object".to_string()))?;
+        let refs = refs.as_object().ok_or_else(|| invalid("refs must be an object"))?;
         for (name, reference) in refs {
             if name.is_empty() {
-                return Err(TableCatalogStoreError::Invalid("snapshot ref name must not be empty".to_string()));
+                return Err(invalid("snapshot ref name must not be empty"));
             }
             let reference = reference
                 .as_object()
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("snapshot ref {name} must be an object")))?;
+                .ok_or_else(|| invalid(format!("snapshot ref {name} must be an object")))?;
             let snapshot_id = reference
                 .get("snapshot-id")
                 .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("snapshot ref {name} is missing snapshot-id")))?;
+                .ok_or_else(|| invalid(format!("snapshot ref {name} is missing snapshot-id")))?;
             if !snapshot_ids.contains(&snapshot_id) {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "snapshot ref {name} targets snapshot {snapshot_id}, which does not exist"
                 )));
             }
@@ -1061,11 +1002,9 @@ pub fn validate_table_metadata_references(metadata: &serde_json::Value) -> Table
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .filter(|reference_type| matches!(*reference_type, "branch" | "tag"))
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("snapshot ref {name} must have type branch or tag")))?;
+                .ok_or_else(|| invalid(format!("snapshot ref {name} must have type branch or tag")))?;
             if name == "main" && (reference_type != "branch" || current_snapshot_id != Some(snapshot_id)) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "main snapshot ref must be a branch pointing to current-snapshot-id".to_string(),
-                ));
+                return Err(invalid("main snapshot ref must be a branch pointing to current-snapshot-id"));
             }
             validate_snapshot_ref_retention(name, reference_type, reference)?;
         }
@@ -1075,11 +1014,9 @@ pub fn validate_table_metadata_references(metadata: &serde_json::Value) -> Table
             if let Some(schema_id) = snapshot.get("schema-id") {
                 let schema_id = schema_id
                     .as_i64()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot schema-id must be an integer".to_string()))?;
+                    .ok_or_else(|| invalid("snapshot schema-id must be an integer"))?;
                 if !schema_ids.contains(&schema_id) {
-                    return Err(TableCatalogStoreError::Invalid(format!(
-                        "snapshot schema-id targets schema {schema_id}, which does not exist"
-                    )));
+                    return Err(invalid(format!("snapshot schema-id targets schema {schema_id}, which does not exist")));
                 }
             }
         }
@@ -1092,19 +1029,19 @@ fn validate_table_schemas(metadata: &serde_json::Value, format_version: u16) -> 
     if format_version == 1 {
         let schema = metadata
             .get("schema")
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
         let schema_id = schema.get("schema-id").and_then(serde_json::Value::as_i64).unwrap_or(0);
         schemas.push((schema_id, schema));
     }
     if let Some(metadata_schemas) = metadata.get("schemas") {
         let metadata_schemas = metadata_schemas
             .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("schemas must be an array".to_string()))?;
+            .ok_or_else(|| invalid("schemas must be an array"))?;
         for schema in metadata_schemas {
             let schema_id = schema
                 .get("schema-id")
                 .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("schema-id must be an integer".to_string()))?;
+                .ok_or_else(|| invalid("schema-id must be an integer"))?;
             schemas.push((schema_id, schema));
         }
     }
@@ -1121,9 +1058,7 @@ fn validate_table_schemas(metadata: &serde_json::Value, format_version: u16) -> 
             .iter()
             .find(|field_id| retired_fields.contains(*field_id))
         {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "schema field {field_id} cannot be reused after removal"
-            )));
+            return Err(invalid(format!("schema field {field_id} cannot be reused after removal")));
         }
         for (field_id, descriptor) in &schema_fields.descriptors {
             if let Some(previous) = historical.get(field_id) {
@@ -1162,20 +1097,16 @@ fn target_table_schema_fields(
         let schema = require_metadata_array(metadata, "schemas")?
             .iter()
             .find(|schema| schema.get("schema-id").and_then(serde_json::Value::as_i64) == Some(target_schema_id))
-            .ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!(
-                    "current-schema-id targets schema {target_schema_id}, which does not exist"
-                ))
-            })?;
+            .ok_or_else(|| invalid(format!("current-schema-id targets schema {target_schema_id}, which does not exist")))?;
         return validate_iceberg_schema_fields(schema, "current schema");
     }
     if format_version == 1 {
         let schema = metadata
             .get("schema")
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v1 table metadata is missing schema".to_string()))?;
+            .ok_or_else(|| invalid("Iceberg v1 table metadata is missing schema"))?;
         return validate_iceberg_schema_fields(schema, "schema");
     }
-    Err(TableCatalogStoreError::Invalid("schemas must be an array".to_string()))
+    Err(invalid("schemas must be an array"))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1196,27 +1127,26 @@ pub fn validate_partition_spec_sources_against_target_schema(
     let fields = spec
         .get("fields")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("partition spec fields must be an array".to_string()))?;
+        .ok_or_else(|| invalid("partition spec fields must be an array"))?;
     for field in fields {
         let field = field
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("partition spec fields must be JSON objects".to_string()))?;
+            .ok_or_else(|| invalid("partition spec fields must be JSON objects"))?;
         let source_id = required_positive_i32_value(field, "source-id", "partition source-id")?;
         let transform = field
             .get("transform")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| TableCatalogStoreError::Invalid("partition field transform must be a non-empty string".to_string()))?;
+            .ok_or_else(|| invalid("partition field transform must be a non-empty string"))?;
         if transform == "void" {
             continue;
         }
-        let source_type = current_schema_fields.descriptors.get(&source_id).ok_or_else(|| {
-            TableCatalogStoreError::Invalid(format!("partition source-id {source_id} does not reference the current schema"))
-        })?;
+        let source_type = current_schema_fields
+            .descriptors
+            .get(&source_id)
+            .ok_or_else(|| invalid(format!("partition source-id {source_id} does not reference the current schema")))?;
         if source_type.inside_collection {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "partition source-id {source_id} must not be nested in a list or map"
-            )));
+            return Err(invalid(format!("partition source-id {source_id} must not be nested in a list or map")));
         }
         validate_transform_for_source(transform, source_type, "partition field")?;
     }
@@ -1241,20 +1171,21 @@ pub fn validate_sort_order_sources_against_target_schema(
     let fields = sort_order
         .get("fields")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("sort order fields must be an array".to_string()))?;
+        .ok_or_else(|| invalid("sort order fields must be an array"))?;
     for field in fields {
         let field = field
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("sort order fields must be JSON objects".to_string()))?;
+            .ok_or_else(|| invalid("sort order fields must be JSON objects"))?;
         let source_id = required_positive_i32_value(field, "source-id", "sort field source-id")?;
-        let source_type = current_schema_fields.descriptors.get(&source_id).ok_or_else(|| {
-            TableCatalogStoreError::Invalid(format!("sort field source-id {source_id} does not reference the current schema"))
-        })?;
+        let source_type = current_schema_fields
+            .descriptors
+            .get(&source_id)
+            .ok_or_else(|| invalid(format!("sort field source-id {source_id} does not reference the current schema")))?;
         let transform = field
             .get("transform")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| TableCatalogStoreError::Invalid("sort field transform must be a non-empty string".to_string()))?;
+            .ok_or_else(|| invalid("sort field transform must be a non-empty string"))?;
         validate_transform_for_source(transform, source_type, "sort field")?;
     }
     Ok(())
@@ -1543,14 +1474,14 @@ impl FreshCreateSchemaIdAssigner {
     fn assign_schema(&mut self, schema: &mut serde_json::Value) -> TableCatalogStoreResult<()> {
         let schema = schema
             .as_object_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("create schema must be a JSON object".to_string()))?;
+            .ok_or_else(|| invalid("create schema must be a JSON object"))?;
         if schema.get("type").and_then(serde_json::Value::as_str) != Some("struct") {
-            return Err(TableCatalogStoreError::Invalid("create schema type must be struct".to_string()));
+            return Err(invalid("create schema type must be struct"));
         }
         let fields = schema
             .get_mut("fields")
             .and_then(serde_json::Value::as_array_mut)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("create schema fields must be an array".to_string()))?;
+            .ok_or_else(|| invalid("create schema fields must be an array"))?;
         self.assign_struct_fields(fields, 0)
     }
 
@@ -1558,16 +1489,16 @@ impl FreshCreateSchemaIdAssigner {
         for field in fields.iter_mut() {
             let field = field
                 .as_object_mut()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("create schema fields must be JSON objects".to_string()))?;
+                .ok_or_else(|| invalid("create schema fields must be JSON objects"))?;
             self.assign_object_id(field, "id", "create schema field id")?;
         }
         for field in fields {
             let field = field
                 .as_object_mut()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("create schema fields must be JSON objects".to_string()))?;
+                .ok_or_else(|| invalid("create schema fields must be JSON objects"))?;
             let field_type = field
                 .get_mut("type")
-                .ok_or_else(|| TableCatalogStoreError::Invalid("create schema field type is required".to_string()))?;
+                .ok_or_else(|| invalid("create schema field type is required"))?;
             self.assign_type_ids(field_type, depth)?;
         }
         Ok(())
@@ -1578,27 +1509,25 @@ impl FreshCreateSchemaIdAssigner {
             return Ok(());
         }
         if depth >= ICEBERG_MAX_SCHEMA_NESTING_DEPTH {
-            return Err(TableCatalogStoreError::Invalid(
-                "create schema exceeds the maximum nesting depth".to_string(),
-            ));
+            return Err(invalid("create schema exceeds the maximum nesting depth"));
         }
         let nested_depth = depth + 1;
-        let field_type = field_type.as_object_mut().ok_or_else(|| {
-            TableCatalogStoreError::Invalid("create schema field type must be a string or JSON object".to_string())
-        })?;
+        let field_type = field_type
+            .as_object_mut()
+            .ok_or_else(|| invalid("create schema field type must be a string or JSON object"))?;
         match field_type.get("type").and_then(serde_json::Value::as_str) {
             Some("struct") => {
                 let fields = field_type
                     .get_mut("fields")
                     .and_then(serde_json::Value::as_array_mut)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("create schema struct fields must be an array".to_string()))?;
+                    .ok_or_else(|| invalid("create schema struct fields must be an array"))?;
                 self.assign_struct_fields(fields, nested_depth)
             }
             Some("list") => {
                 self.assign_object_id(field_type, "element-id", "create schema list element-id")?;
                 let element = field_type
                     .get_mut("element")
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("create schema list element is required".to_string()))?;
+                    .ok_or_else(|| invalid("create schema list element is required"))?;
                 self.assign_type_ids(element, nested_depth)
             }
             Some("map") => {
@@ -1606,16 +1535,14 @@ impl FreshCreateSchemaIdAssigner {
                 self.assign_object_id(field_type, "value-id", "create schema map value-id")?;
                 let key = field_type
                     .get_mut("key")
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("create schema map key is required".to_string()))?;
+                    .ok_or_else(|| invalid("create schema map key is required"))?;
                 self.assign_type_ids(key, nested_depth)?;
                 let value = field_type
                     .get_mut("value")
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("create schema map value is required".to_string()))?;
+                    .ok_or_else(|| invalid("create schema map value is required"))?;
                 self.assign_type_ids(value, nested_depth)
             }
-            _ => Err(TableCatalogStoreError::Invalid(
-                "create schema contains an unsupported field type".to_string(),
-            )),
+            _ => Err(invalid("create schema contains an unsupported field type")),
         }
     }
 
@@ -1628,19 +1555,17 @@ impl FreshCreateSchemaIdAssigner {
         let old_id = required_i32_value(object, field, label)?;
         let entry = match self.old_to_new.entry(old_id) {
             std::collections::btree_map::Entry::Occupied(_) => {
-                return Err(TableCatalogStoreError::Invalid(format!("duplicate create schema field id {old_id}")));
+                return Err(invalid(format!("duplicate create schema field id {old_id}")));
             }
             std::collections::btree_map::Entry::Vacant(entry) => entry,
         };
         let new_id = self.next_id;
         if new_id > ICEBERG_MAX_USER_FIELD_ID {
-            return Err(TableCatalogStoreError::Invalid(
-                "create schema exceeds the available Iceberg field ID range".to_string(),
-            ));
+            return Err(invalid("create schema exceeds the available Iceberg field ID range"));
         }
-        self.next_id = new_id.checked_add(1).ok_or_else(|| {
-            TableCatalogStoreError::Invalid("create schema exceeds the available Iceberg field ID range".to_string())
-        })?;
+        self.next_id = new_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("create schema exceeds the available Iceberg field ID range"))?;
         entry.insert(new_id);
         object.insert(field.to_string(), serde_json::Value::from(new_id));
         Ok(())
@@ -1655,13 +1580,11 @@ impl FreshCreateSchemaIdAssigner {
         };
         let identifier_field_ids = identifier_field_ids
             .as_array_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("create schema identifier-field-ids must be an array".to_string()))?;
+            .ok_or_else(|| invalid("create schema identifier-field-ids must be an array"))?;
         for field_id in identifier_field_ids {
             let old_id = required_i32(field_id, "create schema identifier field id")?;
             let new_id = self.old_to_new.get(&old_id).ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!(
-                    "create schema identifier field id {old_id} does not reference a schema field"
-                ))
+                invalid(format!("create schema identifier field id {old_id} does not reference a schema field"))
             })?;
             *field_id = serde_json::Value::from(*new_id);
         }
@@ -1671,21 +1594,22 @@ impl FreshCreateSchemaIdAssigner {
     fn remap_source_ids(&self, value: &mut serde_json::Value, label: &str) -> TableCatalogStoreResult<()> {
         let value = value
             .as_object_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} must be a JSON object")))?;
+            .ok_or_else(|| invalid(format!("{label} must be a JSON object")))?;
         let Some(fields) = value.get_mut("fields") else {
             return Ok(());
         };
         let fields = fields
             .as_array_mut()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} fields must be an array")))?;
+            .ok_or_else(|| invalid(format!("{label} fields must be an array")))?;
         for field in fields {
             let field = field
                 .as_object_mut()
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} fields must be JSON objects")))?;
+                .ok_or_else(|| invalid(format!("{label} fields must be JSON objects")))?;
             let old_id = required_i32_value(field, "source-id", &format!("{label} source-id"))?;
-            let new_id = self.old_to_new.get(&old_id).ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!("{label} source-id {old_id} does not reference the create schema"))
-            })?;
+            let new_id = self
+                .old_to_new
+                .get(&old_id)
+                .ok_or_else(|| invalid(format!("{label} source-id {old_id} does not reference the create schema")))?;
             field.insert("source-id".to_string(), serde_json::Value::from(*new_id));
         }
         Ok(())
@@ -1695,25 +1619,25 @@ impl FreshCreateSchemaIdAssigner {
 fn validate_iceberg_schema_fields(schema: &serde_json::Value, label: &str) -> TableCatalogStoreResult<IcebergSchemaFields> {
     let schema = schema
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} must be a JSON object")))?;
+        .ok_or_else(|| invalid(format!("{label} must be a JSON object")))?;
     if schema.get("type").and_then(serde_json::Value::as_str) != Some("struct") {
-        return Err(TableCatalogStoreError::Invalid(format!("{label} type must be struct")));
+        return Err(invalid(format!("{label} type must be struct")));
     }
     let fields = schema
         .get("fields")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} fields must be an array")))?;
+        .ok_or_else(|| invalid(format!("{label} fields must be an array")))?;
     let mut schema_fields = IcebergSchemaFields::default();
     validate_struct_fields(fields, label, true, false, &mut schema_fields)?;
     if let Some(identifier_field_ids) = schema.get("identifier-field-ids") {
         let identifier_field_ids = identifier_field_ids
             .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} identifier-field-ids must be an array")))?;
+            .ok_or_else(|| invalid(format!("{label} identifier-field-ids must be an array")))?;
         let mut seen = BTreeSet::new();
         for field_id in identifier_field_ids {
             let field_id = required_positive_i32(field_id, &format!("{label} identifier field id"))?;
             if !seen.insert(field_id) || schema_fields.identifier_eligible.get(&field_id) != Some(&true) {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "{label} identifier field id {field_id} must uniquely reference a required non-floating primitive outside lists, maps, and optional structs"
                 )));
             }
@@ -1753,7 +1677,7 @@ fn iceberg_field_type(value: &serde_json::Value, label: &str) -> TableCatalogSto
         Some("struct") => Ok(IcebergFieldType::Struct),
         Some("list") => Ok(IcebergFieldType::List),
         Some("map") => Ok(IcebergFieldType::Map),
-        _ => Err(TableCatalogStoreError::Invalid(format!("{label} contains an unsupported field type"))),
+        _ => Err(invalid(format!("{label} contains an unsupported field type"))),
     }
 }
 
@@ -1766,7 +1690,7 @@ fn insert_schema_field(
     label: &str,
 ) -> TableCatalogStoreResult<()> {
     if !schema_fields.field_ids.insert(field_id) {
-        return Err(TableCatalogStoreError::Invalid(format!("duplicate {label} field id {field_id}")));
+        return Err(invalid(format!("duplicate {label} field id {field_id}")));
     }
     schema_fields.descriptors.insert(
         field_id,
@@ -1785,14 +1709,10 @@ fn validate_schema_field_evolution(
     next: &IcebergSchemaFieldDescriptor,
 ) -> TableCatalogStoreResult<()> {
     if !previous.required && next.required {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "schema field {field_id} cannot evolve from optional to required"
-        )));
+        return Err(invalid(format!("schema field {field_id} cannot evolve from optional to required")));
     }
     if previous.inside_collection != next.inside_collection {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "schema field {field_id} cannot move into or out of a list or map"
-        )));
+        return Err(invalid(format!("schema field {field_id} cannot move into or out of a list or map")));
     }
     if previous.field_type == next.field_type {
         return Ok(());
@@ -1804,9 +1724,7 @@ fn validate_schema_field_evolution(
         _ => false,
     };
     if !compatible {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "schema field {field_id} has an incompatible type evolution"
-        )));
+        return Err(invalid(format!("schema field {field_id} has an incompatible type evolution")));
     }
     Ok(())
 }
@@ -1835,22 +1753,22 @@ fn validate_struct_fields(
     for field in fields {
         let field = field
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} fields must be JSON objects")))?;
+            .ok_or_else(|| invalid(format!("{label} fields must be JSON objects")))?;
         let field_id = required_schema_field_id_value(field, "id", &format!("{label} field id"))?;
         if !field
             .get("name")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|name| !name.is_empty())
         {
-            return Err(TableCatalogStoreError::Invalid(format!("{label} field name must be a non-empty string")));
+            return Err(invalid(format!("{label} field name must be a non-empty string")));
         }
         let required = field
             .get("required")
             .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} field required must be a boolean")))?;
+            .ok_or_else(|| invalid(format!("{label} field required must be a boolean")))?;
         let field_type = field
             .get("type")
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} field type is required")))?;
+            .ok_or_else(|| invalid(format!("{label} field type is required")))?;
         insert_schema_field(schema_fields, field_id, field_type, required, inside_collection, label)?;
         let identifier_eligible = required_ancestors
             && required
@@ -1876,13 +1794,13 @@ fn validate_iceberg_type(
     }
     let field_type = field_type
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} field type must be a string or JSON object")))?;
+        .ok_or_else(|| invalid(format!("{label} field type must be a string or JSON object")))?;
     match field_type.get("type").and_then(serde_json::Value::as_str) {
         Some("struct") => {
             let fields = field_type
                 .get("fields")
                 .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} struct fields must be an array")))?;
+                .ok_or_else(|| invalid(format!("{label} struct fields must be an array")))?;
             validate_struct_fields(fields, label, required_ancestors, inside_collection, schema_fields)
         }
         Some("list") => {
@@ -1890,10 +1808,10 @@ fn validate_iceberg_type(
             let element_required = field_type
                 .get("element-required")
                 .and_then(serde_json::Value::as_bool)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} list element-required must be a boolean")))?;
+                .ok_or_else(|| invalid(format!("{label} list element-required must be a boolean")))?;
             let element = field_type
                 .get("element")
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} list element is required")))?;
+                .ok_or_else(|| invalid(format!("{label} list element is required")))?;
             insert_schema_field(schema_fields, element_id, element, element_required, true, label)?;
             validate_iceberg_type(element, label, false, true, schema_fields)
         }
@@ -1901,18 +1819,18 @@ fn validate_iceberg_type(
             let value_required = field_type
                 .get("value-required")
                 .and_then(serde_json::Value::as_bool)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} map value-required must be a boolean")))?;
+                .ok_or_else(|| invalid(format!("{label} map value-required must be a boolean")))?;
             for (id_field, value_field, required) in [("key-id", "key", true), ("value-id", "value", value_required)] {
                 let field_id = required_schema_field_id_value(field_type, id_field, &format!("{label} map {id_field}"))?;
                 let value = field_type
                     .get(value_field)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} map {value_field} is required")))?;
+                    .ok_or_else(|| invalid(format!("{label} map {value_field} is required")))?;
                 insert_schema_field(schema_fields, field_id, value, required, true, label)?;
                 validate_iceberg_type(value, label, false, true, schema_fields)?;
             }
             Ok(())
         }
-        _ => Err(TableCatalogStoreError::Invalid(format!("{label} contains an unsupported field type"))),
+        _ => Err(invalid(format!("{label} contains an unsupported field type"))),
     }
 }
 
@@ -1948,9 +1866,7 @@ fn validate_iceberg_primitive_type(primitive: &str, label: &str) -> TableCatalog
     {
         return Ok(());
     }
-    Err(TableCatalogStoreError::Invalid(format!(
-        "{label} contains unsupported primitive type {primitive}"
-    )))
+    Err(invalid(format!("{label} contains unsupported primitive type {primitive}")))
 }
 
 fn required_i32_value(
@@ -1958,9 +1874,7 @@ fn required_i32_value(
     field: &str,
     label: &str,
 ) -> TableCatalogStoreResult<i32> {
-    let value = object
-        .get(field)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} is required")))?;
+    let value = object.get(field).ok_or_else(|| invalid(format!("{label} is required")))?;
     required_i32(value, label)
 }
 
@@ -1969,9 +1883,7 @@ fn required_positive_i32_value(
     field: &str,
     label: &str,
 ) -> TableCatalogStoreResult<i32> {
-    let value = object
-        .get(field)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} is required")))?;
+    let value = object.get(field).ok_or_else(|| invalid(format!("{label} is required")))?;
     required_positive_i32(value, label)
 }
 
@@ -1982,24 +1894,20 @@ fn required_schema_field_id_value(
 ) -> TableCatalogStoreResult<i32> {
     let field_id = required_positive_i32_value(object, field, label)?;
     if field_id > ICEBERG_MAX_USER_FIELD_ID {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label} must not use the reserved Iceberg field ID range"
-        )));
+        return Err(invalid(format!("{label} must not use the reserved Iceberg field ID range")));
     }
     Ok(field_id)
 }
 
 fn required_i32(value: &serde_json::Value, label: &str) -> TableCatalogStoreResult<i32> {
-    let value = value
-        .as_i64()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} must be an integer")))?;
-    i32::try_from(value).map_err(|_| TableCatalogStoreError::Invalid(format!("{label} exceeds the signed 32-bit range")))
+    let value = value.as_i64().ok_or_else(|| invalid(format!("{label} must be an integer")))?;
+    i32::try_from(value).map_err(|_| invalid(format!("{label} exceeds the signed 32-bit range")))
 }
 
 fn required_positive_i32(value: &serde_json::Value, label: &str) -> TableCatalogStoreResult<i32> {
     let value = required_i32(value, label)?;
     if value <= 0 {
-        return Err(TableCatalogStoreError::Invalid(format!("{label} must be positive")));
+        return Err(invalid(format!("{label} must be positive")));
     }
     Ok(value)
 }
@@ -2016,19 +1924,19 @@ fn validate_partition_specs(
         metadata
             .get("partition-specs")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("partition-specs must be an array".to_string()))?
+            .ok_or_else(|| invalid("partition-specs must be an array"))?
             .iter()
             .map(|spec| {
                 let spec_id = required_i32_value(
                     spec.as_object()
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("partition specs must be JSON objects".to_string()))?,
+                        .ok_or_else(|| invalid("partition specs must be JSON objects"))?,
                     "spec-id",
                     "partition spec-id",
                 )?;
                 let fields = spec
                     .get("fields")
                     .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("partition spec fields must be an array".to_string()))?;
+                    .ok_or_else(|| invalid("partition spec fields must be an array"))?;
                 Ok((spec_id, fields))
             })
             .collect::<TableCatalogStoreResult<Vec<_>>>()?
@@ -2042,7 +1950,7 @@ fn validate_partition_specs(
         .then(|| require_metadata_i32(metadata, "last-partition-id"))
         .transpose()?;
     if last_partition_id.is_some_and(|last_partition_id| last_partition_id < 0) {
-        return Err(TableCatalogStoreError::Invalid("last-partition-id must not be negative".to_string()));
+        return Err(invalid("last-partition-id must not be negative"));
     }
     let mut assigned_fields = BTreeMap::new();
     for (spec_id, fields) in spec_fields {
@@ -2050,15 +1958,13 @@ fn validate_partition_specs(
         for (field_index, field) in fields.iter().enumerate() {
             let field = field
                 .as_object()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("partition spec fields must be JSON objects".to_string()))?;
+                .ok_or_else(|| invalid("partition spec fields must be JSON objects"))?;
             let source_id = required_positive_i32_value(field, "source-id", "partition source-id")?;
             let transform = field
                 .get("transform")
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("partition field transform must be a non-empty string".to_string())
-                })?;
+                .ok_or_else(|| invalid("partition field transform must be a non-empty string"))?;
             let source_fields = if default_spec_id == Some(spec_id) {
                 current_schema_fields
             } else {
@@ -2067,13 +1973,12 @@ fn validate_partition_specs(
             let source_type = if transform == "void" {
                 None
             } else {
-                let source_type = source_fields.descriptors.get(&source_id).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid(format!("partition source-id {source_id} does not reference a schema field"))
-                })?;
+                let source_type = source_fields
+                    .descriptors
+                    .get(&source_id)
+                    .ok_or_else(|| invalid(format!("partition source-id {source_id} does not reference a schema field")))?;
                 if source_type.inside_collection {
-                    return Err(TableCatalogStoreError::Invalid(format!(
-                        "partition source-id {source_id} must not be nested in a list or map"
-                    )));
+                    return Err(invalid(format!("partition source-id {source_id} must not be nested in a list or map")));
                 }
                 Some(source_type)
             };
@@ -2081,16 +1986,12 @@ fn validate_partition_specs(
                 let expected_field_id = i32::try_from(field_index)
                     .ok()
                     .and_then(|field_index| 1000_i32.checked_add(field_index))
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("Iceberg v1 partition spec has too many fields".to_string())
-                    })?;
+                    .ok_or_else(|| invalid("Iceberg v1 partition spec has too many fields"))?;
                 match field.get("field-id") {
                     Some(field_id) => {
                         let field_id = required_positive_i32(field_id, "partition field-id")?;
                         if field_id != expected_field_id {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "Iceberg v1 partition field-id must be sequential from 1000".to_string(),
-                            ));
+                            return Err(invalid("Iceberg v1 partition field-id must be sequential from 1000"));
                         }
                         field_id
                     }
@@ -2100,7 +2001,7 @@ fn validate_partition_specs(
                 required_positive_i32_value(field, "field-id", "partition field-id")?
             };
             if last_partition_id.is_some_and(|last_partition_id| field_id > last_partition_id) || !field_ids.insert(field_id) {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "partition field-id {field_id} must be unique and not exceed last-partition-id"
                 )));
             }
@@ -2109,9 +2010,7 @@ fn validate_partition_specs(
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|value| !value.is_empty())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "partition field name must be a non-empty string".to_string(),
-                ));
+                return Err(invalid("partition field name must be a non-empty string"));
             }
             if let Some(source_type) = source_type {
                 validate_transform_for_source(transform, source_type, "partition field")?;
@@ -2121,9 +2020,7 @@ fn validate_partition_specs(
                 && let Some(previous) = assigned_fields.insert(field_id, identity)
                 && previous != identity
             {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "partition field-id {field_id} is assigned to multiple partition fields"
-                )));
+                return Err(invalid(format!("partition field-id {field_id} is assigned to multiple partition fields")));
             }
         }
     }
@@ -2140,64 +2037,59 @@ fn validate_sort_orders(
     };
     let sort_orders = sort_orders
         .as_array()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("sort-orders must be an array".to_string()))?;
+        .ok_or_else(|| invalid("sort-orders must be an array"))?;
     let default_sort_order_id = metadata.get("default-sort-order-id").and_then(serde_json::Value::as_i64);
     for sort_order in sort_orders {
         let sort_order = sort_order
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("sort orders must be JSON objects".to_string()))?;
+            .ok_or_else(|| invalid("sort orders must be JSON objects"))?;
         let order_id = required_i32_value(sort_order, "order-id", "sort order-id")?;
         if order_id < 0 {
-            return Err(TableCatalogStoreError::Invalid("sort order-id must not be negative".to_string()));
+            return Err(invalid("sort order-id must not be negative"));
         }
         let fields = sort_order
             .get("fields")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("sort order fields must be an array".to_string()))?;
+            .ok_or_else(|| invalid("sort order fields must be an array"))?;
         if order_id == 0 && !fields.is_empty() {
-            return Err(TableCatalogStoreError::Invalid(
-                "sort order 0 is reserved for the unsorted order".to_string(),
-            ));
+            return Err(invalid("sort order 0 is reserved for the unsorted order"));
         }
         if order_id > 0 && fields.is_empty() {
-            return Err(TableCatalogStoreError::Invalid(
-                "empty sort orders must use the reserved unsorted order-id 0".to_string(),
-            ));
+            return Err(invalid("empty sort orders must use the reserved unsorted order-id 0"));
         }
         for field in fields {
             let field = field
                 .as_object()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("sort order fields must be JSON objects".to_string()))?;
+                .ok_or_else(|| invalid("sort order fields must be JSON objects"))?;
             let source_id = required_positive_i32_value(field, "source-id", "sort field source-id")?;
             let source_fields = if default_sort_order_id == Some(i64::from(order_id)) {
                 current_schema_fields
             } else {
                 schema_fields
             };
-            let source_type = source_fields.descriptors.get(&source_id).ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!("sort field source-id {source_id} does not reference a schema field"))
-            })?;
+            let source_type = source_fields
+                .descriptors
+                .get(&source_id)
+                .ok_or_else(|| invalid(format!("sort field source-id {source_id} does not reference a schema field")))?;
             let transform = field
                 .get("transform")
                 .and_then(serde_json::Value::as_str)
                 .filter(|transform| !transform.is_empty())
-                .ok_or_else(|| TableCatalogStoreError::Invalid("sort field transform must be a non-empty string".to_string()))?;
+                .ok_or_else(|| invalid("sort field transform must be a non-empty string"))?;
             validate_transform_for_source(transform, source_type, "sort field")?;
             if !field
                 .get("direction")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|direction| matches!(direction, "asc" | "desc"))
             {
-                return Err(TableCatalogStoreError::Invalid("sort field direction must be asc or desc".to_string()));
+                return Err(invalid("sort field direction must be asc or desc"));
             }
             if !field
                 .get("null-order")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|null_order| matches!(null_order, "nulls-first" | "nulls-last"))
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "sort field null-order must be nulls-first or nulls-last".to_string(),
-                ));
+                return Err(invalid("sort field null-order must be nulls-first or nulls-last"));
             }
         }
     }
@@ -2213,9 +2105,7 @@ fn validate_transform_for_source(
         return Ok(());
     }
     let IcebergFieldType::Primitive(source_type) = &source.field_type else {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label} transform {transform} requires a primitive source type"
-        )));
+        return Err(invalid(format!("{label} transform {transform} requires a primitive source type")));
     };
     let valid = match transform {
         "identity" => true,
@@ -2241,9 +2131,7 @@ fn validate_transform_for_source(
         },
     };
     if !valid {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label} transform {transform} is invalid for source type {source_type}"
-        )));
+        return Err(invalid(format!("{label} transform {transform} is invalid for source type {source_type}")));
     }
     Ok(())
 }
@@ -2257,22 +2145,18 @@ fn transform_parameter(transform: &str, name: &str) -> Option<i32> {
 }
 
 fn validate_table_snapshot_fields(snapshot: &serde_json::Value, format_version: u16) -> TableCatalogStoreResult<()> {
-    let snapshot = snapshot
-        .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot must be an object".to_string()))?;
+    let snapshot = snapshot.as_object().ok_or_else(|| invalid("snapshot must be an object"))?;
     if snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64).is_none() {
-        return Err(TableCatalogStoreError::Invalid("snapshot-id must be an integer".to_string()));
+        return Err(invalid("snapshot-id must be an integer"));
     }
     if snapshot.get("timestamp-ms").and_then(serde_json::Value::as_i64).is_none() {
-        return Err(TableCatalogStoreError::Invalid("snapshot timestamp-ms must be an integer".to_string()));
+        return Err(invalid("snapshot timestamp-ms must be an integer"));
     }
     if snapshot
         .get("parent-snapshot-id")
         .is_some_and(|parent_snapshot_id| parent_snapshot_id.as_i64().is_none())
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "snapshot parent-snapshot-id must be an integer".to_string(),
-        ));
+        return Err(invalid("snapshot parent-snapshot-id must be an integer"));
     }
     let manifest_list = snapshot
         .get("manifest-list")
@@ -2280,7 +2164,7 @@ fn validate_table_snapshot_fields(snapshot: &serde_json::Value, format_version: 
         .filter(|location| !location.is_empty());
     let manifests = snapshot.get("manifests");
     if manifests.is_some_and(|manifests| !manifests.is_array()) {
-        return Err(TableCatalogStoreError::Invalid("snapshot manifests must be an array".to_string()));
+        return Err(invalid("snapshot manifests must be an array"));
     }
     let summary = snapshot.get("summary");
     if let Some(summary) = summary {
@@ -2290,38 +2174,28 @@ fn validate_table_snapshot_fields(snapshot: &serde_json::Value, format_version: 
     match format_version {
         1 => {
             if manifest_list.is_some() && manifests.is_some() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 snapshot must not contain both manifest-list and manifests".to_string(),
-                ));
+                return Err(invalid("Iceberg v1 snapshot must not contain both manifest-list and manifests"));
             }
             if manifest_list.is_none() && manifests.is_none() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 snapshot requires manifest-list or manifests".to_string(),
-                ));
+                return Err(invalid("Iceberg v1 snapshot requires manifest-list or manifests"));
             }
         }
         2 => {
             if manifest_list.is_some() && manifests.is_some() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 snapshot must not contain both manifest-list and manifests".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 snapshot must not contain both manifest-list and manifests"));
             }
             if manifest_list.is_none() && manifests.is_none() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 snapshot requires manifest-list or v1-compatible manifests".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 snapshot requires manifest-list or v1-compatible manifests"));
             }
             let summary = summary
                 .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Iceberg v2 snapshot requires summary".to_string()))?;
+                .ok_or_else(|| invalid("Iceberg v2 snapshot requires summary"))?;
             if !summary
                 .get("operation")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|operation| !operation.is_empty())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 snapshot summary requires a non-empty operation".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 snapshot summary requires a non-empty operation"));
             }
         }
         _ => {
@@ -2342,17 +2216,13 @@ fn validate_snapshot_ref_retention(
         if let Some(value) = reference.get(field)
             && !value.as_i64().is_some_and(|value| value > 0)
         {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "snapshot ref {name} field {field} must be a positive integer"
-            )));
+            return Err(invalid(format!("snapshot ref {name} field {field} must be a positive integer")));
         }
     }
     if reference_type == "tag"
         && (reference.contains_key("min-snapshots-to-keep") || reference.contains_key("max-snapshot-age-ms"))
     {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "snapshot tag {name} contains branch-only retention fields"
-        )));
+        return Err(invalid(format!("snapshot tag {name} contains branch-only retention fields")));
     }
     Ok(())
 }
@@ -2362,27 +2232,23 @@ pub fn table_metadata_partition_spec_ids(metadata: &serde_json::Value) -> TableC
     if !ids.is_empty() {
         return ids
             .into_iter()
-            .map(|id| {
-                i32::try_from(id).map_err(|_| {
-                    TableCatalogStoreError::Invalid(format!("partition spec id {id} exceeds the signed 32-bit range"))
-                })
-            })
+            .map(|id| i32::try_from(id).map_err(|_| invalid(format!("partition spec id {id} exceeds the signed 32-bit range"))))
             .collect();
     }
     if metadata.get("partition-spec").is_some_and(serde_json::Value::is_array) || metadata.get("partition-specs").is_none() {
         return Ok(BTreeSet::from([0]));
     }
-    Err(TableCatalogStoreError::Invalid("table metadata has no partition specs".to_string()))
+    Err(invalid("table metadata has no partition specs"))
 }
 
 pub fn validate_supported_view_metadata(metadata: &serde_json::Value) -> TableCatalogStoreResult<()> {
     let object = metadata
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view metadata must be a JSON object".to_string()))?;
+        .ok_or_else(|| invalid("view metadata must be a JSON object"))?;
     let format_version = object
         .get("format-version")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view metadata is missing integer field format-version".to_string()))?;
+        .ok_or_else(|| invalid("view metadata is missing integer field format-version"))?;
     if format_version != 1 {
         return Err(TableCatalogStoreError::Unsupported(format!(
             "Iceberg view format-version {format_version}"
@@ -2394,14 +2260,12 @@ pub fn validate_supported_view_metadata(metadata: &serde_json::Value) -> TableCa
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| !value.is_empty())
         {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "view metadata is missing non-empty string field {field}"
-            )));
+            return Err(invalid(format!("view metadata is missing non-empty string field {field}")));
         }
     }
     let schemas = view_metadata_array(metadata, "schemas")?;
     if schemas.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("view metadata schemas must not be empty".to_string()));
+        return Err(invalid("view metadata schemas must not be empty"));
     }
     for schema in schemas {
         validate_iceberg_schema(schema, "view schema")?;
@@ -2410,12 +2274,10 @@ pub fn validate_supported_view_metadata(metadata: &serde_json::Value) -> TableCa
     validate_metadata_id_reference(metadata, "current-schema-id", &schema_ids, "schema")?;
     let versions = view_metadata_array(metadata, "versions")?;
     if versions.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("view metadata versions must not be empty".to_string()));
+        return Err(invalid("view metadata versions must not be empty"));
     }
     if object.get("current-version-id").and_then(serde_json::Value::as_i64).is_none() {
-        return Err(TableCatalogStoreError::Invalid(
-            "view metadata is missing integer field current-version-id".to_string(),
-        ));
+        return Err(invalid("view metadata is missing integer field current-version-id"));
     }
     let version_ids = metadata_array_i32_ids(metadata, "versions", "version-id", "view version")?;
     validate_metadata_id_reference(metadata, "current-version-id", &version_ids, "view version")?;
@@ -2424,9 +2286,9 @@ pub fn validate_supported_view_metadata(metadata: &serde_json::Value) -> TableCa
         let schema_id = version
             .get("schema-id")
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("view version is missing schema-id".to_string()))?;
+            .ok_or_else(|| invalid("view version is missing schema-id"))?;
         if !schema_ids.contains(&schema_id) {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "view version schema-id targets schema {schema_id}, which does not exist"
             )));
         }
@@ -2436,14 +2298,12 @@ pub fn validate_supported_view_metadata(metadata: &serde_json::Value) -> TableCa
         let version_id = entry
             .get("version-id")
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("view version-log entry is missing version-id".to_string()))?;
+            .ok_or_else(|| invalid("view version-log entry is missing version-id"))?;
         if entry.get("timestamp-ms").and_then(serde_json::Value::as_i64).is_none() {
-            return Err(TableCatalogStoreError::Invalid(
-                "view version-log entries require integer version-id and timestamp-ms".to_string(),
-            ));
+            return Err(invalid("view version-log entries require integer version-id and timestamp-ms"));
         }
         if !version_ids.contains(&version_id) {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "view version-log targets view version {version_id}, which does not exist"
             )));
         }
@@ -2458,45 +2318,41 @@ fn view_metadata_array<'a>(metadata: &'a serde_json::Value, field: &str) -> Tabl
     metadata
         .get(field)
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("view metadata is missing array field {field}")))
+        .ok_or_else(|| invalid(format!("view metadata is missing array field {field}")))
 }
 
 fn validate_view_version(version: &serde_json::Value) -> TableCatalogStoreResult<()> {
     let version = version
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view version must be a JSON object".to_string()))?;
+        .ok_or_else(|| invalid("view version must be a JSON object"))?;
     for field in ["version-id", "timestamp-ms", "schema-id"] {
         if version.get(field).and_then(serde_json::Value::as_i64).is_none() {
-            return Err(TableCatalogStoreError::Invalid(format!("view version is missing integer field {field}")));
+            return Err(invalid(format!("view version is missing integer field {field}")));
         }
     }
     let summary = version
         .get("summary")
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view version is missing summary".to_string()))?;
+        .ok_or_else(|| invalid("view version is missing summary"))?;
     validate_string_map(summary, "view version summary")?;
     let default_namespace = version
         .get("default-namespace")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view version is missing default-namespace".to_string()))?;
+        .ok_or_else(|| invalid("view version is missing default-namespace"))?;
     if default_namespace.iter().any(|segment| !segment.is_string()) {
-        return Err(TableCatalogStoreError::Invalid(
-            "view version default-namespace must contain strings".to_string(),
-        ));
+        return Err(invalid("view version default-namespace must contain strings"));
     }
     if version.get("default-catalog").is_some_and(|value| !value.is_string()) {
-        return Err(TableCatalogStoreError::Invalid(
-            "view version default-catalog must be a string".to_string(),
-        ));
+        return Err(invalid("view version default-catalog must be a string"));
     }
     let representations = version
         .get("representations")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("view version is missing representations".to_string()))?;
+        .ok_or_else(|| invalid("view version is missing representations"))?;
     let mut dialects = BTreeSet::new();
     for representation in representations {
         let representation = representation
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("view representation must be a JSON object".to_string()))?;
+            .ok_or_else(|| invalid("view representation must be a JSON object"))?;
         let dialect = representation
             .get("dialect")
             .and_then(serde_json::Value::as_str)
@@ -2505,20 +2361,14 @@ fn validate_view_version(version: &serde_json::Value) -> TableCatalogStoreResult
             || representation.get("sql").and_then(serde_json::Value::as_str).is_none()
             || dialect.is_none()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "view representation requires type sql, sql, and dialect strings".to_string(),
-            ));
+            return Err(invalid("view representation requires type sql, sql, and dialect strings"));
         }
         if !dialects.insert(
             dialect
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("view representation dialect must be a non-empty string".to_string())
-                })?
+                .ok_or_else(|| invalid("view representation dialect must be a non-empty string"))?
                 .to_lowercase(),
         ) {
-            return Err(TableCatalogStoreError::Invalid(
-                "view version contains duplicate SQL dialect representations".to_string(),
-            ));
+            return Err(invalid("view version contains duplicate SQL dialect representations"));
         }
     }
     Ok(())
@@ -2527,9 +2377,9 @@ fn validate_view_version(version: &serde_json::Value) -> TableCatalogStoreResult
 fn validate_string_map(value: &serde_json::Value, label: &str) -> TableCatalogStoreResult<()> {
     let values = value
         .as_object()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} must be a JSON object")))?;
+        .ok_or_else(|| invalid(format!("{label} must be a JSON object")))?;
     if values.values().any(|value| !value.is_string()) {
-        return Err(TableCatalogStoreError::Invalid(format!("{label} values must be strings")));
+        return Err(invalid(format!("{label} values must be strings")));
     }
     Ok(())
 }
@@ -2539,7 +2389,7 @@ fn metadata_object_mut(
 ) -> TableCatalogStoreResult<&mut serde_json::Map<String, serde_json::Value>> {
     metadata
         .as_object_mut()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata must be a JSON object".to_string()))
+        .ok_or_else(|| invalid("table metadata must be a JSON object"))
 }
 
 fn metadata_array_ids(
@@ -2553,15 +2403,15 @@ fn metadata_array_ids(
     };
     let values = values
         .as_array()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{array_field} must be an array")))?;
+        .ok_or_else(|| invalid(format!("{array_field} must be an array")))?;
     let mut ids = BTreeSet::new();
     for value in values {
         let id = value
             .get(id_field)
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{label} is missing {id_field}")))?;
+            .ok_or_else(|| invalid(format!("{label} is missing {id_field}")))?;
         if !ids.insert(id) {
-            return Err(TableCatalogStoreError::Invalid(format!("duplicate {label} id {id}")));
+            return Err(invalid(format!("duplicate {label} id {id}")));
         }
     }
     Ok(ids)
@@ -2575,12 +2425,10 @@ fn metadata_array_i32_ids(
 ) -> TableCatalogStoreResult<BTreeSet<i64>> {
     let ids = metadata_array_ids(metadata, array_field, id_field, label)?;
     if let Some(id) = ids.iter().find(|id| **id < 0) {
-        return Err(TableCatalogStoreError::Invalid(format!("{label} id {id} must not be negative")));
+        return Err(invalid(format!("{label} id {id} must not be negative")));
     }
     if let Some(id) = ids.iter().find(|id| i32::try_from(**id).is_err()) {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{label} id {id} exceeds the signed 32-bit range"
-        )));
+        return Err(invalid(format!("{label} id {id} exceeds the signed 32-bit range")));
     }
     Ok(ids)
 }
@@ -2596,11 +2444,9 @@ fn validate_metadata_id_reference(
     };
     let id = value
         .as_i64()
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{reference_field} must be an integer")))?;
+        .ok_or_else(|| invalid(format!("{reference_field} must be an integer")))?;
     if !ids.contains(&id) {
-        return Err(TableCatalogStoreError::Invalid(format!(
-            "{reference_field} targets {label} {id}, which does not exist"
-        )));
+        return Err(invalid(format!("{reference_field} targets {label} {id}, which does not exist")));
     }
     Ok(())
 }
@@ -2609,13 +2455,12 @@ fn require_metadata_i64(metadata: &serde_json::Value, field: &str) -> TableCatal
     metadata
         .get(field)
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("table metadata is missing integer field {field}")))
+        .ok_or_else(|| invalid(format!("table metadata is missing integer field {field}")))
 }
 
 fn require_metadata_i32(metadata: &serde_json::Value, field: &str) -> TableCatalogStoreResult<i32> {
     let value = require_metadata_i64(metadata, field)?;
-    i32::try_from(value)
-        .map_err(|_| TableCatalogStoreError::Invalid(format!("table metadata field {field} exceeds the signed 32-bit range")))
+    i32::try_from(value).map_err(|_| invalid(format!("table metadata field {field} exceeds the signed 32-bit range")))
 }
 
 fn require_metadata_array<'a>(
@@ -2625,7 +2470,7 @@ fn require_metadata_array<'a>(
     metadata
         .get(field)
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("table metadata is missing array field {field}")))
+        .ok_or_else(|| invalid(format!("table metadata is missing array field {field}")))
 }
 
 fn max_partition_field_id(value: &serde_json::Value) -> i64 {
@@ -2720,23 +2565,20 @@ impl SnapshotGraphReadBudget {
         self.manifest_count = self
             .manifest_count
             .checked_add(count)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest count exceeds the commit limit".to_string()))?;
+            .ok_or_else(|| invalid("snapshot manifest count exceeds the commit limit"))?;
         if self.manifest_count > TABLE_COMMIT_MAX_MANIFESTS {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot manifest count exceeds the commit limit".to_string(),
-            ));
+            return Err(invalid("snapshot manifest count exceeds the commit limit"));
         }
         Ok(())
     }
 
     fn charge_manifest_traversals(&mut self, count: usize) -> TableCatalogStoreResult<()> {
-        self.manifest_traversal_count = self.manifest_traversal_count.checked_add(count).ok_or_else(|| {
-            TableCatalogStoreError::Invalid("snapshot manifest traversal count exceeds the commit limit".to_string())
-        })?;
+        self.manifest_traversal_count = self
+            .manifest_traversal_count
+            .checked_add(count)
+            .ok_or_else(|| invalid("snapshot manifest traversal count exceeds the commit limit"))?;
         if self.manifest_traversal_count > TABLE_COMMIT_MAX_MANIFEST_TRAVERSALS {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot manifest traversal count exceeds the commit limit".to_string(),
-            ));
+            return Err(invalid("snapshot manifest traversal count exceeds the commit limit"));
         }
         Ok(())
     }
@@ -2745,9 +2587,9 @@ impl SnapshotGraphReadBudget {
         self.avro_bytes = self
             .avro_bytes
             .checked_add(count)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot Avro bytes exceed the commit limit".to_string()))?;
+            .ok_or_else(|| invalid("snapshot Avro bytes exceed the commit limit"))?;
         if self.avro_bytes > TABLE_COMMIT_MAX_AVRO_BYTES {
-            return Err(TableCatalogStoreError::Invalid("snapshot Avro bytes exceed the commit limit".to_string()));
+            return Err(invalid("snapshot Avro bytes exceed the commit limit"));
         }
         Ok(())
     }
@@ -2756,11 +2598,9 @@ impl SnapshotGraphReadBudget {
         self.decoded_avro_bytes = self
             .decoded_avro_bytes
             .checked_add(count)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot decoded Avro bytes exceed the commit limit".to_string()))?;
+            .ok_or_else(|| invalid("snapshot decoded Avro bytes exceed the commit limit"))?;
         if self.decoded_avro_bytes > TABLE_COMMIT_MAX_AVRO_BYTES {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot decoded Avro bytes exceed the commit limit".to_string(),
-            ));
+            return Err(invalid("snapshot decoded Avro bytes exceed the commit limit"));
         }
         Ok(())
     }
@@ -2769,11 +2609,9 @@ impl SnapshotGraphReadBudget {
         self.file_reference_count = self
             .file_reference_count
             .checked_add(count)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot file references exceed the commit limit".to_string()))?;
+            .ok_or_else(|| invalid("snapshot file references exceed the commit limit"))?;
         if self.file_reference_count > TABLE_COMMIT_MAX_FILE_REFERENCES {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot file references exceed the commit limit".to_string(),
-            ));
+            return Err(invalid("snapshot file references exceed the commit limit"));
         }
         Ok(())
     }
@@ -2851,7 +2689,7 @@ where
             snapshot
                 .get("snapshot-id")
                 .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot-id must be an integer".to_string()))?;
+                .ok_or_else(|| invalid("snapshot-id must be an integer"))?;
             let snapshot_sequence_number = snapshot
                 .get("sequence-number")
                 .and_then(serde_json::Value::as_i64)
@@ -2867,9 +2705,7 @@ where
                         format_version
                     }
                     _ => {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "new Iceberg v2 snapshots require manifest-list".to_string(),
-                        ));
+                        return Err(invalid("new Iceberg v2 snapshots require manifest-list"));
                     }
                 }
             } else {
@@ -2888,9 +2724,7 @@ where
             for references in &manifests {
                 for reference in references.iter() {
                     if !seen_files.insert(reference.location.as_str()) {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "snapshot contains a duplicate file reference".to_string(),
-                        ));
+                        return Err(invalid("snapshot contains a duplicate file reference"));
                     }
                 }
             }
@@ -2956,9 +2790,7 @@ fn insert_validated_snapshot_graph_inventory_object(
             entry.insert(kind);
         }
         std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != kind => {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot inventory object is referenced with conflicting kinds".to_string(),
-            ));
+            return Err(invalid("snapshot inventory object is referenced with conflicting kinds"));
         }
         std::collections::btree_map::Entry::Occupied(_) => {}
     }
@@ -3007,9 +2839,7 @@ where
 {
     Box::pin(async move {
         if context.entry.table_bucket != context.table_bucket {
-            return Err(TableCatalogStoreError::Invalid(
-                "statistics object is outside the table bucket".to_string(),
-            ));
+            return Err(invalid("statistics object is outside the table bucket"));
         }
         let warehouse_object_prefix = table_warehouse_object_prefix(context.entry)?;
         let mut objects = BTreeMap::new();
@@ -3025,42 +2855,34 @@ where
                 let location = value
                     .get("statistics-path")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field}.statistics-path must be a string")))?;
+                    .ok_or_else(|| invalid(format!("{field}.statistics-path must be a string")))?;
                 let object_key = table_catalog_object_key_from_location(context.table_bucket, location)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field} object location is invalid")))?;
+                    .ok_or_else(|| invalid(format!("{field} object location is invalid")))?;
                 if !object_key.starts_with(&warehouse_object_prefix) {
-                    return Err(TableCatalogStoreError::Invalid(format!("{field} object is outside the table warehouse")));
+                    return Err(invalid(format!("{field} object is outside the table warehouse")));
                 }
                 let file_size = value
                     .get("file-size-in-bytes")
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|size| usize::try_from(size).ok())
                     .filter(|size| *size <= TABLE_STATISTICS_FILE_MAX_SIZE)
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid(format!("{field} file-size-in-bytes exceeds the validation limit"))
-                    })?;
+                    .ok_or_else(|| invalid(format!("{field} file-size-in-bytes exceeds the validation limit")))?;
                 if let Some(previous) = objects.get(&object_key) {
                     if *previous != (file_size, kind) {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "statistics object is declared with inconsistent metadata".to_string(),
-                        ));
+                        return Err(invalid("statistics object is declared with inconsistent metadata"));
                     }
                     continue;
                 }
                 total_size = total_size
                     .checked_add(file_size)
                     .filter(|size| *size <= TABLE_COMMIT_MAX_STATISTICS_BYTES)
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("statistics bytes exceed the commit validation limit".to_string())
-                    })?;
+                    .ok_or_else(|| invalid("statistics bytes exceed the commit validation limit"))?;
                 objects.insert(object_key, (file_size, kind));
             }
         }
 
         if objects.len() > TABLE_COMMIT_MAX_STATISTICS_OBJECTS {
-            return Err(TableCatalogStoreError::Invalid(
-                "statistics object count exceeds the commit limit".to_string(),
-            ));
+            return Err(invalid("statistics object count exceeds the commit limit"));
         }
         let bucket = context.table_bucket;
         stream::iter(objects)
@@ -3068,11 +2890,9 @@ where
                 let object = context
                     .read_object_limited(bucket, &object_key, expected_size)
                     .await?
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("statistics object is missing".to_string()))?;
+                    .ok_or_else(|| invalid("statistics object is missing"))?;
                 if object.data.len() != expected_size {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "statistics file-size-in-bytes does not match the object".to_string(),
-                    ));
+                    return Err(invalid("statistics file-size-in-bytes does not match the object"));
                 }
                 let valid_magic = match kind {
                     IcebergStatisticsFileKind::Table => object.data.starts_with(b"PFA1") && object.data.ends_with(b"PFA1"),
@@ -3082,11 +2902,9 @@ where
                     IcebergStatisticsFileKind::Partition => is_supported_partition_statistics_file(&object.data),
                 };
                 if !valid_magic {
-                    return Err(TableCatalogStoreError::Invalid(match kind {
-                        IcebergStatisticsFileKind::Table => "table statistics object is not a Puffin file".to_string(),
-                        IcebergStatisticsFileKind::Partition => {
-                            "partition statistics object is not a supported table data file".to_string()
-                        }
+                    return Err(invalid(match kind {
+                        IcebergStatisticsFileKind::Table => "table statistics object is not a Puffin file",
+                        IcebergStatisticsFileKind::Partition => "partition statistics object is not a supported table data file",
                     }));
                 }
                 Ok(())
@@ -3110,7 +2928,7 @@ where
         stream::iter(object_keys)
             .map(move |object_key| async move {
                 if !context.object_exists(context.table_bucket, &object_key).await? {
-                    return Err(TableCatalogStoreError::Invalid(missing_message.to_string()));
+                    return Err(invalid(missing_message));
                 }
                 Ok(())
             })
@@ -3127,9 +2945,7 @@ fn snapshots_requiring_graph_validation<'a>(
     let Some(snapshots) = metadata.get("snapshots") else {
         return Ok(Vec::new());
     };
-    let snapshots = snapshots
-        .as_array()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshots must be an array".to_string()))?;
+    let snapshots = snapshots.as_array().ok_or_else(|| invalid("snapshots must be an array"))?;
 
     if let Some(current_metadata) = current_metadata {
         if !partition_specs_preserve_existing_definitions(current_metadata, metadata)? {
@@ -3185,12 +3001,12 @@ fn normalized_partition_spec_definitions(
             .map(|spec| {
                 let spec = spec
                     .as_object()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("partition specs must be JSON objects".to_string()))?;
+                    .ok_or_else(|| invalid("partition specs must be JSON objects"))?;
                 let spec_id = required_i32_value(spec, "spec-id", "partition spec-id")?;
                 let fields = spec
                     .get("fields")
                     .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("partition spec fields must be an array".to_string()))?;
+                    .ok_or_else(|| invalid("partition spec fields must be an array"))?;
                 Ok((spec_id, fields))
             })
             .collect::<TableCatalogStoreResult<Vec<_>>>()?
@@ -3202,29 +3018,28 @@ fn normalized_partition_spec_definitions(
                 .iter()
                 .enumerate()
                 .map(|(index, field)| {
-                    let field = field.as_object().ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("partition spec fields must be JSON objects".to_string())
-                    })?;
+                    let field = field
+                        .as_object()
+                        .ok_or_else(|| invalid("partition spec fields must be JSON objects"))?;
                     let source_id = required_positive_i32_value(field, "source-id", "partition source-id")?;
                     let field_id = match field.get("field-id") {
                         Some(field_id) => required_positive_i32(field_id, "partition field-id")?,
                         None if format_version == 1 => i32::try_from(index)
                             .ok()
                             .and_then(|index| 1000_i32.checked_add(index))
-                            .ok_or_else(|| {
-                                TableCatalogStoreError::Invalid("Iceberg v1 partition spec has too many fields".to_string())
-                            })?,
+                            .ok_or_else(|| invalid("Iceberg v1 partition spec has too many fields"))?,
                         None => {
-                            return Err(TableCatalogStoreError::Invalid("partition field-id is required".to_string()));
+                            return Err(invalid("partition field-id is required"));
                         }
                     };
-                    let transform = field.get("transform").and_then(serde_json::Value::as_str).ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("partition field transform must be a string".to_string())
-                    })?;
+                    let transform = field
+                        .get("transform")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| invalid("partition field transform must be a string"))?;
                     let name = field
                         .get("name")
                         .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("partition field name must be a string".to_string()))?;
+                        .ok_or_else(|| invalid("partition field name must be a string"))?;
                     Ok((source_id, field_id, name.to_string(), transform.to_string()))
                 })
                 .collect::<TableCatalogStoreResult<Vec<_>>>()?;
@@ -3258,21 +3073,17 @@ where
             validate_snapshot_graph_manifest_location(manifest_location, format_version, snapshot_sequence_number)?;
             match manifest_location.partition_spec_id {
                 Some(partition_spec_id) if !partition_spec_ids.contains(&partition_spec_id) => {
-                    return Err(TableCatalogStoreError::Invalid(format!(
+                    return Err(invalid(format!(
                         "snapshot manifest references missing partition spec {partition_spec_id}"
                     )));
                 }
                 None if manifest_location.from_manifest_list => {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "manifest-list entry is missing partition_spec_id".to_string(),
-                    ));
+                    return Err(invalid("manifest-list entry is missing partition_spec_id"));
                 }
                 _ => {}
             }
             if !seen_manifest_paths.insert(manifest_location.manifest_path.as_str()) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "snapshot contains a duplicate manifest reference".to_string(),
-                ));
+                return Err(invalid("snapshot contains a duplicate manifest reference"));
             }
             let manifest_key = snapshot_graph_object_key(
                 context,
@@ -3286,7 +3097,7 @@ where
                 let manifest_object = context
                     .read_object_limited(context.table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
                     .await?
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest object is missing".to_string()))?;
+                    .ok_or_else(|| invalid("snapshot manifest object is missing"))?;
                 let manifest_size = manifest_object.data.len();
                 budget.charge_avro_bytes(manifest_size)?;
                 let decoded_manifest = decode_manifest_avro_async(manifest_object.data).await?;
@@ -3303,18 +3114,14 @@ where
                 .manifest_length
                 .is_some_and(|declared| u64::try_from(cached_manifest.object_size).ok() != Some(declared))
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "manifest-list manifest_length does not match the manifest object".to_string(),
-                ));
+                return Err(invalid("manifest-list manifest_length does not match the manifest object"));
             }
             if manifest_location.from_manifest_list
                 && cached_manifest
                     .partition_spec_id
                     .is_some_and(|manifest_spec_id| Some(manifest_spec_id) != manifest_location.partition_spec_id)
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "manifest partition-spec-id does not match its manifest-list entry".to_string(),
-                ));
+                return Err(invalid("manifest partition-spec-id does not match its manifest-list entry"));
             }
             let references = cached_manifest.references;
             validate_snapshot_graph_manifest_content(manifest_location, references.as_ref())?;
@@ -3352,9 +3159,7 @@ fn validate_snapshot_graph_manifest_content(
         Some(_) => false,
     };
     if !content_matches {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest-list content does not match manifest file content".to_string(),
-        ));
+        return Err(invalid("manifest-list content does not match manifest file content"));
     }
     Ok(())
 }
@@ -3379,7 +3184,7 @@ where
                 let manifest_list_object = context
                     .read_object_limited(context.table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
                     .await?
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest-list object is missing".to_string()))?;
+                    .ok_or_else(|| invalid("snapshot manifest-list object is missing"))?;
                 budget.charge_avro_bytes(manifest_list_object.data.len())?;
                 let decoded_manifest_list = decode_manifest_list_avro_async(manifest_list_object.data).await?;
                 budget.charge_decoded_avro_bytes(decoded_manifest_list.decoded_size)?;
@@ -3406,7 +3211,7 @@ where
         }
 
         let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
-            return Err(TableCatalogStoreError::Invalid("snapshot manifest-list is required".to_string()));
+            return Err(invalid("snapshot manifest-list is required"));
         };
         Ok(Arc::new(
             manifests
@@ -3426,7 +3231,7 @@ where
                             added_snapshot_id: None,
                             from_manifest_list: false,
                         })
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest location must be a string".to_string()))
+                        .ok_or_else(|| invalid("snapshot manifest location must be a string"))
                 })
                 .collect::<TableCatalogStoreResult<Vec<_>>>()?,
         ))
@@ -3442,18 +3247,14 @@ fn validate_snapshot_graph_manifest_location(
         return Ok(());
     }
     if !manifest.manifest_length.is_some_and(|length| length > 0) {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest-list entry is missing a positive manifest_length".to_string(),
-        ));
+        return Err(invalid("manifest-list entry is missing a positive manifest_length"));
     }
     manifest
         .added_snapshot_id
-        .ok_or_else(|| TableCatalogStoreError::Invalid("manifest-list entry is missing added_snapshot_id".to_string()))?;
+        .ok_or_else(|| invalid("manifest-list entry is missing added_snapshot_id"))?;
 
     if manifest.format_version > table_format_version {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest-list format version exceeds the table format version".to_string(),
-        ));
+        return Err(invalid("manifest-list format version exceeds the table format version"));
     }
 
     match manifest.format_version {
@@ -3464,27 +3265,23 @@ fn validate_snapshot_graph_manifest_location(
                     .min_sequence_number
                     .is_some_and(|min_sequence_number| min_sequence_number != 0)
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 manifest-list compatibility fields must use data content and sequence zero".to_string(),
+                return Err(invalid(
+                    "Iceberg v1 manifest-list compatibility fields must use data content and sequence zero",
                 ));
             }
         }
         2 => {
             if !matches!(manifest.content, Some(0 | 1)) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 manifest-list content must be data or deletes".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 manifest-list content must be data or deletes"));
             }
-            let sequence_number = manifest.sequence_number.ok_or_else(|| {
-                TableCatalogStoreError::Invalid("Iceberg v2 manifest-list entry is missing sequence_number".to_string())
-            })?;
-            let min_sequence_number = manifest.min_sequence_number.ok_or_else(|| {
-                TableCatalogStoreError::Invalid("Iceberg v2 manifest-list entry is missing min_sequence_number".to_string())
-            })?;
+            let sequence_number = manifest
+                .sequence_number
+                .ok_or_else(|| invalid("Iceberg v2 manifest-list entry is missing sequence_number"))?;
+            let min_sequence_number = manifest
+                .min_sequence_number
+                .ok_or_else(|| invalid("Iceberg v2 manifest-list entry is missing min_sequence_number"))?;
             if min_sequence_number < 0 || sequence_number < min_sequence_number || sequence_number > snapshot_sequence_number {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 manifest-list sequence numbers are inconsistent with the snapshot".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 manifest-list sequence numbers are inconsistent with the snapshot"));
             }
         }
         _ => {
@@ -3503,66 +3300,48 @@ fn validate_snapshot_graph_data_file_reference(
     manifest_sequence_number: i64,
 ) -> TableCatalogStoreResult<()> {
     if reference.record_count.is_none() {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest data file is missing a non-negative record_count".to_string(),
-        ));
+        return Err(invalid("manifest data file is missing a non-negative record_count"));
     }
     if reference.file_size_bytes.is_none() {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest data file is missing a non-negative file_size_in_bytes".to_string(),
-        ));
+        return Err(invalid("manifest data file is missing a non-negative file_size_in_bytes"));
     }
 
     if reference.format_version > table_format_version {
-        return Err(TableCatalogStoreError::Invalid(
-            "manifest format version exceeds the table format version".to_string(),
-        ));
+        return Err(invalid("manifest format version exceeds the table format version"));
     }
 
     match reference.format_version {
         1 => {
             if reference.snapshot_id.is_none() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 manifest entry is missing snapshot_id".to_string(),
-                ));
+                return Err(invalid("Iceberg v1 manifest entry is missing snapshot_id"));
             }
             if reference.content_id.is_some_and(|content| content != 0) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 manifest data file content must be data".to_string(),
-                ));
+                return Err(invalid("Iceberg v1 manifest data file content must be data"));
             }
             if reference.sequence_number.is_some_and(|sequence_number| sequence_number != 0)
                 || reference
                     .file_sequence_number
                     .is_some_and(|sequence_number| sequence_number != 0)
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v1 manifest sequence numbers must be zero when present".to_string(),
-                ));
+                return Err(invalid("Iceberg v1 manifest sequence numbers must be zero when present"));
             }
         }
         2 => {
             if reference.content_id.is_none() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 manifest data file is missing content".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 manifest data file is missing content"));
             }
             for sequence_number in [reference.sequence_number, reference.file_sequence_number]
                 .into_iter()
                 .flatten()
             {
                 if sequence_number < 0 || sequence_number > manifest_sequence_number {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "Iceberg v2 manifest entry sequence number exceeds its manifest sequence".to_string(),
-                    ));
+                    return Err(invalid("Iceberg v2 manifest entry sequence number exceeds its manifest sequence"));
                 }
             }
             if !matches!(reference.entry_status, Some(1))
                 && (reference.sequence_number.is_none() || reference.file_sequence_number.is_none())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Iceberg v2 existing and deleted manifest entries require sequence numbers".to_string(),
-                ));
+                return Err(invalid("Iceberg v2 existing and deleted manifest entries require sequence numbers"));
             }
         }
         _ => {
@@ -3597,10 +3376,10 @@ where
                 Some(0 | 1) => {}
                 Some(2) => {}
                 Some(_) => {
-                    return Err(TableCatalogStoreError::Invalid("manifest entry status is unsupported".to_string()));
+                    return Err(invalid("manifest entry status is unsupported"));
                 }
                 None => {
-                    return Err(TableCatalogStoreError::Invalid("manifest entry status is required".to_string()));
+                    return Err(invalid("manifest entry status is required"));
                 }
             }
         }
@@ -3615,17 +3394,15 @@ fn snapshot_graph_object_key<B>(
     expected_kind: TableMetadataMaintenanceObjectKind,
 ) -> TableCatalogStoreResult<String> {
     if context.entry.table_bucket != context.table_bucket {
-        return Err(TableCatalogStoreError::Invalid("snapshot object is outside the table bucket".to_string()));
+        return Err(invalid("snapshot object is outside the table bucket"));
     }
     let object_key = table_catalog_object_key_from_location(context.table_bucket, location)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot object location is invalid".to_string()))?;
+        .ok_or_else(|| invalid("snapshot object location is invalid"))?;
     let warehouse_object_prefix = table_warehouse_object_prefix(context.entry)?;
     let object_kind = table_maintenance_object_kind_for_entry(context.entry, Some(&warehouse_object_prefix), &object_key)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot object is outside the table warehouse".to_string()))?;
+        .ok_or_else(|| invalid("snapshot object is outside the table warehouse"))?;
     if !table_maintenance_object_kind_matches_reference(&object_kind, &expected_kind) {
-        return Err(TableCatalogStoreError::Invalid(
-            "snapshot object kind does not match manifest metadata".to_string(),
-        ));
+        return Err(invalid("snapshot object kind does not match manifest metadata"));
     }
     Ok(object_key)
 }
@@ -3638,7 +3415,7 @@ pub fn validate_table_commit_requirements(
         let requirement_type = requirement
             .get("type")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("commit requirement type is required".to_string()))?;
+            .ok_or_else(|| invalid("commit requirement type is required"))?;
         match requirement_type {
             "assert-create" => {
                 return Err(TableCatalogStoreError::Conflict(
@@ -3649,11 +3426,11 @@ pub fn validate_table_commit_requirements(
                 let expected = requirement
                     .get("uuid")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("assert-table-uuid requires uuid".to_string()))?;
+                    .ok_or_else(|| invalid("assert-table-uuid requires uuid"))?;
                 let actual = metadata
                     .get("table-uuid")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("current table metadata is missing table-uuid".to_string()))?;
+                    .ok_or_else(|| invalid("current table metadata is missing table-uuid"))?;
                 if actual != expected {
                     return Err(TableCatalogStoreError::Conflict(
                         "commit requirement failed: table uuid changed".to_string(),
@@ -3689,9 +3466,7 @@ pub fn validate_table_commit_requirements(
             }
             "assert-ref-snapshot-id" => validate_ref_snapshot_requirement(metadata, requirement)?,
             _ => {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "unsupported commit requirement: {requirement_type}"
-                )));
+                return Err(invalid(format!("unsupported commit requirement: {requirement_type}")));
             }
         }
     }
@@ -3717,11 +3492,11 @@ fn validate_i64_requirement_with_metadata_key(
     let expected = requirement
         .get(requirement_key)
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{requirement_key} must be an integer")))?;
+        .ok_or_else(|| invalid(format!("{requirement_key} must be an integer")))?;
     let actual = metadata
         .get(metadata_key)
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid(format!("current table metadata is missing {metadata_key}")))?;
+        .ok_or_else(|| invalid(format!("current table metadata is missing {metadata_key}")))?;
     if actual != expected {
         return Err(TableCatalogStoreError::Conflict(format!("commit requirement failed: {label} changed")));
     }
@@ -3745,7 +3520,7 @@ fn validate_ref_snapshot_requirement(
     let ref_name = requirement
         .get("ref")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("assert-ref-snapshot-id requires ref".to_string()))?;
+        .ok_or_else(|| invalid("assert-ref-snapshot-id requires ref"))?;
     let actual = table_snapshot_ref_id(metadata, ref_name);
     if requirement.get("snapshot-id").is_some_and(serde_json::Value::is_null) {
         if actual.is_some() {
@@ -3758,7 +3533,7 @@ fn validate_ref_snapshot_requirement(
     let expected = requirement
         .get("snapshot-id")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("assert-ref-snapshot-id requires snapshot-id".to_string()))?;
+        .ok_or_else(|| invalid("assert-ref-snapshot-id requires snapshot-id"))?;
     if actual != Some(expected) {
         return Err(TableCatalogStoreError::Conflict(
             "commit requirement failed: snapshot ref changed".to_string(),
