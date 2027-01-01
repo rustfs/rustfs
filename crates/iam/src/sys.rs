@@ -2465,6 +2465,7 @@ where
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
+    /// A group with a later time keeps that.
     pub fn add_users_to_group_at<'a>(
         &'a self,
         group: &'a str,
@@ -2500,7 +2501,7 @@ where
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
     /// (a replicated edit's source time) instead of the local clock
-    /// (backlog#2291).
+    /// (backlog#2291). A group with a later time keeps that.
     pub fn remove_users_from_group_at<'a>(
         &'a self,
         group: &'a str,
@@ -2547,6 +2548,7 @@ where
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
+    /// A group with a later time keeps that.
     pub fn set_group_status_at<'a>(
         &'a self,
         group: &'a str,
@@ -8704,6 +8706,10 @@ mod tests {
         let member = "sts-fallback-test-parent";
         let group = if remove { "testgroup" } else { "new-published-group" };
         let source_time = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        // The group that loses the member was last changed before that.
+        if let Some(stored) = iam_sys.store.api.saved_groups.lock().expect("saved groups").get_mut(group) {
+            stored.update_at = Some(source_time - time::Duration::hours(1));
+        }
         iam_sys
             .store
             .api
