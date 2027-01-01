@@ -3016,7 +3016,18 @@ fn a_repair_leaves_a_recorded_iam_deletion_to_the_drain() {
         Some(RetryDrainAction::IamSnapshot)
     );
 
+    // The node that removed bob has stopped before it could record the deletion. The drain does that first.
     state.iam_deletion_replays.clear();
+    state.pending_iam_removal = Some(PendingIamRemoval {
+        user: "bob".to_string(),
+        principal: [1; 16],
+        mapping: None,
+        started: OffsetDateTime::UNIX_EPOCH,
+    });
+    settle_repaired_site_replication_retry_events(&mut state, &target, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, false);
+    assert_eq!(state.retry_queue.len(), 1);
+
+    state.pending_iam_removal = None;
     settle_repaired_site_replication_retry_events(&mut state, &target, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, false);
     assert!(state.retry_queue.is_empty());
 }

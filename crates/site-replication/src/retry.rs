@@ -955,7 +955,8 @@ pub fn iam_deletion_replays_for_peer(state: &SiteReplicationState, peer: &PeerIn
 
 /// Settle the entry behind `path` after a repair delivered its tasks. A repair sends the current
 /// state and therefore no recorded IAM deletion: while one is owed, the entry stays and is handed
-/// to the drain, which replays it. Everything else the repair has covered.
+/// to the drain, which replays it. The same goes for a removal of which nobody has found out yet
+/// whether it was carried out. Everything else the repair has covered.
 ///
 /// `left_out` tells that the repair could not read some buckets. What is owed for them is not covered.
 pub fn settle_repaired_site_replication_retry_events(
@@ -968,7 +969,7 @@ pub fn settle_repaired_site_replication_retry_events(
         return;
     }
     if collapsed_retry_queue_path(path) == Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
-        && !iam_deletion_replays_for_peer(state, peer).is_empty()
+        && (state.pending_iam_removal.is_some() || !iam_deletion_replays_for_peer(state, peer).is_empty())
         && let Some(event) = state
             .retry_queue
             .iter_mut()
