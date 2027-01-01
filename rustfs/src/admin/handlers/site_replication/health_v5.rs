@@ -716,6 +716,7 @@ mod tests {
                 ran_add: false,
                 attempts: 0,
                 owed_final_records: Default::default(),
+                added_at: None,
             }),
             ..Default::default()
         };

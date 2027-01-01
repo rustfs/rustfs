@@ -908,6 +908,7 @@ async fn a_join_during_an_initial_sync_owes_one_of_its_own() {
         ran_add: true,
         attempts: 2,
         owed_final_records: BTreeSet::from(["site-b".to_string()]),
+        added_at: Some(OffsetDateTime::UNIX_EPOCH),
     };
     let recorded = under_way.clone();
     update_site_replication_state(move |state| {
@@ -920,7 +921,12 @@ async fn a_join_during_an_initial_sync_owes_one_of_its_own() {
     settle_initial_sync(&Some(under_way), &SiteReplicationErrorSummary::default()).await;
     let owed = load_site_replication_state().await.expect("state").pending_initial_sync;
     assert!(
-        owed.is_some_and(|sync| sync.ran_add && sync.attempts == 0 && sync.owed_final_records.contains("site-b")),
+        owed.is_some_and(|sync| {
+            sync.ran_add
+                && sync.attempts == 0
+                && sync.owed_final_records.contains("site-b")
+                && sync.added_at == Some(OffsetDateTime::UNIX_EPOCH)
+        }),
         "the end of the earlier sync does not settle it, and it still sends what an add sends"
     );
     clear_seeded_state().await;
@@ -937,6 +943,7 @@ async fn an_initial_sync_is_not_taken_up_while_another_node_is_at_it() {
         ran_add: false,
         attempts: 0,
         owed_final_records: BTreeSet::new(),
+        added_at: None,
     };
     let recorded = running.clone();
     update_site_replication_state(move |state| {
@@ -5078,7 +5085,8 @@ async fn joining_peer_with_a_deferred_sync(
     let body = match uri.path() {
         "/rustfs/admin/peer/v5/siteReplication/metadata" => serde_json::to_string(&site.info),
         SITE_REPLICATION_PEER_JOIN_PATH => {
-            let join: SRPeerJoinEnvelope = serde_json::from_slice(&body).expect("join");
+            let join = rustfs_crypto::decrypt_stream_io(b"test-secret", &body).expect("payload of a join");
+            let join: SRPeerJoinEnvelope = serde_json::from_slice(&join).expect("join");
             *site.joined_at.lock().expect("time of the join") = join.request.updated_at;
             let mut response = applied_join_response(site.peer.clone(), String::new());
             response.initial_sync_deferred = true;
@@ -5443,6 +5451,33 @@ fn the_last_edits_of_an_add_do_not_bring_a_removed_site_back() {
     });
 }
 
+/// A removal gives every site that stays the same new time of the topology, and each keeps its own records. So that time
+/// says nothing about an edit that the site has taken since the join.
+#[test]
+#[serial]
+fn a_resumed_final_record_names_the_add_also_after_a_removal() {
+    run_site_add_test("site-removed-before-finalize", |_| async {
+        let joining = spawn_joining_peer(&[]).await;
+        let site = &joining.site;
+        owe_final_records(&site.peer, &[]).await;
+        let state = load_site_replication_state().await.expect("state");
+        let added_at = state.updated_at.expect("time of the add");
+        update_site_replication_state(move |state| {
+            state.updated_at = Some(added_at + time::Duration::minutes(1));
+            Ok(())
+        })
+        .await
+        .expect("removal of another site");
+
+        let errors = send_final_records("test-secret", true).await;
+        assert!(errors.is_empty(), "{}", errors.render());
+        let named = Some(topology_stamp(added_at));
+        assert_eq!(site.take_resumed(), [named.clone(), named]);
+        joining.server.abort();
+        clear_seeded_state().await;
+    });
+}
+
 /// The site answers an edit that a later one of this site has overtaken, but does not take it.
 #[test]
 #[serial]
@@ -5626,7 +5661,7 @@ async fn edit_of_one_record_keeps_the_retry_entry_inner(admin_access_key: String
         ..target.clone()
     };
     edit("", &limited).await.expect("edit of one record");
-    assert_eq!(joining.site.take_edits(), [target.deployment_id.clone()]);
+    assert_eq!(joining.site.take_edits(), std::slice::from_ref(&target.deployment_id));
     assert!(missed().await, "the site still lacks the earlier edit");
 
     edit("?enableILMExpiryReplication=true", &PeerInfo::default())

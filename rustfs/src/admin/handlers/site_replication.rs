@@ -159,7 +159,8 @@ const SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH: &str =
 const SITE_REPLICATION_PEER_EDIT_REFRESH_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true";
 const SITE_REPLICATION_PEER_REMOVE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/remove";
 /// Marks a peer edit as a final record of an add that a reconcile pass sends. The value is the time of the topology that
-/// the sender has, see [`resumed_final_record`]. A peer that predates it ignores it and applies the record as any edit.
+/// the add has committed, see [`resumed_final_record`]. A peer that predates it ignores it and applies the record as any
+/// edit.
 const SITE_REPLICATION_RESUMED_ADD_QUERY: &str = "resumedAdd";
 const SITE_REPLICATION_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
 pub(crate) const SITE_REPLICATION_DEVNULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -2553,6 +2554,7 @@ fn record_initial_sync_of_join() -> BoxFuture<'static, S3Result<()>> {
                 // An add that this site ran and has not finished sends more than the sync of a join.
                 ran_add: earlier.as_ref().is_some_and(|sync| sync.ran_add),
                 attempts: 0,
+                added_at: earlier.as_ref().and_then(|sync| sync.added_at),
                 owed_final_records: earlier.map(|sync| sync.owed_final_records).unwrap_or_default(),
             });
             Ok(())
@@ -7996,6 +7998,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
             })
             .map(|peer| peer.deployment_id.clone())
             .collect(),
+        added_at: state.updated_at,
     });
 }
 
@@ -8432,8 +8435,10 @@ fn send_final_records_to<'a>(
             let mut edit_path = peer_edit_path_with_fence(current_deployment_id().as_deref(), state.edit_generation);
             if resumed {
                 let separator = if edit_path.contains('?') { '&' } else { '?' };
-                let topology_at = state.updated_at.map(topology_stamp).unwrap_or_default();
-                edit_path = format!("{edit_path}{separator}{SITE_REPLICATION_RESUMED_ADD_QUERY}={topology_at}");
+                // Not the time of the topology now: a removal gives all sites the same new one, whatever else differs.
+                let added_at = state.pending_initial_sync.as_ref().and_then(|sync| sync.added_at);
+                let added_at = added_at.map(topology_stamp).unwrap_or_default();
+                edit_path = format!("{edit_path}{separator}{SITE_REPLICATION_RESUMED_ADD_QUERY}={added_at}");
             }
             let sent = PeerAdminRequest::put(&transport.connection, &edit_path, &state.service_account_access_key)
                 .with_client(&transport.client)

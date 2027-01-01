@@ -145,6 +145,9 @@ pub struct PendingInitialSync {
     /// The sites that have not acknowledged the final records of that add yet, by deployment id.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub owed_final_records: BTreeSet<String>,
+    /// The time of the topology that the add has committed, which its joins have brought the other sites.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<OffsetDateTime>,
 }
 
 impl PendingInitialSync {

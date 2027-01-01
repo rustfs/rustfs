@@ -93,6 +93,7 @@ fn local_repair_waits_until_every_site_has_the_final_records_of_an_add() {
         ran_add: true,
         attempts: 0,
         owed_final_records: ["east".to_owned()].into(),
+        added_at: Some(OffsetDateTime::UNIX_EPOCH),
     });
     let repair = || edit(json!([flag("west", true)])).unwrap();
     assert!(apply(added.clone(), "local".into(), repair()).is_err());
