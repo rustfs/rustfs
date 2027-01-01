@@ -1943,6 +1943,28 @@ async fn wait_for_remote_target_health_check(
     Err(format!("replication target {arn} did not complete a successful health check in time").into())
 }
 
+async fn wait_for_remote_target_offline(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    arn: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    for _ in 0..40 {
+        let response = list_replication_targets_request(env, Some(bucket)).await?;
+        if response.status() == StatusCode::OK {
+            let targets: Vec<serde_json::Value> = response.json().await?;
+            if targets.iter().any(|target| {
+                target.get("arn").and_then(|value| value.as_str()) == Some(arn)
+                    && target.get("isOnline").and_then(|value| value.as_bool()) == Some(false)
+            }) {
+                return Ok(());
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    Err(format!("replication target {arn} was not found offline in time").into())
+}
+
 async fn legacy_tls_site_replication_add(
     env: &RustFSTestEnvironment,
     sites: &[PeerSite],
@@ -11362,6 +11384,233 @@ async fn test_get_object_tagging_proxies_unreplicated_object_to_replication_targ
 
     drop(source_env);
     target.shutdown().await;
+    Ok(())
+}
+
+const TAG_PROXY_PUT_KEY: &str = "tags-put";
+const TAG_PROXY_DELETE_KEY: &str = "tags-deleted";
+
+/// One replication target of a [`TagProxyLab`].
+struct TagProxyTarget {
+    fake: FakeS3Target,
+    bucket: &'static str,
+    arn: String,
+}
+
+impl TagProxyTarget {
+    /// Stores `key` under `version_id`, as the replication of that version from another site does.
+    async fn seed(&self, key: &str, version_id: &str) -> TestResult {
+        let version_id = version_id.to_owned();
+        let config = build_test_s3_config(self.fake.endpoint(), FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, "tag-proxy-e2e");
+        Client::from_conf(config)
+            .put_object()
+            .bucket(self.bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"missing on the source"))
+            .customize()
+            .mutate_request(move |request| {
+                request.headers_mut().insert("x-rustfs-source-version-id", version_id.clone());
+            })
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    fn applied_tag_changes(&self) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request.operation,
+                    FakeTargetOperation::PutObjectTagging | FakeTargetOperation::DeleteObjectTagging
+                ) && request.prepared_response.is_some()
+            })
+            .count()
+    }
+}
+
+/// A tag change that a client sent to a [`TagProxyLab`].
+struct ProxiedTagChange {
+    operation: FakeTargetOperation,
+    key: &'static str,
+    /// The code of the error that the client got.
+    error: Option<String>,
+}
+
+/// A source bucket that replicates to two fake targets, version deletes included. What is seeded on
+/// the targets is missing on the source, which therefore proxies the tag changes for it.
+struct TagProxyLab {
+    source_env: RustFSTestEnvironment,
+    source_bucket: &'static str,
+    source: Client,
+    targets: Vec<TagProxyTarget>,
+}
+
+impl TagProxyLab {
+    async fn start(source_bucket: &'static str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+        source_env
+            .start_rustfs_server_with_env(vec![], &delayed_purge_process_env())
+            .await?;
+        // One attempt per request: the journals of the targets then show what the source does with it.
+        let source = Client::from_conf(
+            source_env
+                .s3_config(&source_env.access_key, &source_env.secret_key)
+                .to_builder()
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .build(),
+        );
+        source.create_bucket().bucket(source_bucket).send().await?;
+        enable_bucket_versioning(&source_env, source_bucket).await?;
+
+        let mut targets = Vec::new();
+        for bucket in ["tag-proxy-dst-a", "tag-proxy-dst-b"] {
+            let fake = FakeS3Target::start().await?;
+            fake.create_bucket(bucket);
+            let arn = set_replication_target_with_options(
+                &source_env,
+                source_bucket,
+                ReplicationTargetOptions {
+                    endpoint: &fake.address(),
+                    access_key: FAKE_ACCESS_KEY,
+                    secret_key: FAKE_SECRET_KEY,
+                    target_bucket: bucket,
+                    secure: false,
+                    skip_tls_verify: false,
+                    ca_cert_pem: None,
+                },
+            )
+            .await?;
+            targets.push(TagProxyTarget { fake, bucket, arn });
+        }
+        let rules: Vec<(&str, &str)> = targets.iter().map(|target| (target.arn.as_str(), "Enabled")).collect();
+        put_bucket_replication_target_rules(&source_env, source_bucket, &rules, true).await?;
+        for target in &targets {
+            wait_for_remote_target_health_check(&source_env, source_bucket, &target.arn).await?;
+        }
+
+        Ok(Self {
+            source_env,
+            source_bucket,
+            source,
+            targets,
+        })
+    }
+
+    /// Asks the source to put tags on [`TAG_PROXY_PUT_KEY`] and to delete those of
+    /// [`TAG_PROXY_DELETE_KEY`].
+    async fn change_tags(&self) -> Result<[ProxiedTagChange; 2], Box<dyn Error + Send + Sync>> {
+        let tagging = aws_sdk_s3::types::Tagging::builder()
+            .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("storage").build()?)
+            .build()?;
+        let (put, delete) = tokio::join!(
+            self.source
+                .put_object_tagging()
+                .bucket(self.source_bucket)
+                .key(TAG_PROXY_PUT_KEY)
+                .tagging(tagging)
+                .send(),
+            self.source
+                .delete_object_tagging()
+                .bucket(self.source_bucket)
+                .key(TAG_PROXY_DELETE_KEY)
+                .send()
+        );
+        Ok([
+            ProxiedTagChange {
+                operation: FakeTargetOperation::PutObjectTagging,
+                key: TAG_PROXY_PUT_KEY,
+                error: put
+                    .err()
+                    .map(|err| err.into_service_error().code().unwrap_or_default().to_owned()),
+            },
+            ProxiedTagChange {
+                operation: FakeTargetOperation::DeleteObjectTagging,
+                key: TAG_PROXY_DELETE_KEY,
+                error: delete
+                    .err()
+                    .map(|err| err.into_service_error().code().unwrap_or_default().to_owned()),
+            },
+        ])
+    }
+
+    /// How many targets were sent `operation` for `key`.
+    fn targets_asked(&self, operation: FakeTargetOperation, key: &str) -> usize {
+        self.targets
+            .iter()
+            .filter(|target| target.fake.count_requests(operation, key) > 0)
+            .count()
+    }
+}
+
+/// A target that applied a tag change and goes offline before it answers is waited for. If the
+/// change was given up, the next target would get it as well.
+#[tokio::test]
+async fn test_proxied_tag_change_waits_for_a_target_that_goes_offline() -> TestResult {
+    init_logging();
+    let lab = TagProxyLab::start("tag-proxy-offline-src").await?;
+    let version = uuid::Uuid::new_v4().to_string();
+    let held = FakeTargetFault::Stall(Duration::from_secs(8));
+    for target in &lab.targets {
+        target.seed(TAG_PROXY_PUT_KEY, &version).await?;
+        target.seed(TAG_PROXY_DELETE_KEY, &version).await?;
+        target.fake.inject(FakeTargetOperation::PutObjectTagging, held.clone(), 1);
+        target.fake.inject(FakeTargetOperation::DeleteObjectTagging, held.clone(), 1);
+    }
+
+    let changes = async { (lab.change_tags().await, tokio::time::Instant::now()) };
+    let outage = async {
+        let applied = async {
+            loop {
+                if let Some(target) = lab.targets.iter().find(|target| target.applied_tag_changes() == 2) {
+                    return target;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let target = timeout(Duration::from_secs(5), applied)
+            .await
+            .map_err(|_| "no target applied both tag changes")?;
+        target.fake.inject(
+            FakeTargetOperation::HeadBucket,
+            FakeTargetFault::Status(StatusCode::SERVICE_UNAVAILABLE),
+            1_000,
+        );
+        wait_for_remote_target_offline(&lab.source_env, lab.source_bucket, &target.arn).await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(tokio::time::Instant::now())
+    };
+    let ((changes, answered), offline) = tokio::join!(changes, outage);
+    assert!(offline? < answered, "the target must be offline before the source answers");
+    for ProxiedTagChange { operation, key, error } in changes? {
+        assert_eq!(error, None, "{operation:?} must report the answer of the target that applied it");
+        assert_eq!(lab.targets_asked(operation, key), 1, "{operation:?} must not reach a second target");
+    }
+    Ok(())
+}
+
+/// A target that closes the connection instead of answering may have applied the tag change. No
+/// other target gets it then, and the client is not told that the object is missing.
+#[tokio::test]
+async fn test_proxied_tag_change_without_an_answer_reaches_no_other_target() -> TestResult {
+    init_logging();
+    let lab = TagProxyLab::start("tag-proxy-unanswered-src").await?;
+    let version = uuid::Uuid::new_v4().to_string();
+    for target in &lab.targets {
+        target.seed(TAG_PROXY_PUT_KEY, &version).await?;
+        target.seed(TAG_PROXY_DELETE_KEY, &version).await?;
+        for operation in [
+            FakeTargetOperation::PutObjectTagging,
+            FakeTargetOperation::DeleteObjectTagging,
+        ] {
+            target.fake.inject(operation, FakeTargetFault::DisconnectAfterResponse, 100);
+        }
+    }
+
+    for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+        assert_eq!(error.as_deref(), Some("ServiceUnavailable"), "{operation:?}");
+        assert_eq!(lab.targets_asked(operation, key), 1, "{operation:?} must not reach a second target");
+    }
     Ok(())
 }
 

@@ -102,6 +102,9 @@ async fn online_proxy_targets(bucket: &str, object: &str, arns: Vec<String>) -> 
 /// hold their clients for the whole request timeout, although the heartbeat
 /// has long settled that no answer will come. A target that is merely slow
 /// passes its health checks and is waited for.
+///
+/// Only for reads: a target can go offline after it applied a change and
+/// before it answered.
 pub async fn proxied_request<T>(target: &Arc<TargetClient>, request: impl Future<Output = T>) -> Option<T> {
     let mut request = std::pin::pin!(request);
     loop {
