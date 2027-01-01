@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::error::{ensure, invalid};
 use crate::storage_api::table::managed::ManagedTableId;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -53,12 +54,6 @@ pub trait VectorMaintenanceRecord: Serialize + DeserializeOwned {
     fn validate(&self) -> TableCatalogStoreResult<()>;
 }
 
-fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(message.into())
-}
-fn ensure(condition: bool, message: &str) -> TableCatalogStoreResult<()> {
-    if condition { Ok(()) } else { Err(invalid(message)) }
-}
 fn text(value: &str, max: usize) -> TableCatalogStoreResult<()> {
     ensure(
         !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control),

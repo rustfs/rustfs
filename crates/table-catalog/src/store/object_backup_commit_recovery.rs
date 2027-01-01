@@ -40,16 +40,14 @@ where
 
         for object in objects.iter().filter(|object| object.bucket == self.catalog_bucket()) {
             if !seen_paths.insert(object.object.as_str()) {
-                return Err(TableCatalogStoreError::Invalid("catalog backup has a duplicate object path".to_string()));
+                return Err(error::invalid("catalog backup has a duplicate object path"));
             }
             if object.object.ends_with(TABLE_ENTRY_FILE) {
                 let entry: TableEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid table owner in backup commit state".to_string()))?;
+                    .map_err(|_| error::invalid("invalid table owner in backup commit state"))?;
                 validate_table_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.table_bucket != table_bucket {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "backup commit owner belongs to another bucket".to_string(),
-                    ));
+                    return Err(error::invalid("backup commit owner belongs to another bucket"));
                 }
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                     return Err(backup_commit_recovery_required("table owner has a pending operation"));
@@ -58,8 +56,8 @@ where
                     return Err(backup_commit_recovery_required("more than one active catalog pointer owns a table id"));
                 }
             } else if object.object.starts_with(&commit_root) {
-                let commit: CommitLogEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid commit log in catalog backup".to_string()))?;
+                let commit: CommitLogEntry =
+                    serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid commit log in catalog backup"))?;
                 validate_commit_log_entry_object(&self.paths, &object.object, table_bucket, &commit.table_id, &commit)?;
                 if logs
                     .entry(commit.table_id.clone())
@@ -67,25 +65,23 @@ where
                     .insert(commit.commit_id.clone(), commit)
                     .is_some()
                 {
-                    return Err(TableCatalogStoreError::Invalid("duplicate backup commit lookup identity".to_string()));
+                    return Err(error::invalid("duplicate backup commit lookup identity"));
                 }
             } else if object.object.starts_with(&index_root) {
                 let commit: CommitLogEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid idempotency index in catalog backup".to_string()))?;
+                    .map_err(|_| error::invalid("invalid idempotency index in catalog backup"))?;
                 validate_commit_idempotency_entry_object(&self.paths, &object.object, table_bucket, &commit.table_id, &commit)?;
                 let key = commit
                     .idempotency_key
                     .as_ref()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("backup idempotency index has no lookup key".to_string()))?;
+                    .ok_or_else(|| error::invalid("backup idempotency index has no lookup key"))?;
                 if indexes
                     .entry(commit.table_id.clone())
                     .or_default()
                     .insert(key.clone(), commit)
                     .is_some()
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "duplicate backup idempotency lookup identity".to_string(),
-                    ));
+                    return Err(error::invalid("duplicate backup idempotency lookup identity"));
                 }
             }
         }

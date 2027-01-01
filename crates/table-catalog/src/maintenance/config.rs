@@ -17,9 +17,7 @@ use futures::future::BoxFuture;
 
 fn validate_table_maintenance_config_version(version: u16) -> TableCatalogStoreResult<()> {
     if version != TABLE_MAINTENANCE_CONFIG_VERSION {
-        return Err(TableCatalogStoreError::Invalid(
-            "unsupported table maintenance config entry version".to_string(),
-        ));
+        return Err(error::invalid("unsupported table maintenance config entry version"));
     }
     Ok(())
 }
@@ -27,9 +25,7 @@ fn validate_table_maintenance_config_version(version: u16) -> TableCatalogStoreR
 pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> TableCatalogStoreResult<()> {
     validate_table_maintenance_config_version(config.version)?;
     if config.worker_lease_timeout_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "worker-lease-timeout-seconds must be greater than zero".to_string(),
-        ));
+        return Err(error::invalid("worker-lease-timeout-seconds must be greater than zero"));
     }
     if config.worker_lease_timeout_seconds > TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_MAX_SECONDS {
         return Err(TableCatalogStoreError::Invalid(format!(
@@ -37,11 +33,11 @@ pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> Tab
         )));
     }
     if config.max_retry_attempts > 10 {
-        return Err(TableCatalogStoreError::Invalid("max-retry-attempts cannot exceed 10".to_string()));
+        return Err(error::invalid("max-retry-attempts cannot exceed 10"));
     }
     if config.max_retry_attempts > 0 && config.retry_initial_backoff_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "retry-initial-backoff-seconds must be greater than zero when retry is enabled".to_string(),
+        return Err(error::invalid(
+            "retry-initial-backoff-seconds must be greater than zero when retry is enabled",
         ));
     }
     if config.max_retry_attempts > 0 && config.retry_initial_backoff_seconds > TABLE_MAINTENANCE_RETRY_BACKOFF_MAX_SECONDS {
@@ -55,13 +51,13 @@ pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> Tab
         )));
     }
     if config.max_retry_attempts > 0 && config.retry_max_backoff_seconds < config.retry_initial_backoff_seconds {
-        return Err(TableCatalogStoreError::Invalid(
-            "retry-max-backoff-seconds must be greater than or equal to retry-initial-backoff-seconds".to_string(),
+        return Err(error::invalid(
+            "retry-max-backoff-seconds must be greater than or equal to retry-initial-backoff-seconds",
         ));
     }
     if config.quarantine_enabled && config.quarantine_retention_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "quarantine-retention-seconds must be greater than zero when quarantine is enabled".to_string(),
+        return Err(error::invalid(
+            "quarantine-retention-seconds must be greater than zero when quarantine is enabled",
         ));
     }
     Ok(())
@@ -854,7 +850,7 @@ impl VectorMaintenanceControl {
     pub fn dispatch_guard(&self) -> TableCatalogStoreResult<&VectorMaintenanceDispatchGuard> {
         self.dispatch
             .as_deref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance dispatch owner is missing".into()))
+            .ok_or_else(|| error::invalid("maintenance dispatch owner is missing"))
     }
 
     pub fn check_admission(&self) -> Result<(), VectorMaintenanceBudgetError> {
