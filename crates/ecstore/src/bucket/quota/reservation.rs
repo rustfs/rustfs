@@ -154,10 +154,14 @@ impl QuotaLedger {
         })
     }
 
+    fn settled_usage(&self) -> Result<u64> {
+        self.accounted_usage
+            .checked_sub(self.pending_growth()?)
+            .ok_or(StorageError::PartMissingOrCorrupt)
+    }
+
     fn admitted_usage(&self) -> Result<u64> {
-        if self.pending_growth()? > self.accounted_usage {
-            return Err(StorageError::PartMissingOrCorrupt);
-        }
+        self.settled_usage()?;
         Ok(self.accounted_usage)
     }
 
@@ -1347,12 +1351,14 @@ impl V1LedgerRequest {
                         &data.ledger_object,
                     ));
                 }
-                let reconcile = || {
-                    ReconcileJob::new(Arc::clone(&data.store), data.bucket.clone(), *bucket_incarnation, *quota_revision)
-                        .schedule();
+                let reconcile = |pressure| {
+                    let mut job =
+                        ReconcileJob::new(Arc::clone(&data.store), data.bucket.clone(), *bucket_incarnation, *quota_revision);
+                    job.v1_pressure = pressure;
+                    job.schedule();
                 };
                 let Some(ledger) = current_v1_ledger(ledger.as_mut(), *bucket_incarnation, *quota_revision)? else {
-                    reconcile();
+                    reconcile(None);
                     return Err(StorageError::SlowDown);
                 };
                 // Loading the ledger validates the pending reservations.
@@ -1367,8 +1373,11 @@ impl V1LedgerRequest {
                 // would only consume the retry interval. See scan_and_publish.
                 let recount_can_seed = data.store.single_pool() || ledger.reservations.is_empty();
                 let crosses_high_water = !denied && u128::from(current) * 10 < limit * 9 && expected * 10 >= limit * 9;
-                if ledger.reconcile_required || (recount_can_seed && ((denied && growth <= *quota_limit) || crosses_high_water)) {
-                    reconcile();
+                let pressure = recount_can_seed && ((denied && growth <= *quota_limit) || crosses_high_water);
+                if ledger.reconcile_required || pressure {
+                    // A cancelled or unresolved PUT is not evidence of new settled growth.
+                    let settled = ledger.settled_usage()?;
+                    reconcile(pressure.then_some((settled, *quota_limit)));
                 }
                 if denied {
                     return Err(StorageError::QuotaExceeded {
@@ -1913,6 +1922,20 @@ struct ReconcileControl {
     bucket_incarnation: Uuid,
     quota_revision_unix_nanos: i128,
     next_attempt_at: i64,
+    // Absent during a scan, after failure, and on controls written by older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published_v1_usage: Option<u64>,
+}
+
+impl ReconcileControl {
+    fn admits_new_pressure(&self, pressure: Option<(u64, u64)>) -> bool {
+        let (Some(previous), Some((settled, limit))) = (self.published_v1_usage, pressure) else {
+            return false;
+        };
+        // Charge at least half a bucket of new, settled growth per early
+        // walk. Repeated denials at an unchanged balance stay throttled.
+        limit != 0 && settled.saturating_sub(previous) >= limit.div_ceil(2)
+    }
 }
 
 #[derive(Clone)]
@@ -1922,6 +1945,7 @@ struct ReconcileJob {
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
     sharded: Option<ShardedRecount>,
+    v1_pressure: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -1949,6 +1973,23 @@ impl Drop for ActiveReconciliation {
     }
 }
 
+/// Start the same fenced recount used for a missing ledger as soon as the
+/// admin mutation commits. Writers still fail closed until it publishes.
+pub(crate) fn bootstrap_v1_quota(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    incarnation: Uuid,
+    revision: OffsetDateTime,
+    quota: &super::BucketQuota,
+) {
+    if quota.uses_durable_reservations()
+        && !quota.uses_sharded_reservations()
+        && quota.get_quota_limit().is_some_and(|limit| limit > 0)
+    {
+        ReconcileJob::new(Arc::clone(store), bucket.to_owned(), incarnation, revision).schedule();
+    }
+}
+
 impl ReconcileJob {
     fn new(store: Arc<ECStore>, bucket: String, bucket_incarnation: Uuid, quota_revision: OffsetDateTime) -> Self {
         Self {
@@ -1957,6 +1998,7 @@ impl ReconcileJob {
             bucket_incarnation,
             quota_revision,
             sharded: None,
+            v1_pressure: None,
         }
     }
 
@@ -2023,6 +2065,23 @@ impl ReconcileJob {
         })
     }
 
+    async fn has_new_v1_pressure(&self, control: &ReconcileControl) -> Result<bool> {
+        let Some((_, limit)) = self.v1_pressure.filter(|_| control.admits_new_pressure(self.v1_pressure)) else {
+            return Ok(false);
+        };
+        // Another node may have published a lower balance between admission
+        // and ownership. Read it under owner -> ledger, outside the control lock.
+        let object = ledger_object(&self.bucket);
+        let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
+        let guard = lock.get_read_lock(get_lock_acquire_timeout()).await?;
+        let Some(ledger) = load_v1_ledger_if_present(&self.store, &object).await? else {
+            return Ok(false);
+        };
+        Ok(!guard.is_lock_lost()
+            && ledger.matches(self.bucket_incarnation, self.quota_revision)
+            && control.admits_new_pressure(Some((ledger.settled_usage()?, limit))))
+    }
+
     fn run(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             // Own the scan independently of the two short control writes.
@@ -2036,7 +2095,7 @@ impl ReconcileJob {
             let Ok(guard) = lock.get_write_lock_quiet(Duration::from_millis(50)).await else {
                 return Ok(());
             };
-            let guard = Arc::new(guard);
+            let mut guard = Arc::new(guard);
             let now = now_unix();
             match read_config_no_lock(Arc::clone(&self.store), &control_object).await {
                 Ok(bytes) => {
@@ -2049,7 +2108,17 @@ impl ReconcileJob {
                     if control.quota_revision_unix_nanos == self.quota_revision.unix_timestamp_nanos()
                         && control.next_attempt_at > now
                     {
-                        return Ok(());
+                        drop(guard);
+                        if !self.has_new_v1_pressure(&control).await? {
+                            return Ok(());
+                        }
+                        guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                        // Retirement can remove the control while we read the ledger.
+                        match read_config_no_lock(Arc::clone(&self.store), &control_object).await {
+                            Ok(current) if current == bytes => {}
+                            Ok(_) | Err(StorageError::ConfigNotFound) => return Ok(()),
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 Err(StorageError::ConfigNotFound) => {}
@@ -2066,6 +2135,7 @@ impl ReconcileJob {
                 bucket_incarnation: self.bucket_incarnation,
                 quota_revision_unix_nanos: self.quota_revision.unix_timestamp_nanos(),
                 next_attempt_at: now.saturating_add(RECONCILE_RETRY_SECONDS),
+                published_v1_usage: None,
             };
             // Persist the throttle before work, including bootstrap and failed scans.
             self.save_control(&control_object, &control, &guard, &owner).await?;
@@ -2082,13 +2152,14 @@ impl ReconcileJob {
                 // Never recreate a removed throttle or overwrite a different revision.
                 match read_config_no_lock(Arc::clone(&self.store), &control_object).await {
                     Ok(bytes) if bytes == serde_json::to_vec(&control)? => {}
-                    Ok(_) | Err(StorageError::ConfigNotFound) => return result,
+                    Ok(_) | Err(StorageError::ConfigNotFound) => return result.map(|_| ()),
                     Err(error) => return Err(error),
                 }
+                control.published_v1_usage = result.as_ref().ok().copied().flatten();
                 control.next_attempt_at = now_unix().saturating_add(RECONCILE_RETRY_SECONDS);
                 self.save_control(&control_object, &control, &guard, &owner).await?;
             }
-            result
+            result.map(|_| ())
         })
     }
 
@@ -2274,10 +2345,10 @@ impl ReconcileJob {
         Ok(())
     }
 
-    fn scan_and_publish<'a>(&'a self, owner: &'a NamespaceLockGuard) -> BoxFuture<'a, Result<()>> {
+    fn scan_and_publish<'a>(&'a self, owner: &'a NamespaceLockGuard) -> BoxFuture<'a, Result<Option<u64>>> {
         Box::pin(async move {
             if let Some(plan) = &self.sharded {
-                return self.recount_shards(owner, plan).await;
+                return self.recount_shards(owner, plan).await.map(|()| None);
             }
             let ledger_object = ledger_object(&self.bucket);
             let seed = {
@@ -2293,15 +2364,12 @@ impl ReconcileJob {
                         let overlapping =
                             self.store.single_pool() && ledger.matches(self.bucket_incarnation, self.quota_revision);
                         if !overlapping && !ledger.reservations.is_empty() {
-                            return Ok(());
+                            return Ok(None);
                         }
                         let overlap = if overlapping {
                             let token = Uuid::new_v4();
                             // admitted_usage() already proved pending growth <= accounted.
-                            let base = ledger
-                                .accounted_usage
-                                .checked_sub(ledger.pending_growth()?)
-                                .ok_or(StorageError::PartMissingOrCorrupt)?;
+                            let base = ledger.settled_usage()?;
                             ledger.scan_seed = Some(token);
                             Some((token, base))
                         } else {
@@ -2348,7 +2416,7 @@ impl ReconcileJob {
                     },
                 ) => {
                     if ledger.scan_seed != Some(token) || !ledger.matches(self.bucket_incarnation, self.quota_revision) {
-                        return Ok(());
+                        return Ok(None);
                     }
                     // Only reserve and abort move the balance, so this is the growth
                     // pending at the seed plus every growth admitted since, net of aborts.
@@ -2374,7 +2442,7 @@ impl ReconcileJob {
                 (Err(StorageError::ConfigNotFound), ScanSeed::Missing) => {
                     QuotaLedger::new(self.bucket_incarnation, self.quota_revision, usage)
                 }
-                (Ok(_) | Err(StorageError::ConfigNotFound), _) => return Ok(()),
+                (Ok(_) | Err(StorageError::ConfigNotFound), _) => return Ok(None),
                 (Err(error), _) => return Err(error),
             };
             if owner.is_lock_lost()
@@ -2383,7 +2451,8 @@ impl ReconcileJob {
                 return Err(StorageError::SlowDown);
             }
             fence_namespace_mutations(&self.store, RUSTFS_META_BUCKET, &ledger_object, None).await?;
-            save_ledger_locked(Arc::clone(&self.store), &ledger_object, &mut published, &guard).await
+            save_ledger_locked(Arc::clone(&self.store), &ledger_object, &mut published, &guard).await?;
+            Ok(Some(published.accounted_usage))
         })
     }
 }
@@ -5159,6 +5228,119 @@ mod tests {
         assert_eq!(read_test_ledger(&job).await.accounted_usage, 10);
     }
 
+    #[test]
+    fn v1_quota_pressure_respects_failed_legacy_and_unchanged_recounts() {
+        let mut control: ReconcileControl = serde_json::from_value(serde_json::json!({
+            "bucket_incarnation": Uuid::new_v4(), "quota_revision_unix_nanos": 42, "next_attempt_at": 90,
+        }))
+        .expect("legacy throttle");
+        assert!(!control.admits_new_pressure(Some((100, 100))));
+        control.published_v1_usage = Some(100);
+        assert!(!control.admits_new_pressure(Some((100, 100))));
+        assert!(!control.admits_new_pressure(Some((90, 100))));
+        control.published_v1_usage = Some(0);
+        assert!(!control.admits_new_pressure(None));
+        assert!(!control.admits_new_pressure(Some((50, 101))));
+        assert!(control.admits_new_pressure(Some((51, 101))));
+        assert!(!control.admits_new_pressure(Some((u64::MAX / 2, u64::MAX))));
+        assert!(control.admits_new_pressure(Some((u64::MAX, u64::MAX))));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_activation_counts_existing_bytes_before_the_first_writer() {
+        use super::super::{BucketQuota, checker::BucketQuotaSnapshot};
+
+        let (_directories, mut job) = reconciliation_fixture(100).await;
+        let old = BucketQuotaSnapshot::read(Arc::clone(&job.store), &job.bucket, false)
+            .await
+            .expect("quota before the admin update");
+        job.quota_revision = old
+            .replace_if_current(&job.store, &job.bucket, &BucketQuota::new(Some(12)))
+            .await
+            .expect("activate a fresh v1 hard quota");
+        drain_reconciliation_scheduler(&job).await;
+        assert_eq!(read_test_ledger(&job).await.accounted_usage, 10);
+        assert!(matches!(quota_reservation(&job, 0, 3).await, Err(StorageError::QuotaExceeded { .. })));
+        quota_reservation(&job, 0, 2)
+            .await
+            .expect("the first writer may use the actual headroom")
+            .abort()
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_delayed_pressure_cannot_repeat_another_nodes_recount() {
+        let (_directories, mut job) = reconciliation_fixture(100).await;
+        job.run().await.expect("published ten bytes");
+        let before = read_test_ledger(&job).await;
+        // A delayed request had seen 80 charged bytes before the winning
+        // owner's scan. It must recheck the new balance before walking again.
+        job.v1_pressure = Some((80, 100));
+        job.run().await.expect("stale pressure");
+        let after = read_test_ledger(&job).await;
+        assert_eq!(after.writer_revision, before.writer_revision);
+        assert_eq!(after.accounted_usage, 10);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_import_and_replication_bootstrap_the_committed_revision() {
+        use super::super::BucketQuota;
+        let (_directories, mut job) = reconciliation_fixture(100).await;
+        let sys = metadata_sys::require_bucket_metadata_sys_in(&job.store.ctx).expect("metadata system");
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof");
+        for stamp in [None, Some(OffsetDateTime::now_utc() + time::Duration::seconds(5))] {
+            job.quota_revision = metadata_sys::update_quota_if_incarnation_stamped(
+                sys.clone(),
+                &job.bucket,
+                serde_json::to_vec(&BucketQuota::new(Some(20))).expect("quota"),
+                job.bucket_incarnation,
+                &proof,
+                stamp,
+            )
+            .await
+            .expect("import or replicate");
+            drain_reconciliation_scheduler(&job).await;
+            let ledger = read_test_ledger(&job).await;
+            assert!(ledger.matches(job.bucket_incarnation, job.quota_revision));
+            assert_eq!(ledger.accounted_usage, 10);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_churn_reclaims_new_growth_during_the_bootstrap_cooldown() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let opts = ObjectOptions::default();
+        // Account for 80 new bytes within the cooldown. The last PUT crosses
+        // the high-water mark with only the original ten bytes still live.
+        for i in 0..8 {
+            let key = format!("churn-{i}");
+            put_test_object(&job, &key, 10, &opts)
+                .await
+                .expect("churn PUT below the live limit");
+            delete_test_object(&job, &key).await;
+            drain_reconciliation_scheduler(&job).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !read_test_ledger_synchronized(&job).await.reservations.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("settled PUT");
+        }
+        let usage = read_test_ledger_synchronized(&job).await.accounted_usage;
+        // A recount may include the last PUT both as a live key and as pending growth.
+        assert!(
+            (10..=30).contains(&usage),
+            "deleted growth still charged after a new high-water crossing: {usage}"
+        );
+        assert!(matches!(quota_reservation(&job, 0, 91).await, Err(StorageError::QuotaExceeded { .. })));
+    }
+
     #[tokio::test]
     #[serial]
     async fn quota_admission_crossing_ninety_percent_reclaims_deleted_usage() {
@@ -5509,6 +5691,7 @@ mod tests {
             bucket_incarnation: old_incarnation,
             quota_revision_unix_nanos: 0,
             next_attempt_at: i64::MAX,
+            published_v1_usage: None,
         };
         crate::config::com::save_config(
             Arc::clone(&store),
