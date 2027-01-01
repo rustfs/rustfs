@@ -10199,7 +10199,7 @@ fn site_resync_read_ignores_progress_for_another_target_bucket_or_run() {
 }
 
 /// A bucket ends with the run that took its target. A run that is not known to have come later may only hold the target
-/// until this one is admitted, so the bucket stays open.
+/// until this one is admitted, so the bucket stays open. A bucket in conflict waits for the end of that run only.
 #[test]
 fn site_resync_read_ends_a_bucket_only_for_a_run_that_came_later() {
     let (_, status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
@@ -10242,7 +10242,32 @@ fn site_resync_read_ends_a_bucket_only_for_a_run_that_came_later() {
         }
         assert_eq!(observe(recorded, "other", active, after).0, recorded);
     }
-    assert_eq!(observe("conflict", "photos", active, after).0, "conflict");
+
+    let unchanged = Some(OffsetDateTime::UNIX_EPOCH);
+    for (state, start, updated) in [
+        (active, after, after),
+        (ended, after, after),
+        (ended, None, unchanged),
+        (ended, before, before),
+    ] {
+        assert_eq!(observe("conflict", "photos", state, start), ("failed".to_string(), updated));
+    }
+    for start in [before, None] {
+        assert_eq!(observe("conflict", "photos", active, start).0, "conflict");
+    }
+    assert_eq!(observe("conflict", "other", ended, after).0, "conflict");
+
+    // The saved state has no run for the target.
+    let live = replication::BucketReplicationResyncStatus::default();
+    for (recorded, observed) in [("pending", "pending"), ("running", "running"), ("conflict", "failed")] {
+        let mut bucket = ResyncBucketStatus {
+            status: recorded.into(),
+            ..status.buckets[0].clone()
+        };
+        let changed = observe_open_site_resync_bucket(&mut bucket, "run-1", Some(created), &live);
+        assert_eq!((bucket.status.as_str(), changed), (observed, observed != recorded));
+        assert_eq!(bucket.updated_at, unchanged);
+    }
 }
 
 #[test]

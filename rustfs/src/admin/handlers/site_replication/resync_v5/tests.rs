@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::admin::handlers::site_replication::{
-    cancel_site_bucket_resync,
+    cancel_site_bucket_resync, refresh_site_resync_status,
     tests::{admitted_site_resync_run, saved_site_resync_run, site_resync_env, with_locked_site_resync_state},
 };
 use crate::admin::storage_api::bucket::{metadata_sys::acquire_bucket_metadata_transaction_lock, replication::ResyncStatusType};
@@ -335,8 +335,9 @@ async fn a_cancel_ends_the_saved_run_of_a_bucket_whose_metadata_is_locked() {
 }
 
 /// This API records the progress of a bucket only when it starts or cancels one, so another run can take the target of a
-/// bucket that the record still has open. The bucket ends with that. Otherwise the operation would stay active for good: a
-/// cancel would be refused as out of date, and so would be a new operation.
+/// bucket that the record still has open. The bucket ends with that, also if a status request of the v3 API has recorded it
+/// as a conflict. Otherwise the operation would stay active for good: a cancel would be refused as out of date, and so
+/// would be a new operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn a_later_run_ends_its_bucket_and_the_others_can_still_be_canceled() {
@@ -376,9 +377,18 @@ async fn a_later_run_ends_its_bucket_and_the_others_can_still_be_canceled() {
     let state = save_site_state(&local, &status).await;
     let (shown, tag) = read(&run).await;
     assert_eq!(bucket_states(&shown), [(open, "pending"), (taken, "failed")]);
-    let plan = cancel(store, &state, &local, &run, &tag)
+    cancel(store, &state, &local, &run, &tag)
         .await
         .expect("cancel with the tag of the read");
+
+    status = refresh_site_resync_status(status, &PeerInfo::default()).await;
+    assert_eq!(bucket_states(&status), [(taken, "conflict"), (open, "pending")]);
+    let state = save_site_state(&local, &status).await;
+    let (shown, tag) = read(&run).await;
+    assert_eq!(bucket_states(&shown), [(open, "pending"), (taken, "failed")]);
+    let plan = cancel(store, &state, &local, &run, &tag)
+        .await
+        .expect("cancel with the tag of the read after the conflict");
     let plan = drive(store.clone(), plan).await;
     assert_eq!(bucket_states(&plan.status), [(open, "canceled"), (taken, "failed")]);
     assert_eq!(plan.status.state, "failed");

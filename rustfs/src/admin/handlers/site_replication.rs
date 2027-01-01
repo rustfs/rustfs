@@ -6583,40 +6583,44 @@ fn observe_site_resync_bucket(
 
 /// Ends the record of an open bucket whose target a later run has taken, so that the operation does not wait for a run that
 /// is gone. The saved state holds one run for a target, and another is admitted only after that one has ended. Nothing of
-/// the operation is therefore at work there, whether its own run was replaced or never admitted.
+/// the operation is therefore at work there, whether its own run was replaced or never admitted. A bucket in conflict waits
+/// for nothing but the end of the other run, so it also ends with an earlier one, as it does in
+/// [`refresh_site_resync_status_at`].
 ///
 /// The start of the other run and `created_at` may come from the clocks of two nodes. Their order is right as long as these
 /// clocks differ by less than the time between the two events. Otherwise a bucket that only waits for its start ends as
-/// `failed`, or a bucket stays open until a cancel after the end of the other run. Neither touches the other run. An ended
-/// run without a known order counts as later, as it does in [`refresh_site_resync_status_at`].
+/// `failed`, or a bucket stays open until the other run has ended, and if it is not in conflict, until a cancel after that.
+/// Neither touches the other run. An ended run without a known order counts as later, as it does in the refresh.
 fn supersede_site_resync_bucket(
     bucket: &mut ResyncBucketStatus,
     resync_id: &str,
     created_at: Option<OffsetDateTime>,
     live: &replication::BucketReplicationResyncStatus,
 ) -> bool {
-    let Some(run) = live.targets_map.get(&bucket.target_arn) else {
+    let in_conflict = bucket.status == "conflict";
+    if !in_conflict && !matches!(bucket.status.as_str(), "pending" | "running" | "started") {
         return false;
-    };
-    let came_later = if site_bucket_resync_is_active(run.resync_status) {
-        run.start_time
+    }
+    let run = live
+        .targets_map
+        .get(&bucket.target_arn)
+        .filter(|run| !run.resync_id.is_empty());
+    let superseded = match run {
+        Some(run) if run.resync_id == resync_id || (!run.bucket.is_empty() && run.bucket != bucket.bucket) => false,
+        Some(run) if site_bucket_resync_is_active(run.resync_status) => run
+            .start_time
             .zip(created_at)
-            .is_some_and(|(started, created)| started > created)
-    } else {
-        !site_bucket_resync_preceded(run, created_at)
+            .is_some_and(|(started, created)| started > created),
+        Some(run) => in_conflict || !site_bucket_resync_preceded(run, created_at),
+        None => in_conflict,
     };
-    if !matches!(bucket.status.as_str(), "pending" | "running" | "started")
-        || run.resync_id.is_empty()
-        || run.resync_id == resync_id
-        || (!run.bucket.is_empty() && run.bucket != bucket.bucket)
-        || !came_later
-    {
+    if !superseded {
         return false;
     }
     bucket.status = "failed".to_string();
-    bucket.err_detail = "recorded resync operation was superseded by a later bucket resync".to_string();
+    bucket.err_detail = "recorded resync operation was superseded by another bucket resync".to_string();
     // Not the current time: every read has to return the same snapshot.
-    bucket.updated_at = bucket.updated_at.max(run.start_time);
+    bucket.updated_at = bucket.updated_at.max(run.and_then(|run| run.start_time));
     bucket.completed_at = bucket.updated_at;
     true
 }
