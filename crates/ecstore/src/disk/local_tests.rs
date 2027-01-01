@@ -18696,10 +18696,13 @@ async fn xldir_wide_walk() {
     for i in 0..=repeats {
         let start = std::time::Instant::now();
         let actual = scan().await;
-        eprintln!("page {i}: {:?}, cached={}", start.elapsed(), dir_listing_cache::is_cached(&b.listing_dir));
+        let elapsed = start.elapsed();
+        assert!(dir_listing_cache::is_cached(&b.listing_dir), "missing snapshot after page {i}");
         assert_eq!(actual, expected);
+        if wide {
+            eprintln!("page {i}: {elapsed:?}");
+        }
     }
-    assert!(dir_listing_cache::is_cached(&b.listing_dir));
 }
 
 #[cfg(target_os = "linux")]
