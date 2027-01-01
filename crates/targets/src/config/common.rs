@@ -14,7 +14,7 @@
 
 use crate::TargetError;
 use crate::store::resolve_queue_dir;
-use crate::target::nats::validate_jetstream_settings;
+use crate::target::nats::{validate_jetstream_settings, validate_nats_auth, validate_nats_tls_paths};
 use crate::target::pulsar::validate_pulsar_broker;
 use async_nats::ServerAddr;
 use rustfs_config::server_config::KVS;
@@ -91,47 +91,15 @@ pub(super) fn validate_nats_server_config(server: &ServerAddr, config: &KVS, def
     let token = config.lookup(NATS_TOKEN).unwrap_or_default();
     let credentials_file = config.lookup(NATS_CREDENTIALS_FILE).unwrap_or_default();
 
-    let mut auth_methods = 0usize;
-    if !token.is_empty() {
-        auth_methods += 1;
+    if !credentials_file.is_empty() && !Path::new(&credentials_file).is_absolute() {
+        return Err(TargetError::Configuration(format!("{NATS_CREDENTIALS_FILE} must be an absolute path")));
     }
-    if !credentials_file.is_empty() {
-        auth_methods += 1;
-        if !Path::new(&credentials_file).is_absolute() {
-            return Err(TargetError::Configuration(format!("{NATS_CREDENTIALS_FILE} must be an absolute path")));
-        }
-    }
-    if !username.is_empty() || !password.is_empty() {
-        if username.is_empty() != password.is_empty() {
-            return Err(TargetError::Configuration(
-                "NATS username and password must be specified together".to_string(),
-            ));
-        }
-        auth_methods += 1;
-    }
-    if auth_methods > 1 {
-        return Err(TargetError::Configuration(
-            "NATS supports only one auth method at a time: token, username/password, or credentials_file".to_string(),
-        ));
-    }
+    validate_nats_auth(&username, &password, &token, &credentials_file)?;
 
     let tls_ca = config.lookup(NATS_TLS_CA).unwrap_or_default();
     let tls_client_cert = config.lookup(NATS_TLS_CLIENT_CERT).unwrap_or_default();
     let tls_client_key = config.lookup(NATS_TLS_CLIENT_KEY).unwrap_or_default();
-    if !tls_ca.is_empty() && !Path::new(&tls_ca).is_absolute() {
-        return Err(TargetError::Configuration(format!("{NATS_TLS_CA} must be an absolute path")));
-    }
-    if !tls_client_cert.is_empty() && !Path::new(&tls_client_cert).is_absolute() {
-        return Err(TargetError::Configuration(format!("{NATS_TLS_CLIENT_CERT} must be an absolute path")));
-    }
-    if !tls_client_key.is_empty() && !Path::new(&tls_client_key).is_absolute() {
-        return Err(TargetError::Configuration(format!("{NATS_TLS_CLIENT_KEY} must be an absolute path")));
-    }
-    if tls_client_cert.is_empty() != tls_client_key.is_empty() {
-        return Err(TargetError::Configuration(
-            "NATS tls_client_cert and tls_client_key must be specified together".to_string(),
-        ));
-    }
+    validate_nats_tls_paths(&tls_ca, &tls_client_cert, &tls_client_key)?;
 
     let queue_dir = queue_dir_or_default(config, NATS_QUEUE_DIR, default_queue_dir);
     if !queue_dir.is_empty() && !Path::new(&queue_dir).is_absolute() {
