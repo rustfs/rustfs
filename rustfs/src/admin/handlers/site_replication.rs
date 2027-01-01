@@ -2649,6 +2649,7 @@ fn resume_initial_sync_locked() -> BoxFuture<'static, ()> {
             subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
             result = "initial_sync_resumed",
             error_count = errors.total,
+            error = %errors.render(),
             "admin site replication state"
         );
         // Something that never works must not repeat the whole sync for ever.

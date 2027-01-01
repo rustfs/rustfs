@@ -5413,7 +5413,7 @@ async fn edit_of_one_record_keeps_the_retry_entry_inner(admin_access_key: String
         .await
         .expect("add");
     let target = load_site_replication_state().await.expect("state").peers[&joining.site.peer.deployment_id].clone();
-    let offline = s3_error!(InternalError, "peer offline");
+    let offline = S3Error::with_message(S3ErrorCode::InternalError, "peer offline".to_string());
     enqueue_site_replication_retry_event_for_generation(&target, SITE_REPLICATION_PEER_EDIT_PATH, &offline, Some(1)).await;
     let missed = || async {
         let state = load_site_replication_state().await.expect("state");
