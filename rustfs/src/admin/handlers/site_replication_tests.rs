@@ -8078,9 +8078,9 @@ pub(super) async fn site_resync_env(prefix: &str) -> rustfs_test_utils::TestECSt
     env
 }
 
-/// Makes `bucket` with a target whose resync is `resync_id` in the saved state, while the target still names an earlier
-/// one. Returns the ARN of the target.
-pub(super) async fn admitted_site_resync_run(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, resync_id: &str) -> String {
+/// Makes `bucket` with a target that names an earlier resync, which the saved state does not have. Returns the ARN of the
+/// target.
+async fn wired_site_resync_bucket(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str) -> String {
     env.make_bucket(bucket, true).await;
     let arn = format!("arn:rustfs:replication::remote:{bucket}");
     let targets = BucketTargets {
@@ -8104,6 +8104,13 @@ pub(super) async fn admitted_site_resync_run(env: &rustfs_test_utils::TestECStor
     ] {
         metadata_sys::update(bucket, file, data).await.expect("wire the bucket");
     }
+    arn
+}
+
+/// Makes `bucket` with a target whose resync is `resync_id` in the saved state, while the target still names an earlier
+/// one. Returns the ARN of the target.
+pub(super) async fn admitted_site_resync_run(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, resync_id: &str) -> String {
+    let arn = wired_site_resync_bucket(env, bucket).await;
     current_replication_pool_handle()
         .expect("replication pool")
         .admit_bucket_resync(replication::resync_opts(bucket, arn.clone(), resync_id, None))
@@ -8375,6 +8382,36 @@ async fn a_repeated_cancel_of_a_site_resync_leaves_a_completed_bucket_alone() {
         assert_eq!(status.state, "canceled");
     });
     temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
+}
+
+/// A bucket in conflict waits for the run of another operation to end. If the saved state does not have that run, nothing
+/// ever ends it, and a site resync that went on waiting could neither be cancelled nor be followed by another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_site_resync_does_not_wait_for_a_conflict_with_a_lost_run() {
+    let env = site_resync_env("site_resync_lost_conflict").await;
+    let peer = PeerInfo::default();
+
+    let bucket = "conflict-with-a-lost-run";
+    let arn = wired_site_resync_bucket(&env, bucket).await;
+    let mut status = recorded_site_resync(bucket, &arn);
+    status.buckets[0] = start_site_bucket_resync(bucket, &arn, "run").await;
+    assert_eq!(status.buckets[0].status, "conflict", "{}", status.buckets[0].err_detail);
+    let status = refresh_site_resync_status(status, &peer).await;
+    assert_eq!(status.buckets[0].status, "failed");
+    let detail = &status.buckets[0].err_detail;
+    assert!(detail.contains("no longer exists"), "{detail}");
+    assert!(status.buckets[0].completed_at.is_some());
+    assert_eq!(status.state, "failed");
+
+    let bucket = "conflict-with-an-active-run";
+    let arn = admitted_site_resync_run(&env, bucket, "another").await;
+    let mut status = recorded_site_resync(bucket, &arn);
+    for request in ["the first status", "the second status"] {
+        status = refresh_site_resync_status(status, &peer).await;
+        assert_eq!(status.buckets[0].status, "conflict", "{request}");
+        assert!(site_resync_is_active(&status), "{request}");
+    }
 }
 
 /// The target of a bucket can still name an earlier run that has ended. Nobody can tell while the saved state cannot be

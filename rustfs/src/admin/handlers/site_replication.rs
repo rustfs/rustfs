@@ -6725,6 +6725,13 @@ fn refresh_site_resync_status_at(
                         _ if unfinished => {
                             *bucket = restart_site_bucket_resync(bucket, &status.resync_id, status.generation).await;
                         }
+                        // The saved state has lost the run that the bucket waits for, so nothing else ends the conflict.
+                        _ if bucket.status == "conflict" => {
+                            bucket.status = "failed".to_string();
+                            bucket.err_detail = "the resync operation that held the recorded target no longer exists".to_string();
+                            bucket.updated_at = Some(OffsetDateTime::now_utc());
+                            bucket.completed_at = bucket.updated_at;
+                        }
                         _ => {}
                     },
                     Err(err) => {
