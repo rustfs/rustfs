@@ -166,7 +166,7 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 
 | Knob | Default | Controls | Validating stage | Risk if enabled |
 | --- | --- | --- | --- | --- |
-| `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` | `off` (`crates/ecstore/src/set_disk/mod.rs`) | Switches the read path from `legacy_duplex` to the pull-based `ErasureDecodeReader` (`codec_streaming`) | `path="legacy_duplex"` vs `path="codec_streaming"` for `decode`/`emit`/`output_lock_wait`/`stripe_read` | Behavioral change to the read path |
+| `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` | `auto` (`crates/ecstore/src/set_disk/mod.rs`) | Switches the read path from `legacy_duplex` to the pull-based `ErasureDecodeReader` (`codec_streaming`). `auto` selects codec streaming only on erasure sets with at most two data shards and parity (1+1, 2+1, 2+2 layouts) for objects of at least 64 MiB; `on` forces every eligible object and `off` disables the path. | `path="legacy_duplex"` vs `path="codec_streaming"` for `decode`/`emit`/`output_lock_wait`/`stripe_read` | Behavioral change to the read path |
 | `RUSTFS_GET_CODEC_STREAMING_ENGINE` | `legacy` | `legacy` vs `rustfs` decode engine under the streaming reader | `reconstruct`/`decode` per `path` | Engine swap on a correctness-critical path |
 | `RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE` | `false` | Multipart objects on the streaming reader | Same, multipart cells | Wider format coverage |
 | `RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE` (+ `_MAX_SIZE`, `_FIRST_READER_SETUP`) | `false` / 512KiB | Prefer data-shard readers before parity | `stripe_read_first_shard`/`stripe_read_quorum` | Shard-selection order change |
@@ -226,7 +226,7 @@ Run each row as an independent cell. Baseline is the shipped default; candidate 
 
 | # | Knob | Baseline | Candidates | Signal metric | Judgement |
 | --- | --- | --- | --- | --- | --- |
-| G1 | codec streaming rollout | `off` | `on` (pct ramp 10/50/100) | `path="legacy_duplex"` vs `path="codec_streaming"` for `decode`/`emit`/`output_lock_wait`/`stripe_read` + throughput | streaming beats duplex on `decode`+`output_lock_wait` and byte-for-byte output matches → candidate for default |
+| G1 | codec streaming rollout | `auto` | `off`, `on` (pct ramp 10/50/100) | `path="legacy_duplex"` vs `path="codec_streaming"` for `decode`/`emit`/`output_lock_wait`/`stripe_read` + throughput | streaming beats duplex on `decode`+`output_lock_wait` and byte-for-byte output matches on a layout where auto still keeps the legacy reader → candidate to widen auto |
 | G2 | codec streaming engine | `legacy` | `rustfs` | `reconstruct`/`decode` per `path` | engine swap is neutral-or-better on CPU with identical bytes |
 | G3 | multipart streaming | `false` | `true` | multipart GET cells | only after G1 is stable on single-part |
 | G4 | data-blocks-first | `false` | `true` | `stripe_read_first_shard`/`stripe_read_quorum` | fewer shard reads without a correctness regression |

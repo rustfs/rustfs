@@ -20,8 +20,7 @@ use crate::admin::handlers::{
 use crate::storage::{
     helper::spawn_detached_mutation_owner,
     storage_api::{
-        ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com,
-        ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard, with_config_object_write_lock,
+        ECStore, contract::object::HTTPPreconditions, ecstore_object::WriteCommitGuard, with_config_object_write_lock,
     },
 };
 use rustfs_s3_types::s3_error;

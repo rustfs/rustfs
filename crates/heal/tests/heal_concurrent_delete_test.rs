@@ -172,6 +172,7 @@ impl HealStorageAPI for PausedTraversal {
         prefix: &str,
         token: Option<&str>,
         lifecycle: bool,
+        _emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         if token == Some(TAIL_TOKEN) {
             let tail = self.tail.lock().expect("enumerated page").take().expect("one pending tail");
@@ -181,7 +182,7 @@ impl HealStorageAPI for PausedTraversal {
         }
         let (page, next, truncated) = self
             .inner
-            .list_versions_for_heal_page_disk_walk(set, bucket, prefix, token, lifecycle)
+            .list_versions_for_heal_page_disk_walk(set, bucket, prefix, token, lifecycle, false)
             .await?;
         assert!(!truncated && next.is_none(), "the fixture must fit in one real disk-walk page");
         let (control, tail): (Vec<_>, Vec<_>) = page.into_iter().partition(|item| item.name == CONTROL);

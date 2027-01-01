@@ -1,11 +1,13 @@
 # KMS admin API contract
 
-**Use this when:** you are wiring a client (CLI, console, automation) to the KMS admin endpoints and need the IAM action, risk class, per-key scope, and key-listing paging rules for each route.
+For current operations use `rc admin kms status local` and the commands under `rc admin kms key --help`. For internal V5 clients, check the KMS service, diagnostics and key resources in [the V5 schema](../../rustfs/src/admin/openapi.v5.json). Use the management listener. Read the current resource revision before a conditional mutation and follow `nextPageToken` when listing keys.
 **Source of truth:** `rustfs/src/admin/route_policy.rs` (action and risk per route, asserted by `rustfs/src/admin/route_registration_test.rs`); `crates/kms/src/backends/mod.rs` (`DEFAULT_LIST_KEYS_PAGE_SIZE`, `MAX_LIST_KEYS_PAGE_SIZE`, `list_keys_page_size`); response shapes pinned by snapshots under `crates/kms/src/snapshots/` and `rustfs/src/admin/handlers/snapshots/`.
 
-The wire prefix is `/rustfs/admin/v3`. `GET /kms/status` and `GET /kms/service-status` return different response types; `capabilities` on `/kms/status` is additive and optional. The **Per-key** column says whether the route authorizes against the key it names (see [Per-key KMS authorization](kms-per-key-authorization.md)); `no` means the route matches any KMS resource in the caller's policy.
+## Historical client compatibility
 
-## Endpoint matrix
+The legacy wire prefix is `/rustfs/admin/v3`. `GET /kms/status` and `GET /kms/service-status` return different response types; `capabilities` on `/kms/status` is additive and optional. The **Per-key** column says whether the route authorizes against the key it names (see [Per-key KMS authorization](kms-per-key-authorization.md)); `no` means the route matches any KMS resource in the caller's policy.
+
+### Endpoint matrix
 
 | Method and endpoint | IAM action | Risk | Per-key | Notes |
 | --- | --- | --- | --- | --- |

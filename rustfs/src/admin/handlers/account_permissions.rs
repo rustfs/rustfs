@@ -545,7 +545,9 @@ fn missing_target(check: &PermissionCheck, action: Action) -> bool {
         }
         Action::AdminAction(_) => {
             let name = check.action.trim_start_matches("admin:");
-            let bucket_action = matches!(name, "SetTableBucket" | "GetTableBucket");
+            // An explicit empty bucket selects the ListTableBuckets account
+            // grant. An omitted bucket still probes potential scoped grants.
+            let bucket_action = name == "SetTableBucket" || (name == "GetTableBucket" && check.bucket.as_deref() != Some(""));
             let catalog_action = name.contains("Namespace")
                 || name.ends_with("Table")
                 || name.contains("TableMetadata")
@@ -978,6 +980,15 @@ mod tests {
     fn permission_queries_preserve_table_and_kms_resource_scopes() {
         crate::app::gating_test_env::run_large_stack_test("permission-query-scopes", || async {
             let (_directory, _store, iam, envelope, cred) = fixture().await;
+            let discovery = parse(serde_json::json!({"checks":[
+                {"id":"list","action":"admin:GetTableBucket","bucket":""},
+                {"id":"write","action":"admin:SetTableBucket","bucket":""},
+                {"id":"potential","action":"admin:GetTableBucket"}
+            ]}));
+            let actions = discovery.validate().expect("valid discovery checks");
+            assert!(!missing_target(&discovery.checks[0], actions[0]));
+            assert!(missing_target(&discovery.checks[1], actions[1]));
+            assert!(missing_target(&discovery.checks[2], actions[2]));
             let policy = rustfs_policy::policy::Policy::parse_config(
                 br#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"admin:DeleteTable","Resource":"arn:aws:s3:::warehouse/namespaces/ns/tables/one"},

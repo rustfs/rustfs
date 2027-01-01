@@ -35,7 +35,7 @@ use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 type VersionSnapshot = BTreeSet<(String, String, bool)>;
 
-async fn set_policy(env: &RustFSTestEnvironment, name: &str, policy: &Value) -> TestResult {
+async fn create_policy(env: &RustFSTestEnvironment, name: &str, policy: &Value) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
         &env.admin_url(),
@@ -52,7 +52,7 @@ async fn policy_user(env: &RustFSTestEnvironment, policy_name: &str, policy: Opt
     let secret = Uuid::new_v4().simple().to_string();
     admin_create_user(env, &username, &secret).await?;
     if let Some(policy) = policy {
-        set_policy(env, policy_name, &policy).await?;
+        create_policy(env, policy_name, &policy).await?;
     }
     admin_attach_user_policy_via(
         AdminTransport::Signed,
@@ -645,7 +645,7 @@ async fn force_delete_denied_historical_version_preserves_versions_and_markers()
     let user = policy_user(&env, "version-denier", Some(policy(&protected_version))).await?;
     let before = versions(&root, bucket, "folder/").await?;
     for version in [protected_version.as_str(), "null", marker_version] {
-        set_policy(&env, "version-denier", &policy(version)).await?;
+        crate::common::update_iam_policy(&env, "version-denier", &policy(version)).await?;
         assert_boxed_denied(force_delete(&user, bucket, "folder/").await);
         assert_eq!(
             versions(&root, bucket, "folder/").await?,
@@ -783,7 +783,7 @@ async fn force_delete_checks_every_version_page_before_mutation() -> TestResult 
         "a denial on the second page must preserve the first page too"
     );
 
-    set_policy(&env, "paged-deleter", &json!({"Version":"2012-10-17","Statement":[allow]})).await?;
+    crate::common::update_iam_policy(&env, "paged-deleter", &json!({"Version":"2012-10-17","Statement":[allow]})).await?;
     force_delete(&user, bucket, "folder/").await?;
     assert!(
         versions(&root, bucket, "folder/").await?.is_empty(),

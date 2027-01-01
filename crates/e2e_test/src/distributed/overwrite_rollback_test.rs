@@ -20,7 +20,7 @@ use super::harness::{
     TestResult, get_object_bytes, payload_for, put_object, s3_probe_client, s3_probe_error_code, unique_bucket, wait_for_ready,
     wait_until,
 };
-use crate::chaos::{census_object_version_on_disk, start_root_heal_when_control_ready};
+use crate::chaos::{census_object_version_on_disk, start_heal_job};
 use crate::common::{ClusterTopology, RustFSTestClusterEnvironment, init_logging};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -400,12 +400,16 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     // converges all 6 drives across remote nodes to V2 and consumes backups/receipts.
     let nonrec_heal_body =
         r#"{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
-    let heal_url_single = format!(
-        "{}/rustfs/admin/v3/heal/{bucket}/{key_admin_single}?forceStart=true",
-        env.cluster.nodes[0].admin_url()
-    );
-    start_root_heal_when_control_ready(&heal_url_single, nonrec_heal_body, &env.cluster.access_key, &env.cluster.secret_key)
-        .await?;
+    start_heal_job(
+        &env.cluster.nodes[0].admin_url(),
+        Some(&bucket),
+        Some(key_admin_single),
+        nonrec_heal_body,
+        true,
+        &env.cluster.access_key,
+        &env.cluster.secret_key,
+    )
+    .await?;
 
     wait_until(
         Duration::from_secs(60),
@@ -434,11 +438,16 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     // Verify (a2): recursive admin heal (no prior GET) converges all 6 drives to V2 and consumes backups/receipts.
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
-    let heal_url_a = format!(
-        "{}/rustfs/admin/v3/heal/{bucket}/{key_a}?forceStart=true",
-        env.cluster.nodes[0].admin_url()
-    );
-    start_root_heal_when_control_ready(&heal_url_a, heal_body, &env.cluster.access_key, &env.cluster.secret_key).await?;
+    start_heal_job(
+        &env.cluster.nodes[0].admin_url(),
+        Some(&bucket),
+        Some(key_a),
+        heal_body,
+        true,
+        &env.cluster.access_key,
+        &env.cluster.secret_key,
+    )
+    .await?;
 
     wait_until(
         Duration::from_secs(60),

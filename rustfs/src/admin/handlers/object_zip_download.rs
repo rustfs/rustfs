@@ -65,7 +65,7 @@ use uuid::Uuid;
 
 #[path = "object_zip_download_v5.rs"]
 mod v5;
-pub(super) use v5::CreateObjectZipDownloadV5Handler;
+pub(super) use v5::{CreateObjectZipDownloadV5Handler, read_private};
 
 // A v1 ticket cannot identify a recreated bucket. During a rolling upgrade
 // each version must reject tickets issued by the other version.
@@ -1054,24 +1054,27 @@ impl Operation for DownloadObjectZipHandler {
         if download_identity_generation(&req, &record.req_info).await? != record.identity_generation {
             return Err(s3_error!(AccessDenied));
         }
-        let _token_id = &record.id;
-        let prepared = prepare_zip_download_archive(&record).await?;
-        let body = build_zip_stream_body(prepared);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(&format!(
-                "attachment; filename=\"{}\"",
-                sanitize_content_disposition_filename(record.request.filename.as_deref().unwrap_or("download.zip"))
-            ))
-            .map_err(|e| s3_error!(InternalError, "invalid download filename: {}", e))?,
-        );
-
-        Ok(AdminResponse::with_headers(StatusCode::OK, body, headers))
+        zip_response(record).await
     }
+}
+
+async fn zip_response(record: ObjectZipDownloadToken) -> S3Result<AdminResponse> {
+    let prepared = prepare_zip_download_archive(&record).await?;
+    let body = build_zip_stream_body(prepared);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!(
+            "attachment; filename=\"{}\"",
+            sanitize_content_disposition_filename(record.request.filename.as_deref().unwrap_or("download.zip"))
+        ))
+        .map_err(|e| s3_error!(InternalError, "invalid download filename: {}", e))?,
+    );
+
+    Ok(AdminResponse::with_headers(StatusCode::OK, body, headers))
 }
 
 fn sanitize_content_disposition_filename(filename: &str) -> String {

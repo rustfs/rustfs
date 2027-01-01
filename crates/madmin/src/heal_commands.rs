@@ -111,8 +111,19 @@ impl DeleteRecoveryStatus {
     }
 }
 
+/// Local scheduling evidence only. A missing observation keeps set-level backoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadQuorumFailureScope {
+    #[default]
+    Unknown,
+    Object,
+    ErasureSet,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HealResultItem {
+    #[serde(skip)]
+    pub read_quorum_failure_scope: ReadQuorumFailureScope,
     /// Only the coordinator's authenticated full scan may set this. Transported
     /// or old-peer results default to unproven and cannot advance heal receipts.
     #[serde(skip)]
@@ -208,6 +219,18 @@ impl HealResultItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_quorum_failure_scope_stays_local() {
+        let item = HealResultItem {
+            read_quorum_failure_scope: ReadQuorumFailureScope::Object,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(item).expect("serialize local result");
+        assert_eq!(json, serde_json::to_value(HealResultItem::default()).expect("default wire result"));
+        let decoded: HealResultItem = serde_json::from_value(json).expect("decode without scheduling hint");
+        assert_eq!(decoded.read_quorum_failure_scope, ReadQuorumFailureScope::Unknown);
+    }
 
     #[test]
     fn delete_recovery_status_preserves_partial_results_and_legacy_shape() {

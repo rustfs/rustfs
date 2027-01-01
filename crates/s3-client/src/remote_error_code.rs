@@ -25,9 +25,9 @@ use std::fmt;
 /// A remote error code: either one of the codes the legacy client named, in its
 /// canonical spelling, or any other text, kept verbatim.
 ///
-/// The split matters to callers: the tier path reports an unrecognized code as
-/// `ResponseInterrupted`, and a code read from `x-minio-error-code` is never
-/// recognized, so it does not compare equal to the named code of the same text.
+/// The tier path masks custom codes as `ResponseInterrupted` except for exact
+/// retry-list matches on DELETE. Codes from `x-minio-error-code` remain custom
+/// and do not compare equal to the named code of the same text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteErrorCode(Repr);
 

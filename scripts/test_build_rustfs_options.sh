@@ -238,7 +238,23 @@ done
 (
   cd "$PROJECT_DIR"
   mkdir -p rustfs/static
-  touch rustfs/static/index.html
+  mkdir -p scripts/release
+  cp "$ROOT_DIR/scripts/release/"{candidate,console_assets}.py scripts/release/
+  printf '<html></html>\n' > rustfs/static/index.html
+  printf '%s\n' /rustfs/admin/v5/apiCapabilities /rustfs/admin/v5/account:checkPermissions \
+    /rustfs/admin/auth/v5/oidc > rustfs/static/app.js
+  printf '%s\n' /rustfs/admin/v3/info > rustfs/static/stale.js
+  if PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/stale.log" ./build-rustfs.sh --dev --skip-verification \
+      >"$TMP_DIR/stale-console.log" 2>&1; then
+    echo "The build accepted an incompatible Console" >&2
+    exit 1
+  fi
+  grep -q 'legacy Admin dependency' "$TMP_DIR/stale-console.log"
+  test ! -s "$TMP_DIR/stale.log"
+  rm rustfs/static/stale.js
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$TMP_DIR/embedded.log" ./build-rustfs.sh --dev --skip-verification \
+    --output-dir "$TMP_DIR/embedded" >/dev/null
+  grep -Eq -- '-p rustfs --bin rustfs( |$)' "$TMP_DIR/embedded.log"
   unset SKIP_BUILD
   export PATH="$BIN_DIR:$PATH"
   CARGO_LOG="$TMP_DIR/run-sh.log" bash "$ROOT_DIR/scripts/run.sh" > /dev/null

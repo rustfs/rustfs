@@ -406,6 +406,9 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
                     .await;
 
                     let (_, post_mut_entry) = fixture.index_entry(&index_arn).await;
+                    let checkpoint = LanceManifestAdapter::<Backend>::text_build_checkpoint(post_mut_entry.head().format_descriptor())
+                        .expect("decode checkpoint")
+                        .expect("pending text build after concurrent mutations");
                     let (w1, w2) = tokio::join!(
                         maintenance::run_text_build_batch(fixture.app.clone(), catalog.clone(), &post_mut_entry),
                         maintenance::run_text_build_batch(fixture.app.clone(), catalog.clone(), &post_mut_entry)
@@ -425,17 +428,23 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
                     assert_eq!(
                         worker_outcomes
                             .iter()
-                            .filter(|r| matches!(
-                                r,
+                            .filter(|r| match r {
                                 Ok(VectorMaintenanceWorkerResult::Skipped(
                                     VectorMaintenanceNotEligible::ResourceChanged
                                 )) | Err(crate::table_catalog::VectorMaintenanceExecutionError::Catalog(
                                     crate::table_catalog::TableCatalogStoreError::LockUnavailable { .. }
-                                ))
-                            ))
+                                )) => true,
+                                Ok(VectorMaintenanceWorkerResult::TextRetry {
+                                    resource,
+                                    checkpoint: pending,
+                                    diagnostic: None,
+                                    ..
+                                }) => *pending == checkpoint && resource.identity().is_ok_and(|id| id == resource_id),
+                                _ => false,
+                            })
                             .count(),
                         1,
-                        "losing competing TextBuild worker must be fenced out via ResourceChanged or text-build.lock: {worker_outcomes:?}"
+                        "competing TextBuild worker must skip, lose the lock or defer the same batch: {worker_outcomes:?}"
                     );
 
                     // Simulate server restart: fresh `ServerContextSlot` with zero in-memory notifications recovers

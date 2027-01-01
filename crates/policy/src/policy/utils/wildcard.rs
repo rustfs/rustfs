@@ -17,7 +17,7 @@ where
     P: AsRef<str>,
     N: AsRef<str>,
 {
-    inner_match(pattern, name, true)
+    rustfs_utils::string::match_simple(pattern.as_ref(), name.as_ref())
 }
 
 pub fn is_match<P, N>(pattern: P, name: N) -> bool
@@ -25,7 +25,7 @@ where
     P: AsRef<str>,
     N: AsRef<str>,
 {
-    inner_match(pattern, name, false)
+    rustfs_utils::string::match_pattern(pattern.as_ref(), name.as_ref())
 }
 
 #[allow(
@@ -54,133 +54,6 @@ where
     }
 
     text.as_ref().len() <= pattern.as_ref().len()
-}
-
-#[inline]
-fn inner_match(pattern: impl AsRef<str>, name: impl AsRef<str>, simple: bool) -> bool {
-    let (pattern, name) = (pattern.as_ref(), name.as_ref());
-
-    if pattern.is_empty() {
-        return pattern == name;
-    }
-
-    if pattern == "*" {
-        return true;
-    }
-
-    deep_match(pattern.as_bytes(), name.as_bytes(), simple)
-}
-
-fn deep_match(mut pattern: &[u8], mut name: &[u8], simple: bool) -> bool {
-    // Fast path: match literal and `?` prefix without heap allocation.
-    while let Some(&p) = pattern.first() {
-        match p {
-            b'*' => break,
-            b'?' => {
-                if name.is_empty() {
-                    return simple;
-                }
-                name = &name[1..];
-                pattern = &pattern[1..];
-            }
-            _ => {
-                if name.first() != Some(&p) {
-                    return false;
-                }
-                name = &name[1..];
-                pattern = &pattern[1..];
-            }
-        }
-    }
-
-    if pattern.is_empty() {
-        return name.is_empty();
-    }
-
-    // Collapse consecutive leading `*` tokens; a trailing run matches everything.
-    while pattern.first() == Some(&b'*') {
-        pattern = &pattern[1..];
-    }
-    if pattern.is_empty() {
-        return true;
-    }
-
-    // Allocation-free fast paths when no further `*` remains in the pattern.
-    if !pattern.contains(&b'*') {
-        if !pattern.contains(&b'?') {
-            return name.ends_with(pattern);
-        }
-        if !simple {
-            return name.len() >= pattern.len()
-                && pattern
-                    .iter()
-                    .zip(&name[name.len() - pattern.len()..])
-                    .all(|(&p, &c)| p == b'?' || p == c);
-        }
-    }
-
-    star_match(pattern, name, simple)
-}
-
-/// Iteratively matches the remainder of a pattern immediately following a `*`.
-///
-/// Maintains reachable positions in `name` (`O(name.len())` space independent of
-/// `pattern.len()`) and collapses consecutive `*` tokens in `O(1)` each, avoiding
-/// both exponential backtracking and recursion stack growth.
-fn star_match(pattern: &[u8], name: &[u8], simple: bool) -> bool {
-    let n = name.len();
-    // dp[j]: the pattern prefix processed so far (starting from the leading `*`)
-    // matches `name[..j]`.
-    let mut dp = vec![true; n + 1];
-    let mut prev_was_star = true;
-
-    for &p in pattern {
-        match p {
-            b'*' => {
-                if prev_was_star {
-                    continue;
-                }
-                prev_was_star = true;
-                let Some(first) = dp.iter().position(|&matched| matched) else {
-                    return false;
-                };
-                dp[first..].fill(true);
-            }
-            b'?' => {
-                prev_was_star = false;
-                // In simple mode, reaching `?` when `name` is exhausted accepts
-                // whatever follows in `pattern`.
-                if simple && dp[n] {
-                    return true;
-                }
-                let mut any = false;
-                for j in (1..=n).rev() {
-                    let matched = dp[j - 1];
-                    dp[j] = matched;
-                    any |= matched;
-                }
-                dp[0] = false;
-                if !any {
-                    return false;
-                }
-            }
-            literal => {
-                prev_was_star = false;
-                let mut any = false;
-                for j in (1..=n).rev() {
-                    let matched = dp[j - 1] && name[j - 1] == literal;
-                    dp[j] = matched;
-                    any |= matched;
-                }
-                dp[0] = false;
-                if !any {
-                    return false;
-                }
-            }
-        }
-    }
-
-    dp[n]
 }
 
 #[cfg(test)]

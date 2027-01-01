@@ -1789,3 +1789,125 @@ async fn conditional_cycle_reset_uses_the_original_fences_and_preserves_usage() 
     // 41. A full usage rebuild would replace it with a bootstrap marker.
     assert_reset_fences(&store).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn startup_recovery_retries_transient_intents_and_cleanup_until_recovered() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let ctx = CancellationToken::new();
+    let intent_attempts = Arc::new(AtomicUsize::new(0));
+    let cleanup_attempts = Arc::new(AtomicUsize::new(0));
+    let wake_called = Arc::new(AtomicBool::new(false));
+
+    let ia = Arc::clone(&intent_attempts);
+    let ca = Arc::clone(&cleanup_attempts);
+    let wc = Arc::clone(&wake_called);
+
+    run_scanner_startup_recovery_with_retry(
+        ctx,
+        ScannerStartupRecoveryPlan {
+            intents_pending: true,
+            cleanup_pending: true,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+        },
+        move || {
+            let ia = Arc::clone(&ia);
+            async move {
+                let n = ia.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    Err(ScannerError::Other("transient recovery intent list timeout".to_string()))
+                } else {
+                    Ok(2)
+                }
+            }
+        },
+        move || {
+            let ca = Arc::clone(&ca);
+            async move {
+                let n = ca.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 2 {
+                    Err(ScannerError::Other("scanner leader lock is busy".to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+        },
+        move || {
+            wc.store(true, Ordering::SeqCst);
+        },
+    )
+    .await;
+
+    assert_eq!(intent_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(cleanup_attempts.load(Ordering::SeqCst), 2);
+    assert!(wake_called.load(Ordering::SeqCst), "cleanup recovery must wake scanner supervisor");
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_recovery_does_not_spin_on_permanent_invalid_cleanup_marker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = CancellationToken::new();
+    let cleanup_attempts = Arc::new(AtomicUsize::new(0));
+    let ca = Arc::clone(&cleanup_attempts);
+
+    run_scanner_startup_recovery_with_retry(
+        ctx,
+        ScannerStartupRecoveryPlan {
+            intents_pending: false,
+            cleanup_pending: true,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+        },
+        || async { Ok(0) },
+        move || {
+            let ca = Arc::clone(&ca);
+            async move {
+                ca.fetch_add(1, Ordering::SeqCst);
+                Err(ScannerError::Other(
+                    "pending scanner cleanup marker is invalid: malformed json".to_string(),
+                ))
+            }
+        },
+        || {},
+    )
+    .await;
+
+    assert_eq!(
+        cleanup_attempts.load(Ordering::SeqCst),
+        1,
+        "permanent corrupt cleanup marker must not retry endlessly"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn enabled_scanner_startup_resumes_cleanup_pending_marker_automatically() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    // Write a durable "cleanup-pending" recovery marker simulating a crash
+    // midway through an operator-authorized reset before restart with scanner enabled.
+    seed_cleanup(&store, "cleanup-pending").await;
+
+    let ctx = CancellationToken::new();
+    let handle = init_scanner_with_recovery(ctx.clone(), store.clone(), true)
+        .await
+        .expect("enabled scanner task handle");
+
+    // Verify cleanup-pending marker was actually resumed and cleared (not left Blocked!).
+    let marker_after = read_scanner_cleanup_marker(store.clone(), &ctx)
+        .await
+        .expect("inspect cleanup marker after enabled startup");
+    assert!(
+        marker_after.is_none(),
+        "enabled scanner startup must resume and clear cleanup-pending marker instead of staying Blocked, got {marker_after:?}"
+    );
+    assert_ne!(
+        scanner_cycle_recovery_status().state,
+        "cleanup-pending",
+        "scanner recovery status must not remain stuck in cleanup-pending"
+    );
+
+    ctx.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}

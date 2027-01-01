@@ -192,7 +192,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$CANDIDATE_MANIFEST" ]]; then
-            gh api repos/rustfs/console/releases/latest > console-release.json
             rustup update stable --no-self-update
           fi
           python3 - <<'PYINPUT'
@@ -204,11 +203,30 @@ jobs:
               frozen = candidate.validate_inputs(json.loads(raw))
               console, toolchain = frozen['console'], frozen['toolchain']
           else:
-              console = candidate.console_asset(candidate.read_json('console-release.json'))
+              console = candidate.pinned_console(os.environ['GITHUB_SHA'])
               toolchain = subprocess.check_output(['rustc', '+stable', '--version'], text=True).split()[1]
           candidate.emit_output('console', json.dumps(console, separators=(',', ':')))
           candidate.emit_output('toolchain', toolchain)
           PYINPUT
+
+      - name: Set up Node for the pinned Console
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build the Console for the selected source
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        run: python3 scripts/release/console_assets.py --source-sha "$GITHUB_SHA"
+      - name: Share the verified Console with all target builds
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: admin-v5-console
+          path: rustfs/static/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 2
 
   # Build RustFS binaries
   prepare-platform-matrix:
@@ -371,8 +389,15 @@ jobs:
           install-fast-linker: ${{ matrix.target == 'aarch64-unknown-linux-musl' }}
           install-test-tools: 'false'
 
-      - name: Download static console assets
-        if: steps.reuse.outputs.reused != 'true'
+      - name: Install verified Console assets
+        if: steps.reuse.outputs.reused != 'true' && fromJSON(needs.prepare-build-inputs.outputs.console).commit != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: admin-v5-console
+          path: rustfs/static
+
+      - name: Install the frozen Console release
+        if: steps.reuse.outputs.reused != 'true' && fromJSON(needs.prepare-build-inputs.outputs.console).commit == ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -395,6 +420,7 @@ jobs:
           if not (destination / 'index.html').is_file():
               raise SystemExit('Console archive has no index.html')
           PYCONSOLE
+          python3 scripts/release/console_assets.py --check
 
       - name: Build RustFS
         if: steps.reuse.outputs.reused != 'true'
@@ -862,6 +888,7 @@ jobs:
           api_port="$(find_free_port)"
           console_port="$(find_free_port)"
           console_url="http://127.0.0.1:${console_port}/rustfs/console/"
+          export RUSTFS_ADMIN_LEGACY_ON_S3=false
 
           "$package_dir/rustfs" server \
             --address "127.0.0.1:${api_port}" \
@@ -875,6 +902,7 @@ jobs:
           for _ in {1..40}; do
             response="$(curl --silent --output /dev/null --write-out '%{http_code} %{content_type}' "$console_url" || true)"
             if [[ "$response" == 200\ text/html* ]]; then
+              python3 scripts/release/console_assets.py --verify-endpoint "http://127.0.0.1:${console_port}"
               exit 0
             fi
             sleep 0.25

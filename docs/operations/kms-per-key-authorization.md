@@ -44,10 +44,10 @@ They express separation of duties: `KMSKeyAdministrator` can disable or delete a
 
 None of the three grants `kms:Configure`, `kms:ServiceControl`, `kms:ClearCache`, `kms:Backup` or `kms:Restore`. Those act on the KMS service or on the material of every key at once, which is a cluster-administration power rather than a key-management one; they stay with `consoleAdmin`. Key creation currently shares `kms:Configure` with backend configuration, so creating keys is a `consoleAdmin` operation too.
 
-The templates carry no S3 or admin grants, so combine one with a data-plane policy. Policy mappings accept a comma-separated list:
+The templates grant no S3 access. To add the two policies to an existing test user, check the direct assignments first and preserve any unrelated policies.
 
-```
-PUT /rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite,KMSKeyUser&userOrGroup=app-writer&isGroup=false
+```bash
+rc admin policy attach local readwrite,KMSKeyUser --user app-writer
 ```
 
 They are also unscoped (`arn:aws:kms:::*`) so they behave like the other canned policies. For least privilege, copy one and narrow it per workload:
@@ -74,7 +74,7 @@ They are also unscoped (`arn:aws:kms:::*`) so they behave like the other canned 
 
 ### Admin endpoints
 
-Every `/rustfs/admin/v3/kms/...` endpoint that names a key authorizes against that key. The identifier is taken from the request body's `key_id`, falling back to the `keyId` query parameter. An endpoint that names no key (for example `GET /rustfs/admin/v3/kms/keys`) matches any KMS resource in the policy, as before.
+V5 key operations authorize against the target key. Listing keys uses a collection permission. Verify access to a named key separately under the intended workload identity.
 
 This plane is always on. It needs no migration: a policy that never mentioned a KMS resource keeps matching every key.
 

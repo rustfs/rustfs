@@ -16,6 +16,7 @@ use crate::admin::auth::{
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query, valid_id};
 use crate::admin::handlers::site_resync_v5::check_context;
+use hmac::{Hmac, KeyInit, Mac};
 use http::{StatusCode, Uri};
 use rustfs_policy::policy::action::Action;
 use rustfs_s3_types::s3_error;
@@ -92,7 +93,9 @@ impl StatusQuery {
         ];
         let mut fields = selected.iter().filter_map(|(k, v)| v.map(|v| (*k, v)));
         let Some((kind, id)) = fields.next() else {
-            return Ok(Uri::from_static("/?buckets=true&policies=true&users=true&groups=true"));
+            return Ok(Uri::from_static(
+                "/?buckets=true&policies=true&users=true&groups=true&ilm-expiry-rules=true",
+            ));
         };
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         if fields.next().is_none() {
@@ -242,14 +245,77 @@ fn identity(result: &mut Value, local: Option<&str>, access: &Access) {
     }
 }
 
+// Only expose aggregate work on the health view. The retry queue can
+// contain raw errors and peer payloads that do not belong on this wire.
+fn operation_summary(state: &SiteReplicationState, local: Option<&str>, access: &Access) -> Option<Value> {
+    if !access.queue || !access.identity {
+        return None;
+    }
+    let peer = local.and_then(|id| state.peers.get(id));
+    if state.enabled() && peer.is_none() {
+        return None;
+    }
+    let failed = state.retry_queue.iter().filter(|event| event.failed).count();
+    let mut summary = json!({
+        "pendingRetries": (state.retry_queue.len() - failed).to_string(),
+        "failedRetries": failed.to_string(),
+    });
+    // A durable removal receipt can retain a historical account identifier
+    // after the last peer has left. It is not an active replicator.
+    if state.enabled() && !state.service_account_access_key.is_empty() {
+        summary["serviceAccountFingerprint"] =
+            json!(faster_hex::hex_string(&Sha256::digest(state.service_account_access_key.as_bytes())));
+    }
+    if let Some(pending) = peer.and_then(|peer| super::pending_operation_for_state(state, peer)) {
+        summary["pendingOperation"] = json!({"kind": pending.operation, "id": pending.id});
+    } else if operation_pending(state) {
+        summary["pendingOperation"] = json!({"kind": "PENDING"});
+    }
+    Some(summary)
+}
+
+fn operation_pending(state: &SiteReplicationState) -> bool {
+    state.removal_pending()
+        || state.pending_rotation.is_some()
+        || super::pending_endpoint_refresh(state).is_some()
+        || super::add_v5::has_running_addition(state)
+}
+
+// A local deployment ID alone cannot prove both members joined the same group.
+// Expose only an equality token and aggregate flags, never credentials or errors.
+fn consistency(result: &mut Value, state: &SiteReplicationState, rights: &Access, secret: Option<&str>) -> S3Result<()> {
+    if rights.identity && rights.queue {
+        let mut summary = json!({
+            "operationPending":operation_pending(state),
+            "retryQueueEmpty":state.retry_queue.is_empty(),
+        });
+        // Every group uses the same account name. Only the IAM credential distinguishes rotations.
+        if !state.service_account_access_key.is_empty()
+            && let Some(secret) = secret.filter(|value| !value.is_empty())
+        {
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| s3_error!(ServiceUnavailable))?;
+            mac.update(b"rustfs:site-account:v1\0");
+            mac.update(state.service_account_access_key.as_bytes());
+            summary["accountRevision"] = json!(format!("\"{}\"", faster_hex::hex_string(&mac.finalize().into_bytes())));
+        }
+        result["consistency"] = summary;
+    }
+    Ok(())
+}
+
 type Inventories = BTreeMap<String, SRInfo>;
 
-async fn inventories(state: &SiteReplicationState, local: &PeerInfo, q: &StatusQuery) -> S3Result<Inventories> {
+async fn inventories(
+    state: &SiteReplicationState,
+    local: &PeerInfo,
+    q: &StatusQuery,
+    secret: Option<&str>,
+) -> S3Result<Inventories> {
     let uri = q.inventory_uri()?;
     let opts = sr_status_options(&uri);
     let here = filter_sr_info(build_sr_info(state, local).await?, &opts);
     let mut result = BTreeMap::from([(local.deployment_id.clone(), here)]);
-    let Ok(secret) = site_replicator_service_account_secret(&state.service_account_access_key).await else {
+    let Some(secret) = secret else {
         return Ok(result);
     };
     let selected: Vec<_> = state
@@ -260,7 +326,7 @@ async fn inventories(state: &SiteReplicationState, local: &PeerInfo, q: &StatusQ
     for peers in selected.chunks(8) {
         let jobs = peers
             .iter()
-            .map(|peer| tokio::time::timeout(Duration::from_secs(5), fetch_peer_sr_info(peer, state, &secret, &uri)));
+            .map(|peer| tokio::time::timeout(Duration::from_secs(5), fetch_peer_sr_info(peer, state, secret, &uri)));
         for (peer, answer) in peers.iter().zip(futures::future::join_all(jobs).await) {
             if let Ok(Ok(info)) = answer
                 && info.deployment_id == peer.deployment_id
@@ -395,6 +461,7 @@ async fn status(
     q: StatusQuery,
     access: &Access,
     etag: &Value,
+    secret: Option<&str>,
 ) -> S3Result<Value> {
     let size = page_size(q.page_size.as_deref())?;
     if q.site.as_ref().is_some_and(|id| !state.peers.contains_key(id)) {
@@ -408,7 +475,7 @@ async fn status(
     let here = local
         .and_then(|id| state.peers.get(id))
         .ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    let sources = inventories(state, here, &q).await?;
+    let sources = inventories(state, here, &q, secret).await?;
     let mut peers = Vec::new();
     let mut unreachable = Vec::new();
     for id in state
@@ -437,6 +504,15 @@ async fn status(
     let (rows, next) = page(snapshot, cursor, size, &drift)?;
     let mut result = json!({"name":"siteReplication/status","state":summary,"sampleTime":sampled,
         "unreachable":unreachable, "peers":peers,"drift":rows});
+    if access.queue && q.bucket.is_none() && q.user.is_none() && q.group.is_none() && q.policy.is_none() && q.site.is_none() {
+        result["inventoryMaxima"] = json!({
+            "buckets": sources.values().map(|i| i.buckets.len()).max().unwrap_or_default().to_string(),
+            "users": sources.values().map(|i| i.user_info_map.len()).max().unwrap_or_default().to_string(),
+            "groups": sources.values().map(|i| i.group_desc_map.len()).max().unwrap_or_default().to_string(),
+            "policies": sources.values().map(|i| i.policies.len()).max().unwrap_or_default().to_string(),
+            "ilmExpiryRules": sources.values().map(|i| i.ilm_expiry_rules.len()).max().unwrap_or_default().to_string(),
+        });
+    }
     if let Some(position) = next {
         result["nextPageToken"] = json!(scope.encode(&position)?);
     }
@@ -470,14 +546,26 @@ async fn read(req: AdminRequest, detail: bool) -> S3Result<AdminResponse> {
     // The v3 helper also accepts an endpoint-derived fallback. It is not
     // evidence of the local deployment and must not be used for v5 attribution.
     let local = current_deployment_id().filter(|id| state.peers.contains_key(id));
+    // Use one IAM observation for both the peer requests and the convergence token.
+    let secret = if health && state.enabled() && !state.service_account_access_key.is_empty() {
+        site_replicator_service_account_secret(&state.service_account_access_key)
+            .await
+            .ok()
+    } else {
+        None
+    };
     if detail {
-        result = status(&req, &state, local.as_deref(), q, &rights, &result["etag"]).await?;
+        result = status(&req, &state, local.as_deref(), q, &rights, &result["etag"], secret.as_deref()).await?;
     } else if health {
         identity(&mut result, local.as_deref(), &rights);
+        if let Some(summary) = operation_summary(&state, local.as_deref(), &rights) {
+            result["operationSummary"] = summary;
+        }
+        consistency(&mut result, &state, &rights, secret.as_deref())?;
         if !state.enabled() {
             result["healthStatus"] = json!({"state":"NOT_CONFIGURED"});
         } else {
-            match status(&req, &state, local.as_deref(), q, &rights, &result["etag"]).await {
+            match status(&req, &state, local.as_deref(), q, &rights, &result["etag"], secret.as_deref()).await {
                 Ok(value) => {
                     result["healthStatus"] = json!({"state":"AVAILABLE","sampleTime":value["sampleTime"]});
                     result["health"] = value;
@@ -536,6 +624,30 @@ mod tests {
     #[test]
     fn site_topology_excludes_health_and_secrets_and_never_guesses_local_identity() {
         let mut state = state();
+        let monitor = Access {
+            identity: true,
+            queue: true,
+            resync: false,
+        };
+        assert_eq!(
+            operation_summary(&state, Some("east"), &monitor),
+            Some(
+                json!({"pendingRetries":"0","failedRetries":"0","serviceAccountFingerprint":faster_hex::hex_string(&Sha256::digest(b"internal-service"))})
+            )
+        );
+        assert_eq!(operation_summary(&state, None, &monitor), None);
+        assert_eq!(operation_summary(&state, Some("east"), &Access { queue: false, ..monitor }), None);
+        assert_eq!(
+            operation_summary(
+                &state,
+                Some("east"),
+                &Access {
+                    identity: false,
+                    ..monitor
+                }
+            ),
+            None
+        );
         let original = topology(&state, &BTreeMap::new()).unwrap();
         let mut result = original.clone();
         assert_eq!(result["sites"][0]["name"], "replicationSites/east");
@@ -568,6 +680,58 @@ mod tests {
         let disabled = topology(&SiteReplicationState::default(), &BTreeMap::new()).unwrap();
         assert_eq!(disabled["enabled"], false);
         assert!(disabled.get("health").is_none());
+    }
+
+    #[test]
+    fn site_consistency_requires_both_permissions_and_never_returns_credentials_or_errors() {
+        let mut state = state();
+        state.service_account_access_key = super::super::SITE_REPLICATOR_SERVICE_ACCOUNT.into();
+        let secret = Some("current-iam-secret");
+        let mut result = json!({});
+        for (identity, queue) in [(false, false), (true, false), (false, true)] {
+            consistency(
+                &mut result,
+                &state,
+                &Access {
+                    identity,
+                    queue,
+                    resync: false,
+                },
+                secret,
+            )
+            .unwrap();
+            assert!(result.get("consistency").is_none());
+        }
+        let rights = Access {
+            identity: true,
+            queue: true,
+            resync: false,
+        };
+        consistency(&mut result, &SiteReplicationState::default(), &rights, secret).unwrap();
+        assert_eq!(result["consistency"], json!({"operationPending":false,"retryQueueEmpty":true}));
+        consistency(&mut result, &state, &rights, secret).unwrap();
+        let token = result["consistency"]["accountRevision"].as_str().unwrap().to_owned();
+        assert!(!result.to_string().contains(&state.service_account_access_key));
+        assert!(!result.to_string().contains("current-iam-secret"));
+        assert!(!result.to_string().contains("private-service"));
+        state.retry_queue.push(SiteReplicationRetryEvent {
+            last_error: "private-error".into(),
+            failed: true,
+            ..Default::default()
+        });
+        consistency(&mut result, &state, &rights, secret).unwrap();
+        assert_eq!(result["consistency"]["accountRevision"], token);
+        assert_eq!(result["consistency"]["retryQueueEmpty"], false);
+        assert!(!result.to_string().contains("private-error"));
+        consistency(&mut result, &state, &rights, Some("rotated-iam-secret")).unwrap();
+        assert_ne!(result["consistency"]["accountRevision"], token);
+        for unavailable in [None, Some("")] {
+            consistency(&mut result, &state, &rights, unavailable).unwrap();
+            assert!(result["consistency"].get("accountRevision").is_none());
+        }
+        state.service_account_access_key = "new-identity".into();
+        consistency(&mut result, &state, &rights, secret).unwrap();
+        assert_ne!(result["consistency"]["accountRevision"], token);
     }
 
     #[test]
