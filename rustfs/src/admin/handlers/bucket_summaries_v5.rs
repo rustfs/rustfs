@@ -409,6 +409,33 @@ pub(super) fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> 
     format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
+pub(super) async fn inventory_bucket_names(store: &ECStore) -> S3Result<impl Iterator<Item = String> + use<>> {
+    let listing = timeout(
+        Duration::from_secs(5),
+        store.list_bucket_for_scanner(&BucketOptions {
+            no_metadata: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .map_err(|_| s3_error!(ServiceUnavailable))?
+    .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if !listing.topology_complete
+        && (listing.divergent_buckets.is_empty()
+            || listing
+                .divergent_buckets
+                .iter()
+                .any(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
+    {
+        return Err(s3_error!(ServiceUnavailable, "Bucket inventory incomplete"));
+    }
+    Ok(listing
+        .buckets
+        .into_iter()
+        .map(|entry| entry.name)
+        .filter(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
+}
+
 #[async_trait::async_trait]
 impl Operation for ListBucketSummariesV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -436,36 +463,10 @@ impl Operation for ListBucketSummariesV5Handler {
         let generation = store.topology_generation();
         let sys = store.instance_bucket_metadata_sys().await.ok();
         let metadata_generation = sys.as_ref().and_then(|sys| sys.summary_generation(&store));
-        // Discovery returns volume names and creation times without fetching
-        // per-bucket metadata. As in S3 ListBuckets, vector storage is private.
-        let listing = timeout(
-            Duration::from_secs(5),
-            store.list_bucket_for_scanner(&BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .map_err(|_| s3_error!(ServiceUnavailable))?
-        .map_err(|_| s3_error!(ServiceUnavailable))?;
-        if !listing.topology_complete
-            && (listing.divergent_buckets.is_empty()
-                || listing
-                    .divergent_buckets
-                    .iter()
-                    .any(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
-        {
-            return Err(s3_error!(ServiceUnavailable, "Bucket inventory incomplete"));
-        }
-        let mut entries = listing
-            .buckets
-            .into_iter()
-            .filter(|entry| !BucketMetadata::is_canonical_vector_storage_bucket_id(&entry.name))
-            .filter(|entry| query.filter.as_ref().is_none_or(|filter| filter.matches(&entry.name)))
-            .map(|entry| Entry {
-                bucket: entry.name,
-                created: None,
-            })
+        let mut entries = inventory_bucket_names(&store)
+            .await?
+            .filter(|name| query.filter.as_ref().is_none_or(|filter| filter.matches(name)))
+            .map(|bucket| Entry { bucket, created: None })
             .collect::<Vec<_>>();
         let root = action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;

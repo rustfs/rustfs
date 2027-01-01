@@ -8071,6 +8071,45 @@
         }
       }
     },
+    "/buckets/{bucket}/engine": {
+      "get": {
+        "operationId": "GetBucketEngine",
+        "description": "Read the persisted bucket engine name with s3:GetBucketLocation. An ordinary bucket reports object. The response excludes engine configuration.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The engine bound to this bucket.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketEngine" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/bucketEngines": {
+      "get": {
+        "operationId": "ListBucketEngines",
+        "description": "List matching persisted bindings in ascending bucket name order. An explicit s3:ListAllMyBuckets denial rejects the request. Without a global grant, s3:ListBucket or s3:GetBucketLocation is required per bucket. Excludes internal vector storage, uncommitted identities and buckets with unreadable tags required for authorization. Each request checks at most 500 candidates including permission checks. Follow nextPageToken on 202 and on short or empty 200 pages. Exhausting the search without a grant returns 403. Transient storage or policy failures and the 10-second timeout return 503.",
+        "parameters": [
+          { "name": "engine", "in": "query", "required": true, "description": "Exact persisted engine name.", "schema": { "$ref": "#/components/schemas/BucketEngineName" } },
+          { "name": "prefix", "in": "query", "description": "Case-sensitive bucket name prefix.", "schema": { "type": "string" } },
+          { "name": "pageSize", "in": "query", "description": "Zero or omitted selects 50. Values above 500 are limited to 500.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
+          { "name": "pageToken", "in": "query", "description": "Opaque token bound to the caller, engine and prefix. Page size may change.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of visible bindings.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListBucketEnginesResponse" } } }
+          },
+          "202": {
+            "description": "Visibility is still being evaluated. Continue with the returned page token.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketEngineSearch" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/bucketSummaries": {
       "get": {
         "operationId": "ListBucketSummaries",
@@ -21158,6 +21197,36 @@
           "field": { "type": "string" },
           "reason": { "type": "string" },
           "message": { "type": "string" }
+        }
+      },
+      "BucketEngineName": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$",
+        "description": "Persisted bucket engine name. An ordinary bucket uses object. This field does not indicate runtime availability.",
+        "examples": ["object", "kv-cache"]
+      },
+      "BucketEngine": {
+        "type": "object",
+        "required": ["name", "bucket", "engine"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/engine$" },
+          "bucket": { "type": "string" },
+          "engine": { "$ref": "#/components/schemas/BucketEngineName" }
+        }
+      },
+      "BucketEngineSearch": {
+        "type": "object",
+        "required": ["nextPageToken"],
+        "properties": {
+          "nextPageToken": { "type": "string", "minLength": 1 }
+        }
+      },
+      "ListBucketEnginesResponse": {
+        "type": "object",
+        "required": ["bucketEngines"],
+        "properties": {
+          "bucketEngines": { "type": "array", "items": { "$ref": "#/components/schemas/BucketEngine" }, "maxItems": 500 },
+          "nextPageToken": { "type": "string", "minLength": 1 }
         }
       },
       "ListBucketSummariesResponse": {

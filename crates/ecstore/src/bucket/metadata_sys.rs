@@ -2649,11 +2649,26 @@ pub(crate) fn integrity_migration_metadata_in<'a>(
     })
 }
 
-/// Admin snapshots must never fall back to another instance's process store.
+#[derive(Clone, Copy)]
+enum UncommittedBucket {
+    Reject,
+    OmitFromListing,
+}
+
 fn read_scoped_authority<'a>(
     store: &'a Arc<ECStore>,
     bucket: &'a str,
     operation: &'static str,
+) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
+    read_scoped_authority_with(store, bucket, operation, UncommittedBucket::Reject)
+}
+
+/// Admin snapshots must never fall back to another instance's process store.
+fn read_scoped_authority_with<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+    operation: &'static str,
+    uncommitted: UncommittedBucket,
 ) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
     Box::pin(async move {
         // Keep the metadata store binding stable across a live topology cutover.
@@ -2664,9 +2679,7 @@ fn read_scoped_authority<'a>(
             return Err(Error::PreconditionFailed);
         }
         let transaction = acquire_metadata_transaction_guard(owner, bucket, operation, rustfs_lock::LockType::Shared).await?;
-        let authority = sys
-            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
-            .await?;
+        let authority = sys.read_under_transaction_lock(bucket, uncommitted).await?;
         BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
         Ok(authority)
     })
@@ -2815,12 +2828,28 @@ impl BucketSettingsSnapshot {
     /// Refuses unverifiable identities and stores that no longer own the metadata.
     pub async fn read(store: Arc<ECStore>, bucket: &str) -> Result<Self> {
         let metadata = Self::settings_metadata(bucket, read_scoped_authority(&store, bucket, "bucket_settings_read").await?)?;
-        Ok(Self {
+        Ok(Self::from_metadata(store, bucket, metadata))
+    }
+
+    /// Read a committed engine candidate without migrating legacy identities.
+    /// A directory can disappear or still be awaiting creation when the scan reaches it.
+    ///
+    /// # Errors
+    /// Propagates lost store ownership, lock and read failures and mismatched names.
+    pub async fn read_for_engine_listing(store: Arc<ECStore>, bucket: &str) -> Result<Self> {
+        let authority =
+            read_scoped_authority_with(&store, bucket, "bucket_settings_read", UncommittedBucket::OmitFromListing).await?;
+        let metadata = Self::listing_metadata(bucket, authority)?;
+        Ok(Self::from_metadata(store, bucket, metadata))
+    }
+
+    fn from_metadata(store: Arc<ECStore>, bucket: &str, metadata: Option<Arc<BucketMetadata>>) -> Self {
+        Self {
             store,
             bucket: bucket.to_owned(),
             metadata,
             policy: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     /// Pin the current ODM revision until the caller's backfill checkpoint commit drains.
@@ -2896,10 +2925,19 @@ impl BucketSettingsSnapshot {
     }
 
     fn settings_metadata(bucket: &str, authority: BucketMetadataAuthority) -> Result<Option<Arc<BucketMetadata>>> {
+        if matches!(authority, BucketMetadataAuthority::MissingBucket) {
+            return Ok(None);
+        }
+        Self::listing_metadata(bucket, authority)?
+            .map(Some)
+            .ok_or(Error::PreconditionFailed)
+    }
+
+    fn listing_metadata(bucket: &str, authority: BucketMetadataAuthority) -> Result<Option<Arc<BucketMetadata>>> {
         match authority {
+            BucketMetadataAuthority::Authoritative(row) if row.name != bucket => Err(Error::PreconditionFailed),
             BucketMetadataAuthority::Authoritative(row)
-                if row.name == bucket
-                    && row.bucket_incarnation_sidecar
+                if row.bucket_incarnation_sidecar
                     && !row.bucket_incarnation_id.is_nil()
                     && !row.bucket_retirement_committed
                     && !row.is_uncommitted_creation_intent()
@@ -2907,8 +2945,7 @@ impl BucketSettingsSnapshot {
             {
                 Ok(Some(row))
             }
-            BucketMetadataAuthority::MissingBucket => Ok(None),
-            _ => Err(Error::PreconditionFailed),
+            _ => Ok(None),
         }
     }
 
@@ -2981,6 +3018,23 @@ impl BucketSettingsSnapshot {
     pub fn tags_for_authorization(&self) -> Result<HashMap<String, String>> {
         self.metadata()
             .map_or_else(|| Ok(HashMap::new()), |row| row.tags_for_policy(&self.bucket))
+    }
+
+    /// Load OPA tags from the revision used for engine discovery.
+    ///
+    /// # Errors
+    /// Rejects malformed persisted tags, including duplicate keys.
+    pub fn tags_for_engine_discovery(&self) -> Result<HashMap<String, String>> {
+        let Some(row) = self
+            .metadata()
+            .filter(|row| row.tagging_config.is_none() && !row.tagging_config_xml.is_empty())
+        else {
+            return self.tags_for_authorization();
+        };
+        // Authoritative reads eagerly decode only admission settings. OPA
+        // needs all persisted tags, including those hidden from the S3 view.
+        let config = super::utils::deserialize::<Tagging>(&row.tagging_config_xml).ok();
+        row.checked_policy_tags(&self.bucket, &config)
     }
 
     /// Replace or clear the S3 tag set if the authorized snapshot is still current.
@@ -6440,11 +6494,15 @@ impl BucketMetadataSys {
         &self,
         bucket: &str,
     ) -> Result<BucketMetadataAuthority> {
+        self.read_under_transaction_lock(bucket, UncommittedBucket::Reject).await
+    }
+
+    async fn read_under_transaction_lock(&self, bucket: &str, uncommitted: UncommittedBucket) -> Result<BucketMetadataAuthority> {
         let namespace_lock = self.object_store().new_ns_lock(bucket, bucket).await?;
         let namespace_guard = namespace_lock
             .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
             .await?;
-        self.read_authoritative_metadata_from_disk_under_guard(bucket, &namespace_guard, None)
+        self.read_under_namespace_lock(bucket, &namespace_guard, None, uncommitted)
             .await
     }
 
@@ -6453,6 +6511,17 @@ impl BucketMetadataSys {
         bucket: &str,
         guard: &rustfs_lock::NamespaceLockGuard,
         fence: Option<&BucketAuthorityFence>,
+    ) -> Result<BucketMetadataAuthority> {
+        self.read_under_namespace_lock(bucket, guard, fence, UncommittedBucket::Reject)
+            .await
+    }
+
+    async fn read_under_namespace_lock(
+        &self,
+        bucket: &str,
+        guard: &rustfs_lock::NamespaceLockGuard,
+        fence: Option<&BucketAuthorityFence>,
+        uncommitted: UncommittedBucket,
     ) -> Result<BucketMetadataAuthority> {
         #[cfg(test)]
         if self.object_lock_disk_read_errors.write().await.remove(bucket) {
@@ -6494,8 +6563,15 @@ impl BucketMetadataSys {
             }
         }
 
-        self.read_authoritative_metadata_from_disk_uncached(bucket, guard, store, can_use_local_authority_cache, gen_before)
-            .await
+        self.read_authoritative_metadata_from_disk_uncached(
+            bucket,
+            guard,
+            store,
+            can_use_local_authority_cache,
+            gen_before,
+            uncommitted,
+        )
+        .await
     }
 
     /// Distributed counterpart of `local_authority_cache`: reuse a read made
@@ -6525,7 +6601,7 @@ impl BucketMetadataSys {
         let read_started_at = Instant::now();
         let probe_epoch = self.distributed_authority_epoch();
         let authority = self
-            .read_authoritative_metadata_from_disk_uncached(bucket, guard, store, false, 0)
+            .read_authoritative_metadata_from_disk_uncached(bucket, guard, store, false, 0, UncommittedBucket::Reject)
             .await?;
         if let BucketMetadataAuthority::Authoritative(metadata) = &authority
             && metadata.bucket_incarnation_sidecar
@@ -6668,6 +6744,7 @@ impl BucketMetadataSys {
         store: Arc<ECStore>,
         can_use_local_authority_cache: bool,
         gen_before: u64,
+        uncommitted: UncommittedBucket,
     ) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
         Box::pin(async move {
             let mut gen_before = gen_before;
@@ -6718,7 +6795,12 @@ impl BucketMetadataSys {
                 && !metadata.bucket_creation_committed
                 && !metadata.bucket_retirement_committed
             {
-                return Err(Error::ErasureWriteQuorum);
+                // Only omit a proven pending creation. A failed quorum read
+                // above is still an error for every caller.
+                return match uncommitted {
+                    UncommittedBucket::Reject => Err(Error::ErasureWriteQuorum),
+                    UncommittedBucket::OmitFromListing => Ok(BucketMetadataAuthority::MissingBucket),
+                };
             }
             if persisted {
                 metadata.parse_admission_configs();
@@ -7726,6 +7808,76 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn bucket_engine_listing_skips_missing_and_uncommitted_identities_only() {
+        use BucketMetadataAuthority::{Authoritative, Fabricated, MissingBucket};
+
+        let bucket = "engine-listing";
+        let mut row = BucketMetadata::new(bucket);
+        let select = |authority| BucketSettingsSnapshot::listing_metadata(bucket, authority);
+        assert!(select(MissingBucket).unwrap().is_none());
+        assert!(select(Fabricated).unwrap().is_none());
+        assert!(select(Authoritative(Arc::new(row.clone()))).unwrap().is_none());
+        row.bucket_incarnation_sidecar = true;
+        assert!(select(Authoritative(Arc::new(row.clone()))).unwrap().is_some());
+        row.mark_creation_uncommitted_for_test();
+        assert!(select(Authoritative(Arc::new(row.clone()))).unwrap().is_none());
+        assert!(matches!(
+            BucketSettingsSnapshot::settings_metadata(bucket, Authoritative(Arc::new(row))),
+            Err(Error::PreconditionFailed)
+        ));
+        assert!(matches!(
+            select(Authoritative(Arc::new(BucketMetadata::new("other")))),
+            Err(Error::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_engine_listing_omits_pending_object_lock_but_preserves_storage_errors() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "pending-lock-engine";
+        let read = || BucketSettingsSnapshot::read_for_engine_listing(store.clone(), bucket);
+        assert!(read().await.unwrap().metadata().is_none());
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let mut pending = get_in(&store.ctx, bucket).await.unwrap().as_ref().clone();
+        pending.lock_enabled = true;
+        set_new_bucket_metadata_intent_in(&store.ctx, pending).await.unwrap();
+        assert!(matches!(
+            BucketSettingsSnapshot::read(store.clone(), bucket).await,
+            Err(Error::ErasureWriteQuorum)
+        ));
+        assert!(read().await.unwrap().metadata().is_none());
+        inject_object_lock_disk_read_error_in(&store.ctx, bucket).await.unwrap();
+        assert!(read().await.is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_tag_snapshot_rejects_malformed_and_duplicate_policy_tags() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "policy-snapshot-tags";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+        let mut snapshot = BucketSettingsSnapshot::read(store, bucket).await.expect("read settings");
+        for xml in [
+            "<Tagging><TagSet>",
+            "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>a</Key><Value>2</Value></Tag></TagSet></Tagging>",
+        ] {
+            let row = Arc::make_mut(snapshot.metadata.as_mut().expect("bucket exists"));
+            row.tagging_config = None;
+            row.tagging_config_xml = xml.as_bytes().to_vec();
+            let error = snapshot
+                .tags_for_engine_discovery()
+                .expect_err("invalid tags must prevent authorization");
+            assert!(crate::bucket::metadata::unreadable_config_refusal(&error).is_some());
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn bucket_tag_snapshot_rejects_competing_writers_and_changed_identity() {
@@ -7752,6 +7904,18 @@ mod tests {
         let saved = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
         assert_eq!(saved.metadata().unwrap().tagging_config_updated_at, revision);
         assert_eq!(saved.s3_tags().unwrap().tag_set[0].value.as_deref(), Some(winner));
+        assert_eq!(
+            saved
+                .tags_for_engine_discovery()
+                .expect("policy tags from the saved revision")["team"],
+            winner
+        );
+        assert!(
+            initial
+                .tags_for_engine_discovery()
+                .expect("the previous revision had no tags")
+                .is_empty()
+        );
 
         // The S3 write path stamps a fresh revision even for an identical set.
         update_s3_tagging_config(bucket, Some(tagging(winner)), Some(saved.metadata().unwrap().bucket_incarnation_id))

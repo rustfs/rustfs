@@ -24,6 +24,7 @@ use super::{
         ListBatchJobsV5Handler,
     },
     bucket_delete_v5::DeleteBucketV5Handler,
+    bucket_engines_v5::{GetBucketEngineV5Handler, ListBucketEnginesV5Handler},
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_meta_v5::CreateBucketMetadataImportV5Handler,
     bucket_modes_v5::{
@@ -210,8 +211,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock};
 
-static PEER_CONTRACT_REVISION: LazyLock<String> =
-    LazyLock::new(|| faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json"))));
+#[cfg(all(test, unix))]
+pub(crate) static TEST_PEER_REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+static PEER_CONTRACT_REVISION: LazyLock<String> = LazyLock::new(|| {
+    #[cfg(all(test, unix))]
+    if let Some(revision) = TEST_PEER_REVISION.get() {
+        return revision.clone();
+    }
+    faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json")))
+});
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     for (method, path, operation) in [
@@ -1041,6 +1050,8 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
             AdminOperation(&GetSiteReplicationStatusV5Handler),
         ),
         (Method::GET, "/v5/siteResyncs/{resync}", AdminOperation(&GetSiteResyncV5Handler)),
+        (Method::GET, "/v5/bucketEngines", AdminOperation(&ListBucketEnginesV5Handler)),
+        (Method::GET, "/v5/buckets/{bucket}/engine", AdminOperation(&GetBucketEngineV5Handler)),
         (Method::GET, "/v5/bucketSummaries", AdminOperation(&ListBucketSummariesV5Handler)),
         (
             Method::GET,
@@ -1891,6 +1902,8 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetSiteReplication",
         "GetSiteReplicationStatus",
         "GetSiteResync",
+        "ListBucketEngines",
+        "GetBucketEngine",
         "ListBucketSummaries",
         "ProvisionBucket",
         "ResumeBucketProvisioning",
@@ -2327,6 +2340,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetScannerConfig"
                     | "UpdateScannerConfig"
                     | "GetExpiryStatus"
+                    | "ListBucketEngines"
+                    | "GetBucketEngine"
                     | "GetUsageRecoveryIntent"
                     | "GetBucketReplication"
                     | "CreateReplicationTarget"
@@ -3111,6 +3126,32 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn bucket_engine_methods_require_cluster_agreement_and_preserve_console_fallback() {
+        let all = cluster_methods(&[]);
+        let current = peer_capabilities(&all);
+        let negotiate = |peer| render_capabilities(intersect_peer_methods(all.clone(), &[peer]), false, false);
+        let full = negotiate(current.clone());
+        let methods = full["methods"].as_array().unwrap();
+        assert!(!methods.contains(&json!("GetBucketSettings")));
+        assert!(methods.contains(&json!("ListBucketSummaries")));
+        for (method, other) in [
+            ("GetBucketEngine", "ListBucketEngines"),
+            ("ListBucketEngines", "GetBucketEngine"),
+        ] {
+            assert!(methods.contains(&json!(method)));
+            let limited = negotiate(peer_capabilities(&cluster_methods(&[method.to_string()])));
+            let methods = limited["methods"].as_array().unwrap();
+            assert!(!methods.contains(&json!(method)));
+            assert!(methods.contains(&json!(other)));
+            assert!(methods.contains(&json!("ListBucketSummaries")));
+            assert!(!methods.contains(&json!("GetBucketSettings")));
+        }
+        let mut old = current;
+        old.contract_revision.clear();
+        assert!(negotiate(old)["methods"].as_array().unwrap().is_empty());
     }
 
     #[test]
