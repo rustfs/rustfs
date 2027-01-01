@@ -229,6 +229,11 @@ pub trait SiteReplicationHost: Send + Sync {
     // --- IAM ---
     async fn get_site_replicator_service_account_secret(&self, access_key: &str) -> S3Result<String>;
     async fn load_raw_iam_credentials(&self) -> S3Result<RawIamCredentials>;
+
+    /// Resolve an interrupted IAM mutation under the site state lock.
+    async fn recover_iam_removal(&self) -> S3Result<()> {
+        Err(rustfs_s3_types::s3_error!(ServiceUnavailable))
+    }
     async fn load_iam_info_snapshot(&self) -> S3Result<Option<SiteReplicationIamInfoSnapshot>>;
     /// Puts the marks of a change made on this site on record. An older change from a peer that was under way at that moment
     /// may have undone it; then it is made once more.

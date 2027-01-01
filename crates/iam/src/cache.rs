@@ -33,7 +33,7 @@ use crate::store::{GroupInfo, MappedPolicy};
 ///
 /// Readers should load one `CacheState` and read all related maps from it. Writers
 /// must go through `Cache`/`LockedCache` so multi-map updates publish as one state.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CacheState {
     // Legacy group refresh and archive reads span independent objects. Their
     // observations must not straddle publication of a new user's access.
@@ -46,22 +46,6 @@ pub(crate) struct CacheState {
     pub(crate) groups: Arc<CacheEntity<GroupInfo>>,
     pub(crate) user_group_memberships: Arc<CacheEntity<HashSet<String>>>,
     pub(crate) group_policies: Arc<CacheEntity<MappedPolicy>>,
-}
-
-impl Default for CacheState {
-    fn default() -> Self {
-        Self {
-            activation_epoch: 0,
-            policy_docs: Arc::new(CacheEntity::default()),
-            users: Arc::new(CacheEntity::default()),
-            user_policies: Arc::new(CacheEntity::default()),
-            sts_accounts: Arc::new(CacheEntity::default()),
-            sts_policies: Arc::new(CacheEntity::default()),
-            groups: Arc::new(CacheEntity::default()),
-            user_group_memberships: Arc::new(CacheEntity::default()),
-            group_policies: Arc::new(CacheEntity::default()),
-        }
-    }
 }
 
 pub struct Cache {
@@ -322,6 +306,51 @@ pub(crate) struct LockedCache {
     dirty: bool,
 }
 
+// A partition must journal the same map for replacements, removals and
+// ordinary upserts. User publication has its own STS invalidation step.
+macro_rules! partition_mutations {
+    ($field:ident: $value:ty => $partition:ident, $replace:ident, $delete:ident $(, $upsert:ident)? $(,)?) => {
+        pub(crate) fn $replace(&mut self, value: CacheEntity<$value>) {
+            if let Some(changes) = &self.reload_changes {
+                changes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .entry(CachePartition::$partition)
+                    .or_default()
+                    .extend(self.state.$field.keys().chain(value.keys()).cloned());
+            }
+            self.state.$field = Arc::new(value);
+            self.dirty = true;
+        }
+
+        pub(crate) fn $delete(&mut self, key: &str, _t: OffsetDateTime) {
+            self.dirty |= Self::exec(
+                &mut self.state.$field,
+                self.reload_changes.as_ref(),
+                CachePartition::$partition,
+                key,
+                |map| {
+                    map.remove(key);
+                },
+            );
+        }
+
+        $(
+            pub(crate) fn $upsert(&mut self, key: &str, value: &$value, _t: OffsetDateTime) {
+                self.dirty |= Self::exec(
+                    &mut self.state.$field,
+                    self.reload_changes.as_ref(),
+                    CachePartition::$partition,
+                    key,
+                    |map| {
+                        map.insert(key.to_string(), value.clone());
+                    },
+                );
+            }
+        )?
+    };
+}
+
 impl LockedCache {
     pub(crate) fn record_activation(&mut self) {
         self.state.activation_epoch = self.state.activation_epoch.wrapping_add(1);
@@ -364,125 +393,53 @@ impl LockedCache {
         true
     }
 
-    fn replaced<T>(value: CacheEntity<T>) -> Arc<CacheEntity<T>> {
-        Arc::new(value)
-    }
-
-    pub(crate) fn replace_policy_docs(&mut self, value: CacheEntity<PolicyDoc>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::PolicyDocs)
-                .or_default()
-                .extend(self.state.policy_docs.keys().chain(value.keys()).cloned());
-        }
-        self.state.policy_docs = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_users(&mut self, value: CacheEntity<UserIdentity>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::Users)
-                .or_default()
-                .extend(self.state.users.keys().chain(value.keys()).cloned());
-        }
-        self.state.users = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_user_policies(&mut self, value: CacheEntity<MappedPolicy>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::UserPolicies)
-                .or_default()
-                .extend(self.state.user_policies.keys().chain(value.keys()).cloned());
-        }
-        self.state.user_policies = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_sts_accounts(&mut self, value: CacheEntity<UserIdentity>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::StsAccounts)
-                .or_default()
-                .extend(self.state.sts_accounts.keys().chain(value.keys()).cloned());
-        }
-        self.state.sts_accounts = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_sts_policies(&mut self, value: CacheEntity<MappedPolicy>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::StsPolicies)
-                .or_default()
-                .extend(self.state.sts_policies.keys().chain(value.keys()).cloned());
-        }
-        self.state.sts_policies = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_groups(&mut self, value: CacheEntity<GroupInfo>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::Groups)
-                .or_default()
-                .extend(self.state.groups.keys().chain(value.keys()).cloned());
-        }
-        self.state.groups = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_group_policies(&mut self, value: CacheEntity<MappedPolicy>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::GroupPolicies)
-                .or_default()
-                .extend(self.state.group_policies.keys().chain(value.keys()).cloned());
-        }
-        self.state.group_policies = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn replace_user_group_memberships(&mut self, value: CacheEntity<HashSet<String>>) {
-        if let Some(changes) = &self.reload_changes {
-            changes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(CachePartition::UserGroupMemberships)
-                .or_default()
-                .extend(self.state.user_group_memberships.keys().chain(value.keys()).cloned());
-        }
-        self.state.user_group_memberships = Self::replaced(value);
-        self.dirty = true;
-    }
-
-    pub(crate) fn add_or_update_policy_doc(&mut self, key: &str, value: &PolicyDoc, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.policy_docs,
-            self.reload_changes.as_ref(),
-            CachePartition::PolicyDocs,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
+    partition_mutations!(
+        policy_docs: PolicyDoc => PolicyDocs,
+        replace_policy_docs,
+        delete_policy_doc,
+        add_or_update_policy_doc,
+    );
+    partition_mutations!(
+        users: UserIdentity => Users,
+        replace_users,
+        delete_user,
+    );
+    partition_mutations!(
+        user_policies: MappedPolicy => UserPolicies,
+        replace_user_policies,
+        delete_user_policy,
+        add_or_update_user_policy,
+    );
+    partition_mutations!(
+        sts_accounts: UserIdentity => StsAccounts,
+        replace_sts_accounts,
+        delete_sts_account,
+        add_or_update_sts_account,
+    );
+    partition_mutations!(
+        sts_policies: MappedPolicy => StsPolicies,
+        replace_sts_policies,
+        delete_sts_policy,
+        add_or_update_sts_policy,
+    );
+    partition_mutations!(
+        groups: GroupInfo => Groups,
+        replace_groups,
+        delete_group,
+        add_or_update_group,
+    );
+    partition_mutations!(
+        user_group_memberships: HashSet<String> => UserGroupMemberships,
+        replace_user_group_memberships,
+        delete_user_group_membership,
+        add_or_update_user_group_membership,
+    );
+    partition_mutations!(
+        group_policies: MappedPolicy => GroupPolicies,
+        replace_group_policies,
+        delete_group_policy,
+        add_or_update_group_policy,
+    );
 
     pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, t: OffsetDateTime) {
         // STS grants can be cached without their parent. When publishing a
@@ -497,156 +454,6 @@ impl LockedCache {
         self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
             map.insert(key.to_string(), value.clone());
         });
-    }
-
-    pub(crate) fn add_or_update_user_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.user_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::UserPolicies,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
-
-    pub(crate) fn add_or_update_sts_account(&mut self, key: &str, value: &UserIdentity, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.sts_accounts,
-            self.reload_changes.as_ref(),
-            CachePartition::StsAccounts,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
-
-    pub(crate) fn add_or_update_sts_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.sts_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::StsPolicies,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
-
-    pub(crate) fn add_or_update_group(&mut self, key: &str, value: &GroupInfo, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(&mut self.state.groups, self.reload_changes.as_ref(), CachePartition::Groups, key, |map| {
-            map.insert(key.to_string(), value.clone());
-        });
-    }
-
-    pub(crate) fn add_or_update_user_group_membership(&mut self, key: &str, value: &HashSet<String>, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.user_group_memberships,
-            self.reload_changes.as_ref(),
-            CachePartition::UserGroupMemberships,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
-
-    pub(crate) fn add_or_update_group_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.group_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::GroupPolicies,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
-    }
-
-    pub(crate) fn delete_policy_doc(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.policy_docs,
-            self.reload_changes.as_ref(),
-            CachePartition::PolicyDocs,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
-    }
-
-    pub(crate) fn delete_user(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
-            map.remove(key);
-        });
-    }
-
-    pub(crate) fn delete_user_policy(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.user_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::UserPolicies,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
-    }
-
-    pub(crate) fn delete_user_group_membership(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.user_group_memberships,
-            self.reload_changes.as_ref(),
-            CachePartition::UserGroupMemberships,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
-    }
-
-    pub(crate) fn delete_sts_account(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.sts_accounts,
-            self.reload_changes.as_ref(),
-            CachePartition::StsAccounts,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
-    }
-
-    pub(crate) fn delete_sts_policy(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.sts_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::StsPolicies,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
-    }
-
-    pub(crate) fn delete_group(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(&mut self.state.groups, self.reload_changes.as_ref(), CachePartition::Groups, key, |map| {
-            map.remove(key);
-        });
-    }
-
-    pub(crate) fn delete_group_policy(&mut self, key: &str, _t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.group_policies,
-            self.reload_changes.as_ref(),
-            CachePartition::GroupPolicies,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
     }
 
     pub(crate) fn build_user_group_memberships(&mut self) {

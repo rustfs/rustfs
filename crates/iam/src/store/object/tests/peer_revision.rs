@@ -52,6 +52,23 @@ async fn peer_revision_rejects_stale_policy_and_does_not_reinstall_a_deleted_doc
         .unwrap();
     assert!(matches!(reader.refresh_policy_revision(name, changed).await, Err(Error::NoSuchPolicy)));
     assert!(reader.refresh_policy_revision("readonly", changed).await.is_err());
+    assert!(reader.refresh_policy_absence("readonly").await.is_err());
+    reader.refresh_policy_absence(name).await.expect("publish deletion");
+    assert!(!cold.cache.snapshot().policy_docs.contains_key(name));
+    let recreated = writer
+        .prepare_policy_change(name, PolicyChange::Create(policy_fixture()), |_| false)
+        .await
+        .expect("prepare replacement")
+        .commit()
+        .await
+        .expect("create replacement")
+        .expect("replacement generation");
+    reader
+        .refresh_policy_revision(name, recreated)
+        .await
+        .expect("publish replacement");
+    assert!(matches!(reader.refresh_policy_absence(name).await, Err(Error::PolicyRevisionMismatch)));
+    assert!(cold.cache.snapshot().policy_docs.contains_key(name));
 }
 
 #[tokio::test]
@@ -436,6 +453,19 @@ async fn peer_revision_requires_a_distributed_fence_before_any_write() {
     );
     assert!(!changed);
     assert!(
+        iam.prepare_user_change(name, UserChange::Status(rustfs_madmin::AccountStatus::Disabled), |r| r == user)
+            .await
+            .expect("prepare status change")
+            .commit_fenced(&mut changed, site)
+            .await
+            .is_err()
+    );
+    assert!(!changed);
+    assert_eq!(
+        iam.user_status_with_revision(name).await.expect("unchanged status"),
+        (rustfs_madmin::AccountStatus::Enabled, Some(user))
+    );
+    assert!(
         iam.prepare_user_change(name, UserChange::Delete, |r| r == user)
             .await
             .expect("prepare deletion")
@@ -729,6 +759,79 @@ async fn peer_revision_an_older_attachment_does_not_follow_a_detachment() {
         let stored = store.mapping_updated_at(name, UserType::Reg, group).await;
         assert_eq!(stored.expect("stored mapping"), Some(at(3)), "{name}");
         assert_eq!(set("readonly", 4).await.expect("attach again"), at(4), "{name}");
+    }
+}
+
+/// The stored record may come from a site whose clock is ahead. The other sites ignore an edit that is not later than it.
+#[tokio::test]
+#[serial]
+async fn peer_revision_v5_edits_are_later_than_what_they_replace() {
+    use crate::store::UserType;
+    use crate::sys::{BindingChange, UserChange};
+    use rustfs_madmin::AccountStatus;
+    let (_temp, store) = initialized_user_store().await;
+    let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+    let start = time::OffsetDateTime::now_utc();
+    let ahead = |hours| start + time::Duration::hours(hours);
+    let name = "clock-owner";
+    iam.prepare_user_creation(name, "clock-fixture".into())
+        .await
+        .expect("prepare user")
+        .commit()
+        .await
+        .expect("create user");
+
+    iam.set_user_status_at(name, AccountStatus::Enabled, ahead(1))
+        .await
+        .expect("status from a peer");
+    iam.prepare_user_change(name, UserChange::Status(AccountStatus::Disabled), |_| true)
+        .await
+        .expect("prepare status")
+        .commit()
+        .await
+        .expect("disable user");
+    let (stored, _) = store.user_record(name).await.expect("read user");
+    assert!(stored.update_at.is_some_and(|at| at > ahead(1)), "{:?}", stored.update_at);
+
+    for (hours, policies) in [(1, vec!["readwrite".to_owned()]), (3, Vec::new())] {
+        for whole_access in [false, true] {
+            let at = ahead(hours + i64::from(whole_access));
+            iam.policy_db_set_at(name, UserType::Reg, false, "readonly", at)
+                .await
+                .expect("mapping from a peer");
+            // What is sent to the peers takes its time from the record that the edit was checked against.
+            let mut edit_at = None;
+            if whole_access {
+                iam.prepare_user_access(name, &[], &[], Some(&policies), |record| {
+                    edit_at = Some(record.direct.edit_at);
+                    true
+                })
+                .await
+                .expect("prepare access")
+                .commit_tracked(&mut false)
+                .await
+                .expect("replace access");
+            } else {
+                iam.lock_binding_target(name, false)
+                    .await
+                    .expect("lock mapping")
+                    .prepare(BindingChange::Replace, &policies, |record| {
+                        edit_at = Some(record.edit_at);
+                        true
+                    })
+                    .await
+                    .expect("prepare mapping")
+                    .commit()
+                    .await
+                    .expect("replace mapping");
+            }
+            let stored = store
+                .mapping_updated_at(name, UserType::Reg, false)
+                .await
+                .expect("stored mapping");
+            assert!(stored > Some(at), "{stored:?} {policies:?} {whole_access}");
+            assert_eq!(stored, edit_at, "{policies:?} {whole_access}");
+        }
     }
 }
 

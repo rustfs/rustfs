@@ -131,8 +131,11 @@ impl PolicyEdit {
         }
     }
 
-    pub(crate) async fn delete(&self) -> Result<()> {
+    pub(crate) async fn delete(&self, site: Option<&WriteCommitGuard>) -> Result<()> {
         let mut opts = self.options()?;
+        if let Some(site) = site {
+            super::references::fence(&mut opts, site)?;
+        }
         opts.delete_prefix = true;
         opts.delete_prefix_object = true;
         self.api.delete_object(ObjectStore::BUCKET_NAME, &self.path, opts).await?;

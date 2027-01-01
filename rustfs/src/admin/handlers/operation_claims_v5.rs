@@ -10,8 +10,8 @@ use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
 };
 use crate::storage::storage_api::{ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
 use crate::storage::storage_api::{RUSTFS_META_BUCKET, ecstore_error::Error as StorageError, ecstore_object::WriteCompletion};
-use rustfs_s3_types::{S3Result, s3_error};
-use serde::{Deserialize, Serialize};
+use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
@@ -156,6 +156,41 @@ async fn read_claim(store: Arc<ECStore>, request: ReplicationRuleRequest) -> Res
 
 async fn write_claim(store: Arc<ECStore>, record: &ClaimRecord, preconditions: HTTPPreconditions) -> Result<(), StorageError> {
     write_operation_record(store, &claim_path(record.request), record, preconditions).await
+}
+
+/// Only an absent record permits a new admission. Check the method's
+/// binding and retention rules before requiring a revision for replay.
+pub(super) async fn read_bounded_operation_record<T: DeserializeOwned>(
+    store: &Arc<ECStore>,
+    path: &str,
+    limit: usize,
+    unavailable: fn() -> S3Error,
+    validate: impl FnOnce(&T) -> S3Result<()>,
+) -> S3Result<Option<(T, String)>> {
+    let (data, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
+        store.clone(),
+        path,
+        &StorageObjectOptions::default(),
+        limit,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(StorageError::ConfigNotFound) => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    let record = serde_json::from_slice(&data).map_err(|_| unavailable())?;
+    validate(&record)?;
+    let revision = info.etag.filter(|etag| !etag.is_empty()).ok_or_else(unavailable)?;
+    Ok(Some((record, revision)))
+}
+
+pub(super) fn record_write_preconditions(revision: Option<String>) -> HTTPPreconditions {
+    HTTPPreconditions {
+        if_none_match: revision.is_none().then(|| "*".to_owned()),
+        if_match: revision,
+        ..Default::default()
+    }
 }
 
 pub(super) async fn write_operation_record(
@@ -507,6 +542,36 @@ pub(super) async fn replication_operation_resource(
         .filter(|(record, _)| !record.receipt.expired(OffsetDateTime::now_utc()))
         .map(|(record, _)| (record.binding.bucket, record.binding.bucket_incarnation)))
 }
+
+// A deployment-scoped receipt and its listing must use the same owner directory.
+// Each handler keeps its own key type, encoding, authorization and retention rules.
+pub(super) fn receipt_owner_prefix(method: &str, deployment: Uuid, owner: &[u8; 32]) -> String {
+    format!("admin-v5/operations/{method}/{deployment}/{}/", faster_hex::hex_string(owner))
+}
+
+macro_rules! operation_receipt_paths {
+    ($key:ident, $list:ident, $method:expr) => {
+        impl $key {
+            fn path(self) -> String {
+                let prefix =
+                    $crate::admin::handlers::operation_claims_v5::receipt_owner_prefix($method, self.deployment, &self.owner);
+                format!("{prefix}{}.json", self.id)
+            }
+        }
+
+        pub(in crate::admin::handlers) async fn $list(
+            store: Arc<ECStore>,
+            owner: &[u8; 32],
+            after: Option<Uuid>,
+            continuation: Option<String>,
+        ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
+            let prefix = $crate::admin::handlers::operation_claims_v5::receipt_owner_prefix($method, store.id, owner);
+            $crate::admin::handlers::operation_claims_v5::list_operation_ids(store, prefix, after, continuation).await
+        }
+    };
+}
+
+pub(super) use operation_receipt_paths;
 
 /// Enumerate only this owner's receipt keys. Request-attempt objects are not receipts.
 pub(super) async fn list_replication_operation_ids(

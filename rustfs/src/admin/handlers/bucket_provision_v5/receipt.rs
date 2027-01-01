@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, write_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    write_operation_record,
 };
-use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -61,30 +61,20 @@ impl Key {
     }
 
     pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
-        let (raw, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |receipt: &Receipt| {
+            if receipt.version != 1
+                || receipt.key != self
+                || receipt.incarnation.is_nil()
+                || receipt.bound_etag.is_some() != self.resume
+                || (receipt.state == State::Pending) != receipt.finished.is_none()
+                || (!self.resume && receipt.plan.request_id != self.id.to_string())
+                || canonical_id(&receipt.plan.request_id).is_none()
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(v) => v,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let receipt: Receipt = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-        if receipt.version != 1
-            || receipt.key != self
-            || receipt.incarnation.is_nil()
-            || receipt.bound_etag.is_some() != self.resume
-            || (receipt.state == State::Pending) != receipt.finished.is_none()
-            || (!self.resume && receipt.plan.request_id != self.id.to_string())
-            || canonical_id(&receipt.plan.request_id).is_none()
-        {
-            return Err(unavailable());
-        }
-        Ok(Some((receipt, info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?)))
     }
 }
 
@@ -163,11 +153,7 @@ impl Receipt {
         if guard.is_lock_lost() || store.id != self.key.deployment {
             return Err(unavailable());
         }
-        let preconditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let preconditions = record_write_preconditions(revision);
         write_operation_record(store.clone(), &self.key.path(), self, preconditions)
             .await
             .map_err(|_| unavailable())

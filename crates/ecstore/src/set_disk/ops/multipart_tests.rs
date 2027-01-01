@@ -1297,6 +1297,470 @@ async fn put_test_part_with_opts(
 }
 
 #[tokio::test]
+#[serial(body_cache_hook)]
+async fn codec_streaming_checks_degraded_later_part_before_success() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "codec-later-part";
+    let object = "two-parts";
+    make_bucket_on_all(&disks, bucket).await;
+    let opts = ObjectOptions {
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    let upload = set.new_multipart_upload(bucket, object, &opts).await.expect("create upload");
+    let mut payload = vec![0x5a; 64 * 1024 * 1024];
+    payload[62 * 1024 * 1024..].fill(0x6b);
+    let (first, last) = payload.split_at(60 * 1024 * 1024);
+    let mut parts = Vec::new();
+    for (number, bytes) in [(1, first), (2, last)] {
+        parts.push(
+            put_test_part_with_opts(
+                &set,
+                bucket,
+                object,
+                &upload.upload_id,
+                number,
+                (bytes, i64::try_from(bytes.len()).expect("part size")),
+                &opts,
+            )
+            .await,
+        );
+    }
+    set.clone()
+        .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+        .await
+        .expect("complete upload");
+
+    // Only part 2 loses parity during setup, after the first part has streamed.
+    let mut data_path = None;
+    let last_md5 = rustfs_utils::hash::FastMd5::digest(last);
+    for (dir, disk) in dirs.iter().zip(&disks) {
+        let fi = disk
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read part metadata");
+        assert!(fi.parts[1].integrity.is_none());
+        assert_eq!(crate::set_disk::parse_plain_part_digest(&fi.parts[1].etag), Some(last_md5));
+        let path = dir
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(fi.data_dir.expect("data directory").to_string())
+            .join("part.2");
+        if fi.erasure.index > fi.erasure.data_blocks {
+            std::fs::remove_file(path).expect("remove second part parity");
+        } else if fi.erasure.index == 1 {
+            data_path = Some(path);
+        }
+    }
+    let opts = ObjectOptions {
+        no_lock: true,
+        suppress_read_repair: true,
+        ..Default::default()
+    };
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", None::<&str>),
+            ("RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE", Some("true")),
+        ],
+        async {
+            let read = async |body: &mut Vec<u8>| {
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("open multipart GET");
+                assert_eq!(crate::set_disk::test_get_object_reader_path_id(), 5, "must exercise codec streaming");
+                reader.stream.read_to_end(body).await
+            };
+            let mut body = Vec::new();
+            read(&mut body).await.expect("valid data at exact quorum");
+            assert!(body == payload);
+
+            // Replace whole frames including their bitrot checksums, leaving the part ETag intact.
+            let path = data_path.expect("first data shard");
+            let mut bytes = std::fs::read(&path).expect("read second part data");
+            let half = bytes.len() / 2;
+            bytes.copy_within(..half, half);
+            std::fs::write(path, bytes).expect("install stale frames");
+            body.clear();
+            let error = read(&mut body)
+                .await
+                .expect_err("stale second part cannot reach successful EOF");
+            assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            assert!(body.starts_with(first) && body.len() < payload.len(), "must withhold final stripe");
+        },
+    )
+    .await;
+}
+
+/// A preserved opaque 32-hex part ETag must stay the client-visible ETag
+/// (`CompleteMultipartUpload` validates it) while exact-quorum reads and heal
+/// verify the bytes against the locally computed content digest recorded in
+/// the part record's separate `content_digest` field.
+#[tokio::test]
+#[serial(body_cache_hook)]
+async fn multipart_preserved_opaque_etag_verifies_with_local_content_digest() {
+    use rustfs_heal_contracts::heal_channel::{HealOpts, HealScanMode};
+
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-preserved-opaque";
+    let object = "two-parts";
+    make_bucket_on_all(&disks, bucket).await;
+    let opaque = "0123456789abcdef0123456789abcdef";
+    let opts = ObjectOptions {
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        preserve_etag: Some(opaque.to_owned()),
+        ..Default::default()
+    };
+    let upload = set.new_multipart_upload(bucket, object, &opts).await.expect("create upload");
+    let first = vec![0x5a; 2 * 1024 * 1024];
+    let second = vec![0x6b; 1024 * 1024];
+    let mut parts = Vec::new();
+    for (number, bytes) in [(1usize, &first), (2usize, &second)] {
+        let part = put_test_part_with_opts(
+            &set,
+            bucket,
+            object,
+            &upload.upload_id,
+            number,
+            (bytes.as_slice(), i64::try_from(bytes.len()).expect("part size")),
+            &opts,
+        )
+        .await;
+        assert_eq!(
+            part.etag.as_deref(),
+            Some(opaque),
+            "the client-visible part ETag must stay the preserved opaque token"
+        );
+        parts.push(part);
+    }
+    set.clone()
+        .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+        .await
+        .expect("complete upload with preserved part ETags");
+
+    let mut payload = first.clone();
+    payload.extend_from_slice(&second);
+
+    // Drop both parity part files so each part can only be decoded from the
+    // exact data-shard quorum, where the whole-part digest is the only proof.
+    let mut data_parts = 0usize;
+    let mut parity_parts = 0usize;
+    for (dir, disk) in dirs.iter().zip(&disks) {
+        let fi = disk
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read completed part metadata");
+        assert_eq!(fi.parts.len(), 2);
+        for (part, bytes) in fi.parts.iter().zip([&first, &second]) {
+            assert_eq!(part.etag, opaque, "stored part ETag stays the preserved token");
+            assert_eq!(
+                crate::set_disk::parse_plain_part_digest(part.content_digest.as_deref().unwrap_or_default()),
+                Some(rustfs_utils::hash::FastMd5::digest(bytes)),
+                "the local content digest is recorded separately from the ETag"
+            );
+        }
+        let data_dir = dir
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(fi.data_dir.expect("data directory").to_string());
+        let is_parity = fi.erasure.index > fi.erasure.data_blocks;
+        for number in [1usize, 2] {
+            let path = data_dir.join(format!("part.{number}"));
+            if is_parity {
+                std::fs::remove_file(path).expect("remove parity part file");
+                parity_parts += 1;
+            } else {
+                assert!(path.exists(), "data part file must exist");
+                data_parts += 1;
+            }
+        }
+    }
+    assert!(parity_parts > 0 && data_parts > 0);
+
+    let read_opts = ObjectOptions {
+        no_lock: true,
+        suppress_read_repair: true,
+        ..Default::default()
+    };
+    let mut reader = set
+        .get_object_reader(bucket, object, None, HeaderMap::new(), &read_opts)
+        .await
+        .expect("open degraded multipart GET");
+    let mut body = Vec::new();
+    reader
+        .stream
+        .read_to_end(&mut body)
+        .await
+        .expect("an opaque preserved ETag must not reject intact bytes at exact quorum");
+    assert_eq!(body, payload);
+
+    let (healed, err) = set
+        .heal_object(
+            bucket,
+            object,
+            "",
+            &HealOpts {
+                no_lock: true,
+                scan_mode: HealScanMode::Normal,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("heal intact multipart object with preserved ETag at exact quorum");
+    assert!(err.is_none(), "{err:?}");
+    assert!(healed.drives_healed().is_some(), "heal should report its drive outcome");
+
+    // Round-trip again once heal has rebuilt the parity part files.
+    let mut reader = set
+        .get_object_reader(
+            bucket,
+            object,
+            None,
+            HeaderMap::new(),
+            &ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open repaired multipart GET");
+    let mut restored = Vec::new();
+    reader
+        .stream
+        .read_to_end(&mut restored)
+        .await
+        .expect("read repaired multipart object");
+    assert_eq!(restored, payload);
+}
+
+#[tokio::test]
+#[serial(body_cache_hook)]
+async fn multipart_preserved_matching_etag_persists_content_digest_and_verifies() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-preserved-matching-etag";
+    let object = "part";
+    make_bucket_on_all(&disks, bucket).await;
+    let body = vec![0x4c; 2 * 1024 * 1024];
+    let digest = rustfs_utils::hash::FastMd5::digest(&body);
+    let digest_hex = rustfs_utils::crypto::hex(digest);
+    let opts = ObjectOptions {
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        preserve_etag: Some(digest_hex.clone()),
+        ..Default::default()
+    };
+    let upload = set.new_multipart_upload(bucket, object, &opts).await.expect("create upload");
+    let part = put_test_part_with_opts(
+        &set,
+        bucket,
+        object,
+        &upload.upload_id,
+        1,
+        (body.as_slice(), i64::try_from(body.len()).expect("part size")),
+        &opts,
+    )
+    .await;
+    assert_eq!(part.etag.as_deref(), Some(digest_hex.as_str()));
+    set.clone()
+        .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &opts)
+        .await
+        .expect("complete upload with matching preserved ETag");
+
+    let expected_descriptor = format!("1={digest_hex}");
+    for disk in &disks {
+        let fi = disk
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read completed multipart metadata");
+        assert_eq!(fi.parts[0].etag, digest_hex);
+        assert_eq!(
+            fi.parts[0].content_digest.as_deref(),
+            Some(digest_hex.as_str()),
+            "a preserved part ETag equal to the local digest must still persist an explicit sidecar"
+        );
+        assert_eq!(
+            get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            Some(expected_descriptor.as_str())
+        );
+        assert_eq!(crate::set_disk::read::full_part_digest(&fi, &fi.parts[0], 0, body.len()), Some(digest));
+    }
+}
+
+#[tokio::test]
+#[serial(body_cache_hook)]
+async fn rolling_version_multipart_2plus2_completion_reads_and_conflict_fails_closed() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-rolling-digest";
+    make_bucket_on_all(&disks, bucket).await;
+    let opaque = "0123456789abcdef0123456789abcdef";
+    let opts = ObjectOptions {
+        no_lock: true,
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        preserve_etag: Some(opaque.to_owned()),
+        ..Default::default()
+    };
+    let first: Vec<u8> = (0..2 * 1024 * 1024).map(|index| ((index * 13 + 7) % 251) as u8).collect();
+    let second: Vec<u8> = (0..2 * 1024 * 1024).map(|index| ((index * 29 + 11) % 251) as u8).collect();
+    let first_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(&first));
+    let second_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(&second));
+    let stale_digest = "f".repeat(32);
+    let mut payload = first.clone();
+    payload.extend_from_slice(&second);
+
+    async fn rewrite_peer_digests(disk: &DiskStore, upload_path: &str, data_dir: &str, replacements: [Option<String>; 2]) {
+        for (index, replacement) in replacements.into_iter().enumerate() {
+            let path = format!("{upload_path}/{data_dir}/part.{}.meta", index + 1);
+            let mut parts = disk
+                .read_parts(RUSTFS_META_MULTIPART_BUCKET, std::slice::from_ref(&path))
+                .await
+                .expect("read uploaded part metadata");
+            assert_eq!(parts.len(), 1);
+            parts[0].content_digest = replacement;
+            let bytes = parts[0].marshal_msg().expect("marshal uploaded part metadata");
+            disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &path, bytes.into())
+                .await
+                .expect("rewrite uploaded part metadata");
+        }
+    }
+
+    let scenarios = [
+        ("mixed-2-new-2-old", [Some(1), Some(1), None, None], true),
+        ("mixed-stale-minority", [Some(1), Some(1), Some(2), None], true),
+        ("mixed-2-vs-2-split", [Some(1), Some(1), Some(2), Some(2)], false),
+    ];
+    for (object, peer_modes, should_complete) in scenarios {
+        let upload = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("create rolling-version upload");
+        let mut parts = Vec::new();
+        for (number, bytes) in [(1usize, &first), (2usize, &second)] {
+            parts.push(
+                put_test_part_with_opts(
+                    &set,
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    number,
+                    (bytes.as_slice(), i64::try_from(bytes.len()).expect("part size")),
+                    &opts,
+                )
+                .await,
+            );
+        }
+        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
+        let upload_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", &ReadOptions::default())
+            .await
+            .expect("read upload metadata");
+        let data_dir = upload_fi.data_dir.expect("upload data directory").to_string();
+        for (disk, mode) in disks.iter().zip(peer_modes) {
+            let replacements = match mode {
+                Some(1) => [Some(first_digest.clone()), Some(second_digest.clone())],
+                Some(2) => [Some(stale_digest.clone()), Some(stale_digest.clone())],
+                None => [None, None],
+                _ => unreachable!(),
+            };
+            rewrite_peer_digests(disk, &upload_path, &data_dir, replacements).await;
+        }
+        if should_complete {
+            set.clone()
+                .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+                .await
+                .unwrap_or_else(|error| panic!("{object}: completion must elect the strict-majority digest: {error}"));
+        } else {
+            let error = set
+                .clone()
+                .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+                .await
+                .expect_err("a 2-vs-2 digest split must fail closed");
+            assert!(
+                matches!(error, Error::ErasureReadQuorum | Error::InsufficientReadQuorum(..)),
+                "{object}: unexpected conflict error {error:?}"
+            );
+            continue;
+        }
+
+        let mut data_shard_path = None;
+        let mut removed_parity_parts = 0usize;
+        for (dir, disk) in dirs.iter().zip(&disks) {
+            let fi = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read completed mixed-version metadata");
+            for (part, expected) in fi.parts.iter().zip([first_digest.as_str(), second_digest.as_str()]) {
+                assert_eq!(part.etag, opaque);
+                assert_eq!(part.content_digest.as_deref(), Some(expected), "{object}: completed digest");
+            }
+            let data_dir = dir
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(fi.data_dir.expect("completed data directory").to_string());
+            if fi.erasure.index > fi.erasure.data_blocks {
+                for number in [1usize, 2] {
+                    std::fs::remove_file(data_dir.join(format!("part.{number}"))).expect("remove parity part");
+                    removed_parity_parts += 1;
+                }
+            } else if fi.erasure.index == 1 {
+                data_shard_path = Some(data_dir.join("part.2"));
+            }
+        }
+
+        assert!(
+            removed_parity_parts > 0,
+            "{object}: parity part files must be removed to force exact quorum"
+        );
+        let read_opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let mut reader = set
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_opts)
+            .await
+            .expect("open exact-quorum mixed-version GET");
+        let mut body = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut body)
+            .await
+            .expect("mixed-version completion must retain the majority digest for exact-quorum verification");
+        assert_eq!(body, payload, "{object}: object payload");
+        drop(reader);
+
+        // Make the second part's second stripe a valid-bitrot stale copy of
+        // its first stripe. With parity removed, the exact-quorum read must
+        // reject the corrupted tail instead of returning the stale bytes.
+        let data_shard_path = data_shard_path.expect("one data shard path");
+        let mut shard = std::fs::read(&data_shard_path).expect("read data shard for stale copy");
+        let half = shard.len() / 2;
+        shard.copy_within(..half, half);
+        std::fs::write(&data_shard_path, shard).expect("write stale data shard");
+        let mut reader = set
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_opts)
+            .await
+            .expect("open stale exact-quorum mixed-version GET");
+        let mut stale_body = Vec::new();
+        let error = reader
+            .stream
+            .read_to_end(&mut stale_body)
+            .await
+            .expect_err("stale exact-quorum bytes must fail closed");
+        assert!(
+            error.to_string().contains("inconsistent read source shards"),
+            "{object}: unexpected fail-closed error {error}"
+        );
+        assert!(stale_body.len() < payload.len(), "{object}: the failed tail must be withheld");
+    }
+}
+
+#[tokio::test]
 async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() {
     let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-pagination";
@@ -2556,6 +3020,68 @@ async fn data_movement_multipart_from_real_inline_object_normalizes_new_and_lega
         let mut actual = Vec::new();
         reader.stream.read_to_end(&mut actual).await.expect("whole migrated body");
         assert_eq!(actual, body);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn data_movement_multipart_preserves_source_part_content_digest_descriptor() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "data-movement-content-digest";
+    make_bucket_on_all(&disks, bucket).await;
+    let body = b"data movement must not rewrite the source digest descriptor";
+    let preserve_etag = "0123456789abcdef0123456789abcdef".to_owned();
+    let computed_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(body));
+
+    for (object, source_descriptor, expected_descriptor) in [("absent", None, None), ("opaque-marker", Some("1="), Some("1="))] {
+        let mut user_defined = HashMap::new();
+        if let Some(descriptor) = source_descriptor {
+            insert_str(&mut user_defined, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST, descriptor.to_owned());
+        }
+        let opts = ObjectOptions {
+            data_movement: true,
+            preserve_etag: Some(preserve_etag.clone()),
+            user_defined,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let (upload_id, parts) = stage_upload_with_create_opts(&set, bucket, object, body, &opts).await;
+        let completed = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload_id, parts, &opts)
+            .await
+            .expect("data movement multipart completion");
+        assert_eq!(completed.etag.as_deref(), Some(preserve_etag.as_str()), "{object}");
+        assert_eq!(
+            get_consistent_str(completed.user_defined.as_ref(), rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            expected_descriptor,
+            "{object}: completion metadata must preserve the source descriptor"
+        );
+        for disk in &disks {
+            let fi = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("committed data movement metadata");
+            assert_eq!(
+                get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+                expected_descriptor,
+                "{object}: persisted metadata must preserve the source descriptor"
+            );
+            assert_eq!(
+                fi.parts[0].content_digest.as_deref(),
+                match expected_descriptor {
+                    Some("1=") => Some(""),
+                    None => None,
+                    Some(_) => unreachable!(),
+                },
+                "{object}: the source descriptor must hydrate onto the restored part record"
+            );
+            assert_ne!(
+                fi.parts[0].content_digest.as_deref(),
+                Some(computed_digest.as_str()),
+                "{object}: data movement must not inject a locally computed digest"
+            );
+        }
     }
 }
 

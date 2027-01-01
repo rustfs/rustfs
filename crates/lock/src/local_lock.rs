@@ -152,6 +152,19 @@ impl LocalLock {
         }
     }
 
+    /// Non-blocking exclusive leader probe: acquires immediately or returns
+    /// `LockError::AlreadyLocked` when another owner actively holds the lock.
+    pub async fn try_lock_guard_leader(&self, resource: ObjectKey, owner: &str, ttl: Duration) -> Result<FastLockGuard> {
+        let err_resource = resource.to_string();
+        let object_request = ObjectLockRequest::new_write(resource, owner)
+            .with_acquire_timeout(Duration::ZERO)
+            .with_lock_timeout(ttl);
+        self.manager
+            .acquire_lock_fast(object_request)
+            .await
+            .map_err(|_| crate::error::LockError::already_locked(err_resource, "active-leader"))
+    }
+
     /// Convenience: acquire shared lock as a guard
     pub async fn rlock_guard(
         &self,

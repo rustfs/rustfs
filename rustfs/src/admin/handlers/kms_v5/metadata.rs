@@ -134,6 +134,14 @@ pub(super) fn supported(snapshot: &KmsAdminSnapshot) -> bool {
     snapshot.status == KmsServiceStatus::Running && snapshot.backend == Some(KmsBackend::Local)
 }
 
+pub(super) fn transit_deletion(snapshot: &KmsAdminSnapshot) -> bool {
+    snapshot.status == KmsServiceStatus::Running && snapshot.backend == Some(KmsBackend::VaultTransit)
+}
+
+pub(in crate::admin::handlers) fn transit_deletion_available(req: &AdminRequest) -> bool {
+    app_context_from_envelope(req.envelope()).is_some_and(|app| transit_deletion(&app.kms().handle().admin_snapshot(false)))
+}
+
 pub(in crate::admin::handlers) fn conditional_writes_available(req: &AdminRequest) -> bool {
     app_context_from_envelope(req.envelope()).is_some_and(|app| supported(&app.kms().handle().admin_snapshot(false)))
 }

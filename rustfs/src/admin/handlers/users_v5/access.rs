@@ -20,11 +20,12 @@ use crate::admin::utils::owned_json_response;
 use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use http::{Method, StatusCode};
 use matchit::Params;
-use rustfs_iam::sys::{SITE_REPLICATOR_SERVICE_ACCOUNT, UserAccessRecord};
+use rustfs_iam::sys::{PolicyBindingRecord, SITE_REPLICATOR_SERVICE_ACCOUNT, UserAccessRecord};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Result, s3_error};
+use rustfs_site_replication::PendingIamRemoval;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,6 +96,17 @@ async fn authorize(directory: &DirectoryRequest<'_>, actions: &[(AdminAction, us
         }
     }
     Ok(())
+}
+
+/// What the peers are told when the policies of a user are cleared, with the time of the record that this leaves here.
+/// `None` if nothing is stored that could be cleared.
+fn cleared_assignment(id: &str, direct: &PolicyBindingRecord) -> Option<PendingIamRemoval> {
+    Some(PendingIamRemoval {
+        user: id.to_owned(),
+        principal: direct.principal_revision,
+        mapping: Some(direct.mapping_revision?),
+        started: direct.edit_at,
+    })
 }
 
 fn access_etag(deployment: Uuid, id: &str, current: &UserAccessRecord) -> String {
@@ -171,7 +183,7 @@ impl Operation for SetUserAccessV5Handler {
             (AdminAction::RemoveUserFromGroupAdminAction, change.remove_groups.len()),
         ];
         authorize(&DirectoryRequest::resolve(&req).await?, &actions).await?;
-        let guards = IamWrite::acquire(
+        let mut guards = IamWrite::acquire(
             &req,
             &store,
             "SetUserAccess",
@@ -207,24 +219,36 @@ impl Operation for SetUserAccessV5Handler {
             return response(&id, value);
         }
         tokio::spawn(async move {
-            let matches = |record: &UserAccessRecord| access_etag(store.id, &id, record) == change.etag;
+            let mut removal = None;
+            let clearing = change.policies.as_ref().is_some_and(Vec::is_empty);
+            let matches = |record: &UserAccessRecord| {
+                if clearing && !record.direct.policies.is_empty() {
+                    removal = cleared_assignment(&id, &record.direct);
+                    if removal.is_none() {
+                        return false;
+                    }
+                }
+                access_etag(store.id, &id, record) == change.etag
+            };
             let mut changed = false;
-            let (permit, committed) = if let Some(site) = guards.site() {
+            let (permit, committed) = if let Some(site) = guards.site().cloned() {
                 let policies = change.policies.as_deref().ok_or_else(|| s3_error!(InvalidArgument))?;
                 let plan = iam
                     .prepare_user_policy_replacement(&id, policies, matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication(removal).await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,
                 };
-                (permit, plan.commit_fenced(&mut changed, site).await)
+                (permit, plan.commit_fenced(&mut changed, &site).await)
             } else {
                 let plan = iam
                     .prepare_user_access(&id, &change.add_groups, &change.remove_groups, change.policies.as_deref(), matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication(removal).await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,

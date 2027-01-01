@@ -3,8 +3,6 @@
 
 use super::*;
 use proptest::prelude::*;
-use rustfs_iam::sys::PolicyBindingRecord;
-use rustfs_s3_types::s3_error;
 
 fn change(value: Value) -> S3Result<Change> {
     let mut change: Change = serde_json::from_value(value).map_err(|_| s3_error!(InvalidArgument))?;
@@ -19,9 +17,23 @@ fn record() -> UserAccessRecord {
             principal_revision: [1; 16],
             mapping_revision: Some([2; 16]),
             policies: vec!["readonly".into()],
+            edit_at: time::OffsetDateTime::UNIX_EPOCH,
         },
         groups: vec!["one".into(), "two".into()],
     }
+}
+
+/// With a time of its own the removal could be older than what it removes on a peer, which would ignore it.
+#[test]
+fn clearing_the_policies_tells_the_peers_the_time_of_the_record() {
+    let mut direct = record().direct;
+    direct.edit_at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let removal = cleared_assignment("example", &direct).expect("stored assignment");
+    assert_eq!(removal.user, "example");
+    assert_eq!((removal.principal, removal.mapping), ([1; 16], Some([2; 16])));
+    assert_eq!(removal.started, direct.edit_at);
+    direct.mapping_revision = None;
+    assert!(cleared_assignment("example", &direct).is_none());
 }
 
 #[test]

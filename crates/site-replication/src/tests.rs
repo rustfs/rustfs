@@ -881,6 +881,48 @@ fn deletion_replay_state(peer: &PeerInfo) -> SiteReplicationState {
     state
 }
 
+#[test]
+fn pending_iam_removal_survives_restart_and_only_accepts_a_cleared_successor() {
+    let state = SiteReplicationState {
+        pending_iam_removal: Some(PendingIamRemoval {
+            user: "alice".to_owned(),
+            principal: [1; 16],
+            mapping: Some([2; 16]),
+            started: OffsetDateTime::now_utc(),
+        }),
+        ..Default::default()
+    };
+    let recovered: SiteReplicationState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let intent = recovered.pending_iam_removal.unwrap();
+    assert!(!intent.cleared_binding([1; 16], Some([2; 16]), true));
+    assert!(!intent.cleared_binding([1; 16], Some([3; 16]), false));
+    assert!(!intent.cleared_binding([4; 16], Some([3; 16]), true));
+    assert!(!intent.cleared_binding([1; 16], None, true));
+    assert!(intent.cleared_binding([1; 16], Some([3; 16]), true));
+}
+
+#[test]
+fn pending_iam_removal_is_immediately_deliverable_without_backoff() {
+    let local = drain_peer("local");
+    let remote = drain_peer("remote");
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        ..Default::default()
+    };
+    for user in ["alice", "bob", "alice"] {
+        assert_eq!(record_iam_snapshot_retries(&mut state, &local, "IAM change").unwrap(), 0);
+        record_iam_deletion_replay(&mut state, &remote, &user_delete_item(user)).unwrap();
+    }
+    assert_eq!(state.iam_deletion_replays.len(), 2);
+    assert_eq!(state.retry_queue.len(), 1);
+    assert_eq!(state.retry_queue[0].retry_count, 1);
+    assert!(!state.retry_queue[0].failed);
+    assert_eq!(actionable_site_replication_retry_events(&state, OffsetDateTime::now_utc()).len(), 1);
+}
+
 /// Deletion-shaped IAM items get an entity key (and hence a replay record);
 /// creations and updates are covered by the snapshot resend and get none.
 #[test]
@@ -1116,6 +1158,18 @@ fn repeated_iam_import_snapshots_do_not_escalate_a_healthy_peer() {
     let event = &state.retry_queue[0];
     assert_eq!(event.retry_count, 1, "a schedule must not count as a delivery attempt");
     assert!(!event.failed, "a scheduled snapshot must not report as an escalated failure");
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(actionable_site_replication_retry_events(&state, now).len(), 1);
+    state.retry_queue[0].updated_at = Some(now);
+    record_iam_snapshot_retries(&mut state, &local, "another pending mutation").expect("re-schedule");
+    assert!(actionable_site_replication_retry_events(&state, now).is_empty());
+    state.retry_queue[0].retry_count = 2;
+    let interval = std::time::Duration::from_secs(600);
+    let early = now + time::Duration::seconds(901);
+    assert!(crate::retry::repair_drain_events(&state, early, interval, true).is_empty());
+    assert_eq!(crate::retry::repair_drain_events(&state, early, interval, false).len(), 1);
+    let elapsed = now + time::Duration::seconds(1200);
+    assert_eq!(crate::retry::repair_drain_events(&state, elapsed, interval, true).len(), 1);
 }
 
 /// An escalated entry records a deletion a snapshot cannot replay: only a
@@ -4637,6 +4691,62 @@ fn test_reconcile_adds_missing_peer_rules_to_existing_config() {
 /// secret key, so the plan dropped every user and a status change or secret
 /// rotation committed while a peer was unreachable never reached it. The
 /// credentials now come from a separate store read; SRInfo stays secret-free.
+#[test]
+fn retry_snapshot_includes_committed_user_before_cache_refresh() {
+    let mut credentials = SiteReplicationIamCredentials::default();
+    credentials.users.insert(
+        "created-on-peer".into(),
+        SiteReplicationUserCredential {
+            secret_key: "fixture-only".into(),
+            status: rustfs_madmin::AccountStatus::Enabled,
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    );
+    let plan = crate::retry::retry_snapshot_plan(SRInfo::default(), &credentials).expect("retry plan");
+    assert_eq!(plan.iam_items.len(), 1);
+    let item = &plan.iam_items[0];
+    let user = item.iam_user.as_ref().expect("committed user");
+    assert_eq!(user.access_key, "created-on-peer");
+    assert!(!user.is_delete_req);
+    assert_eq!(item.updated_at, Some(OffsetDateTime::UNIX_EPOCH));
+    assert!(user.user_req.as_ref().is_some_and(|req| req.secret_key == "fixture-only"));
+}
+
+/// Without these times a peer takes the group for one of an older version, and adds a member again whom it has removed.
+#[test]
+fn a_retry_snapshot_tells_when_the_members_of_a_group_were_added() {
+    let group = |name: &str| {
+        let desc = rustfs_madmin::GroupDesc {
+            name: name.to_string(),
+            members: vec!["alice".to_string()],
+            ..Default::default()
+        };
+        (name.to_string(), desc)
+    };
+    let times = rustfs_madmin::SRGroupTimes {
+        member_added_at: BTreeMap::from([("alice".to_string(), 5)]),
+        status_changed_at: Some(7),
+    };
+    let info = SRInfo {
+        group_desc_map: [group("dated"), group("unknown")].into(),
+        group_times: [("dated".to_string(), times)].into(),
+        ..Default::default()
+    };
+    let plan = crate::retry::retry_snapshot_plan(info, &SiteReplicationIamCredentials::default()).expect("retry plan");
+    let groups: BTreeMap<_, _> = plan
+        .iam_items
+        .iter()
+        .filter_map(|item| item.group_info.as_ref())
+        .map(|group| (group.update_req.group.as_str(), (group.member_added_at.clone(), group.status_changed_at)))
+        .collect();
+    assert_eq!(groups["dated"], (Some(BTreeMap::from([("alice".to_string(), 5)])), Some(7)));
+    assert_eq!(
+        groups["unknown"],
+        (Some(BTreeMap::new()), None),
+        "no time is known, which is not the same as no answer"
+    );
+}
+
 #[test]
 fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
     let mut info = SRInfo::default();

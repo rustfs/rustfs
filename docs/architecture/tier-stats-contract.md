@@ -1,6 +1,6 @@
 # Tier Stats Contract
 
-**Use this when:** changing what `GET /rustfs/admin/v3/tier-stats` returns, adding a tier accounting source, or wiring a metric to a remote tier request, inventory snapshot, or rolling transition counter.
+**Use this when:** changing the V5 tier inventory or legacy tier statistics, adding a tier accounting source, or wiring a metric to a remote tier request, inventory snapshot, or rolling transition counter.
 **Source of truth:** `rustfs/src/admin/handlers/tier.rs` (`GetTierInfo`, `tier_stats_body`), `crates/ecstore/src/services/notification_sys.rs` (`ClusterTierDailyStats`), `crates/ecstore/src/bucket/lifecycle/tier_last_day_stats.rs` (`LastDayTierStats`), `crates/ecstore/src/services/tier/warm_backend.rs` (`MeteredWarmBackend`), `crates/obs/src/metrics/schema/tier.rs`, `crates/obs/src/metrics/collectors/tier.rs`, `crates/obs/src/metrics/stats_collector.rs`, `crates/obs/src/metrics/scheduler.rs`.
 
 ## Two quantities, never one
@@ -13,6 +13,10 @@ A tier carries two unrelated numbers, and reporting either as the other is the d
 Neither substitutes for the other. An empty rolling window does not mean an empty tier, and a populated tier does not imply recent activity.
 
 ## Response contract
+
+V5 `tierStats` reports stored inventory. Each item in `entries` identifies the tier in `prefix` and carries `sizeBytes` and `objects` as decimal strings. The response can include `sampleTime`. See `rustfs/src/admin/handlers/tier/reads_v5.rs`. Use the rolling activity metrics below for recent transitions.
+
+### Legacy response formats
 
 `contractVersion` names the body shape.
 
@@ -44,7 +48,7 @@ The outcome classifies the request only. A transition whose remote PUT succeeded
 
 ## Tier inventory and transition metrics
 
-Periodic OTLP gauges in `crates/obs/src/metrics/schema/tier.rs` expose the same two quantities as `GET /rustfs/admin/v3/tier-stats` whenever at least one remote tier is configured:
+Periodic OTLP gauges in `crates/obs/src/metrics/schema/tier.rs` expose both inventory and rolling activity whenever at least one remote tier is configured:
 
 - **Cluster-wide stored inventory** — `rustfs_tier_inventory_bytes`, `rustfs_tier_inventory_objects_count`, and `rustfs_tier_inventory_versions_count` carry `tier` and `tier_type` labels for configured remote tiers present in `DataUsageInfo::tier_stats`. Local storage classes (`STANDARD`, `REDUCED_REDUNDANCY`) and unconfigured tiers are excluded so summing cold-tier inventory does not include hot local data.
 - **Inventory accounting status** — `rustfs_tier_inventory_accounted` (unlabeled, snapshot-wide) reports `1` when the persisted usage snapshot carries `tier_stats` and `0` when it is `not-accounted` or `unavailable`. Whenever status is `0` or a configured tier is absent from `DataUsageInfo::tier_stats`, per-tier inventory gauges are omitted and never fabricated as `0`.

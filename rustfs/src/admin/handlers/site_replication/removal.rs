@@ -59,7 +59,10 @@ impl Operation for SiteRemovalV2CapabilitiesHandler {
         if req.uri().query() == Some("all-peers=true") {
             let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
             let state = load_site_replication_state().await?;
-            let ready = super::removal_v5::participant_ready(&store, &state).await;
+            let ready = super::super::admin_v5::deployment_methods(&req, &store)
+                .await
+                .contains(&"RemoveReplicationSites")
+                && super::removal_v5::participant_ready(&store, &state).await;
             return owned_json_response(
                 StatusCode::OK,
                 &serde_json::json!({"contractVersion":2,"durableCleanup":true,"allPeers":ready}),
@@ -192,12 +195,16 @@ impl Operation for SiteRemovalV2PeerHandler {
             .and_then(|raw| raw.strip_prefix("expectedDeploymentId="))
             .map(str::to_owned);
         let store = object_store_from_envelope(req.envelope());
+        let negotiated = match (&expected, &store) {
+            (Some(_), Some(store)) => super::super::admin_v5::deployment_methods(&req, store)
+                .await
+                .contains(&"RemoveReplicationSites"),
+            _ => false,
+        };
         let input: SiteRemovalPeerRequest = read_site_replication_json(req, "", false).await?;
         if input.plan.decommissioned.is_empty() {
             let store = store.ok_or_else(|| s3_error!(ServiceUnavailable))?;
-            if !crate::admin::handlers::admin_v5::single_node_deployment(&store)
-                || current_deployment_id() != Some(store.id.to_string())
-            {
+            if !negotiated || current_deployment_id() != Some(store.id.to_string()) {
                 return Err(s3_error!(ServiceUnavailable));
             }
             super::removal_v5::validate_participant(&cred.access_key, expected.as_deref(), current_deployment_id().as_deref())?;

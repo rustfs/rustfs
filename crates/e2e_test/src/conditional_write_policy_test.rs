@@ -320,15 +320,7 @@ async fn iam_policy_requires_if_match(env: &RustFSTestEnvironment, admin: &Clien
             "Action": ["s3:GetObject"],
             "Resource": [format!("arn:aws:s3:::{bucket}/{key}")]
         }));
-    admin_add_canned_policy_via(
-        AdminTransport::Signed,
-        &env.admin_url(),
-        &env.access_key,
-        &env.secret_key,
-        &policy_name,
-        &policy.to_string(),
-    )
-    .await?;
+    crate::common::update_iam_policy(env, &policy_name, &policy).await?;
 
     let denied = client
         .put_object()

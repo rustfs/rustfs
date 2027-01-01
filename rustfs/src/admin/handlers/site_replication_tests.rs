@@ -9593,6 +9593,13 @@ fn test_iam_policy_mapping_and_group_items_gate_on_incoming_updated_at() {
         dispatch.contains("with_site_replication_state_transaction(move |mut state| async move {"),
         "apply_iam_item must run verdict, write and mark commit in one state transaction"
     );
+    let recovery = dispatch
+        .find("let recovered = !made_here && crate::site_replication::resolve_inbound_iam_removal(&mut state).await?;")
+        .expect("pending removal recovery");
+    for apply in ["apply_iam_user_item(", "apply_iam_policy_mapping_item("] {
+        assert!(recovery < dispatch.find(apply).expect("ordered grant evaluation"));
+    }
+    assert!(dispatch.contains("(marked || recovered || state.early_user_policies != early_policies).then_some(state)"));
     assert!(
         dispatch.contains("record_iam_marks(&mut state, marks)"),
         "apply_iam_item must record the mark of a deletion it committed in the same transaction"

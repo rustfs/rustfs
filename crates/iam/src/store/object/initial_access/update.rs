@@ -97,7 +97,10 @@ impl ObjectStore {
             (
                 Some(mapping),
                 before.map(|(entry, _)| entry),
-                Some(MappedPolicy::new(&selected.join(","))),
+                Some(MappedPolicy {
+                    update_at: current.direct.edit_at,
+                    ..MappedPolicy::new(&selected.join(","))
+                }),
             )
         } else {
             (None, None, None)

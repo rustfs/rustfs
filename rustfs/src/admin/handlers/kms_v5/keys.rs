@@ -101,7 +101,9 @@ fn listed(info: KeyInfo) -> Value {
         KeyStatus::PendingDeletion => "PENDING_DELETION",
         KeyStatus::Deleted => "DELETED",
     };
-    with_labels(key(&info.key_id, state, &info.usage), info.description, info.tags)
+    let mut item = with_labels(key(&info.key_id, state, &info.usage), info.description, info.tags);
+    item["version"] = json!(info.version);
+    item
 }
 
 // Error details from an unreadable bucket can contain backend diagnostics.

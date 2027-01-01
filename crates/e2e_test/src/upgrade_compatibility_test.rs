@@ -19,7 +19,7 @@ use crate::common::{
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, Operation as FakeTargetOperation};
 use crate::on_demand_migration::common::{ODM_SERVER_ENV, OdmTestEnv, SeedObject, fake_source_client};
 use crate::replication_extension_test::{
-    LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, put_bucket_replication, set_replication_target_with_options,
+    LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, put_bucket_replication, set_legacy_replication_target_with_options,
 };
 use crate::storage_api::upgrade_compatibility::RUSTFS_META_MULTIPART_BUCKET;
 use aws_sdk_s3::Client;
@@ -3406,7 +3406,7 @@ async fn configure_replication(
     target: &FakeS3Target,
     target_bucket: &str,
 ) -> Result<String, BoxError> {
-    let arn = set_replication_target_with_options(
+    let arn = set_legacy_replication_target_with_options(
         env,
         bucket,
         ReplicationTargetOptions {
@@ -4528,7 +4528,7 @@ async fn replicate_layouts(
     let target = FakeS3Target::start().await?;
     target.create_bucket(LAYOUT_REPLICA_BUCKET);
     for bucket in [LAYOUT_PLAIN_BUCKET, LAYOUT_ENCRYPTED_BUCKET] {
-        let arn = set_replication_target_with_options(
+        let arn = set_legacy_replication_target_with_options(
             env,
             bucket,
             ReplicationTargetOptions {

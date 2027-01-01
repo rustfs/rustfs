@@ -701,7 +701,7 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     Ok(())
 }
 
-fn validate_site_replication_admin_request<'a>(
+pub(super) fn validate_site_replication_admin_request<'a>(
     req: &'a AdminRequest,
     action: AdminAction,
 ) -> BoxFuture<'a, S3Result<rustfs_credentials::Credentials>> {
@@ -5781,6 +5781,12 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
     })
 }
 
+pub(super) async fn target_peer_registration(id: &str) -> S3Result<rustfs_site_replication::admin_endpoint::SiteAdminEndpoint> {
+    admin_endpoint::registered_peer(id)
+        .await?
+        .ok_or_else(|| s3_error!(PreconditionFailed))
+}
+
 pub fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) -> BoxFuture<'_, Option<String>> {
     Box::pin(async move {
         let state = load_site_replication_state().await.ok()?;
@@ -7219,6 +7225,9 @@ fn apply_iam_item_from(item: SRIAMItem, made_here: bool) -> BoxFuture<'static, S
             if made_here && !state.enabled() {
                 return Ok(((), None));
             }
+            // A peer may deliver an old snapshot before the recovery worker runs.
+            // Resolve a committed local removal before judging that grant.
+            let recovered = !made_here && crate::site_replication::resolve_inbound_iam_removal(&mut state).await?;
             let incoming_updated_at = item.updated_at;
             let mut mark_entities = iam_item_deletion_mark_entities(&item);
             mark_entities.extend(marks_for_older_sender(&iam_sys, &item).await);
@@ -7288,7 +7297,7 @@ fn apply_iam_item_from(item: SRIAMItem, made_here: bool) -> BoxFuture<'static, S
                 marks.extend(mark_entities.into_iter().map(|entity| (entity, updated_at)));
             }
             let marked = !marks.is_empty() && record_iam_marks(&mut state, marks);
-            Ok(((), (marked || state.early_user_policies != early_policies).then_some(state)))
+            Ok(((), (marked || recovered || state.early_user_policies != early_policies).then_some(state)))
         })
         .await
     })
@@ -8139,6 +8148,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         retry_queue: _,
         retry_queue_normalized: _,
         iam_deletion_replays: _,
+        pending_iam_removal: _,
         sync_state_initialized,
         edit_generation: _,
         applied_edit_generations: _,
@@ -8256,7 +8266,7 @@ async fn execute_site_add(
     let list_store = admission_store.clone();
     let lifecycle_store = admission_store.clone();
     let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
-            with_config_object_write_lock(lifecycle_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
+            removal::with_removal_admission(lifecycle_store, move || async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
                 // held through every peer join and the topology commit. A
@@ -8466,7 +8476,7 @@ async fn execute_site_add(
                 ))
             })
             .await
-            }).await.map_err(|err| S3Error::from(ApiError::from(err)))??;
+            }).await?;
 
     // The finalize fan-out delivers peer-edit payloads, so it carries the
     // generation allocated in the commit above: the receiving site orders

@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub enum IamCacheRevision {
     Policy([u8; 16]),
+    PolicyAbsent,
     User(Option<[u8; 16]>),
     UserAccess { principal: [u8; 16], mapping: Option<[u8; 16]> },
 }
@@ -30,6 +31,7 @@ impl RefreshIamCacheRequest {
         revision: IamCacheRevision,
     ) -> Self {
         let (target, generation, mapping) = match revision {
+            IamCacheRevision::PolicyAbsent => (Target::PolicyAbsent, None, None),
             IamCacheRevision::Policy(id) => (Target::Policy, Some(id), None),
             IamCacheRevision::User(Some(id)) => (Target::User, Some(id), None),
             IamCacheRevision::User(None) => (Target::UserAbsent, None, None),
@@ -85,6 +87,7 @@ impl RefreshIamCacheRequest {
         Some(match target {
             Target::UserAbsent if self.generation.is_empty() => IamCacheRevision::User(None),
             Target::User => IamCacheRevision::User(Some(generation(&self.generation)?)),
+            Target::PolicyAbsent if self.generation.is_empty() => IamCacheRevision::PolicyAbsent,
             Target::Policy => IamCacheRevision::Policy(generation(&self.generation)?),
             Target::UserAccess | Target::UserAccessAbsent => IamCacheRevision::UserAccess {
                 principal: generation(&self.generation)?,
@@ -155,9 +158,14 @@ mod tests {
             let mut absent = request(IamCacheRevision::UserAccess { principal: [1; 16], mapping: None });
             absent.mapping_generation = bytes.clone().into();
             prop_assert_eq!(absent.revision().is_some(), bytes.is_empty());
-            let mut deleted = request(IamCacheRevision::User(None));
-            deleted.generation = bytes.clone().into();
-            prop_assert_eq!(deleted.revision().is_some(), bytes.is_empty());
+            for revision in [IamCacheRevision::User(None), IamCacheRevision::PolicyAbsent] {
+                let mut deleted = request(revision);
+                deleted.generation = bytes.clone().into();
+                prop_assert_eq!(deleted.revision().is_some(), bytes.is_empty());
+                deleted.generation = Default::default();
+                deleted.mapping_generation = bytes.clone().into();
+                prop_assert_eq!(deleted.revision().is_some(), bytes.is_empty());
+            }
         }
 
         #[test]
@@ -192,6 +200,7 @@ mod tests {
         };
         for revision in [
             IamCacheRevision::Policy([1; 16]),
+            IamCacheRevision::PolicyAbsent,
             IamCacheRevision::User(Some([2; 16])),
             IamCacheRevision::User(None),
             IamCacheRevision::UserAccess {

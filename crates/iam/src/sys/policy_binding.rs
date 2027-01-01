@@ -92,8 +92,8 @@ impl IamSys<ObjectStore> {
 }
 
 impl<'a> BindingTarget<'a> {
-    /// Validate all targets before a receipt is admitted. Only use on a
-    /// standalone instance with its topology and site state pinned.
+    /// Validate all targets before a receipt is admitted. Distributed
+    /// edits must also pin their policy references and the site lease.
     ///
     /// # Errors
     /// Rejects unknown targets, missing policies, stale or malformed edits.
@@ -151,6 +151,21 @@ impl<'a> BindingTarget<'a> {
 }
 
 impl PreparedBindingChange<'_> {
+    /// Pin all remaining policy documents before admitting a distributed
+    /// user edit. Group transactions require a separate publication path.
+    ///
+    /// # Errors
+    /// Rejects groups, missing policies and missing or lost leases.
+    pub async fn fence_user(&mut self, site: &WriteCommitGuard) -> Result<()> {
+        if self.target.group.is_some() || site.is_lock_lost() || site.lock_lost_signal().is_none() {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        local_user(&self.target.name)?;
+        self.edit.fences = self.target.iam.store.api.lock_policy_references(&self.next).await?;
+        self.edit.fences.push(site.clone());
+        self.edit.ensure_live()
+    }
+
     /// Commit only the mapping under the original locks. An empty set has its
     /// own storage generation but is absent from all authorization caches.
     ///
@@ -174,7 +189,10 @@ impl PreparedBindingChange<'_> {
         let name = self.target.name.as_str();
         let transaction = self.target.group.as_ref();
         let group = transaction.is_some();
-        let mapping = MappedPolicy::new(&self.next.join(","));
+        let mapping = MappedPolicy {
+            update_at: self.current.edit_at,
+            ..MappedPolicy::new(&self.next.join(","))
+        };
         store.api.save_binding(name, group, &mapping, &self.edit, transaction).await?;
         *changed = true;
         let now = OffsetDateTime::now_utc();

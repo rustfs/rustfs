@@ -381,13 +381,19 @@ pub fn build_site_replication_bootstrap_plan<'a>(
     Box::pin(async move {
         let credentials = build_sr_iam_credentials(host).await?;
         let mut plan = site_replication_bootstrap_plan(info, &credentials)?;
-        for group in plan.iam_items.iter_mut().filter_map(|item| item.group_info.as_mut()) {
-            let times = info.group_times.get(&group.update_req.group).cloned().unwrap_or_default();
-            group.member_added_at = Some(times.member_added_at);
-            group.status_changed_at = times.status_changed_at;
-        }
+        date_group_items(&mut plan, info);
         Ok(plan)
     })
+}
+
+/// Adds to the groups of a plan when their members were added and their status was set. Without that a peer takes them for
+/// those of an older version, which says nothing about the single member.
+pub(crate) fn date_group_items(plan: &mut SiteReplicationBootstrapPlan, info: &SRInfo) {
+    for group in plan.iam_items.iter_mut().filter_map(|item| item.group_info.as_mut()) {
+        let times = info.group_times.get(&group.update_req.group).cloned().unwrap_or_default();
+        group.member_added_at = Some(times.member_added_at);
+        group.status_changed_at = times.status_changed_at;
+    }
 }
 
 fn group_times(
