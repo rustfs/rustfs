@@ -443,63 +443,14 @@ pub fn measure_client<'a>(
     })
 }
 
-pub fn sign_client_export(
-    request: &ClientPerformanceRequest,
-    measurement: &ClientMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedClientExport, ClientPerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if result.outcome != ClientOutcome::Succeeded
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != CLIENT_SCHEMA_VERSION
-        || result.tool_id != CLIENT_TOOL_ID
-        || result.capability != CLIENT_CAPABILITY
-    {
-        return Err(ClientPerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| ClientPerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_CLIENT_RESULT_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: CLIENT_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_client_export(ClientPerformanceRequest, ClientMeasurement) -> Result<SignedClientExport, ClientPerformanceError> {
+        accepted: ClientOutcome::Succeeded,
         schema_version: CLIENT_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: CLIENT_TOOL_ID,
+        capability: CLIENT_CAPABILITY,
+        result_limit: MAX_CLIENT_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(ClientPerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedClientExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_client_export(
