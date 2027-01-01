@@ -43,9 +43,19 @@ fn is_not_found<E>(err: &SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
 }
 
-/// Whether a target may have applied the change that failed with `err`: no answer to it came back.
-fn is_unanswered<E>(err: &SdkError<E>) -> bool {
-    !matches!(err, SdkError::ConstructionFailure(_) | SdkError::ServiceError(_))
+/// Whether a target may have applied the change that failed with `err`. That is open without an
+/// answer and also after a 5xx, which can come from a gateway whose target died after the change or
+/// from a retry after an applied attempt. A 501 is a refusal: a target without object tagging gives
+/// it to every change.
+fn may_be_applied<E>(err: &SdkError<E>) -> bool {
+    match err {
+        SdkError::ConstructionFailure(_) => false,
+        SdkError::ServiceError(answer) => {
+            let status = answer.raw().status();
+            status.is_server_error() && status.as_u16() != 501
+        }
+        _ => true,
+    }
 }
 
 /// What the client gets for a change that a target may have applied. Sending it to another target
@@ -196,7 +206,7 @@ pub(crate) async fn proxy_put_object_tagging(
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target no longer has the object");
                 break;
             }
-            Err(err) if is_unanswered(&err) => {
+            Err(err) if may_be_applied(&err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm PutObjectTagging");
                 record_replication_proxy(bucket, "PutObjectTagging", true).await;
                 return Err(unconfirmed_change());
@@ -232,7 +242,7 @@ pub(crate) async fn proxy_delete_object_tagging(
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target no longer has the object");
                 break;
             }
-            Err(err) if is_unanswered(&err) => {
+            Err(err) if may_be_applied(&err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm DeleteObjectTagging");
                 record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
                 return Err(unconfirmed_change());
@@ -248,7 +258,28 @@ pub(crate) async fn proxy_delete_object_tagging(
 
 #[cfg(test)]
 mod tests {
-    use super::is_same_version;
+    use super::{is_same_version, may_be_applied};
+    use aws_sdk_s3::error::SdkError;
+    use aws_smithy_runtime_api::http::{Response, StatusCode};
+    use aws_smithy_types::body::SdkBody;
+
+    /// A change goes to another target, or ends in the 404 of this site, only after a failure that
+    /// rules out that it was applied.
+    #[test]
+    fn only_a_refused_tag_change_is_known_not_to_be_applied() {
+        let answered = |status: u16| {
+            let status = StatusCode::try_from(status).expect("valid status");
+            SdkError::service_error((), Response::new(status, SdkBody::empty()))
+        };
+        for status in [500, 502, 503, 504] {
+            assert!(may_be_applied(&answered(status)), "{status}");
+        }
+        for status in [400, 403, 404, 501] {
+            assert!(!may_be_applied(&answered(status)), "{status}");
+        }
+        assert!(may_be_applied(&SdkError::<()>::timeout_error("no answer")));
+        assert!(!may_be_applied(&SdkError::<()>::construction_failure("never sent")));
+    }
 
     /// Each target answers a request without a version for its own current one.
     #[test]
