@@ -3929,9 +3929,9 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
 
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
             let expected_targets = if is_version_purge {
-                let from_journal = scoped.is_some();
+                let unchanged = scoped.as_ref().map(|replay| replay.fence.unchanged());
                 let source = purge_source.as_ref();
-                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, source, &gets_newer, from_journal).await
+                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, source, &gets_newer, unchanged).await
             } else {
                 expected_targets
             };
@@ -4596,16 +4596,18 @@ fn purges_to_confirm_again(recorded: &HashMap<String, VersionPurgeStatusType>, r
 /// failed, so the version stays on record here and the purge is retried. Returns how many targets
 /// were added to `rinfos`.
 ///
-/// A replay `from_journal` does not wait for a copy that may be on its way: one pass replays the deletes
-/// of the whole cluster. It leaves the targets that had nothing to remove pending, and the next pass asks
-/// them.
+/// A replay from the journal passes the recorded targets that are `unchanged`. Any other one stays as it is:
+/// the request would reach an endpoint that was never owed the purge, and a refusal there would keep the
+/// record forever. A replay does not wait for a copy that may be on its way either, as one pass replays the
+/// deletes of the whole cluster. It leaves the targets that had nothing to remove pending, and the next pass
+/// asks them.
 fn confirm_purge_again<'a>(
     bucket: &'a str,
     dobj: &'a DeletedObjectReplicationInfo,
     rinfos: &'a mut ReplicatedInfos,
     purge_source: Option<&'a Arc<VersionPurgeSource>>,
     gets_newer: &'a HashSet<String>,
-    from_journal: bool,
+    unchanged: Option<&'a BTreeMap<String, DeleteRetryTarget>>,
 ) -> BoxFuture<'a, usize> {
     Box::pin(async move {
         let mut state = dobj.delete_object.replication_state.clone().unwrap_or_default();
@@ -4614,10 +4616,12 @@ fn confirm_purge_again<'a>(
         if again.is_empty() {
             return 0;
         }
-        if let Some(configured) = owed_replication_arns(bucket).await {
+        if let Some(unchanged) = unchanged {
+            again.retain(|arn| unchanged.contains_key(arn));
+        } else if let Some(configured) = owed_replication_arns(bucket).await {
             again.retain(|arn| configured.contains(arn));
         }
-        if from_journal {
+        if unchanged.is_some() {
             for result in rinfos.targets.iter_mut().filter(|result| result.purged_nothing) {
                 if let Some(position) = again.iter().position(|arn| *arn == result.arn) {
                     again.swap_remove(position);
@@ -4635,7 +4639,11 @@ fn confirm_purge_again<'a>(
         let results = futures::future::join_all(again.iter().map(|arn| {
             let purge = &purge;
             async move {
-                match ReplicationTargetStore::remote_target_client(bucket, arn).await {
+                let recorded = unchanged.and_then(|unchanged| unchanged.get(arn));
+                let client = ReplicationTargetStore::remote_target_client(bucket, arn)
+                    .await
+                    .filter(|client| recorded.is_none_or(|recorded| delete_retry_target_matches(recorded, client)));
+                match client {
                     Some(client) => replicate_delete_to_target(purge, client, purge_source.cloned()).await,
                     None => unavailable_delete_target_info(purge, arn),
                 }
@@ -4803,13 +4811,23 @@ fn spawn_marker_purge_confirmation<'a>(
     })
 }
 
-/// The targets to which the bucket replicates the removal of a delete marker by its version now.
-pub(crate) fn marker_purge_decision<'a>(bucket: &'a str, object: &'a str, marker: Uuid) -> BoxFuture<'a, ReplicateDecision> {
+/// Purges the marker once more from the targets that gave it up before the last one did.
+///
+/// See [`purges_to_confirm_again`]: until just now a site still had the marker, and may have delivered it to the others
+/// when it came back.
+fn confirm_marker_purge_again<'a>(
+    bucket: &'a str,
+    dobj: &'a DeletedObjectReplicationInfo,
+    last: &'a [String],
+) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        check_replicate_delete(
+        let Some(marker) = dobj.delete_object.delete_marker_version_id.filter(|_| !last.is_empty()) else {
+            return;
+        };
+        let decision = check_replicate_delete(
             bucket,
             &ObjectToDelete {
-                object_name: object.to_owned(),
+                object_name: dobj.delete_object.object_name.clone(),
                 version_id: Some(marker),
                 ..Default::default()
             },
@@ -4824,24 +4842,7 @@ pub(crate) fn marker_purge_decision<'a>(bucket: &'a str, object: &'a str, marker
             },
             None,
         )
-        .await
-    })
-}
-
-/// Purges the marker once more from the targets that gave it up before the last one did.
-///
-/// See [`purges_to_confirm_again`]: until just now a site still had the marker, and may have delivered it to the others
-/// when it came back.
-fn confirm_marker_purge_again<'a>(
-    bucket: &'a str,
-    dobj: &'a DeletedObjectReplicationInfo,
-    last: &'a [String],
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        let Some(marker) = dobj.delete_object.delete_marker_version_id.filter(|_| !last.is_empty()) else {
-            return;
-        };
-        let decision = marker_purge_decision(bucket, &dobj.delete_object.object_name, marker).await;
+        .await;
         let mut earlier = decision.replicate_target_arns();
         earlier.retain(|arn| !last.contains(arn));
         if earlier.is_empty() {
@@ -5543,6 +5544,13 @@ pub(crate) fn purge_matches_content<'a>(
                 let Some(target) = ReplicationTargetStore::remote_target_client(&delete.bucket, arn).await else {
                     return false;
                 };
+                // Nothing is sent to a target that replaced the recorded one.
+                let Some(recorded) = recorded
+                    .get(arn)
+                    .filter(|recorded| delete_retry_target_matches(recorded, &target))
+                else {
+                    return false;
+                };
                 // The purge may be sent once more to a target that confirmed it.
                 if *status == VersionPurgeStatusType::Complete {
                     return target.version_identity_capability().version_addressing_unreliable();
@@ -5550,10 +5558,7 @@ pub(crate) fn purge_matches_content<'a>(
                 if ReplicationTargetStore::target_is_offline(&target).await {
                     return false;
                 }
-                let adopts_source_version = recorded
-                    .get(arn)
-                    .is_some_and(|recorded| recorded.adopts_source_version && delete_retry_target_matches(recorded, &target));
-                !keeps_source_version_ids(&target, delete, adopts_source_version, previous_version).await
+                keeps_source_version_ids(&target, delete, recorded.adopts_source_version, previous_version).await != Some(true)
             });
         futures::future::join_all(searched).await.contains(&true)
     })
@@ -5561,31 +5566,40 @@ pub(crate) fn purge_matches_content<'a>(
 
 /// Whether `target` stores a version under the id that it has on the source.
 /// Unless that is known, the target proves it by holding `previous_version` or
-/// the version that `delete` purges.
+/// the version that `delete` purges. `None` if neither is proven and the target
+/// did not say of both that it does not have them: a later answer can differ.
 pub(crate) async fn keeps_source_version_ids(
-    target: &TargetClient,
+    target: &Arc<TargetClient>,
     delete: &DeletedObjectReplicationInfo,
     adopts_source_version: bool,
     previous_version: Option<Uuid>,
-) -> bool {
+) -> Option<bool> {
     let capability = target.version_identity_capability();
     if capability.version_addressing_unreliable() {
-        return false;
+        return Some(false);
     }
     if target.is_site_replication_peer() || capability == VersionIdentityCapability::Adopts || adopts_source_version {
-        return true;
+        return Some(true);
+    }
+    if ReplicationTargetStore::target_is_offline(target).await {
+        return None;
     }
     let object = &delete.delete_object;
     let purged = is_version_delete_replication(object)
         .then(|| object.version_id.or(object.delete_marker_version_id))
         .flatten();
+    let mut is_answered = true;
     for version in [purged, previous_version].into_iter().flatten() {
-        if target_has_exact_source_version(target, &object.object_name, version).await {
-            target.record_version_identity_capability(VersionIdentityCapability::Adopts);
-            return true;
+        match target_has_exact_source_version(target, &object.object_name, version).await {
+            Some(true) => {
+                target.record_version_identity_capability(VersionIdentityCapability::Adopts);
+                return Some(true);
+            }
+            Some(false) => {}
+            None => is_answered = false,
         }
     }
-    false
+    is_answered.then_some(false)
 }
 
 /// Which version a data-version purge addresses on `arn` once the source
@@ -5651,7 +5665,7 @@ fn resolve_purge_replica<'a>(
             }
             if history.is_some() || replica_write_unsettled(&source.info, &tgt_client.arn) {
                 if addressing == VersionIdentityCapability::Unknown
-                    && target_has_exact_source_version(tgt_client, object, version).await
+                    && target_has_exact_source_version(tgt_client, object, version).await == Some(true)
                 {
                     return PurgeReplicaResolution::SourceVersion;
                 }
@@ -5738,14 +5752,18 @@ fn delete_rejects_source_version_id(error: &S3ClientError) -> bool {
         && matches!(error.code.as_deref(), None | Some("InvalidArgument"))
 }
 
-async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> bool {
+/// Whether `target` holds `version` under that id. `None` if the answer leaves it open, as that of a target
+/// that is busy or cannot be reached does.
+async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> Option<bool> {
     let version = version.to_string();
     match head_object_for_worker(target, &target.bucket, object, Some(version.clone())).await {
-        Ok(head) => head.version_id.as_deref() == Some(version.as_str()),
-        Err(error) => {
-            matches!(classify_delete_marker_head_error(error.as_ref()), DeleteMarkerHeadOutcome::Exists)
-                && raw_header_value(error.as_ref(), "x-amz-version-id").as_deref() == Some(version.as_str())
-        }
+        Ok(head) => Some(head.version_id.as_deref() == Some(version.as_str())),
+        Err(error) if rejects_source_version_id(error.as_ref()) => Some(false),
+        Err(error) => match classify_delete_marker_head_error(error.as_ref()) {
+            DeleteMarkerHeadOutcome::Missing => Some(false),
+            DeleteMarkerHeadOutcome::Exists => raw_header_value(error.as_ref(), "x-amz-version-id").map(|held| held == version),
+            DeleteMarkerHeadOutcome::Ambiguous => None,
+        },
     }
 }
 
@@ -5859,7 +5877,7 @@ fn replicate_delete_to_target_inner<'a>(
 
     let allow_source_address = match scoped {
         Some((target, previous_version)) => {
-            keeps_source_version_ids(&tgt_client, dobj, target.adopts_source_version, previous_version).await
+            keeps_source_version_ids(&tgt_client, dobj, target.adopts_source_version, previous_version).await == Some(true)
         }
         None => true,
     };
@@ -10451,25 +10469,15 @@ mod tests {
         ids.iter().map(|id| (*id).to_owned()).collect()
     }
 
-    /// One pass of the journal replays the deletes of the whole cluster. A target that held no such version
-    /// is asked again by the next pass, instead of a wait in this one.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_replayed_purge_leaves_the_second_request_to_the_next_pass() {
-        use super::super::replication_delete_retry::replay_one;
-        use super::super::replication_event_sink::test_recorder;
+    /// Stores these definitions of the targets of `source`, and returns the incarnation of the bucket.
+    async fn define_purged_targets(store: &Arc<ReplicationObjectStore>, targets: [&PurgedTarget; 2]) -> Uuid {
         use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
-        use super::super::replication_resync_boundary::DeleteRetryRecord;
-        use VersionPurgeStatusType::{Complete, Pending};
 
-        test_recorder::install();
-        let (held, lacked) = (PurgedTarget::new(), PurgedTarget::new());
-        let (_dirs, store) = install_owed_targets("source", &[&held.client.arn, &lacked.client.arn]).await;
         let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
         let mut metadata = (*sys.read().await.get("source").await.expect("bucket metadata")).clone();
         let incarnation = metadata.bucket_incarnation_id;
         metadata.bucket_targets_config_json = serde_json::to_vec(&BucketTargets {
-            targets: [&held, &lacked]
+            targets: targets
                 .map(|target| BucketTarget {
                     source_bucket: "source".to_owned(),
                     endpoint: target.endpoint.trim_start_matches("http://").to_owned(),
@@ -10481,33 +10489,129 @@ mod tests {
         })
         .expect("encode targets");
         set_bucket_metadata_in(&store.ctx, metadata).await.expect("install targets");
-        register_test_target(&held.client).await;
-        register_test_target(&lacked.client).await;
+        for target in targets {
+            register_test_target(&target.client).await;
+        }
+        incarnation
+    }
+
+    /// The journal record of the purge of `source`, as it was owed to `targets`.
+    fn purge_record(
+        incarnation: Uuid,
+        object: &str,
+        source: &ObjectInfo,
+        targets: [&PurgedTarget; 2],
+    ) -> super::super::replication_resync_boundary::DeleteRetryRecord {
+        let delete = DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: object.to_owned(),
+                version_id: source.version_id,
+                delete_marker_mtime: source.mod_time,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let targets = targets.map(|target| {
+            let recorded = DeleteRetryTarget {
+                fingerprint: replication_destination_fingerprint(&target.client),
+                adopts_source_version: true,
+            };
+            (target.client.arn.clone(), recorded)
+        });
+        super::super::replication_resync_boundary::DeleteRetryRecord::from_admission(
+            incarnation,
+            delete.to_mrf_entry(),
+            targets.into_iter().collect(),
+        )
+        .expect("valid record")
+    }
+
+    /// An operator points the ARN of a target at another endpoint, after that target has confirmed a purge and
+    /// before the last one does. The new endpoint was never owed the purge, and cannot keep it from its end.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_is_not_sent_to_an_endpoint_that_replaced_a_confirmed_target() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (confirmed, returned, mut replacement) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        Arc::get_mut(&mut replacement.client).expect("unique client").arn = confirmed.client.arn.clone();
+        let (_dirs, store) = install_owed_targets("source", &[&confirmed.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&replacement, &returned]).await;
+
+        for (object, offline) in [("online", false), ("offline", true)] {
+            if offline {
+                ReplicationTargetStore::mark_target_offline_for_test(&replacement.client).await;
+            }
+            let version = Uuid::new_v4();
+            let held = version.to_string();
+            replacement.holds(&[&held]);
+            returned.holds(&[&held]);
+            let source = write_and_purge(&store, object, version, [(&confirmed, Complete), (&returned, Failed)]).await;
+            let record = purge_record(incarnation, object, &source, [&confirmed, &returned]);
+
+            assert!(replay_one(&record, store.clone()).await.expect("replay"), "{object}: the purge is over");
+
+            assert_eq!((confirmed.asked(), returned.asked(), replacement.asked()), (0, 1, 0), "{object}");
+            assert_eq!((returned.held(), replacement.held()), (Vec::new(), owned(&[&held])), "{object}");
+            let left = read_source_delete_marker(&*store, "source", object, version).await;
+            assert!(left.is_err(), "{object}: {left:?}");
+        }
+        for target in [confirmed, returned, replacement] {
+            target.stop();
+        }
+    }
+
+    /// The definition of a target that has confirmed is unchanged, but this node still has the client of
+    /// another endpoint under its ARN. The purge goes neither there nor out of the record.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_waits_for_the_client_of_a_confirmed_target() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (confirmed, returned, mut outdated) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        Arc::get_mut(&mut outdated.client).expect("unique client").arn = confirmed.client.arn.clone();
+        let (_dirs, store) = install_owed_targets("source", &[&confirmed.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&confirmed, &returned]).await;
+        register_test_target(&outdated.client).await;
+        let version = Uuid::new_v4();
+        returned.holds(&[&version.to_string()]);
+        let source = write_and_purge(&store, "object", version, [(&confirmed, Complete), (&returned, Failed)]).await;
+        let record = purge_record(incarnation, "object", &source, [&confirmed, &returned]);
+
+        assert!(!replay_one(&record, store.clone()).await.expect("replay"), "the record stays");
+        assert_eq!((confirmed.asked(), returned.asked(), outdated.asked()), (0, 1, 0));
+
+        register_test_target(&confirmed.client).await;
+        assert!(replay_one(&record, store.clone()).await.expect("replay"), "the purge is over");
+        assert_eq!((confirmed.asked(), returned.asked(), outdated.asked()), (1, 0, 0));
+        for target in [confirmed, returned, outdated] {
+            target.stop();
+        }
+    }
+
+    /// One pass of the journal replays the deletes of the whole cluster. A target that held no such version
+    /// is asked again by the next pass, instead of a wait in this one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_leaves_the_second_request_to_the_next_pass() {
+        use super::super::replication_delete_retry::replay_one;
+        use super::super::replication_event_sink::test_recorder;
+        use VersionPurgeStatusType::{Complete, Pending};
+
+        test_recorder::install();
+        let (held, lacked) = (PurgedTarget::new(), PurgedTarget::new());
+        let (_dirs, store) = install_owed_targets("source", &[&held.client.arn, &lacked.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&held, &lacked]).await;
 
         // Another site may deliver its copy before the next pass.
         for (object, arrives) in [("lacked", false), ("arrives-late", true)] {
             let version = Uuid::new_v4();
             held.holds(&[&version.to_string()]);
             let source = write_and_purge(&store, object, version, [(&held, Pending), (&lacked, Pending)]).await;
-            let delete = DeletedObjectReplicationInfo {
-                bucket: "source".to_owned(),
-                delete_object: ReplicationDeletedObject {
-                    object_name: object.to_owned(),
-                    version_id: Some(version),
-                    delete_marker_mtime: source.mod_time,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let recorded = |target: &PurgedTarget| {
-                let recorded = DeleteRetryTarget {
-                    fingerprint: replication_destination_fingerprint(&target.client),
-                    adopts_source_version: true,
-                };
-                (target.client.arn.clone(), recorded)
-            };
-            let targets = [recorded(&held), recorded(&lacked)].into_iter().collect();
-            let record = DeleteRetryRecord::from_admission(incarnation, delete.to_mrf_entry(), targets).expect("valid record");
+            let record = purge_record(incarnation, object, &source, [&held, &lacked]);
             let events = || -> Vec<String> {
                 test_recorder::recorded_for_bucket("source")
                     .into_iter()
@@ -15670,9 +15774,14 @@ mod tests {
         /// The DELETE requests that the target got.
         deletes: Arc<StdMutex<Vec<String>>>,
         meanwhile: Arc<StdMutex<Option<SourceChange>>>,
-        /// The target answers a HEAD as if it had every version.
+        /// The target answers a HEAD as if it had every version but the one that it `lacks`.
         holds_versions: Arc<AtomicBool>,
+        lacks: Arc<StdMutex<Option<Uuid>>>,
+        /// The target answers no HEAD.
+        is_busy: Arc<AtomicBool>,
         refuses_deletes: Arc<AtomicBool>,
+        /// The target as it was when the delete was recorded, if it was edited since.
+        former_target: Option<Arc<TargetClient>>,
     }
 
     impl ReplayLab {
@@ -15684,6 +15793,8 @@ mod tests {
             let (holds_versions, refuses_deletes) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
             let (change, log) = (meanwhile.clone(), deletes.clone());
             let (holds, refuses) = (holds_versions.clone(), refuses_deletes.clone());
+            let (lacks, is_busy) = (Arc::new(StdMutex::new(None::<Uuid>)), Arc::new(AtomicBool::new(false)));
+            let (lacked, busy) = (lacks.clone(), is_busy.clone());
             let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
                 let due = change
                     .lock()
@@ -15700,9 +15811,14 @@ mod tests {
                         "204 No Content"
                     });
                 }
+                if busy.load(Ordering::SeqCst) {
+                    return empty_response("503 Service Unavailable");
+                }
+                let lacked = lacked.lock().expect("lacked version").map(|version| version.to_string());
                 let version = line
                     .split_once("versionId=")
-                    .and_then(|(_, rest)| rest.split(['&', ' ']).next());
+                    .and_then(|(_, rest)| rest.split(['&', ' ']).next())
+                    .filter(|version| lacked.as_deref() != Some(*version));
                 match version.filter(|_| holds.load(Ordering::SeqCst)) {
                     Some(version) => format!(
                         "HTTP/1.1 200 OK\r\nx-amz-version-id: {version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -15722,7 +15838,10 @@ mod tests {
                 deletes,
                 meanwhile,
                 holds_versions,
+                lacks,
+                is_busy,
                 refuses_deletes,
+                former_target: None,
             };
             lab.start("object", false, true).await;
             lab
@@ -15733,9 +15852,14 @@ mod tests {
             use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
 
             self.object = object.to_owned();
+            self.former_target = None;
             let deployment_id = if site_peer { "peer-deployment" } else { "" };
             self.target = test_target_client(self.endpoint.clone());
-            Arc::get_mut(&mut self.target).expect("unique client").site_peer_deployment_id = deployment_id.to_owned();
+            let target = Arc::get_mut(&mut self.target).expect("unique client");
+            target.site_peer_deployment_id = deployment_id.to_owned();
+            if site_peer {
+                target.arn = target.arn.replace(":target:", &format!(":{deployment_id}:"));
+            }
             let sys = bucket_metadata_sys_of(&self.store.ctx).expect("metadata owner");
             let mut metadata = (*sys.read().await.get(Self::BUCKET).await.expect("bucket metadata")).clone();
             metadata.replication_config_xml = format!(
@@ -15838,7 +15962,7 @@ mod tests {
                 ..Default::default()
             };
             let recorded = DeleteRetryTarget {
-                fingerprint: replication_destination_fingerprint(&self.target),
+                fingerprint: replication_destination_fingerprint(self.former_target.as_ref().unwrap_or(&self.target)),
                 adopts_source_version: keeps_ids,
             };
             let record = DeleteRetryRecord::from_admission(
@@ -16196,6 +16320,79 @@ mod tests {
             let taken_back = sent[1..].iter().filter(|line| line.contains(&purge)).count();
             assert_eq!(taken_back, sent.len() - 1, "{name}: {sent:?}");
             assert_eq!(taken_back > 0, case.taken_back, "{name}: {sent:?}");
+        }
+        lab.stop();
+    }
+
+    /// After a restart only the target can say whether it keeps the version ids, and so whether a marker that
+    /// was removed here may have arrived there. Until it does, the record is the only trace of that marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_is_not_given_up_before_the_target_answers() {
+        let mut lab = ReplayLab::new().await;
+        for (name, was_sent) in [("sent", true), ("never sent", false)] {
+            lab.start(name, false, true).await;
+            lab.holds_versions.store(was_sent, Ordering::SeqCst);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            *lab.lacks.lock().expect("lacked version") = Some(version);
+            if was_sent {
+                let (store, object) = (lab.store.clone(), lab.object.clone());
+                lab.during("DELETE", async move {
+                    ReplayLab::delete_from(&store, &object, Some(version), None)
+                        .await
+                        .expect("remove the marker");
+                });
+                assert!(!lab.replay(&marker, true, false).await, "{name}: the record stays for the next replay");
+                assert_eq!(lab.sent().len(), 1, "{name}");
+            } else {
+                lab.delete(Some(version), None).await.expect("remove the marker");
+            }
+
+            // The new client knows nothing about the target.
+            let arn = lab.target.arn.clone();
+            lab.target = test_target_client(lab.endpoint.clone());
+            Arc::get_mut(&mut lab.target).expect("unique client").arn = arn;
+            register_test_target(&lab.target).await;
+            lab.is_busy.store(true, Ordering::SeqCst);
+            assert!(!lab.replay(&marker, true, false).await, "{name}: the target has not answered");
+            assert_eq!(lab.sent(), Vec::<String>::new(), "{name}");
+
+            lab.is_busy.store(false, Ordering::SeqCst);
+            assert!(lab.replay(&marker, true, false).await, "{name}");
+            let sent = lab.sent();
+            assert_eq!(sent.len(), usize::from(was_sent), "{name}: {sent:?}");
+            let purge = format!("versionId={version}");
+            assert!(sent.iter().all(|line| line.contains(&purge)), "{name}: {sent:?}");
+        }
+        lab.stop();
+    }
+
+    /// The address of the target was edited while the record waited. A site peer is still the same site there. Any
+    /// other target is a new one, which never got the marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_is_taken_back_from_a_site_peer_that_moved() {
+        let mut lab = ReplayLab::new().await;
+        for (name, site_peer) in [("site peer", true), ("other target", false)] {
+            lab.start(name, site_peer, true).await;
+            let mut former = test_target_client("http://former.example:9000".to_owned());
+            Arc::get_mut(&mut former)
+                .expect("unique client")
+                .site_peer_deployment_id
+                .clone_from(&lab.target.site_peer_deployment_id);
+            lab.former_target = Some(former);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            lab.delete(Some(version), None).await.expect("remove the marker");
+
+            assert!(lab.replay(&marker, true, true).await, "{name}");
+            let sent = lab.sent();
+            assert_eq!(sent.len(), usize::from(site_peer), "{name}: {sent:?}");
+            let purge = format!("versionId={version}");
+            assert!(sent.iter().all(|line| line.contains(&purge)), "{name}: {sent:?}");
         }
         lab.stop();
     }
@@ -19440,6 +19637,7 @@ mod tests {
             target_holds_version: bool,
             in_ledger: bool,
             configured: bool,
+            replaced: bool,
             creates_marker: bool,
             held: bool,
         }
@@ -19452,6 +19650,7 @@ mod tests {
             target_holds_version: false,
             in_ledger: false,
             configured: true,
+            replaced: false,
             creates_marker: false,
             held: true,
         };
@@ -19483,6 +19682,17 @@ mod tests {
             Case {
                 name: "its rule is gone",
                 configured: false,
+                ..released.clone()
+            },
+            Case {
+                name: "its endpoint was replaced",
+                replaced: true,
+                ..released.clone()
+            },
+            Case {
+                name: "its endpoint was replaced after it confirmed",
+                replaced: true,
+                status: Complete,
                 ..released.clone()
             },
             Case {
@@ -19557,7 +19767,11 @@ mod tests {
                 ..Default::default()
             };
             let recorded = DeleteRetryTarget {
-                fingerprint: replication_destination_fingerprint(&target),
+                fingerprint: if case.replaced {
+                    [0; 32]
+                } else {
+                    replication_destination_fingerprint(&target)
+                },
                 adopts_source_version: case.recorded_as_adopting,
             };
             let held = purge_matches_content(
