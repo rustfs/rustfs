@@ -1425,13 +1425,100 @@ impl V1LedgerRequest {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+// Reload keeps the deployment ID but can replace the first pool that
+// coordinates ledger locks. Keep a weak reference so its address cannot
+// be reused while a batch or a recount is still registered.
+#[derive(Clone)]
 struct V1LedgerKey {
-    store_id: Uuid,
+    store: std::sync::Weak<ECStore>,
     object: String,
 }
 
-type V1LedgerLanes = HashMap<V1LedgerKey, Vec<V1LedgerRequest>>;
+impl V1LedgerKey {
+    fn new(store: &Arc<ECStore>, object: String) -> Self {
+        Self {
+            store: Arc::downgrade(store),
+            object,
+        }
+    }
+}
+
+impl PartialEq for V1LedgerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.store.ptr_eq(&other.store) && self.object == other.object
+    }
+}
+
+impl Eq for V1LedgerKey {}
+
+impl std::hash::Hash for V1LedgerKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.store.as_ptr(), state);
+        self.object.hash(state);
+    }
+}
+
+#[derive(Default)]
+struct V1LedgerLanes {
+    waiting: HashMap<V1LedgerKey, Vec<V1LedgerRequest>>,
+    recounts: HashMap<V1LedgerKey, Option<oneshot::Sender<Arc<NamespaceLockGuard>>>>,
+}
+
+struct V1RecountWaiter(V1LedgerKey);
+
+impl V1RecountWaiter {
+    fn register(key: V1LedgerKey) -> Option<(Self, oneshot::Receiver<Arc<NamespaceLockGuard>>)> {
+        let mut lanes = v1_ledger_lanes();
+        let Entry::Vacant(slot) = lanes.recounts.entry(key.clone()) else {
+            return None;
+        };
+        let (sender, receiver) = oneshot::channel();
+        slot.insert(Some(sender));
+        Some((Self(key), receiver))
+    }
+}
+
+impl Drop for V1RecountWaiter {
+    fn drop(&mut self) {
+        v1_ledger_lanes().recounts.remove(&self.0);
+    }
+}
+
+// A hot bucket can keep the recount queued behind local commits until its
+// deadline. Accept the next finished batch's exclusive guard or acquire a
+// fresh one, whichever is ready first. Neither path extends the lock budget.
+async fn lock_v1_recount(store: &Arc<ECStore>, object: &str) -> Result<Arc<NamespaceLockGuard>> {
+    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, object).await?;
+    let key = V1LedgerKey::new(store, object.to_owned());
+    let Some((_waiter, receive)) = V1RecountWaiter::register(key) else {
+        return Ok(Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?));
+    };
+    tokio::select! {
+        Ok(guard) = receive => {
+            if !lock.still_holds_write_guard(&guard) {
+                return Err(StorageError::SlowDown);
+            }
+            Ok(guard)
+        }
+        acquired = lock.get_write_lock(get_lock_acquire_timeout()) => Ok(Arc::new(acquired?)),
+    }
+}
+
+fn release_v1_batch_guard(store: &Arc<ECStore>, object: &str, guard: Arc<NamespaceLockGuard>) {
+    let sender = {
+        let mut lanes = v1_ledger_lanes();
+        if lanes.recounts.is_empty() {
+            return;
+        }
+        let key = V1LedgerKey::new(store, object.to_owned());
+        // Leave the slot occupied until this waiter drops. A cancelled
+        // acquisition must not unregister a newer waiter for the same key.
+        lanes.recounts.get_mut(&key).and_then(Option::take)
+    };
+    if let Some(sender) = sender {
+        let _ = sender.send(guard);
+    }
+}
 
 fn v1_ledger_lanes() -> std::sync::MutexGuard<'static, V1LedgerLanes> {
     static LANES: OnceLock<Mutex<V1LedgerLanes>> = OnceLock::new();
@@ -1452,7 +1539,7 @@ impl V1LedgerLane {
     fn drain(mut self) -> Vec<V1LedgerRequest> {
         self.0
             .take()
-            .and_then(|key| v1_ledger_lanes().remove(&key))
+            .and_then(|key| v1_ledger_lanes().waiting.remove(&key))
             .unwrap_or_default()
     }
 }
@@ -1460,7 +1547,7 @@ impl V1LedgerLane {
 impl Drop for V1LedgerLane {
     fn drop(&mut self) {
         if let Some(key) = self.0.as_ref() {
-            let _pending = v1_ledger_lanes().remove(key);
+            let _pending = v1_ledger_lanes().waiting.remove(key);
         }
     }
 }
@@ -1501,10 +1588,7 @@ fn enqueue_v1_ledger_request(
 ) {
     // All phases serialize on the same durable ledger. Share a save when
     // they are already queued together; separate owner probes below.
-    let key = V1LedgerKey {
-        store_id: data.store.id,
-        object: data.ledger_object.clone(),
-    };
+    let key = V1LedgerKey::new(&data.store, data.ledger_object.clone());
     let mut lanes = v1_ledger_lanes();
     let request = V1LedgerRequest {
         data,
@@ -1513,7 +1597,7 @@ fn enqueue_v1_ledger_request(
         submitted_at: Instant::now(),
         timeout,
     };
-    let followers = match lanes.entry(key) {
+    let followers = match lanes.waiting.entry(key) {
         Entry::Occupied(mut lane) if lane.get().len() < MAX_V1_LEDGER_BATCH - 1 => {
             lane.get_mut().push(request);
             return;
@@ -1625,7 +1709,13 @@ fn flush_v1_ledger(leader: V1LedgerRequest, followers: V1LedgerFollowers) -> Box
             }
             _ => Ok(()),
         };
-        drop(guard);
+        // TailDrained has finished the write. Never hand over a failed
+        // mutation, and do not use the guard again after passing it on.
+        if saved.is_ok() {
+            release_v1_batch_guard(store, object, guard);
+        } else {
+            drop(guard);
+        }
         leader.complete(first_result, &saved);
         for (request, result) in followers.zip(outcomes) {
             request.complete(result, &saved);
@@ -2387,8 +2477,7 @@ impl ReconcileJob {
                 // Lock order: reconcile owner, lifecycle, metadata, ledger.
                 // Request paths never wait for the reconcile owner.
                 let _configuration = self.configuration_snapshot().await?;
-                let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &ledger_object).await?;
-                let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                let guard = lock_v1_recount(&self.store, &ledger_object).await?;
                 match load_ledger_locked(Arc::clone(&self.store), &ledger_object).await {
                     Ok(mut ledger) => {
                         // A pool move publishes metadata without a reservation, so
@@ -2436,8 +2525,7 @@ impl ReconcileJob {
             #[cfg(test)]
             tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforePublish).await?;
             let configuration = self.configuration_snapshot().await?;
-            let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &ledger_object).await?;
-            let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+            let guard = lock_v1_recount(&self.store, &ledger_object).await?;
             let mut published = match (load_ledger_locked(Arc::clone(&self.store), &ledger_object).await, seed) {
                 (
                     Ok(mut ledger),
@@ -4541,10 +4629,7 @@ mod tests {
         job: &ReconcileJob,
         names: &[&str],
     ) -> Vec<tokio::task::JoinHandle<Result<QuotaReservation>>> {
-        let key = V1LedgerKey {
-            store_id: job.store.id,
-            object: ledger_object(&job.bucket),
-        };
+        let key = V1LedgerKey::new(&job.store, ledger_object(&job.bucket));
         let mut requests = Vec::with_capacity(names.len());
         for (followers, name) in names.iter().enumerate() {
             let context = begin(&job.store.ctx, &job.bucket, name, &ObjectOptions::default(), 0, 0)
@@ -4552,7 +4637,11 @@ mod tests {
                 .expect("quota context");
             requests.push(tokio::spawn(async move { context.reserve(0, 1).await }));
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !v1_ledger_lanes().get(&key).is_some_and(|waiting| waiting.len() == followers) {
+                while !v1_ledger_lanes()
+                    .waiting
+                    .get(&key)
+                    .is_some_and(|waiting| waiting.len() == followers)
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -4662,6 +4751,104 @@ mod tests {
             }
         }
         assert_eq!((successes, faults), (1, 1));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_recount_takes_the_next_local_batch_guard_after_a_durable_save() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let object = ledger_object(&job.bucket);
+        let key = V1LedgerKey::new(&job.store, object.clone());
+        let (waiter, mut receiver) = V1RecountWaiter::register(key.clone()).expect("recount turn");
+        assert!(V1RecountWaiter::register(key.clone()).is_none());
+        let reservation = quota_reservation(&job, 0, 2).await.expect("admission");
+        let guard = receiver
+            .try_recv()
+            .expect("successful batch hands off its exclusive ledger guard");
+        let lock = job.store.new_ns_lock(RUSTFS_META_BUCKET, &object).await.expect("ledger lock");
+        assert!(lock.still_holds_write_guard(&guard));
+        let ledger = read_test_ledger(&job).await;
+        assert_eq!(ledger.accounted_usage, 12);
+        assert_eq!(ledger.reservations.len(), 1);
+        drop(guard);
+        drop(waiter);
+        let (waiter, receiver) = V1RecountWaiter::register(key.clone()).expect("next recount");
+        drop(receiver);
+        reservation.abort().await;
+        drop(waiter);
+        assert!(!v1_ledger_lanes().recounts.contains_key(&key));
+        assert_eq!(read_test_ledger_synchronized(&job).await.accounted_usage, 10);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_failed_batch_does_not_pass_a_guard_to_reconciliation() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let key = V1LedgerKey::new(&job.store, ledger_object(&job.bucket));
+        let (waiter, mut receiver) = V1RecountWaiter::register(key.clone()).expect("recount turn");
+        fail_next_quota_ledger_save_for_test();
+        assert!(matches!(quota_reservation(&job, 0, 2).await, Err(StorageError::Unexpected)));
+        assert!(matches!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        drop(waiter);
+        assert!(!v1_ledger_lanes().recounts.contains_key(&key));
+        assert_eq!(read_test_ledger_synchronized(&job).await.accounted_usage, 10);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_recount_does_not_share_batches_or_locks_across_store_generations() {
+        let (directories, old) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        let current = metadata_sys::test_support::open_store_over_temp_disks(&directories).await;
+        assert_eq!(old.id, current.id);
+        assert!(!Arc::ptr_eq(&old, &current));
+        let object = ledger_object("reloaded");
+        let old_key = V1LedgerKey::new(&old, object.clone());
+        let current_key = V1LedgerKey::new(&current, object.clone());
+        let (old_waiter, mut old_receiver) = V1RecountWaiter::register(old_key.clone()).expect("old store");
+        let (current_waiter, mut current_receiver) =
+            V1RecountWaiter::register(current_key.clone()).expect("independent store generation");
+        let guard = lock_v1_ledger(&old, &object, "quota_test", get_lock_acquire_timeout())
+            .await
+            .expect("old ledger");
+        release_v1_batch_guard(&old, &object, guard);
+        drop(old_receiver.try_recv().expect("old store takes its own lock"));
+        assert!(matches!(current_receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        drop(old_waiter);
+        assert!(!v1_ledger_lanes().recounts.contains_key(&old_key));
+        assert!(v1_ledger_lanes().recounts.contains_key(&current_key));
+        drop(current_waiter);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_recount_wait_is_keyed_cancellable_and_reuses_only_the_held_guard() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let object = ledger_object(&job.bucket);
+        let key = V1LedgerKey::new(&job.store, object.clone());
+        let guard = lock_v1_ledger(&job.store, &object, "quota_test", get_lock_acquire_timeout())
+            .await
+            .expect("hold ledger");
+        let mut cancelled = Box::pin(lock_v1_recount(&job.store, &object));
+        assert!(futures::poll!(cancelled.as_mut()).is_pending());
+        assert!(v1_ledger_lanes().recounts.contains_key(&key));
+        drop(cancelled);
+        assert!(!v1_ledger_lanes().recounts.contains_key(&key));
+
+        let mut waiting = Box::pin(lock_v1_recount(&job.store, &object));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        let other = ledger_object("unrelated");
+        let unrelated = lock_v1_ledger(&job.store, &other, "quota_test", get_lock_acquire_timeout())
+            .await
+            .expect("unrelated ledger");
+        release_v1_batch_guard(&job.store, &other, unrelated);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        release_v1_batch_guard(&job.store, &object, Arc::clone(&guard));
+        let acquired = waiting.await.expect("same exclusive guard");
+        assert!(Arc::ptr_eq(&guard, &acquired));
+        assert!(!v1_ledger_lanes().recounts.contains_key(&key));
     }
 
     #[tokio::test]
