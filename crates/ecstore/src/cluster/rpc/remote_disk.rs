@@ -14025,7 +14025,7 @@ mod tests {
                 assert!(peer.peer.read_all_calls() > 2, "the initial probe must reach the unavailable peer");
             }
             let probes = peer.peer.read_all_calls();
-            set.refresh_missing_disks_for_startup().await;
+            assert!(set.startup_write_quorum_available().await.expect("startup write quorum"));
             let result = read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), object).await;
             let disk = set.disks.read().await[0]
                 .clone()
@@ -14055,7 +14055,7 @@ mod tests {
             time::timeout(Duration::from_secs(2), gate.entered.notified())
                 .await
                 .expect("wait for GET probe");
-            let mut startup = std::pin::pin!(set.refresh_missing_disks_for_startup());
+            let mut startup = std::pin::pin!(set.startup_write_quorum_available());
             assert!(futures::poll!(&mut startup).is_pending());
             if cancel {
                 pending.abort();
@@ -14070,7 +14070,7 @@ mod tests {
             let missing = cancel || fail;
             assert_eq!(set.disks.read().await[0].is_none(), missing);
             let probes = peer.peer.read_all_calls();
-            startup.await;
+            assert!(startup.await.expect("startup write quorum"));
             let disk = set.disks.read().await[0]
                 .clone()
                 .expect("startup must validate the still-missing slot");

@@ -1161,8 +1161,36 @@ impl SetDisks {
         self.get_disks_for_read_snapshot(false).await
     }
 
-    pub(crate) async fn refresh_missing_disks_for_startup(&self) {
-        self.get_disks_for_read_snapshot(true).await;
+    pub(crate) async fn startup_write_quorum_available(&self) -> Result<bool> {
+        let disks = self.get_disks_for_read_snapshot(true).await;
+        // Pool metadata CAS uses max parity. Resolve the same layout as PUT;
+        // this admission check never replaces the writer's own quorum check.
+        let layout = super::resolve_write_layout(
+            &self.storage_class_config_snapshot(),
+            self.pool_index,
+            disks.len(),
+            self.default_parity_count,
+            None,
+            true,
+        )?;
+        let ready = async {
+            let mut checks = disks
+                .iter()
+                .flatten()
+                .map(|disk| disk.is_online())
+                .collect::<FuturesUnordered<_>>();
+            let mut online = 0;
+            while let Some(available) = checks.next().await {
+                online += usize::from(available);
+                if online >= layout.write_quorum {
+                    return true;
+                }
+            }
+            false
+        };
+        Ok(tokio::time::timeout(crate::disk::disk_store::get_drive_active_check_timeout(), ready)
+            .await
+            .unwrap_or(false))
     }
 
     async fn get_disks_for_read_snapshot(&self, startup_writer: bool) -> Vec<Option<DiskStore>> {
