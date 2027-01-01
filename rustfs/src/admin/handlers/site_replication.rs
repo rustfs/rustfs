@@ -64,7 +64,7 @@ use rustfs_gateway_types::persistence::{
 use rustfs_gateway_types::persistence::{PersistedReplicationConfiguration, PersistedReplicationRule};
 use rustfs_iam::error::is_err_no_such_service_account;
 use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
-use rustfs_iam::store::{MappedPolicy, UserType, object::ObjectStore, sr_wire_user_type, user_type_from_sr_wire};
+use rustfs_iam::store::{MappedPolicy, UserType, mapping_rank, object::ObjectStore, sr_wire_user_type, user_type_from_sr_wire};
 use rustfs_iam::sys::{
     IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts, get_claims_from_token_with_secret,
 };
@@ -2471,6 +2471,9 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
                 if state.enabled() && state.iam_marks_since.is_none() {
                     // Any write sets it. After an upgrade there may be none before the first change arrives late.
                     let _ = update_site_replication_state(|_| Ok(())).await;
+                }
+                if !state.early_user_policies.is_empty() {
+                    attach_waiting_user_policies().await;
                 }
                 if let Some(pending_endpoint_refresh) = state.pending_endpoint_refresh.clone() {
                     resume_pending_endpoint_refresh(&state, &pending_endpoint_refresh).await;
@@ -7119,9 +7122,11 @@ fn decode_service_account_replication_policy(
     }))
 }
 
-/// See `SiteReplicationHost::record_own_iam_change`. Changes without marks are ordered by the records that they leave.
+/// See `SiteReplicationHost::record_own_iam_change`. Changes without marks are ordered by the records that they leave, but a
+/// policy may wait here for a user who is made.
 fn record_own_iam_change(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
-    if iam_item_deletion_mark_entities(&item).is_empty() && iam_item_group_times(&item).is_empty() {
+    let makes_user = item.iam_user.as_ref().is_some_and(|user| !user.is_delete_req);
+    if !makes_user && iam_item_deletion_mark_entities(&item).is_empty() && iam_item_group_times(&item).is_empty() {
         return Box::pin(std::future::ready(Ok(())));
     }
     apply_iam_item_from(item, true)
@@ -7287,7 +7292,11 @@ fn apply_iam_item_from(item: SRIAMItem, made_here: bool) -> BoxFuture<'static, S
                 applied => applied?,
             };
             if let Some(user) = made_user {
-                attach_early_user_policy(&iam_sys, &mut state, &user).await?;
+                match attach_early_user_policy(&iam_sys, &mut state, &user).await {
+                    // The user is there, and the policy keeps waiting. The next reconciliation attaches it.
+                    Err(err) if made_here => warn_waiting_policy_not_attached(&err),
+                    attached => attached?,
+                }
             }
             // With a mark for a status that was not taken over, the same change could never be applied later.
             if let Some((group, enabled)) = group_status {
@@ -7408,7 +7417,11 @@ fn apply_iam_policy_mapping_item<'a>(
         let of_user = !mapping.is_group && user_type == UserType::Reg;
         let early = state.early_user_policies.get(&mapping.user_or_group).filter(|_| of_user);
         let local_updated_at = local_updated_at.max(early.map(|early| early.attached_at));
-        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
+        // Of two that wait with the same time, every site attaches the same one.
+        let loses_tie = early.is_some_and(|early| {
+            Some(early.attached_at) == incoming_updated_at && mapping_rank(&early.policy) > mapping_rank(&mapping.policy)
+        });
+        if loses_tie || judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
         }
         let stamp = replicated_write_stamp(incoming_updated_at);
@@ -7475,12 +7488,53 @@ fn attach_early_user_policy<'a>(
         let mapping = SRPolicyMapping {
             user_or_group: name.to_string(),
             user_type: sr_wire_user_type(UserType::Reg, false),
-            policy: early.policy,
+            policy: early.policy.clone(),
             ..Default::default()
         };
-        apply_iam_policy_mapping_item(iam_sys, state, Some(mapping), Some(early.attached_at)).await?;
-        Ok(())
+        let attached = apply_iam_policy_mapping_item(iam_sys, state, Some(mapping), Some(early.attached_at)).await;
+        if attached.is_err() {
+            state.early_user_policies.insert(name.to_string(), early);
+        }
+        attached.map(|_| ())
     })
+}
+
+/// Attaches the policies that wait here for users who are on this site by now. [`record_own_iam_change`] does that for each
+/// user who is made here, but an import and the v5 API do not go through it, and it can fail.
+pub(super) fn attach_waiting_user_policies() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return;
+        };
+        let attached = with_site_replication_state_transaction(move |mut state| async move {
+            if !state.enabled() {
+                return Ok(((), None));
+            }
+            let waiting = state.early_user_policies.clone();
+            for name in waiting.keys() {
+                // One of them must not hold up the others.
+                if let Err(err) = attach_early_user_policy(&iam_sys, &mut state, name).await {
+                    warn_waiting_policy_not_attached(&err);
+                }
+            }
+            Ok(((), (state.early_user_policies != waiting).then_some(state)))
+        })
+        .await;
+        if let Err(err) = attached {
+            warn_waiting_policy_not_attached(&err);
+        }
+    })
+}
+
+fn warn_waiting_policy_not_attached(err: &S3Error) {
+    warn!(
+        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+        component = LOG_COMPONENT_ADMIN,
+        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+        result = "waiting_policy_not_attached",
+        error = ?err,
+        "admin site replication state"
+    );
 }
 
 /// Whether marks are kept for everything that happened at `at`: they are kept for a limited time, and only while the site
@@ -7599,7 +7653,7 @@ fn apply_older_group_member_change<'a>(
             && iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]).is_none_or(|mark| changed_at > mark)
             // Without a mark a node of an older version may have set the status here since. Then the group must not be opened.
             && iam_deletion_mark(marks, &[iam_group_status_mark_entity(&update.group)])
-                .map_or(matches!(update.status, GroupStatus::Disabled), |mark| changed_at > mark)
+                .map_or(matches!(update.status, GroupStatus::Disabled), |mark| group_status_is_newer(update, changed_at, mark))
         {
             iam_sys
                 .set_group_status_at(&update.group, matches!(update.status, GroupStatus::Enabled), group_updated_at)
@@ -7665,6 +7719,12 @@ fn member_was_removed_since(marks: &SiteReplicationState, item: &SRGroupInfo, me
     removed.is_some_and(|removed| added.is_none_or(|added| removed >= added))
 }
 
+/// Whether the status that `update` has set at `changed_at` replaces the one that was set at `known`. If two sites have set it
+/// at the same time, the group ends up disabled on both.
+fn group_status_is_newer(update: &rustfs_madmin::GroupAddRemove, changed_at: OffsetDateTime, known: OffsetDateTime) -> bool {
+    changed_at > known || (changed_at == known && matches!(update.status, GroupStatus::Disabled))
+}
+
 /// The status that `item`, which is not older than the group here, sets. `exists` tells whether the group is here.
 fn incoming_group_status(marks: &SiteReplicationState, item: &SRGroupInfo, exists: bool) -> Option<bool> {
     let update = &item.update_req;
@@ -7688,7 +7748,7 @@ fn incoming_group_status(marks: &SiteReplicationState, item: &SRGroupInfo, exist
     }
     let known = iam_deletion_mark(marks, &[iam_group_status_mark_entity(&update.group)]);
     let is_newer = match (changed_at, known) {
-        (Some(changed_at), Some(known)) => changed_at > known,
+        (Some(changed_at), Some(known)) => group_status_is_newer(update, changed_at, known),
         (Some(changed_at), None) => !enabled || iam_marks_cover(marks, changed_at),
         // Nobody knows when the status was set. Without a mark here either, the group must not stay open.
         (None, known) => !enabled && known.is_none(),

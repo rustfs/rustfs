@@ -1571,6 +1571,152 @@ async fn durable_iam_state_apply_a_user_made_again_ends_the_same_in_every_order(
     clear_seeded_state().await;
 }
 
+/// A policy that was attached on another site waits for its user, who is then made on this site. No change of a peer follows
+/// that would pick the policy up, and the peers have attached it.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_user_made_here_gets_the_policy_that_waits() {
+    use rustfs_iam::store::UserType;
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let request = user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+    let user = |name: &str, minutes| sr_user_item(name, Some(request.clone()), at(minutes));
+    let attached = async |name: &str| {
+        let record = iam.get_mapped_policy_record(name, UserType::Reg, false).await;
+        record.map(|record| (record.policies, record.update_at))
+    };
+    let waiting = async || {
+        let state = load_site_replication_state().await.expect("state");
+        state.early_user_policies.into_keys().collect::<Vec<_>>()
+    };
+
+    // The policy is newer than the deletion, or older and meant for the deleted user.
+    for (attached_at, stays) in [(5, true), (2, false)] {
+        for mapping_first in [false, true] {
+            for with_hook in [false, true] {
+                let name = format!("sr-made-here-{attached_at}-{mapping_first}-{with_hook}");
+                apply_iam_item(user(&name, 1)).await.expect("user");
+                let mut changes = vec![
+                    sr_user_item(&name, None, at(3)),
+                    sr_mapping_item(&name, "readonly", at(attached_at)),
+                ];
+                if mapping_first {
+                    changes.reverse();
+                }
+                for change in changes {
+                    apply_iam_item(change).await.expect("change of a peer");
+                }
+                assert!(iam.get_user(&name).await.is_none(), "{name}");
+                assert_eq!(waiting().await.len(), usize::from(stays), "{name}");
+
+                iam.create_user_at(&name, &request, at(6)).await.expect("user made here");
+                if with_hook {
+                    record_own_iam_change(user(&name, 6)).await.expect("own change");
+                } else {
+                    attach_waiting_user_policies().await;
+                }
+                let expected = stays.then(|| ("readonly".to_string(), at(attached_at)));
+                assert_eq!(attached(&name).await, expected, "{name}");
+                assert!(waiting().await.is_empty(), "{name}");
+            }
+        }
+    }
+
+    // The policy arrives after the user was made here, and a deletion between the two times takes it along again.
+    let name = "sr-made-here-before";
+    iam.create_user_at(name, &request, at(6)).await.expect("user made here");
+    record_own_iam_change(user(name, 6)).await.expect("own change");
+    assert_eq!(attached(name).await, None);
+    apply_iam_item(sr_mapping_item(name, "readonly", at(4)))
+        .await
+        .expect("late policy");
+    assert_eq!(attached(name).await, Some(("readonly".to_string(), at(4))));
+    apply_iam_item(sr_user_item(name, None, at(5))).await.expect("late deletion");
+    assert!(iam.get_user(name).await.is_some());
+    assert_eq!(attached(name).await, None);
+
+    // A policy that cannot be attached yet does not hold up the change or the other ones.
+    let (missing, other) = ("sr-made-here-missing", "sr-made-here-other");
+    let body = serde_json::from_value(allow_actions_policy(&["s3:GetObject"])).expect("policy body");
+    iam.set_policy("sr-made-here-policy", body).await.expect("policy");
+    apply_iam_item(sr_mapping_item(missing, "sr-made-here-policy", at(5)))
+        .await
+        .expect("policy of a missing user");
+    apply_iam_item(sr_mapping_item(other, "readonly", at(5)))
+        .await
+        .expect("policy of a missing user");
+    iam.delete_policy("sr-made-here-policy", true).await.expect("delete policy");
+    for name in [missing, other] {
+        iam.create_user_at(name, &request, at(6)).await.expect("user made here");
+    }
+    record_own_iam_change(user(missing, 6)).await.expect("own change");
+    attach_waiting_user_policies().await;
+    assert_eq!(attached(other).await, Some(("readonly".to_string(), at(5))));
+    assert_eq!(attached(missing).await, None);
+    assert_eq!(waiting().await, [missing]);
+    clear_seeded_state().await;
+}
+
+/// Two sites set the status of a group, or attach a policy to a user who is not here yet, at the same time.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_group_status_and_waiting_policies_settle_equal_times() {
+    use rustfs_iam::store::UserType;
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let request = user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+
+    for reversed in [false, true] {
+        // Once as the last change of the group, and once after a later one.
+        for last_changed_at in [1, 9] {
+            let group = format!("sr-tied-status-{reversed}-{last_changed_at}");
+            let status = |status| {
+                let mut item = sr_group_item_with_status(&group, &[], false, status, at(5));
+                stamp_group_change(&mut item);
+                item
+            };
+            let mut changes = vec![
+                status(rustfs_madmin::GroupStatus::Enabled),
+                status(rustfs_madmin::GroupStatus::Disabled),
+            ];
+            if reversed {
+                changes.reverse();
+            }
+            iam.add_users_to_group_at(&group, Vec::new(), at(last_changed_at))
+                .await
+                .expect("group");
+            for change in changes {
+                apply_iam_item(change).await.expect("status");
+            }
+            let info = iam.get_group_info(&group).await.expect("group");
+            assert_eq!(info.status, "disabled", "{group}");
+        }
+
+        let name = format!("sr-tied-waiting-{reversed}");
+        let mut policies = ["readonly", "readwrite"];
+        if reversed {
+            policies.reverse();
+        }
+        for policy in policies {
+            apply_iam_item(sr_mapping_item(&name, policy, at(5)))
+                .await
+                .expect("policy of a missing user");
+        }
+        apply_iam_item(sr_user_item(&name, Some(request.clone()), at(6)))
+            .await
+            .expect("user");
+        let record = iam.get_mapped_policy_record(&name, UserType::Reg, false).await;
+        assert_eq!(record.expect("attached policy").policies, "readwrite", "{name}");
+    }
+    clear_seeded_state().await;
+}
+
 /// A user whose record this node cannot decode is here all the same. A policy change must reach the stored mapping, or be
 /// refused so that the peer sends it again. To take the user for a missing one would lose a detachment.
 #[test]

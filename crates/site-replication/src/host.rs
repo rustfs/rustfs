@@ -236,7 +236,7 @@ pub trait SiteReplicationHost: Send + Sync {
     }
     async fn load_iam_info_snapshot(&self) -> S3Result<Option<SiteReplicationIamInfoSnapshot>>;
     /// Puts the marks of a change made on this site on record. An older change from a peer that was under way at that moment
-    /// may have undone it; then it is made once more.
+    /// may have undone it; then it is made once more. A policy that waits here for a user is attached when the user is made.
     async fn record_own_iam_change(&self, item: &rustfs_madmin::SRIAMItem) -> S3Result<()>;
 
     // --- Buckets, Bucket Metadata & Targets ---

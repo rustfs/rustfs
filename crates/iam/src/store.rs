@@ -67,8 +67,8 @@ pub(crate) fn user_rank(user: &UserIdentity) -> (bool, &str) {
     (credentials.status != ACCOUNT_ON, credentials.secret_key.as_str())
 }
 
-/// What decides between two policy mappings that have the same time. None at all wins.
-pub(crate) fn mapping_rank(policies: &str) -> (bool, BTreeSet<&str>) {
+/// What decides between two policy mappings that have the same time: the greater one stays. None at all wins.
+pub fn mapping_rank(policies: &str) -> (bool, BTreeSet<&str>) {
     let names: BTreeSet<&str> = policies.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
     (names.is_empty(), names)
 }

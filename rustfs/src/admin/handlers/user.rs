@@ -1162,6 +1162,7 @@ impl Operation for ImportIam {
                         added.users.push(ak.clone());
                     }
                 }
+                crate::admin::handlers::site_replication::attach_waiting_user_policies().await;
             }
         }
 
@@ -2696,6 +2697,65 @@ mod tests {
                 .is_none(),
             "rejected user policy mapping must not be stored"
         );
+    }
+
+    /// A peer attached a policy to a user whom this site did not have. The import makes the user without the hook of an
+    /// ordinary change, and no change of a peer follows.
+    #[test]
+    #[serial_test::serial]
+    fn import_iam_attaches_the_policy_that_waits_for_an_imported_user() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::site_replication::{
+            EarlyUserPolicy, SiteReplicationState, load_site_replication_state, save_site_replication_state,
+        };
+
+        crate::app::gating_test_env::run_large_stack_test("import-waiting-policy", || async {
+            let fixture = import_iam_service_account_fixture(
+                "waiting-import-root",
+                "waiting-import-root-secret",
+                "waiting-import-parent",
+                "waiting-import-svc",
+                "waiting-import-svc-secret",
+            )
+            .await;
+            let user = "waiting-import-user";
+            let attached_at = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+            let peer = |name: &str| rustfs_madmin::PeerInfo {
+                endpoint: format!("https://{name}.example:9000"),
+                name: name.to_owned(),
+                deployment_id: name.to_owned(),
+                ..Default::default()
+            };
+            let waiting = EarlyUserPolicy {
+                policy: "readonly".to_owned(),
+                attached_at,
+            };
+            let seed = SiteReplicationState {
+                peers: ["site-a", "site-b"].map(|name| (name.to_owned(), peer(name))).into(),
+                early_user_policies: [(user.to_owned(), waiting)].into(),
+                ..Default::default()
+            };
+            let imported = AddOrUpdateUserReq {
+                secret_key: "waiting-import-secret".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            };
+            let users = serde_json::to_vec(&HashMap::from([(user.to_owned(), imported)])).expect("serialize users");
+            let request = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+                .credentials("waiting-import-root", "waiting-import-root-secret", None)
+                .body(build_iam_import_archive(&[("iam-assets/users.json", users)]))
+                .build();
+            crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                save_site_replication_state(&seed).await.expect("seed state");
+                ImportIam {}.call(request, Params::new()).await.expect("import");
+                let state = load_site_replication_state().await.expect("state");
+                assert!(state.early_user_policies.is_empty(), "nothing waits any more");
+            })
+            .await;
+            let mapping = fixture.iam.get_mapped_policy_record(user, UserType::Reg, false).await;
+            let mapping = mapping.expect("attached policy");
+            assert_eq!((mapping.policies.as_str(), mapping.update_at), ("readonly", attached_at));
+        });
     }
 
     #[tokio::test]

@@ -353,9 +353,14 @@ impl Operation for UserCredentialV5Handler {
             }
             .map_err(write_error)?;
             let receipt = json!({"etag":user_etag(store.id, &id, revision)});
+            let replicated = guards.publication_lock().is_some();
             guards
                 .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
                 .await?;
+            if replicated {
+                // Not before the guards have released the site state.
+                crate::admin::handlers::site_replication::attach_waiting_user_policies().await;
+            }
             created(&id, &receipt)
         })
         .await
