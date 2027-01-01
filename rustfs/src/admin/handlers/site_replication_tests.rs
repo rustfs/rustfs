@@ -581,6 +581,146 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// Puts this site in a group. A test acts as a peer of it with the credentials.
+async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "site-peer-root".to_owned(),
+        secret_key: "site-peer-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let root = context.action_credentials().get().expect("root credentials");
+    let replicator = root.access_key.clone();
+    seed_two_peer_state_for_iam_apply().await;
+    update_site_replication_state(move |state| {
+        state.service_account_access_key = replicator;
+        Ok(())
+    })
+    .await
+    .expect("let the test act as a peer");
+    root
+}
+
+/// Lets a third site, `site-c`, join the group of [`join_group_as_seen_by_a_peer`].
+async fn add_third_site_to_the_group() {
+    update_site_replication_state(|state| {
+        let third = PeerInfo {
+            deployment_id: "site-c".to_string(),
+            ..peer("site-c", "https://c.example:9000")
+        };
+        state.peers.insert(third.deployment_id.clone(), third);
+        Ok(())
+    })
+    .await
+    .expect("third site");
+}
+
+fn peer_request(peer: &rustfs_credentials::Credentials, route: &str, body: String) -> AdminRequest {
+    let uri = format!("/rustfs/admin/peer/v5/siteReplication/{route}");
+    crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
+        .credentials(&peer.access_key, &peer.secret_key, None)
+        .body(body)
+        .build()
+}
+
+/// The removal keeps the shared credentials and leaves the other sites in an enabled group, so only the
+/// origin tells that the deletion comes from a site that has left.
+#[tokio::test]
+#[serial]
+async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let deletion = |operation: &str, bucket: &str, origin: Option<&str>| {
+        let origin = origin.map(|origin| format!("&origin={origin}")).unwrap_or_default();
+        let route = format!("bucketOperations?bucket={bucket}&operation={operation}{origin}");
+        let request = peer_request(&credentials, &route, "{}".to_string());
+        async move { SRPeerBucketOpsHandler {}.call(request, Params::new()).await }
+    };
+
+    for operation in ["delete-bucket", "force-delete-bucket", "purge-deleted-bucket"] {
+        add_third_site_to_the_group().await;
+        let bucket = format!("sender-left-{operation}");
+        let options = MakeBucketOptions::default();
+        store.make_bucket(&bucket, &options).await.expect("bucket");
+        update_site_replication_topology(|state| {
+            let removal = SRRemoveReq {
+                site_names: vec!["site-c".to_string()],
+                ..Default::default()
+            };
+            *state = remove_sites(std::mem::take(state), removal);
+            Ok(())
+        })
+        .await
+        .expect("another site has removed the sender");
+
+        let err = deletion(operation, &bucket, Some("site-c"))
+            .await
+            .expect_err("the sender is no longer a member");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{operation}");
+        store
+            .get_bucket_info(&bucket, &BucketOptions::default())
+            .await
+            .expect("the bucket stays");
+
+        deletion(operation, &bucket, Some("site-b"))
+            .await
+            .expect("a member deletes the bucket");
+        assert!(store.get_bucket_info(&bucket, &BucketOptions::default()).await.is_err());
+        store.make_bucket(&bucket, &options).await.expect("bucket again");
+        deletion(operation, &bucket, None)
+            .await
+            .expect("a member of an older version names no origin");
+        assert!(store.get_bucket_info(&bucket, &BucketOptions::default()).await.is_err());
+    }
+    clear_seeded_state().await;
+}
+
+/// A peer of an older version ignores the origin. So a removal must not take effect before the deletions that other
+/// nodes of this site still deliver have ended.
+#[tokio::test]
+#[serial]
+async fn a_removal_waits_for_a_bucket_deletion_of_another_node() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let is_member = || async {
+        let state = load_site_replication_state().await.expect("state");
+        state.peers.contains_key("site-c")
+    };
+    let (started, deleting) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    // Another node shares only the distributed locks with this one.
+    let deletion = tokio::spawn(with_site_replication_bucket_mutation_lock(
+        store,
+        "deleted-on-another-node",
+        move || async move {
+            let _ = started.send(());
+            let _ = finished.await;
+        },
+    ));
+    deleting.await.expect("the deletion holds its locks");
+
+    let request = SRRemoveReq {
+        site_names: vec!["site-c".to_string()],
+        ..Default::default()
+    };
+    let body = serde_json::to_string(&request).expect("removal request");
+    let handler = SRPeerRemoveHandler {};
+    let mut removal = handler.call(peer_request(&credentials, "remove", body), Params::new());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut removal).await.is_err(),
+        "the deletion goes to the members that it has read before"
+    );
+    assert!(is_member().await);
+
+    let _ = finish.send(());
+    deletion.await.expect("deletion task").expect("deletion");
+    removal.await.expect("removal");
+    assert!(!is_member().await);
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn an_initial_sync_stays_on_record_until_it_has_ended() {

@@ -937,6 +937,25 @@ fn require_site_replicator_on_peer_bucket_ops(
     Ok(())
 }
 
+/// Refuses a bucket operation that can delete when its sender has left the group. The credentials do not
+/// tell: a removal keeps the shared service account. A sender of an older version names no origin and is
+/// served as before.
+fn require_destructive_bucket_op_from_member(
+    state: &SiteReplicationState,
+    operation: &str,
+    origin: Option<&str>,
+) -> S3Result<()> {
+    if rustfs_site_replication::bucket_operation_is_destructive(operation)
+        && origin.is_some_and(|origin| !state.peers.contains_key(origin))
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "the site that deleted the bucket is not a member of this site replication group"
+        ));
+    }
+    Ok(())
+}
+
 fn go_gob_site_netperf_response(value: &SiteNetPerfNodeResult) -> AdminResponse {
     let data = encode_go_gob_site_netperf_node_result(value);
     AdminResponse::new(StatusCode::OK, Body::from(data))
@@ -8349,6 +8368,7 @@ impl Operation for SiteReplicationRemoveHandler {
             current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
         let (pending_remove, local_peer) =
             with_config_object_write_lock(admission_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
+                let _bucket_mutations = acquire_bucket_mutation_fence().await?;
                 let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
                 update_site_replication_topology_when_changed(move |state| {
                     let local_peer = local_peer_at_endpoint(local_endpoint, state);
@@ -9015,6 +9035,13 @@ impl Operation for SRPeerBucketOpsHandler {
             &bucket,
             &operation,
             queries.get("bootstrapToken").map(String::as_str),
+        )?;
+        require_destructive_bucket_op_from_member(
+            &state,
+            &operation,
+            queries
+                .get(rustfs_site_replication::SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY)
+                .map(String::as_str),
         )?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
@@ -9694,6 +9721,7 @@ impl Operation for SRPeerRemoveHandler {
             .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
+        let bucket_mutations = acquire_bucket_mutation_fence().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
         let removed_deployment_ids = update_site_replication_topology(move |state| {
             if state.pending_remove_v2.is_some() {
@@ -9720,6 +9748,7 @@ impl Operation for SRPeerRemoveHandler {
             Ok(removed_deployment_ids)
         })
         .await?;
+        drop(bucket_mutations);
 
         // Clean up bucket targets and replication rules that referenced removed peers.
         if !removed_deployment_ids.is_empty()

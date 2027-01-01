@@ -6,9 +6,9 @@
 
 use super::{
     AdminAction, AdminRequest, AdminResponse, Operation, Params, S3Error, S3ErrorCode, S3Result, SITE_REPLICATION_BUCKET_OP_LOCK,
-    SITE_REPLICATOR_SERVICE_ACCOUNT, SiteRemovalPlan, SiteReplicationLifecycleGuard, SiteReplicationState, admin_endpoint,
-    admit_site_removal, app_context_from_envelope, current_deployment_id, current_token_signing_key, health_v5,
-    load_site_replication_state, owned_json_response, pending_endpoint_refresh,
+    SITE_REPLICATOR_SERVICE_ACCOUNT, SiteRemovalPlan, SiteReplicationLifecycleGuard, SiteReplicationState,
+    acquire_bucket_mutation_fence, admin_endpoint, admit_site_removal, app_context_from_envelope, current_deployment_id,
+    current_token_signing_key, health_v5, load_site_replication_state, owned_json_response, pending_endpoint_refresh,
     reads_v5::removal_capabilities,
     reject_site_replicator_on_public_admin,
     removal::{drive_site_removal_v2_locked, with_removal_admission},
@@ -294,6 +294,11 @@ async fn admit(req: Arc<AdminRequest>, store: Arc<ECStore>, command: Command) ->
     if removal_capabilities(&req, &app, "RemoveReplicationSites").await?["supported"] != true {
         return Err(unavailable());
     }
+    // A preview changes no member, so a bucket change that is under way must not refuse it.
+    let _bucket_mutations = match command.plan_id {
+        Some(_) => Some(acquire_bucket_mutation_fence().await?),
+        None => None,
+    };
     let _bucket_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
     with_site_replication_state_transaction(move |mut state| async move {
         if authorize(&req, &store).await? != command.owner {
