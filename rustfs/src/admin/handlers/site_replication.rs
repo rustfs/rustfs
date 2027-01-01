@@ -7549,7 +7549,8 @@ fn group_time(nanos: i64) -> Option<OffsetDateTime> {
 }
 
 /// The marks for what `item` changes here if its sender, an older version, does not say when that happened. It may have
-/// sent the whole group, so its time says nothing about the members that are here already.
+/// sent the whole group, so its time says nothing about the members that are here already. Without members it sets the
+/// status, and that is on record also if the group has this status already: an older change of it may still arrive.
 fn marks_for_older_sender<'a>(iam_sys: &'a IamSys<ObjectStore>, item: &'a SRIAMItem) -> BoxFuture<'a, Vec<String>> {
     Box::pin(async move {
         let Some(update) = item
@@ -7563,8 +7564,9 @@ fn marks_for_older_sender<'a>(iam_sys: &'a IamSys<ObjectStore>, item: &'a SRIAMI
         };
         let mut entities = Vec::new();
         let group = iam_sys.get_group_info(&update.group).await;
-        let enabled = matches!(update.status, GroupStatus::Enabled);
-        if group_status_is_explicit(update) && group.as_ref().is_none_or(|group| (group.status == "enabled") != enabled) {
+        if group_status_is_explicit(update)
+            && (update.members.is_empty() || group.as_ref().is_none_or(|group| group.status == "enabled"))
+        {
             entities.push(iam_group_status_mark_entity(&update.group));
         }
         if let Some(group) = group {

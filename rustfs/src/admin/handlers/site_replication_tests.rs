@@ -930,6 +930,45 @@ async fn durable_iam_state_a_group_disabled_by_an_older_version_does_not_stay_op
     clear_seeded_state().await;
 }
 
+/// A site of an older version sets the status that the group has here already. An older change from another site, which may say
+/// when it was made or not, arrives before or after that.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_status_repeated_by_an_older_version_holds_against_an_older_change() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+
+    for (repeated, other, expected) in [
+        (GroupStatus::Enabled, GroupStatus::Disabled, "enabled"),
+        (GroupStatus::Disabled, GroupStatus::Enabled, "disabled"),
+    ] {
+        for (reversed, dated) in [(false, false), (false, true), (true, false), (true, true)] {
+            let group = format!("sr-repeated-status-{expected}-{reversed}-{dated}");
+            let change = |status: &GroupStatus, minutes, dated| {
+                let mut item = sr_group_item_with_status(&group, &[], false, status.clone(), at(minutes));
+                if dated {
+                    stamp_group_change(&mut item);
+                }
+                item
+            };
+            let mut changes = vec![change(&repeated, 10, false), change(&other, 5, dated)];
+            if reversed {
+                changes.reverse();
+            }
+            changes.insert(0, change(&repeated, 3, true));
+            for change in changes {
+                apply_iam_item(change).await.expect("status");
+            }
+            let info = iam.get_group_info(&group).await.expect("group");
+            assert_eq!((info.status.as_str(), info.update_at), (expected, Some(at(10))), "{group}");
+        }
+    }
+    clear_seeded_state().await;
+}
+
 /// Two sites change one record at the same time, and each receives the change of the other one. The removal wins on both.
 #[tokio::test]
 #[serial]
