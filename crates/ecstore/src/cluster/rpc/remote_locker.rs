@@ -2456,6 +2456,10 @@ enum AcquireLockAttempt {
 
 #[async_trait]
 impl LockClient for RemoteClient {
+    fn acquire_rpc_timeout(&self) -> Option<Duration> {
+        Some(Self::rpc_timeout())
+    }
+
     fn busy_release_count(&self) -> Option<usize> {
         let active = self.unlocks.active.load(Ordering::Relaxed);
         (active >= FOLLOWER_RELEASE_BACKLOG).then_some(active)
@@ -4441,6 +4445,7 @@ mod tests {
 
         temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_RPC_TIMEOUT_MS, Some("50"))], async {
             let client = RemoteClient::new(addr.clone());
+            assert_eq!(client.acquire_rpc_timeout(), Some(Duration::from_millis(50)));
             let request = test_lock_request(Duration::from_millis(5));
             let started_at = tokio::time::Instant::now();
 
