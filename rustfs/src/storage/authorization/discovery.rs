@@ -54,48 +54,50 @@ pub(crate) struct ListBucketsIamAuthorization {
 
 impl ListBucketsIamAuthorization {
     async fn probe_conditions_known(&self, bucket: &str, action: S3Action) -> bool {
-        let conditions = if bucket.is_empty() {
-            &self.base_conditions
-        } else {
-            &self.bucket_conditions
-        };
-        !self
-            .prepared
-            .has_unknown_probe_conditions(&Args {
-                account: &self.account,
-                groups: &self.groups,
-                claims: &self.claims,
-                is_owner: self.is_owner,
-                action: Action::S3Action(action),
-                bucket,
-                object: "",
-                conditions,
-                deny_only: false,
-            })
-            .await
+        !self.prepared.has_unknown_probe_conditions(&self.args(bucket, action)).await
     }
+
+    fn args<'a>(&'a self, bucket: &'a str, action: S3Action) -> Args<'a> {
+        Args {
+            account: &self.account,
+            groups: &self.groups,
+            action: Action::S3Action(action),
+            bucket,
+            conditions: if bucket.is_empty() {
+                &self.base_conditions
+            } else {
+                &self.bucket_conditions
+            },
+            is_owner: self.is_owner,
+            object: "",
+            claims: &self.claims,
+            deny_only: false,
+        }
+    }
+
     pub(crate) async fn is_allowed(&self, bucket: &str, action: S3Action) -> bool {
-        let conditions = if bucket.is_empty() {
-            &self.base_conditions
-        } else {
-            &self.bucket_conditions
-        };
-        self.iam_store
-            .eval_prepared(
-                &self.prepared,
-                &Args {
-                    account: &self.account,
-                    groups: &self.groups,
-                    action: Action::S3Action(action),
-                    bucket,
-                    conditions,
-                    is_owner: self.is_owner,
-                    object: "",
-                    claims: &self.claims,
-                    deny_only: false,
-                },
-            )
+        self.iam_store.eval_prepared(&self.prepared, &self.args(bucket, action)).await
+    }
+
+    pub(crate) fn needs_bucket_tags(&self) -> bool {
+        self.prepared.uses_opa()
+    }
+
+    pub(crate) async fn try_is_allowed(
+        &self,
+        bucket: &str,
+        action: S3Action,
+        bucket_tags: Option<&HashMap<String, String>>,
+    ) -> S3Result<bool> {
+        match self
+            .iam_store
+            .try_eval_prepared_for_discovery(&self.prepared, &self.args(bucket, action), bucket_tags)
             .await
+        {
+            Ok(allowed) => Ok(allowed),
+            Err(rustfs_iam::error::Error::IAMActionNotAllowed) => Ok(false),
+            Err(_) => Err(rustfs_s3_types::s3_error!(ServiceUnavailable, "bucket visibility unavailable")),
+        }
     }
 
     pub(crate) fn denies_all_without_policy_evaluation(&self) -> bool {

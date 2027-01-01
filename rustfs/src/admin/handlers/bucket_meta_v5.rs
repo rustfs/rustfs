@@ -33,8 +33,8 @@ use crate::site_replication::{
 };
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
-    ECStore, StorageObjectOptions, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard,
-    lock_bucket_targets_metadata, with_config_object_write_lock,
+    ECStore, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard, lock_bucket_targets_metadata,
+    with_config_object_write_lock,
 };
 use archive::{Backup, Changes};
 use http::StatusCode;

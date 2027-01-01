@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestEnvironment, admin_ok, build_test_s3_config, build_test_sts_client, init_logging};
+use crate::common::{
+    AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_create_user, admin_ok, build_test_s3_config,
+    build_test_sts_client, init_logging, set_iam_policy_via,
+};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use tokio::time::{Duration, Instant};
@@ -36,20 +39,23 @@ fn bucket_names(buckets: &[aws_sdk_s3::types::Bucket]) -> Vec<String> {
     names
 }
 
-async fn create_user(
+async fn assign_policy(
     env: &RustFSTestEnvironment,
-    access_key: &str,
-    secret_key: &str,
+    policy_name: &str,
+    document: &str,
+    user: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let body = serde_json::json!({ "secretKey": secret_key, "status": "enabled" }).to_string();
-    admin_ok(
-        env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={access_key}"),
-        Some(body),
+    let admin = env.management_url()?;
+    admin_add_canned_policy_via(AdminTransport::Signed, &admin, &env.access_key, &env.secret_key, policy_name, document).await?;
+    set_iam_policy_via(
+        AdminTransport::Signed,
+        &admin,
+        &env.access_key,
+        &env.secret_key,
+        policy_name,
+        &format!("users/{user}"),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn create_service_account(
@@ -57,20 +63,22 @@ async fn create_service_account(
     target_user: &str,
     policy: Option<&serde_json::Value>,
 ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-    let request = match policy {
-        Some(policy) => serde_json::json!({ "targetUser": target_user, "policy": policy }),
-        None => serde_json::json!({ "targetUser": target_user }),
-    };
-    let response = admin_ok(env, http::Method::PUT, "/rustfs/admin/v3/add-service-accounts", Some(request.to_string())).await?;
+    let access_key = format!("svc{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    let secret_key = uuid::Uuid::new_v4().simple().to_string();
+    let parent = format!("users/{target_user}");
+    let mut request = serde_json::json!({"parent":parent, "accessKey":access_key, "secretKey":secret_key});
+    if let Some(policy) = policy {
+        request["policy"] = policy.clone();
+    }
+    let response = admin_ok(env, http::Method::POST, "/rustfs/admin/v5/serviceAccounts", Some(request.to_string())).await?;
     let response: serde_json::Value = serde_json::from_str(&response)?;
-    let access_key = response["credentials"]["accessKey"]
-        .as_str()
-        .ok_or("service account response should contain credentials.accessKey")?
-        .to_owned();
-    let secret_key = response["credentials"]["secretKey"]
-        .as_str()
-        .ok_or("service account response should contain credentials.secretKey")?
-        .to_owned();
+    if response["name"] != format!("serviceAccounts/{access_key}")
+        || response["parent"] != parent
+        || response["accessKey"] != access_key
+        || response["enabled"] != true
+    {
+        return Err("unexpected V5 service account receipt".into());
+    }
     Ok((access_key, secret_key))
 }
 
@@ -124,7 +132,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
 
     let access_key = "benchmark";
     let secret_key = "benchmark-secret-1234567890";
-    create_user(&env, access_key, secret_key).await?;
+    admin_create_user(&env, access_key, secret_key).await?;
 
     let policy_name = "benchmark-bucket-prefix";
     let policy = serde_json::json!({
@@ -159,20 +167,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         ]
     })
     .to_string();
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={policy_name}"),
-        Some(policy),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={access_key}&isGroup=false"),
-        Some(String::new()),
-    )
-    .await?;
+    assign_policy(&env, policy_name, &policy, access_key).await?;
 
     let bucket_policy_allow = serde_json::json!({
         "Version": "2012-10-17",
@@ -225,7 +220,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
 
     let denied_access_key = "no-bucket-access";
     let denied_secret_key = "no-bucket-access-secret-1234567890";
-    create_user(&env, denied_access_key, denied_secret_key).await?;
+    admin_create_user(&env, denied_access_key, denied_secret_key).await?;
     let start = tokio::fs::metadata(log_path).await?.len() as usize;
     let denied = user_client(&env, denied_access_key, denied_secret_key, None)
         .list_buckets()
@@ -245,22 +240,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         }]
     })
     .to_string();
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={put_only_policy_name}"),
-        Some(put_only_policy),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!(
-            "/rustfs/admin/v3/set-user-or-group-policy?policyName={put_only_policy_name}&userOrGroup={denied_access_key}&isGroup=false"
-        ),
-        Some(String::new()),
-    )
-    .await?;
+    assign_policy(&env, put_only_policy_name, &put_only_policy, denied_access_key).await?;
     let start = tokio::fs::metadata(log_path).await?.len() as usize;
     let denied = user_client(&env, denied_access_key, denied_secret_key, None)
         .list_buckets()
@@ -280,22 +260,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         }]
     })
     .to_string();
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={list_all_policy_name}"),
-        Some(list_all_policy),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!(
-            "/rustfs/admin/v3/set-user-or-group-policy?policyName={list_all_policy_name}&userOrGroup={denied_access_key}&isGroup=false"
-        ),
-        Some(String::new()),
-    )
-    .await?;
+    assign_policy(&env, list_all_policy_name, &list_all_policy, denied_access_key).await?;
     assert_eq!(
         bucket_names(
             user_client(&env, denied_access_key, denied_secret_key, None)
@@ -315,7 +280,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
 
     let explicit_deny_access_key = "list-buckets-explicit-deny";
     let explicit_deny_secret_key = "list-buckets-explicit-deny-secret-1234567890";
-    create_user(&env, explicit_deny_access_key, explicit_deny_secret_key).await?;
+    admin_create_user(&env, explicit_deny_access_key, explicit_deny_secret_key).await?;
     let explicit_deny_policy_name = "deny-list-all-buckets";
     let explicit_deny_policy = serde_json::json!({
         "Version": "2012-10-17",
@@ -333,22 +298,7 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         ]
     })
     .to_string();
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={explicit_deny_policy_name}"),
-        Some(explicit_deny_policy),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!(
-            "/rustfs/admin/v3/set-user-or-group-policy?policyName={explicit_deny_policy_name}&userOrGroup={explicit_deny_access_key}&isGroup=false"
-        ),
-        Some(String::new()),
-    )
-    .await?;
+    assign_policy(&env, explicit_deny_policy_name, &explicit_deny_policy, explicit_deny_access_key).await?;
     let explicit_deny_client = user_client(&env, explicit_deny_access_key, explicit_deny_secret_key, None);
     let start = tokio::fs::metadata(log_path).await?.len() as usize;
     let explicitly_denied = explicit_deny_client
@@ -372,27 +322,26 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
     let group_user = "benchmark-group-user";
     let group_secret = "benchmark-group-secret-1234567890";
     let group_name = "benchmark-group";
-    create_user(&env, group_user, group_secret).await?;
-    admin_ok(
+    admin_create_user(&env, group_user, group_secret).await?;
+    let group = admin_ok(
         &env,
-        http::Method::PUT,
-        "/rustfs/admin/v3/update-group-members",
-        Some(
-            serde_json::json!({
-                "group": group_name,
-                "members": [group_user],
-                "isRemove": false,
-                "groupStatus": "enabled"
-            })
-            .to_string(),
-        ),
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/groups?groupId={group_name}"),
+        Some(serde_json::json!({"members":[format!("users/{group_user}")]}).to_string()),
     )
     .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={group_name}&isGroup=true"),
-        Some(String::new()),
+    let group: serde_json::Value = serde_json::from_str(&group)?;
+    let principal = format!("groups/{group_name}");
+    if group["name"] != principal || group["status"] != "ENABLED" {
+        return Err("unexpected V5 group receipt".into());
+    }
+    set_iam_policy_via(
+        AdminTransport::Signed,
+        &env.management_url()?,
+        &env.access_key,
+        &env.secret_key,
+        policy_name,
+        &principal,
     )
     .await?;
 

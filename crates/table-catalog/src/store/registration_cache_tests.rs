@@ -377,3 +377,128 @@ async fn registration_cache_rejects_delayed_table_write_after_publication_lease_
         .await
         .expect("the rejected writer left no active table");
 }
+
+#[tokio::test]
+async fn index_backfill_holds_publication_until_the_ready_write_finishes() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    store
+        .put_table_bucket(test_bucket_entry("analytics"))
+        .await
+        .expect("active bucket");
+    let index = TableCatalogObjectPaths::default().warehouse_index_state_path("analytics");
+    let pause = backend.pause_next_put(store.catalog_bucket(), &index).await;
+    let task = tokio::spawn(async move { store.backfill_table_warehouse_index("analytics").await });
+    tokio::time::timeout(Duration::from_secs(5), pause.wait_started())
+        .await
+        .expect("index publication");
+    let publication = default_table_bucket_publication_lock_path();
+    let mut disable = std::pin::pin!(backend.acquire_write_lock("analytics", &publication));
+    assert!(futures::poll!(&mut disable).is_pending(), "disable must wait for backfill");
+    pause.release();
+    task.await.expect("backfill task").expect("publish ready state");
+    tokio::time::timeout(Duration::from_secs(5), disable)
+        .await
+        .expect("lease released")
+        .expect("disable lease");
+}
+
+#[tokio::test]
+async fn enabling_table_bucket_allows_lookup_without_publishing_an_index() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry).await.expect("begin enablement");
+    let index = TableCatalogObjectPaths::default().warehouse_index_state_path("analytics");
+    assert!(
+        store
+            .resolve_table_data_plane_resource("analytics", "ordinary")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        !backend
+            .object_exists(store.catalog_bucket(), &index)
+            .await
+            .expect("check automatic backfill")
+    );
+    assert!(matches!(
+        store.backfill_table_warehouse_index("analytics").await,
+        Err(TableCatalogStoreError::NotFound(_))
+    ));
+    assert!(
+        !backend
+            .object_exists(store.catalog_bucket(), &index)
+            .await
+            .expect("check manual backfill")
+    );
+}
+
+#[tokio::test]
+async fn enabling_table_bucket_reuses_held_backup_permits() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let publication = backend.with_held_cleanup_publication("analytics").await.unwrap();
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket_with_publication(entry, &publication).await.unwrap();
+    let paths = TableCatalogObjectPaths::default();
+    for path in [
+        paths.catalog_backup_global_fence_lock_path(),
+        paths.catalog_backup_fence_lock_path("analytics"),
+    ] {
+        assert_eq!(backend.read_lock_acquisition_count(store.catalog_bucket(), &path).await, 1);
+    }
+    assert_eq!(
+        store.get_table_bucket("analytics").await.unwrap().unwrap().state,
+        TableCatalogEntryState::Enabling
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_table_bucket_is_not_activated_after_publication_lease_loss() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry).await.unwrap();
+    let (_, version) = store.get_table_bucket_versioned("analytics").await.unwrap().unwrap();
+    let client = Arc::new(RecordingLeaseClient {
+        inner: rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::Enabled(Arc::new(
+            rustfs_lock::FastObjectLockManager::new(),
+        )))),
+        acquired: Mutex::new(None),
+    });
+    let lock = rustfs_lock::NamespaceLock::with_clients_and_quorum(
+        "enabling-publication-loss".to_string(),
+        vec![client.clone() as Arc<dyn LockClient>],
+        1,
+    );
+    let (publication, signal) = leased_registration_publication(&backend, &lock, "completer").await;
+    let lease = client.acquired.lock().unwrap().clone().unwrap();
+    assert!(client.force_release(&lease).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(10), signal.notified())
+        .await
+        .expect("heartbeat observes publication lease loss");
+
+    let lost = store
+        .activate_enabling_table_bucket("analytics", version.as_deref(), Some(&publication))
+        .await;
+    assert!(matches!(lost, Err(TableCatalogStoreError::Unavailable(_))), "{lost:?}");
+    let lost = store
+        .put_table_bucket_with_publication(test_bucket_entry("analytics"), &publication)
+        .await;
+    assert!(matches!(lost, Err(TableCatalogStoreError::Unavailable(_))), "{lost:?}");
+    let current = store.get_table_bucket("analytics").await.unwrap().unwrap();
+    assert_eq!(current.state, TableCatalogEntryState::Enabling);
+
+    let (publication, _) = leased_registration_publication(&backend, &lock, "next-completer").await;
+    assert!(
+        store
+            .activate_enabling_table_bucket("analytics", version.as_deref(), Some(&publication))
+            .await
+            .unwrap()
+    );
+}

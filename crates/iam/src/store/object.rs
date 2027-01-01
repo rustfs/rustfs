@@ -1647,7 +1647,13 @@ impl Store for ObjectStore {
 
             if let Some(item) = v.item {
                 let name = rustfs_utils::path::dir(&item);
-                self.load_user(&name, user_type, m).await?;
+                // Expired or concurrently revoked sessions can disappear
+                // between listing and loading the identity.
+                if let Err(err) = self.load_user(&name, user_type, m).await
+                    && !(user_type == UserType::Sts && is_err_no_such_user(&err))
+                {
+                    return Err(err);
+                }
             }
         }
         let _ = ctx.cancel();
@@ -1749,7 +1755,7 @@ impl Store for ObjectStore {
             let edit = self.lock_policy(name).await?;
             edit.current().await?;
             self.ensure_policy_unbound(name).await?;
-            return edit.delete().await;
+            return edit.delete(None).await;
         }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {

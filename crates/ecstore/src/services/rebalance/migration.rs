@@ -26,6 +26,37 @@ pub(crate) struct MigrationVersionResult {
     pub error: Option<Error>,
 }
 
+impl MigrationVersionResult {
+    fn metadata(stage: &'static str, result: Result<()>) -> Self {
+        match result {
+            Ok(()) => Self {
+                moved: true,
+                ..Self::default()
+            },
+            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => Self::missing(stage),
+            Err(err) => Self::failed(stage, Some(err)),
+        }
+    }
+
+    fn missing(stage: &'static str) -> Self {
+        Self {
+            ignored: true,
+            cleanup_ignored: true,
+            stage: Some(stage),
+            ..Self::default()
+        }
+    }
+
+    fn failed(stage: &'static str, error: Option<Error>) -> Self {
+        Self {
+            failed: true,
+            stage: Some(stage),
+            error,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) fn rebalance_delete_marker_opts(
     version: &FileInfo,
     version_id: Option<String>,
@@ -201,8 +232,8 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
 pub(super) async fn migrate_entry_version_with_retry_wait<Backend, F, Fut, D, DFut, W, WFut>(
     set: &Backend,
     bucket: String,
@@ -267,13 +298,8 @@ where
 
     if ignore_data_usage_cache && bucket == crate::disk::RUSTFS_META_BUCKET && version.name.contains(DATA_USAGE_CACHE_NAME) {
         return MigrationVersionResult {
-            moved: false,
-            superseded: false,
             ignored: true,
-            cleanup_ignored: false,
-            failed: false,
-            stage: None,
-            error: None,
+            ..Default::default()
         };
     }
 
@@ -281,47 +307,15 @@ where
     // marker, but it owns the remote object of a removed transitioned version:
     // move it as tier metadata, never as a delete marker that drops the owner.
     if version.is_remote() || version.tier_free_version() {
-        if let Err(err) = set
+        let result = set
             .move_remote_version_for_migration(
                 &bucket,
                 &version.name,
                 version,
                 &rebalance_remote_tiered_opts(version, version_id, pool_index, expected_bucket_incarnation_id),
             )
-            .await
-        {
-            if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                return MigrationVersionResult {
-                    moved: false,
-                    superseded: false,
-                    ignored: true,
-                    cleanup_ignored: true,
-                    failed: false,
-                    stage: Some("move_remote_version"),
-                    error: None,
-                };
-            }
-
-            return MigrationVersionResult {
-                moved: false,
-                superseded: false,
-                ignored: false,
-                cleanup_ignored: false,
-                failed: true,
-                stage: Some("move_remote_version"),
-                error: Some(err),
-            };
-        }
-
-        return MigrationVersionResult {
-            moved: true,
-            superseded: false,
-            ignored: false,
-            cleanup_ignored: false,
-            failed: false,
-            stage: None,
-            error: None,
-        };
+            .await;
+        return MigrationVersionResult::metadata("move_remote_version", result);
     }
 
     if version.deleted {
@@ -329,50 +323,18 @@ where
         // handle_delete_object), which honours data_movement/src_pool_idx/delete_marker and
         // writes the marker to the cross-pool target. Writing via the source SetDisks would
         // silently rewrite the marker back onto the source set and lose it during cleanup.
-        if let Err(err) = delete_marker(
+        let result = delete_marker(
             bucket.clone(),
             version.name.clone(),
             rebalance_delete_marker_opts(version, version_id, pool_index, expected_bucket_incarnation_id),
         )
-        .await
-        {
-            if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                return MigrationVersionResult {
-                    moved: false,
-                    superseded: false,
-                    ignored: true,
-                    cleanup_ignored: true,
-                    failed: false,
-                    stage: Some("delete_marker"),
-                    error: None,
-                };
-            }
-
-            return MigrationVersionResult {
-                moved: false,
-                superseded: false,
-                ignored: false,
-                cleanup_ignored: false,
-                failed: true,
-                stage: Some("delete_marker"),
-                error: Some(err),
-            };
-        }
-
-        return MigrationVersionResult {
-            moved: true,
-            superseded: false,
-            ignored: false,
-            cleanup_ignored: false,
-            failed: false,
-            stage: None,
-            error: None,
-        };
+        .await;
+        return MigrationVersionResult::metadata("delete_marker", result.map(drop));
     }
 
     let mut last_error: Option<Error> = None;
     for attempt in 0..max_attempts {
-        let rd = match set
+        let read = set
             .get_object_reader_for_migration(
                 &bucket,
                 &encode_dir_object(&version.name),
@@ -380,97 +342,30 @@ where
                 HeaderMap::new(),
                 &rebalance_object_migration_read_opts(version),
             )
-            .await
-        {
-            Ok(rd) => rd,
-            Err(err) => {
-                if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+            .await;
+        let (stage, err) = match read {
+            Err(err) => ("read_source", err),
+            Ok(rd) => match transfer(pool_index, bucket.clone(), rd).await {
+                Ok(copy) => {
                     return MigrationVersionResult {
-                        moved: false,
-                        superseded: false,
-                        ignored: true,
-                        cleanup_ignored: true,
-                        failed: false,
-                        stage: Some("read_source"),
-                        error: None,
+                        moved: true,
+                        superseded: copy == DataMovementCopy::Superseded,
+                        ..Default::default()
                     };
                 }
-
-                last_error = Some(err);
-                let Some(err) = last_error.as_ref() else {
-                    continue;
-                };
-                if attempt + 1 >= max_attempts || !is_transient_rebalance_error(err) {
-                    return MigrationVersionResult {
-                        moved: false,
-                        superseded: false,
-                        ignored: false,
-                        cleanup_ignored: false,
-                        failed: true,
-                        stage: Some("read_source"),
-                        error: last_error,
-                    };
-                }
-
-                wait_retry(rebalance_migration_retry_delay(attempt, err)).await;
-                continue;
-            }
+                Err(err) => ("write_target", err),
+            },
         };
 
-        let copy = match transfer(pool_index, bucket.clone(), rd).await {
-            Ok(copy) => copy,
-            Err(err) => {
-                if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                    return MigrationVersionResult {
-                        moved: false,
-                        superseded: false,
-                        ignored: true,
-                        cleanup_ignored: true,
-                        failed: false,
-                        stage: Some("write_target"),
-                        error: None,
-                    };
-                }
-
-                last_error = Some(err);
-                let Some(err) = last_error.as_ref() else {
-                    continue;
-                };
-                if attempt + 1 >= max_attempts || !is_transient_rebalance_error(err) {
-                    return MigrationVersionResult {
-                        moved: false,
-                        superseded: false,
-                        ignored: false,
-                        cleanup_ignored: false,
-                        failed: true,
-                        stage: Some("write_target"),
-                        error: last_error,
-                    };
-                }
-
-                wait_retry(rebalance_migration_retry_delay(attempt, err)).await;
-                continue;
-            }
-        };
-
-        return MigrationVersionResult {
-            moved: true,
-            superseded: copy == DataMovementCopy::Superseded,
-            ignored: false,
-            cleanup_ignored: false,
-            failed: false,
-            stage: None,
-            error: None,
-        };
+        if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+            return MigrationVersionResult::missing(stage);
+        }
+        let err = last_error.insert(err);
+        if attempt + 1 >= max_attempts || !is_transient_rebalance_error(err) {
+            return MigrationVersionResult::failed(stage, last_error);
+        }
+        wait_retry(rebalance_migration_retry_delay(attempt, err)).await;
     }
 
-    MigrationVersionResult {
-        moved: false,
-        superseded: false,
-        ignored: false,
-        cleanup_ignored: false,
-        failed: true,
-        stage: Some("migrate"),
-        error: last_error,
-    }
+    MigrationVersionResult::failed("migrate", last_error)
 }

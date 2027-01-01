@@ -799,6 +799,34 @@ where
         }
     }
 
+    /// Reject a backup transfer into a catalog in transition. A new target may
+    /// stage artifacts before it has a catalog. Read only the bucket entry so
+    /// the owner of an interrupted restore can still resume its own epoch.
+    /// Callers must repeat this check under the backup fence before mutation.
+    /// Only restore may repair opaque target bytes, subject to its existing
+    /// allow-replace policy and conditional writes.
+    pub async fn ensure_backup_target_ready(&self, table_bucket: &str, restoring: bool) -> TableCatalogStoreResult<()> {
+        self.require_table_scope()?;
+        let object = self.paths.table_bucket_entry_path(table_bucket);
+        let Some(target) = self
+            .backend
+            .read_object_limited(self.catalog_bucket(), &object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
+            .await?
+        else {
+            return Ok(());
+        };
+        let entry = match serde_json::from_slice::<TableBucketEntry>(&target.data) {
+            Ok(entry) => entry,
+            Err(_) if restoring => return Ok(()),
+            Err(_) => return Err(TableCatalogStoreError::Invalid("invalid backup target bucket entry".to_string())),
+        };
+        validate_table_bucket_entry_object(&self.paths, &object, &entry)?;
+        if entry.state != TableCatalogEntryState::Active {
+            return Err(TableCatalogStoreError::Conflict(format!("table bucket {table_bucket} is not active")));
+        }
+        Ok(())
+    }
+
     pub fn acquire_object_backup_fence<'a>(
         &'a self,
         table_bucket: &'a str,

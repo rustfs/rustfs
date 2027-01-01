@@ -889,6 +889,11 @@ pub(super) fn empty_namespace_usage_candidate(
                 scanner_cycle: Some(identity.cycle),
                 scanner_epoch: Some(identity.leader_epoch),
                 usage_snapshot_complete: true,
+                usage_snapshot_scan_coverage: Some(rustfs_data_usage::DataUsageScanCoverage {
+                    measured_at: last_update,
+                    bucket_count: 0,
+                    set_count: u64::try_from(sources.len()).map_err(|_| CandidateOutcome::CountOverflow)?,
+                }),
                 ..Default::default()
             },
             #[cfg(test)]
@@ -1160,6 +1165,7 @@ pub(super) fn completed_usage_candidate(
             })
             .collect::<std::result::Result<Vec<_>, CandidateOutcome>>()?;
         usage_snapshot_set_states.sort_by_key(|state| (state.pool_index, state.set_index));
+        let buckets_count = u64::try_from(all_buckets.len()).map_err(|_| CandidateOutcome::CountOverflow)?;
         let mut data_usage_info = DataUsageInfo {
             last_update: Some(merged_last_update),
             scanner_cycle: Some(scope.identity.cycle),
@@ -1170,7 +1176,12 @@ pub(super) fn completed_usage_candidate(
             objects_total_size: u64::try_from(total.size).map_err(|_| CandidateOutcome::CountOverflow)?,
             tier_stats: total.all_tier_stats.filter(|tiers| !tiers.is_empty()),
             unknown_tier_stats: total.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-            buckets_count: u64::try_from(all_buckets.len()).map_err(|_| CandidateOutcome::CountOverflow)?,
+            buckets_count,
+            usage_snapshot_scan_coverage: Some(rustfs_data_usage::DataUsageScanCoverage {
+                measured_at: merged_last_update,
+                bucket_count: buckets_count,
+                set_count: u64::try_from(usage_snapshot_set_states.len()).map_err(|_| CandidateOutcome::CountOverflow)?,
+            }),
             bucket_sizes,
             buckets_usage,
             usage_snapshot_complete: true,

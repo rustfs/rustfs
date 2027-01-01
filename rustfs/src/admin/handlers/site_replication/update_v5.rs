@@ -325,39 +325,43 @@ async fn execute(
         let response = record.replay(digest).await?;
         return render(&req, &store, key, response).await;
     }
-    if !deployment_methods(&req, &store).await.contains(&key.method.name()) {
-        return Err(unavailable());
-    }
-    let local = current_deployment_id()
-        .filter(|id| id == &store.id.to_string())
-        .ok_or_else(unavailable)?;
-    let writer = store.clone();
-    let (record, tag, delivery) = with_site_replication_state_transaction(move |state| async move {
-        // Registrations take the state's read lock, so both the mapping and
-        // revision floor are stable until the new topology is published.
-        let endpoints = admin_endpoint::registered_peers().await?;
-        if health_v5::topology(&state, &endpoints)?["etag"] != etag {
-            return Err(etag_mismatch());
-        }
-        let (state, delivery) = apply(state, local, change)?;
-        let response = health_v5::topology(&state, &endpoints)?;
-        let record = Record::new(key, digest, response);
-        if guard.is_lock_lost() {
+    let _lifecycle = super::SiteReplicationLifecycleGuard::acquire().await?;
+    super::removal::with_removal_admission(store.clone(), move || async move {
+        if !deployment_methods(&req, &store).await.contains(&key.method.name()) {
             return Err(unavailable());
         }
-        let tag = record.admit(&writer).await?;
-        if guard.is_lock_lost() {
-            return Err(unavailable());
-        }
-        Ok(((record, tag, delivery), Some(state)))
+        let local = current_deployment_id()
+            .filter(|id| id == &store.id.to_string())
+            .ok_or_else(unavailable)?;
+        let writer = store.clone();
+        let (record, tag, delivery) = with_site_replication_state_transaction(move |state| async move {
+            // Registrations take the state's read lock, so both the mapping and
+            // revision floor are stable until the new topology is published.
+            let endpoints = admin_endpoint::registered_peers().await?;
+            if health_v5::topology(&state, &endpoints)?["etag"] != etag {
+                return Err(etag_mismatch());
+            }
+            let (state, delivery) = apply(state, local, change)?;
+            let response = health_v5::topology(&state, &endpoints)?;
+            let record = Record::new(key, digest, response);
+            if guard.is_lock_lost() {
+                return Err(unavailable());
+            }
+            let tag = record.admit(&writer).await?;
+            if guard.is_lock_lost() {
+                return Err(unavailable());
+            }
+            Ok(((record, tag, delivery), Some(state)))
+        })
+        .await?;
+        let delivered = match delivery {
+            None => None,
+            Some(task) => Some(matches!(tokio::time::timeout(Duration::from_secs(5), task.deliver()).await, Ok(Ok(true)))),
+        };
+        let response = record.finish(&store, tag, delivered).await?;
+        render(&req, &store, key, response).await
     })
-    .await?;
-    let delivered = match delivery {
-        None => None,
-        Some(task) => Some(matches!(tokio::time::timeout(Duration::from_secs(5), task.deliver()).await, Ok(Ok(true)))),
-    };
-    let response = record.finish(&store, tag, delivered).await?;
-    render(&req, &store, key, response).await
+    .await
 }
 
 async fn submit(req: AdminRequest, id: Option<Uuid>, etag: String, change: Change) -> S3Result<AdminResponse> {

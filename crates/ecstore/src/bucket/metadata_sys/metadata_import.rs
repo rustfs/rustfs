@@ -84,15 +84,11 @@ impl BucketSettingsSnapshot {
             if quota.uses_sharded_reservations() {
                 let _ = fleet::acquire_or_probe_sharded_quota_fleet_proof().await;
             }
-            Some(fleet::acquire_or_probe_cross_pool_fence_fleet_proof().await.ok_or_else(|| {
-                Error::NamespaceLockQuorumUnavailable {
-                    mode: "quota_capability",
-                    bucket: bucket.clone(),
-                    object: BUCKET_QUOTA_CONFIG_FILE.to_owned(),
-                    required: 1,
-                    achieved: 0,
-                }
-            })?)
+            Some(
+                fleet::acquire_or_probe_cross_pool_fence_fleet_proof()
+                    .await
+                    .ok_or_else(|| Error::namespace_lock_unavailable("quota_capability", bucket, BUCKET_QUOTA_CONFIG_FILE))?,
+            )
         } else {
             None
         };

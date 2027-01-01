@@ -20,6 +20,7 @@
 
 use crate::constants::{X_AMZ_BYPASS_GOVERNANCE_RETENTION, X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
 use crate::remote_error_code::RemoteErrorCode;
+use http::header::IF_MATCH;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::body::Body;
 use hyper::body::Bytes;
@@ -78,6 +79,22 @@ pub struct RemoveObjectOptions {
     pub internal: AdvancedRemoveOptions,
 }
 
+fn delete_if_match_header(etag: &str) -> Result<HeaderValue, std::io::Error> {
+    if etag.is_empty()
+        || etag.starts_with("W/")
+        || etag.starts_with("w/")
+        || etag
+            .bytes()
+            .any(|byte| !byte.is_ascii_graphic() || matches!(byte, b'"' | b'*' | b',' | b'\\'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "conditional delete requires one unquoted strong ETag",
+        ));
+    }
+    HeaderValue::from_str(&format!("\"{etag}\"")).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+}
+
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     pub async fn remove_bucket_with_options(&self, bucket_name: &str, _opts: &RemoveBucketOptions) -> Result<(), std::io::Error> {
         self.remove_bucket(bucket_name).await
@@ -110,6 +127,47 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         object_name: &str,
         opts: RemoveObjectOptions,
     ) -> Result<RemoveObjectResult, std::io::Error> {
+        self.remove_object_with_condition(bucket_name, object_name, opts, None).await
+    }
+
+    /// Delete under a single strong `If-Match` condition. An empty version selects the current object.
+    /// The client does not retry the DELETE. Cancellation or a lost response can leave its outcome unknown.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for an empty target or an invalid unquoted ETag. Remote errors,
+    /// including a failed precondition, are propagated without an unconditional fallback.
+    pub async fn remove_object_if_match(
+        &self,
+        bucket_name: &str,
+        object_name: &str,
+        version_id: &str,
+        etag: &str,
+    ) -> Result<RemoveObjectResult, std::io::Error> {
+        if bucket_name.is_empty() || object_name.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "conditional delete requires a bucket and object name",
+            ));
+        }
+        let condition = delete_if_match_header(etag)?;
+        if !version_id.is_empty() {
+            crate::provider_versions::validate_remote_version_id(version_id)?;
+        }
+        let opts = RemoveObjectOptions {
+            version_id: version_id.to_owned(),
+            ..Default::default()
+        };
+        self.remove_object_with_condition(bucket_name, object_name, opts, Some(condition))
+            .await
+    }
+
+    async fn remove_object_with_condition(
+        &self,
+        bucket_name: &str,
+        object_name: &str,
+        opts: RemoveObjectOptions,
+        if_match: Option<HeaderValue>,
+    ) -> Result<RemoveObjectResult, std::io::Error> {
         let mut url_values = HashMap::new();
 
         if opts.version_id != "" {
@@ -118,6 +176,9 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
 
         let mut headers = HeaderMap::new();
 
+        if let Some(etag) = if_match {
+            headers.insert(IF_MATCH, etag);
+        }
         if opts.governance_bypass {
             headers.insert(X_AMZ_BYPASS_GOVERNANCE_RETENTION, HeaderValue::from_static("true")); //amzBypassGovernance
         }
@@ -617,7 +678,21 @@ mod tests {
         net::TcpListener,
     };
 
-    async fn capture_delete_objects_sha256_header() -> Option<(String, tokio::task::JoinHandle<String>)> {
+    proptest::proptest! {
+        #[test]
+        fn conditional_delete_quotes_one_strong_etag(etag in "[A-Za-z0-9_.+-]{1,64}", suffix in "[a-z0-9]{0,16}") {
+            let header = delete_if_match_header(&etag).expect("valid unquoted ETag");
+            let expected = format!("\"{etag}\"");
+            proptest::prop_assert_eq!(header.as_bytes(), expected.as_bytes());
+            for invalid in ['*', '"', ',', '\\', ' ', '\t', '\r', '\n', '\0', '\x7f', 'é'] {
+                let malformed = format!("{etag}{invalid}{suffix}");
+                let error = delete_if_match_header(&malformed).expect_err("unsafe ETag must be rejected");
+                proptest::prop_assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+
+    async fn capture_delete_request(status: &str, body: &str) -> Option<(TransitionClient, tokio::task::JoinHandle<String>)> {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return None,
@@ -627,12 +702,13 @@ mod tests {
             .local_addr()
             .expect("listener local address should be available")
             .to_string();
+        let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.expect("accept delete request");
             let mut request = Vec::new();
             let mut buffer = [0; 1024];
             loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let read = stream.read(&mut buffer).await.expect("read delete request");
                 assert_ne!(read, 0, "connection closed before request headers were received");
                 request.extend_from_slice(&buffer[..read]);
                 if request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -640,40 +716,9 @@ mod tests {
                 }
             }
 
-            let request = String::from_utf8_lossy(&request);
-            let sha256_header = request
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("x-amz-content-sha256")
-                        .then(|| value.trim().to_string())
-                })
-                .expect("delete objects request should include X-Amz-Content-Sha256");
-
-            let response_body = r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>object.txt</Key></Deleted></DeleteResult>"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response_body.len(),
-                response_body
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            sha256_header
+            stream.write_all(response.as_bytes()).await.expect("send delete response");
+            String::from_utf8(request).expect("request should contain ASCII headers")
         });
-
-        Some((endpoint, task))
-    }
-
-    #[tokio::test]
-    async fn multi_object_delete_request_uses_lowercase_hex_sha256_header() {
-        let objects = vec![ObjectInfo {
-            name: "object.txt".to_string(),
-            ..Default::default()
-        }];
-        let body = generate_remove_multi_objects_request(&objects);
-        let expected = rustfs_utils::hex(HashAlgorithm::SHA256.hash_encode(&body));
-        let Some((endpoint, header_task)) = capture_delete_objects_sha256_header().await else {
-            return;
-        };
         let client = TransitionClient::new(
             &endpoint,
             Options {
@@ -691,7 +736,85 @@ mod tests {
             "",
         )
         .await
-        .unwrap();
+        .expect("delete fixture client should initialize");
+        Some((client, task))
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_signs_if_match_and_propagates_a_failed_precondition() {
+        let (client, task) = capture_delete_request("412 Precondition Failed", "<Error><Code>PreconditionFailed</Code></Error>")
+            .await
+            .expect("conditional delete fixture should bind");
+        for (bucket, key, etag) in [
+            ("", "key", "a"),
+            ("bucket", "", "a"),
+            ("bucket", "key", ""),
+            ("bucket", "key", "*"),
+            ("bucket", "key", "W/weak"),
+            ("bucket", "key", "w/weak"),
+            ("bucket", "key", "\"quoted\""),
+            ("bucket", "key", "a,b"),
+            ("bucket", "key", "a\r\nIf-Match: *"),
+        ] {
+            let err = client
+                .remove_object_if_match(bucket, key, "", etag)
+                .await
+                .expect_err("invalid target or ETag");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let err = client
+            .remove_object_if_match("bucket", "prefix/key", "", "aBc-1")
+            .await
+            .expect_err("ETag mismatch");
+        assert_eq!(to_error_response(&err).code, RemoteErrorCode::PRECONDITION_FAILED);
+        let request = task.await.expect("fixture should receive the conditional DELETE");
+        assert!(request.starts_with("DELETE /bucket/prefix/key HTTP/1.1\r\n"));
+        let values: Vec<_> = request
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("if-match").then(|| value.trim())
+            })
+            .collect();
+        assert_eq!(values, ["\"aBc-1\""]);
+        assert!(
+            request
+                .lines()
+                .any(|line| line.contains("SignedHeaders=") && line.contains(";if-match"))
+        );
+    }
+
+    #[tokio::test]
+    async fn versioned_delete_preserves_version_without_if_match() {
+        let (client, task) = capture_delete_request("204 No Content", "")
+            .await
+            .expect("versioned delete fixture should bind");
+        let opts = RemoveObjectOptions {
+            version_id: "v1".to_string(),
+            ..Default::default()
+        };
+        let result = client
+            .remove_object_inner("bucket", "key", opts)
+            .await
+            .expect("exact deletion");
+        assert_eq!(result.object_version_id, "v1");
+        let request = task.await.expect("fixture should receive the versioned DELETE");
+        assert!(request.starts_with("DELETE /bucket/key?versionId=v1 HTTP/1.1\r\n"));
+        assert!(!request.to_ascii_lowercase().contains("if-match"));
+    }
+
+    #[tokio::test]
+    async fn multi_object_delete_request_uses_lowercase_hex_sha256_header() {
+        let objects = vec![ObjectInfo {
+            name: "object.txt".to_string(),
+            ..Default::default()
+        }];
+        let body = generate_remove_multi_objects_request(&objects);
+        let expected = rustfs_utils::hex(HashAlgorithm::SHA256.hash_encode(&body));
+        let response_body = r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>object.txt</Key></Deleted></DeleteResult>"#;
+        let Some((client, header_task)) = capture_delete_request("200 OK", response_body).await else {
+            return;
+        };
         let (objects_tx, objects_rx) = mpsc::channel(1);
         let (result_tx, mut result_rx) = mpsc::channel(1);
 
@@ -711,7 +834,14 @@ mod tests {
             .unwrap();
         drop(result_tx);
 
-        let header = header_task.await.unwrap();
+        let request = header_task.await.expect("fixture should receive the multi-object DELETE");
+        let header = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-amz-content-sha256").then(|| value.trim())
+            })
+            .expect("delete objects request should include X-Amz-Content-Sha256");
 
         assert_eq!(header, expected);
         assert_eq!(header.len(), 64);

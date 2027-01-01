@@ -73,8 +73,8 @@ The GET path also publishes two gauges without labels, the drive-read permits cu
 
 Two admin endpoints act on the node that receives the request:
 
-- `GET /rustfs/admin/v3/object-data-cache/stats` (requires `admin:ServerInfo`) returns `mode`, `disabled`, `entries`, `peak_entries`, `max_entries`, `lookups`, `hits`, `fills`, `invalidations`, `inflight_fills`, `singleflight_joins` and `memory_pressure_events`.
-- `POST /rustfs/admin/v3/object-data-cache/flush` (requires `admin:ConfigUpdate`) drops entries. With no query it clears the cache; `?bucket=<b>` limits it to one bucket, and `?bucket=<b>&object=<o>` to one object.
+- Inspect the V5 object data cache on the management listener with `admin:ServerInfo`. Check the node, mode, disabled state, entries, byte count, lookups and hits. Counters are node-local.
+- A flush requires `admin:ConfigUpdate` and an explicit scope. Verify the selected node or scope, save the returned operation name and check completion before comparing counters.
 
 ## Security: access-timing side channel
 

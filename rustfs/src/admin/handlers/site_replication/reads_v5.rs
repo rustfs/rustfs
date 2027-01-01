@@ -404,9 +404,8 @@ pub(super) async fn removal_capabilities(req: &AdminRequest, context: &AppContex
         return Ok(capabilities(["LOCAL_IDENTITY_UNAVAILABLE"]));
     };
     // Consult the cluster's capability intersection via RPC, not S3 origins.
-    if !crate::admin::handlers::admin_v5::single_node_deployment(&context.object_store())
-        || !deployment_methods(req, &context.object_store()).await.contains(&method)
-    {
+    let methods = deployment_methods(req, &context.object_store()).await;
+    if !methods.contains(&method) || !methods.contains(&"RemoveReplicationSites") {
         return Ok(capabilities(["LOCAL_SUPPORT_UNCONFIRMED"]));
     }
     if state.pending_rotation.is_some() || super::pending_endpoint_refresh(&state).is_some() {

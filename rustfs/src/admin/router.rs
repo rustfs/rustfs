@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::route_table::{
-    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, route_key, route_key_canonical,
+    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, is_management_path, is_object_api_path,
+    route_key, route_key_canonical,
 };
 use super::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::console::is_console_path;
@@ -136,13 +137,13 @@ fn has_lambda_arn_query_key(uri: &Uri) -> bool {
 pub(crate) fn is_object_lambda_request(method: &Method, uri: &Uri) -> bool {
     method == Method::GET
         && has_lambda_arn_query_key(uri)
-        && !is_admin_v5_path(uri.path())
+        && !is_management_path(uri.path())
         && has_bucket_and_object_path(uri.path())
 }
 
 /// The bucket and key an object lambda request names: `GET /{bucket}/{key}?lambdaArn=…`.
 fn parse_object_lambda_request(method: &Method, uri: &Uri) -> Option<(String, String)> {
-    if method != Method::GET || !has_lambda_arn_query_key(uri) || is_admin_v5_path(uri.path()) {
+    if method != Method::GET || !has_lambda_arn_query_key(uri) || is_management_path(uri.path()) {
         return None;
     }
     extract_bucket_object_path(uri.path())
@@ -937,6 +938,7 @@ pub(crate) fn serve_object_lambda<'a>(
 
 pub struct S3Router<T> {
     table: RouteTable<T>,
+    pub(super) object_routes: Option<super::handlers::object_api::Routes>,
     disabled_v5_methods: Option<Arc<[String]>>,
     console_enabled: bool,
     management_listener: bool,
@@ -1179,6 +1181,9 @@ impl<T> S3Router<T> {
             if method == "GetApiCapabilities" {
                 return Err(std::io::Error::other("Admin v5 discovery must remain available"));
             }
+            if self.object_routes.is_some() && super::handlers::object_api::Routes::can_disable_new_work(method) {
+                continue;
+            }
             let (path, verb, operation) = paths
                 .iter()
                 .find_map(|(path, item)| {
@@ -1212,6 +1217,7 @@ impl<T> S3Router<T> {
 
         Self {
             table: RouteTable::new(),
+            object_routes: None,
             disabled_v5_methods: None,
             console_enabled,
             management_listener: console_enabled,
@@ -1375,7 +1381,10 @@ impl<T> S3Router<T> {
                 Err(access_denied("Signature is required"))
             }
         };
-        if is_admin_v5_path(path) {
+        if is_management_path(path) {
+            if is_object_api_path(path) && (!self.management_listener || !path.starts_with("/rustfs/admin/")) {
+                return Err(access_denied("Management listener required"));
+            }
             if is_v5_oidc_request(method, path) || is_object_zip_download_token_path(method, uri) {
                 return Ok(());
             }
@@ -1476,6 +1485,20 @@ fn dispatch_with_v5_errors<T: OwnedOperation>(
     preserve_v5_refusal: bool,
 ) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
     Box::pin(async move {
+        if is_object_api_path(envelope.uri().path()) {
+            let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
+            request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
+            let result = match &router.object_routes {
+                Some(routes) => routes.call(request).await,
+                None => Err(s3_error!(NoSuchKey)),
+            };
+            if preserve_v5_refusal {
+                return result.map(|response| super::handlers::admin_v5::response(Ok(response)));
+            }
+            return Ok(super::handlers::admin_v5::response(
+                result.or_else(super::handlers::admin_v5::handler_error),
+            ));
+        }
         if is_admin_v5_path(envelope.uri().path()) {
             let path = envelope.uri().path();
             let key = route_key(envelope.method(), path);

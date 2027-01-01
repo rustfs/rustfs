@@ -782,6 +782,28 @@ async fn web_identity_pins_missing_iat_expiration_and_nbf_semantics() {
 
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
+    let mut claims = idp.standard_claims("clock-user", &["readonly"]);
+    claims["iat"] = json!("2020-01-01T01:00:00.500+01:00");
+    // The verifier clamps a numeric expiration beyond Jiff's range to its maximum.
+    for exp in [json!("9999-01-01T00:00:00Z"), json!(i64::MAX)] {
+        claims["exp"] = exp;
+        let session = service
+            .assume_role_with_web_identity(&idp.sign_claims(&claims), 3600, None, &RecordingBinding)
+            .await
+            .expect("valid RFC 3339 or far-future numeric expiration");
+        assert_eq!(session.authorization.subject(), "clock-user");
+    }
+
+    for exp in [json!(now), json!(i64::MIN), json!("2026-02-30T00:00:00Z")] {
+        claims["exp"] = exp;
+        assert_token_verification_err(
+            service
+                .assume_role_with_web_identity(&idp.sign_claims(&claims), 3600, None, &RecordingBinding)
+                .await,
+            "expired or malformed expiration",
+        );
+    }
+
     // Missing `iat` claim is rejected during CoreIdToken parsing (iat is required per OIDC Core 2).
     let missing_iat = json!({
         "iss": idp.base,

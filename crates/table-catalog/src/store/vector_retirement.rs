@@ -662,6 +662,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 retirement_count: binding.retirement_count + 1,
                 retirement_tip: Some((&reference).into()),
             };
+            // Keep the publication fence's owners through the initial progress write.
+            // Lock order: GC, delete intent (deleted resources only), then progress.
+            let active_operation;
+            let intent_lock;
             match current.state {
                 VectorMaintenanceResourceState::Active => {
                     let object = self.maintenance_read_ref(&current.observed_object).await?;
@@ -669,7 +673,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                     let expected = VectorCatalogEntry::from_entry(entry)?;
                     let native_lifecycle = lifecycle.lifecycle_guard.clone();
-                    let operation = VectorCatalogOperationGuard {
+                    active_operation = VectorCatalogOperationGuard {
                         inner: Arc::new(VectorCatalogOperationState {
                             owner: self.vector_owner.clone(),
                             retirement_validation_owner: Arc::new(()),
@@ -714,6 +718,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     })?;
                     let store = self.clone();
                     let dispatch = guard.clone();
+                    let operation = active_operation.clone();
                     object::run_vector_catalog_mutation(async move {
                         let publication = TableCommitLockPublication::new(&store.backend, &store.paths);
                         store
@@ -730,8 +735,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
                 VectorMaintenanceResourceState::Deleted => {
                     let path = current.observed_object.object_key().as_str();
-                    let lock = self.backend.acquire_write_lock(self.catalog_bucket(), path).await?;
-                    fence.extend_signals([lock.lock_lost_signal()]);
+                    intent_lock = self.backend.acquire_write_lock(self.catalog_bucket(), path).await?;
+                    fence.extend_signals([intent_lock.lock_lost_signal()]);
                     let object = self
                         .backend
                         .read_object_unlocked_limited(self.catalog_bucket(), path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
@@ -761,7 +766,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             path,
                             bytes.clone(),
                             TableCatalogPutPrecondition::IfMatch(etag),
-                            lock.write_commit_guards(),
+                            intent_lock.write_commit_guards(),
                             &fence,
                         )
                         .await;
@@ -1183,6 +1188,33 @@ pub struct VectorMaintenanceObjectPage {
     next: Option<String>,
 }
 impl VectorMaintenanceObjectPage {
+    /// Whether any object on this page is old enough to warrant checking its references.
+    /// An eligible age alone never authorizes retirement.
+    ///
+    /// # Errors
+    /// Returns an error if the retention cutoff is out of range.
+    pub fn has_retirement_candidate(
+        &self,
+        retention: &VectorHistoryRetentionV1,
+        now: OffsetDateTime,
+        bucket_committed_for_retirement: bool,
+    ) -> TableCatalogStoreResult<bool> {
+        for (key, metadata) in &self.items {
+            if let Some(time) = metadata.mod_time
+                && vector_object_is_old_enough_for_retirement(
+                    key.as_str(),
+                    time,
+                    retention,
+                    now,
+                    bucket_committed_for_retirement,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn into_parts(self) -> (Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>, Option<String>) {
         (self.items, self.next)
     }
@@ -1200,8 +1232,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(TableCatalogStoreError::Conflict("resource cannot prepare GC in its current state".into()));
             }
             let lifecycle = self
-                .backend
-                .acquire_bucket_lifecycle_read(self.maintenance_bucket(&expected.resource)?)
+                .acquire_maintenance_lifecycle(self.maintenance_bucket(&expected.resource)?)
                 .await?;
             let guard = self
                 .retain_vector_resource_guard(
@@ -1504,6 +1535,49 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             self.validate_vector_operation_guard(guard)?;
             let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
+            let now = OffsetDateTime::now_utc();
+            let cutoff = if snapshot.state == VectorMaintenanceResourceState::Deleted {
+                let bucket_retiring = match guard.resource_identity().vector_bucket() {
+                    Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
+                    None => false,
+                };
+                if bucket_retiring {
+                    // Match the +60s NTP clock-skew allowance used by retiring-bucket
+                    // target age checks and retirement receipt verification.
+                    now + Duration::seconds(60)
+                } else {
+                    now - Duration::seconds(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS)
+                }
+            } else {
+                now - Duration::seconds(VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS)
+            };
+
+            // A complete authoritative page can rule out all expired receipts
+            // without walking the chain or decoding each commit under the bucket lock.
+            // A truncated list or uncertain metadata still takes the full validation path.
+            let resource = guard.resource_identity();
+            let prefix = self
+                .paths
+                .commit_log_entries_prefix(resource.storage_bucket_id(), resource.table_id().as_str());
+            let page_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid receipt page size"))?;
+            let page = self
+                .backend
+                .list_catalog_objects_page(self.catalog_bucket(), &prefix, None, page_limit)
+                .await?;
+            validate_maintenance_page(&page, &prefix, None, page_limit.get())?;
+            if !page.is_truncated
+                && page.objects.iter().all(|item| {
+                    item.key.len() <= 4096
+                        && item.key.ends_with(".json")
+                        && item.version_id.is_none()
+                        && !item.delete_marker
+                        && item.mod_time.is_some_and(|time| time > cutoff)
+                })
+            {
+                guard.check_held()?;
+                return Ok(0);
+            }
+            drop(page);
             let entry = self.read_vector_maintenance_entry_with_operation_guard(guard).await?;
             self.walk_vector_history(&entry.entry, |_, _| Ok(())).await?;
             let mut failed_logs = BTreeSet::new();
@@ -1521,9 +1595,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if failed_logs.is_empty() {
                 return Ok(0);
             }
-            let resource = guard.resource_identity();
             let jobs_prefix = format!("{}jobs/", self.paths.vector_maintenance_prefix(resource)?);
-            let page_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid job page size"))?;
             let mut after = None;
             // Remove protected IDs in place so the job scan retains no additional IDs.
             loop {
@@ -1582,22 +1654,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
             }
 
-            let now = OffsetDateTime::now_utc();
-            let cutoff = if snapshot.state == VectorMaintenanceResourceState::Deleted {
-                let bucket_retiring = match guard.resource_identity().vector_bucket() {
-                    Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
-                    None => false,
-                };
-                if bucket_retiring {
-                    // Match the +60s NTP clock-skew allowance used by retiring-bucket
-                    // target age checks and retirement receipt verification.
-                    now + Duration::seconds(60)
-                } else {
-                    now - Duration::seconds(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS)
-                }
-            } else {
-                now - Duration::seconds(VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS)
-            };
             let mut reclaimed = 0usize;
             for id in failed_logs {
                 let path = self
@@ -2622,23 +2678,45 @@ pub fn vector_retirement_target_is_old_enough_for_bucket(
     let Some(time) = &target.mod_time else {
         return Ok(false);
     };
-    if bucket_committed_for_retirement && retention == VectorHistoryRetentionV1::All {
-        return Ok(time.to_time()? <= now + Duration::seconds(60));
+    vector_object_is_old_enough_for_retirement(
+        &target.object_key,
+        time.to_time()?,
+        &retention,
+        now,
+        bucket_committed_for_retirement,
+    )
+}
+
+fn vector_object_is_old_enough_for_retirement(
+    key: &str,
+    time: OffsetDateTime,
+    retention: &VectorHistoryRetentionV1,
+    now: OffsetDateTime,
+    bucket_committed_for_retirement: bool,
+) -> TableCatalogStoreResult<bool> {
+    if bucket_committed_for_retirement && matches!(retention, VectorHistoryRetentionV1::All) {
+        let cutoff = now
+            .checked_add(Duration::seconds(60))
+            .ok_or_else(|| maintenance_error("retirement cutoff overflow"))?;
+        return Ok(time <= cutoff);
     }
     let minimum = match retention {
         VectorHistoryRetentionV1::All => TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS,
-        VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(min_age_seconds)
+        VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(*min_age_seconds)
             .map_err(|_| maintenance_error("retention age overflow"))?
             .max(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS),
     };
     // Immutable result objects are never retained less than the full session lifetime,
     // even when Dataset history uses a shorter retention policy.
-    let minimum = if target.object_key.split('/').nth(2) == Some("query-results") {
+    let minimum = if key.split('/').nth(2) == Some("query-results") {
         minimum.max(VECTOR_QUERY_RESULTS_RETENTION_SECONDS)
     } else {
         minimum
     };
-    Ok(time.to_time()? <= now - Duration::seconds(minimum))
+    let cutoff = now
+        .checked_sub(Duration::seconds(minimum))
+        .ok_or_else(|| maintenance_error("retirement cutoff overflow"))?;
+    Ok(time <= cutoff)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3548,6 +3626,46 @@ fn expired_vector_manifests(
     expired
 }
 
+#[test]
+fn vector_gc_page_respects_session_and_bucket_retention() -> TableCatalogStoreResult<()> {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(2);
+    let item = |suffix: &str, mod_time| {
+        let key = CatalogObjectKey::try_new(format!(".rustfs-table/22222222-2222-4222-8222-222222222222/{suffix}"))
+            .expect("valid retirement candidate key");
+        let metadata = TableCatalogObjectMetadata {
+            body_revision: Some(Uuid::new_v4()),
+            etag: None,
+            mod_time,
+            size: 1,
+        };
+        (key, metadata)
+    };
+    let all = VectorHistoryRetentionV1::All;
+    let mut page = VectorMaintenanceObjectPage {
+        items: vec![item("dataset/data/unknown.lance", None)],
+        next: None,
+    };
+    assert!(!page.has_retirement_candidate(&all, now, true)?);
+    let session = format!("query-results/{}.session", "0".repeat(64));
+    page.items.push(item(&session, Some(now - Duration::seconds(3599))));
+    assert!(!page.has_retirement_candidate(&all, now, false)?);
+    assert!(page.has_retirement_candidate(&all, now + Duration::SECOND, false)?);
+    assert!(page.has_retirement_candidate(&all, now, true)?);
+    page.items
+        .push(item("dataset/data/aged.lance", Some(now - Duration::minutes(15))));
+    assert!(page.has_retirement_candidate(&all, now, false)?);
+    assert!(!page.has_retirement_candidate(&VectorHistoryRetentionV1::default_active_sliding_window(), now, false)?);
+    let excessive = VectorHistoryRetentionV1::Last {
+        count: 1,
+        min_age_seconds: u64::try_from(i64::MAX).unwrap(),
+    };
+    assert!(matches!(
+        page.has_retirement_candidate(&excessive, now, false),
+        Err(TableCatalogStoreError::Invalid(_))
+    ));
+    Ok(())
+}
+
 #[cfg(test)]
 async fn seed_failed_vector_candidates(
     fixture: &crate::tests::prepared_commit::PreparedFixture,
@@ -3606,6 +3724,50 @@ async fn failed_vector_candidates_share_descriptor_budget_across_receipt_pages()
     assert_eq!(roots.len(), ROOTS);
     let result = store.read_vector_candidate_roots_with_budget(&guard, exact - 1).await;
     assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(message)) if message.contains("CapacityExceeded")));
+}
+
+#[tokio::test]
+async fn vector_gc_does_not_read_fresh_receipts_while_holding_the_lifecycle_lock() {
+    let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+    let (guard, _) = seed_failed_vector_candidates(&fixture, 1).await;
+    let store = &fixture.store;
+    let prefix = store
+        .paths
+        .commit_log_entries_prefix(&fixture.entry.table_bucket, &fixture.entry.table_id);
+    let (failed, before) = {
+        let mut state = fixture.backend.state.lock().await;
+        let mut failed = None;
+        for (key, record) in &mut state.objects {
+            if key.0 == RUSTFS_META_BUCKET && key.1.starts_with(&prefix) && key.1.ends_with(".json") {
+                record.mod_time = Some(OffsetDateTime::now_utc());
+                if serde_json::from_slice::<CommitLogEntry>(&record.data).unwrap().status == CommitLogStatus::Failed {
+                    failed = Some(key.clone());
+                }
+            }
+        }
+        let key = failed.expect("a failed receipt");
+        let before = state.read_attempts.get(&key).copied();
+        (key, before)
+    };
+    assert_eq!(
+        store
+            .reclaim_expired_failed_vector_commit_logs_with_guard(&guard)
+            .await
+            .unwrap(),
+        0
+    );
+    {
+        let mut state = fixture.backend.state.lock().await;
+        assert_eq!(state.read_attempts.get(&failed).copied(), before, "no eligible receipts");
+        state.objects.get_mut(&failed).unwrap().mod_time = Some(OffsetDateTime::UNIX_EPOCH);
+    }
+    assert_eq!(
+        store
+            .reclaim_expired_failed_vector_commit_logs_with_guard(&guard)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]

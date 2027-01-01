@@ -20,20 +20,29 @@ use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub(super) struct GetReplacementRecoveryV5Handler;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum View {
+    Basic,
+    Detail,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
     pool: Option<String>,
     set: Option<String>,
+    view: Option<View>,
 }
 
-fn query(raw: Option<&str>) -> S3Result<(Option<String>, Option<usize>)> {
-    let Query { pool, set } = parse_query(raw)?;
+fn query(raw: Option<&str>) -> S3Result<(Option<String>, Option<usize>, bool)> {
+    let Query { pool, set, view } = parse_query(raw)?;
     if pool
         .as_deref()
         .is_some_and(|name| !name.strip_prefix("pools/").is_some_and(pool_id))
@@ -48,7 +57,7 @@ fn query(raw: Option<&str>) -> S3Result<(Option<String>, Option<usize>)> {
             raw.parse::<usize>().map_err(|_| s3_error!(InvalidArgument))
         })
         .transpose()?;
-    Ok((pool, set))
+    Ok((pool, set, matches!(view, Some(View::Detail))))
 }
 
 #[derive(Debug, Default)]
@@ -108,8 +117,8 @@ fn verification_time(record: &ReplacementRecoveryRecord) -> Option<String> {
         .ok()
 }
 
-fn replacement_recovery(cluster: &ReplacementRecoveryClusterStatus, scope: &Scope, counts: &[usize]) -> Value {
-    if !cluster.definitive {
+fn replacement_recovery(cluster: &ReplacementRecoveryClusterStatus, scope: &Scope, counts: &[usize], detail: bool) -> Value {
+    if !cluster.definitive || (detail && cluster.reason.is_some()) {
         return unknown();
     }
 
@@ -121,6 +130,7 @@ fn replacement_recovery(cluster: &ReplacementRecoveryClusterStatus, scope: &Scop
     let mut generation = None;
     let mut verified = None;
     let mut error = None;
+    let mut records = Vec::new();
     for record in &cluster.records {
         match scope.includes(record, counts) {
             Some(true) => {}
@@ -156,6 +166,29 @@ fn replacement_recovery(cluster: &ReplacementRecoveryClusterStatus, scope: &Scop
             }
             State::Unknown => return unknown(),
         };
+        if detail {
+            if record.target_slots.is_empty()
+                || record.target_slots.iter().any(String::is_empty)
+                || (record.state != State::Completed && record.verified_at.is_some())
+            {
+                return unknown();
+            }
+            // A caller with a known target can check its identity without exposing
+            // peer addresses, filesystem paths or free-form diagnostics.
+            let slots: Vec<_> = record
+                .target_slots
+                .iter()
+                .map(|slot| faster_hex::hex_string(&Sha256::digest(slot.as_bytes())))
+                .collect();
+            let mut row = json!({
+                "generation": id, "setDiskId": record.set_disk_id, "targetSlotDigests": slots,
+                "state": current, "hasReason": record.reason.is_some()
+            });
+            if record.state == State::Completed {
+                row["verifiedAt"] = json!(verified);
+            }
+            records.push(row);
+        }
         total += 1;
         generation = Some(id);
         state = Some(if state.is_some_and(|previous| previous != current) {
@@ -166,6 +199,9 @@ fn replacement_recovery(cluster: &ReplacementRecoveryClusterStatus, scope: &Scop
     }
 
     let mut out = json!({"name":"replacementRecovery","progress":{"state":state.unwrap_or("IDLE")}});
+    if detail {
+        out["records"] = Value::Array(records);
+    }
     if total > 0 {
         out["progress"]["completed"] = json!(completed.to_string());
         out["progress"]["total"] = json!(total.to_string());
@@ -191,7 +227,7 @@ impl Operation for GetReplacementRecoveryV5Handler {
         if !req.body_is_known_empty() {
             return Err(s3_error!(InvalidArgument));
         }
-        let (pool, set) = query(req.uri().query())?;
+        let (pool, set, detail) = query(req.uri().query())?;
         authorize_admin_envelope_with_context_and_scope(
             req.envelope(),
             vec![Action::AdminAction(AdminAction::HealAdminAction)],
@@ -214,7 +250,7 @@ impl Operation for GetReplacementRecoveryV5Handler {
         if generation != app.object_store().topology_generation() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        owned_json_response(StatusCode::OK, &replacement_recovery(&cluster, &scope, &counts))
+        owned_json_response(StatusCode::OK, &replacement_recovery(&cluster, &scope, &counts, detail))
     }
 }
 
@@ -249,8 +285,29 @@ mod tests {
     #[test]
     fn golden_v5_replacement_recovery_completed() {
         let cluster = snapshot(vec![record(1, State::Completed, 0, 0)]);
-        let out = replacement_recovery(&cluster, &Scope::default(), &[1]);
+        let out = replacement_recovery(&cluster, &Scope::default(), &[1], false);
         super::super::assert_v5_golden("replacement_recovery_completed.json", &out);
+        let (_, _, detail) = query(Some("view=DETAIL")).unwrap();
+        let projection =
+            |snapshot: &ReplacementRecoveryClusterStatus| replacement_recovery(snapshot, &Scope::default(), &[1], detail);
+        let mut cluster = cluster;
+        let result = projection(&cluster);
+        assert_eq!(
+            result["records"][0],
+            json!({
+                "generation": Uuid::from_u128(1).to_string(), "setDiskId": "pool_0_set_0",
+                "targetSlotDigests": [faster_hex::hex_string(&Sha256::digest(b"http://node.private/data"))],
+                "state": "COMPLETED", "hasReason": true, "verifiedAt": out["progress"]["updateTime"]
+            })
+        );
+        assert!(!result.to_string().contains("private"));
+        assert!(!result.to_string().contains("sensitive"));
+        cluster.records[0].target_slots.clear();
+        assert_eq!(projection(&cluster), unknown());
+        cluster.records.clear();
+        assert_eq!(projection(&cluster)["records"], json!([]));
+        cluster.definitive = false;
+        assert_eq!(projection(&cluster), unknown());
     }
 
     #[test]
@@ -263,9 +320,9 @@ mod tests {
             record(3, State::Running, 1, 0),
         ]);
         let select = |raw: &str| {
-            let (pool, set) = query(Some(raw))?;
+            let (pool, set, detail) = query(Some(raw))?;
             let scope = Scope::resolve(pool.as_deref(), set, &names, &counts)?;
-            Ok::<_, rustfs_s3_types::S3Error>(replacement_recovery(&cluster, &scope, &counts))
+            Ok::<_, rustfs_s3_types::S3Error>(replacement_recovery(&cluster, &scope, &counts, detail))
         };
         let out = select(&format!("pool=pools%2F{:064x}&set=0", 1)).unwrap();
         assert_eq!(
@@ -274,6 +331,10 @@ mod tests {
             "progress":{"state":"RUNNING","completed":"0","total":"1"}})
         );
         assert_eq!(select("set=1").unwrap()["progress"]["state"], "WAITING_FOR_REPLACEMENT");
+        let filtered = select("view=DETAIL&set=1").unwrap();
+        assert_eq!(filtered["records"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["records"][0]["generation"], Uuid::from_u128(2).to_string());
+        assert!(filtered["records"][0].get("verifiedAt").is_none());
         for raw in ["set=0".to_owned(), format!("pool={}", names[0])] {
             assert_eq!(
                 select(&raw).unwrap(),
@@ -300,11 +361,11 @@ mod tests {
         };
         for records in [vec![], vec![record(1, State::Completed, 0, 0)]] {
             let mut cluster = snapshot(records);
-            assert_eq!(replacement_recovery(&cluster, &scope, &[2]), idle);
+            assert_eq!(replacement_recovery(&cluster, &scope, &[2], false), idle);
             cluster.definitive = false;
             cluster.reason = Some("http://node.private/data".into());
             assert_eq!(
-                replacement_recovery(&cluster, &scope, &[2]),
+                replacement_recovery(&cluster, &scope, &[2], false),
                 json!({
                     "name":"replacementRecovery","progress":{"state":"UNKNOWN",
                     "lastError":{"field":"progress","reason":"REPLACEMENT_RECOVERY_UNKNOWN"}}
@@ -322,7 +383,7 @@ mod tests {
             (State::Unrecoverable, "UNRECOVERABLE", Some("REPLACEMENT_UNRECOVERABLE")),
         ] {
             let cluster = snapshot(vec![record(1, state, 0, 0)]);
-            let out = replacement_recovery(&cluster, &Scope::default(), &[1]);
+            let out = replacement_recovery(&cluster, &Scope::default(), &[1], false);
             let mut expected = json!({"name":"replacementRecovery","generation":Uuid::from_u128(1).to_string(),
                 "progress":{"state":label,"completed":"0","total":"1"}});
             if let Some(reason) = reason {
@@ -335,7 +396,7 @@ mod tests {
     #[test]
     fn retained_generations_do_not_imply_order_or_a_single_current_generation() {
         let mut cluster = snapshot(vec![record(1, State::Completed, 0, 0), record(2, State::Completed, 0, 0)]);
-        let project = |status: &ReplacementRecoveryClusterStatus| replacement_recovery(status, &Scope::default(), &[1]);
+        let project = |status: &ReplacementRecoveryClusterStatus| replacement_recovery(status, &Scope::default(), &[1], false);
         assert_eq!(
             project(&cluster),
             json!({"name":"replacementRecovery",
@@ -355,7 +416,7 @@ mod tests {
         let base = record(1, State::Completed, 0, 0);
         let assert_unknown = |r| {
             let cluster = snapshot(vec![record(2, State::Completed, 0, 0), r]);
-            assert_eq!(replacement_recovery(&cluster, &Scope::default(), &[1]), unknown());
+            assert_eq!(replacement_recovery(&cluster, &Scope::default(), &[1], false), unknown());
         };
         for raw in [
             None,
@@ -412,6 +473,8 @@ mod tests {
             "set=0&set=0",
             "set=%ff",
             "forceStart=true",
+            "view=detail",
+            "view=DETAIL&view=BASIC",
         ] {
             let request = TestRequest::new(Method::GET, format!("{path}?{invalid}")).build();
             let result = GetReplacementRecoveryV5Handler.call(request, Params::new()).await;

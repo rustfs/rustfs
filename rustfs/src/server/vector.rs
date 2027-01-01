@@ -20,6 +20,73 @@ use rustfs_gateway_adapter::{IamCredentials, RootCredentials};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tower::{Service, ServiceExt};
 
+// Query actual worker ownership. A single job may release and reacquire
+// multiple lock quorums between its claim and its final catalog write.
+pub(super) async fn drain_peer_workers(server: &ServerContextSlot, deadline: tokio::time::Instant) {
+    use futures::StreamExt;
+    let Some(pools) = server.transport_endpoint_snapshot() else {
+        return;
+    };
+    let peers: std::collections::HashSet<_> = pools
+        .as_ref()
+        .as_ref()
+        .iter()
+        .flat_map(|pool| pool.endpoints.as_ref())
+        .filter(|ep| !ep.is_local && matches!(ep.url.scheme(), "http" | "https"))
+        .map(|ep| ep.grid_host())
+        .filter(|address| !address.is_empty())
+        .collect();
+    if peers.is_empty() {
+        return;
+    }
+    let wait = futures::stream::iter(peers).for_each_concurrent(16, |address| async move {
+        wait_for_peer_worker(|| peer_worker_status(&address)).await;
+    });
+    drain_workers(server, deadline, wait).await;
+}
+
+async fn drain_workers(server: &ServerContextSlot, deadline: tokio::time::Instant, peers: impl Future<Output = ()>) {
+    // The last busy member must still answer Ping after every peer has finished.
+    let wait = async {
+        tokio::join!(server.wait_for_stopping_vector_worker(), peers);
+    };
+    if tokio::time::timeout_at(deadline, wait).await.is_err() {
+        tracing::debug!("Vector peer drain reached its HTTP shutdown budget");
+    }
+}
+
+pub(super) async fn peer_worker_status(address: &str) -> Option<String> {
+    use crate::storage_api::server::http::{TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client};
+    use rustfs_protos::proto_gen::node_service::PingRequest;
+    let interceptor = TonicInterceptor::Signature(gen_tonic_signature_interceptor());
+    let mut client = node_service_time_out_client(address, interceptor).await.ok()?;
+    let mut request = tonic::Request::new(PingRequest {
+        version: 1,
+        body: bytes::Bytes::new(),
+    });
+    let header = ServerContextSlot::VECTOR_WORKER_HEADER;
+    request
+        .metadata_mut()
+        .insert(header, tonic::metadata::MetadataValue::from_static("observe"));
+    let response = client.ping(request).await.ok()?;
+    Some(response.metadata().get(header)?.to_str().ok()?.to_owned())
+}
+
+async fn wait_for_peer_worker<F: Future<Output = Option<String>>>(mut observe: impl FnMut() -> F) {
+    // A concurrent SIGTERM may reach another member just after our first Ping.
+    // Check a running peer once more. Only a draining worker needs continued RPCs.
+    let mut first = true;
+    loop {
+        match observe().await.as_deref() {
+            Some("draining") => {}
+            Some("running") if first => {}
+            _ => return,
+        }
+        first = false;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 pub(crate) struct VectorAssembly {
     pub(crate) server_ctx: Arc<ServerContextSlot>,
     pub(crate) root_access_key: String,

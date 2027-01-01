@@ -14,7 +14,7 @@
 
 use super::replication_error_boundary::Result;
 use super::replication_storage_boundary::{
-    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard, WriteCompletion,
+    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard,
 };
 use crate::config::{com, storageclass};
 use std::sync::Arc;
@@ -105,21 +105,7 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
-        com::save_config_with_opts_quiet(
-            api,
-            file,
-            data,
-            &ObjectOptions {
-                http_preconditions: Some(HTTPPreconditions {
-                    if_none_match: Some("*".to_owned()),
-                    ..Default::default()
-                }),
-                max_parity: true,
-                write_completion: WriteCompletion::TailDrained,
-                ..Default::default()
-            },
-        )
-        .await
+        com::save_config_with_opts_quiet(api, file, data, &ObjectOptions::record_write_if_absent()).await
     }
 
     pub(crate) async fn delete<S>(api: Arc<S>, file: &str) -> Result<()>
@@ -139,12 +125,7 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
-        let mut opts = ObjectOptions {
-            max_parity: true,
-            http_preconditions: Some(http_preconditions),
-            write_completion: WriteCompletion::TailDrained,
-            ..Default::default()
-        };
+        let mut opts = ObjectOptions::conditional_record_write(http_preconditions);
         opts.add_write_commit_guard(guard);
         com::save_config_with_opts_quiet(api, file, data, &opts).await
     }

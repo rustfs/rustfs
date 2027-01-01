@@ -129,87 +129,68 @@ pub struct LastMinute {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerSourceCycleSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "cycles", default)]
     pub cycles: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerCheckpointReport {
-    #[serde(rename = "version", default)]
     pub version: u16,
-    #[serde(rename = "resume_after", default)]
     pub resume_after: String,
-    #[serde(rename = "reason", default)]
     pub reason: String,
-    #[serde(rename = "last_event", default)]
     pub last_event: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerSourceWorkSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "checked", default)]
     pub checked: u64,
-    #[serde(rename = "queued", default)]
     pub queued: u64,
-    #[serde(rename = "executed", default)]
     pub executed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
-    #[serde(rename = "skipped", default)]
     pub skipped: u64,
-    #[serde(rename = "missed", default)]
     pub missed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerReplicationRepairSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "kind", default)]
     pub kind: String,
-    #[serde(rename = "scanner_role", default)]
     pub scanner_role: String,
-    #[serde(rename = "execution_owner", default)]
     pub execution_owner: String,
-    #[serde(rename = "checked", default)]
     pub checked: u64,
-    #[serde(rename = "queued", default)]
     pub queued: u64,
-    #[serde(rename = "executed", default)]
     pub executed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
-    #[serde(rename = "skipped", default)]
     pub skipped: u64,
-    #[serde(rename = "missed", default)]
     pub missed: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerMaintenanceSourceSnapshot {
-    #[serde(rename = "source", default)]
     pub source: String,
-    #[serde(rename = "state", default)]
     pub state: String,
-    #[serde(rename = "reason", default)]
     pub reason: String,
-    #[serde(rename = "backlog", default)]
     pub backlog: u64,
-    #[serde(rename = "current_checked", default)]
     pub current_checked: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_missed", default)]
     pub current_missed: u64,
-    #[serde(rename = "lifetime_missed", default)]
     pub lifetime_missed: u64,
-    #[serde(rename = "partial_cycles", default)]
     pub partial_cycles: u64,
+}
+
+macro_rules! saturating_add_fields {
+    ($target:ident, $source:ident; $($field:ident),+ $(,)?) => {
+        $(
+            $target.$field = $target.$field.saturating_add($source.$field);
+        )+
+    };
 }
 
 impl ScannerMaintenanceSourceSnapshot {
@@ -221,12 +202,11 @@ impl ScannerMaintenanceSourceSnapshot {
             self.reason = other.reason.clone();
         }
 
-        self.backlog = self.backlog.saturating_add(other.backlog);
-        self.current_checked = self.current_checked.saturating_add(other.current_checked);
-        self.current_queued = self.current_queued.saturating_add(other.current_queued);
-        self.current_missed = self.current_missed.saturating_add(other.current_missed);
-        self.lifetime_missed = self.lifetime_missed.saturating_add(other.lifetime_missed);
-        self.partial_cycles = self.partial_cycles.saturating_add(other.partial_cycles);
+        saturating_add_fields!(self, other;
+            backlog,
+            current_checked, current_queued, current_missed,
+            lifetime_missed, partial_cycles,
+        );
     }
 }
 
@@ -293,59 +273,35 @@ impl ScannerMaintenanceControlSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerUsageFreshnessSnapshot {
-    #[serde(rename = "dirty_pending_buckets", default)]
     pub dirty_pending_buckets: u64,
-    #[serde(rename = "last_dirty_mark_unix_secs", default)]
     pub last_dirty_mark_unix_secs: u64,
-    #[serde(rename = "last_dirty_clear_unix_secs", default)]
     pub last_dirty_clear_unix_secs: u64,
-    #[serde(rename = "last_cycle_dirty_buckets", default)]
     pub last_cycle_dirty_buckets: u64,
-    #[serde(rename = "last_cycle_cleared_dirty_buckets", default)]
     pub last_cycle_cleared_dirty_buckets: u64,
-    #[serde(rename = "last_usage_save_unix_secs", default)]
     pub last_usage_save_unix_secs: u64,
-    #[serde(rename = "last_usage_save_result", default)]
     pub last_usage_save_result: String,
-    #[serde(rename = "last_usage_save_result_code", default)]
     pub last_usage_save_result_code: u64,
-    #[serde(rename = "last_durable_success_unix_secs", default)]
     pub last_durable_success_unix_secs: u64,
-    #[serde(rename = "last_publication_unix_secs", default)]
     pub last_publication_unix_secs: u64,
-    #[serde(rename = "last_publication_state", default)]
     pub last_publication_state: String,
-    #[serde(rename = "last_publication_reason", default)]
     pub last_publication_reason: String,
-    #[serde(rename = "deferred_pending", default)]
     pub deferred_pending: bool,
-    #[serde(rename = "deferred_total", default)]
     pub deferred_total: u64,
-    #[serde(rename = "last_deferred_unix_secs", default)]
     pub last_deferred_unix_secs: u64,
-    #[serde(rename = "last_deferred_reason", default)]
     pub last_deferred_reason: String,
     /// Cluster-activity guardrail vetoes, attributed as `<field>@<host>`.
-    #[serde(rename = "guardrail_veto_total", default)]
     pub guardrail_veto_total: u64,
-    #[serde(rename = "last_guardrail_veto_unix_secs", default)]
     pub last_guardrail_veto_unix_secs: u64,
-    #[serde(rename = "last_guardrail_veto_reason", default)]
     pub last_guardrail_veto_reason: String,
     /// Cycles eligible for a dirty-bucket scope that walked the whole
     /// namespace instead; the reason names the scope precondition that failed.
-    #[serde(rename = "scope_fallback_total", default)]
     pub scope_fallback_total: u64,
-    #[serde(rename = "last_scope_fallback_unix_secs", default)]
     pub last_scope_fallback_unix_secs: u64,
-    #[serde(rename = "last_scope_fallback_reason", default)]
     pub last_scope_fallback_reason: String,
-    #[serde(rename = "disk_io_budget_wait_events", default)]
     pub disk_io_budget_wait_events: u64,
-    #[serde(rename = "disk_io_budget_wait_millis", default)]
     pub disk_io_budget_wait_millis: u64,
-    #[serde(rename = "last_disk_io_budget_wait_unix_secs", default)]
     pub last_disk_io_budget_wait_unix_secs: u64,
 }
 
@@ -371,14 +327,10 @@ impl ScannerUsageFreshnessSnapshot {
             self.last_publication_state = other.last_publication_state.clone();
             self.last_publication_reason = other.last_publication_reason.clone();
         }
-        self.deferred_total = self.deferred_total.saturating_add(other.deferred_total);
-        self.guardrail_veto_total = self.guardrail_veto_total.saturating_add(other.guardrail_veto_total);
-        self.disk_io_budget_wait_events = self
-            .disk_io_budget_wait_events
-            .saturating_add(other.disk_io_budget_wait_events);
-        self.disk_io_budget_wait_millis = self
-            .disk_io_budget_wait_millis
-            .saturating_add(other.disk_io_budget_wait_millis);
+        saturating_add_fields!(self, other;
+            deferred_total, guardrail_veto_total,
+            disk_io_budget_wait_events, disk_io_budget_wait_millis,
+        );
         self.last_disk_io_budget_wait_unix_secs = self
             .last_disk_io_budget_wait_unix_secs
             .max(other.last_disk_io_budget_wait_unix_secs);
@@ -405,12 +357,7 @@ impl ScannerUsageFreshnessSnapshot {
 
 impl ScannerSourceWorkSnapshot {
     fn merge(&mut self, other: &Self) {
-        self.checked = self.checked.saturating_add(other.checked);
-        self.queued = self.queued.saturating_add(other.queued);
-        self.executed = self.executed.saturating_add(other.executed);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.skipped = self.skipped.saturating_add(other.skipped);
-        self.missed = self.missed.saturating_add(other.missed);
+        saturating_add_fields!(self, other; checked, queued, executed, failed, skipped, missed);
     }
 }
 
@@ -422,12 +369,7 @@ impl ScannerReplicationRepairSnapshot {
         if self.execution_owner.is_empty() && !other.execution_owner.is_empty() {
             self.execution_owner = other.execution_owner.clone();
         }
-        self.checked = self.checked.saturating_add(other.checked);
-        self.queued = self.queued.saturating_add(other.queued);
-        self.executed = self.executed.saturating_add(other.executed);
-        self.failed = self.failed.saturating_add(other.failed);
-        self.skipped = self.skipped.saturating_add(other.skipped);
-        self.missed = self.missed.saturating_add(other.missed);
+        saturating_add_fields!(self, other; checked, queued, executed, failed, skipped, missed);
     }
 }
 
@@ -543,89 +485,58 @@ impl ScannerPacingPressureSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerLifecycleExpirySnapshot {
-    #[serde(rename = "current_queue_capacity", default)]
     pub current_queue_capacity: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_active", default)]
     pub current_active: u64,
-    #[serde(rename = "current_workers", default)]
     pub current_workers: u64,
-    #[serde(rename = "queue_missed", default)]
     pub queue_missed: u64,
-    #[serde(rename = "scanner_queued", default)]
     pub scanner_queued: u64,
-    #[serde(rename = "scanner_missed", default)]
     pub scanner_missed: u64,
-    #[serde(rename = "scanner_blocked", default)]
     pub scanner_blocked: u64,
-    #[serde(rename = "scanner_not_enqueued", default)]
     pub scanner_not_enqueued: u64,
-    #[serde(rename = "delete_failed", default)]
     pub delete_failed: u64,
 }
 
 impl ScannerLifecycleExpirySnapshot {
     fn merge(&mut self, other: &Self) {
-        self.current_queue_capacity = self.current_queue_capacity.saturating_add(other.current_queue_capacity);
-        self.current_queued = self.current_queued.saturating_add(other.current_queued);
-        self.current_active = self.current_active.saturating_add(other.current_active);
-        self.current_workers = self.current_workers.saturating_add(other.current_workers);
-        self.queue_missed = self.queue_missed.saturating_add(other.queue_missed);
-        self.scanner_queued = self.scanner_queued.saturating_add(other.scanner_queued);
-        self.scanner_missed = self.scanner_missed.saturating_add(other.scanner_missed);
-        self.scanner_blocked = self.scanner_blocked.saturating_add(other.scanner_blocked);
-        self.scanner_not_enqueued = self.scanner_not_enqueued.saturating_add(other.scanner_not_enqueued);
-        self.delete_failed = self.delete_failed.saturating_add(other.delete_failed);
+        saturating_add_fields!(self, other;
+            current_queue_capacity, current_queued, current_active, current_workers,
+            queue_missed,
+            scanner_queued, scanner_missed, scanner_blocked, scanner_not_enqueued,
+            delete_failed,
+        );
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ScannerLifecycleTransitionSnapshot {
-    #[serde(rename = "current_queue_capacity", default)]
     pub current_queue_capacity: u64,
-    #[serde(rename = "current_queued", default)]
     pub current_queued: u64,
-    #[serde(rename = "current_active", default)]
     pub current_active: u64,
-    #[serde(rename = "current_workers", default)]
     pub current_workers: u64,
-    #[serde(rename = "queue_full", default)]
     pub queue_full: u64,
-    #[serde(rename = "queue_send_timeout", default)]
     pub queue_send_timeout: u64,
-    #[serde(rename = "compensation_scheduled", default)]
     pub compensation_scheduled: u64,
-    #[serde(rename = "compensation_pending", default)]
     pub compensation_pending: u64,
-    #[serde(rename = "compensation_running", default)]
     pub compensation_running: u64,
-    #[serde(rename = "scanner_queued", default)]
     pub scanner_queued: u64,
-    #[serde(rename = "scanner_missed", default)]
     pub scanner_missed: u64,
-    #[serde(rename = "completed", default)]
     pub completed: u64,
-    #[serde(rename = "failed", default)]
     pub failed: u64,
 }
 
 impl ScannerLifecycleTransitionSnapshot {
     fn merge(&mut self, other: &Self) {
-        self.current_queue_capacity = self.current_queue_capacity.saturating_add(other.current_queue_capacity);
-        self.current_queued = self.current_queued.saturating_add(other.current_queued);
-        self.current_active = self.current_active.saturating_add(other.current_active);
-        self.current_workers = self.current_workers.saturating_add(other.current_workers);
-        self.queue_full = self.queue_full.saturating_add(other.queue_full);
-        self.queue_send_timeout = self.queue_send_timeout.saturating_add(other.queue_send_timeout);
-        self.compensation_scheduled = self.compensation_scheduled.saturating_add(other.compensation_scheduled);
-        self.compensation_pending = self.compensation_pending.saturating_add(other.compensation_pending);
-        self.compensation_running = self.compensation_running.saturating_add(other.compensation_running);
-        self.scanner_queued = self.scanner_queued.saturating_add(other.scanner_queued);
-        self.scanner_missed = self.scanner_missed.saturating_add(other.scanner_missed);
-        self.completed = self.completed.saturating_add(other.completed);
-        self.failed = self.failed.saturating_add(other.failed);
+        saturating_add_fields!(self, other;
+            current_queue_capacity, current_queued, current_active, current_workers,
+            queue_full, queue_send_timeout,
+            compensation_scheduled, compensation_pending, compensation_running,
+            scanner_queued, scanner_missed,
+            completed, failed,
+        );
     }
 }
 
@@ -911,35 +822,14 @@ impl ScannerMetrics {
         self.lifecycle_transition.merge(&other.lifecycle_transition);
         self.usage_freshness.merge(&other.usage_freshness);
         self.maintenance_control.merge(&other.maintenance_control);
-        self.current_set_scan_concurrency_limit = self
-            .current_set_scan_concurrency_limit
-            .saturating_add(other.current_set_scan_concurrency_limit);
-        self.current_set_scans_queued = self.current_set_scans_queued.saturating_add(other.current_set_scans_queued);
-        self.current_set_scans_active = self.current_set_scans_active.saturating_add(other.current_set_scans_active);
-        self.current_disk_scan_concurrency_limit = self
-            .current_disk_scan_concurrency_limit
-            .saturating_add(other.current_disk_scan_concurrency_limit);
-        self.current_disk_bucket_scans_queued = self
-            .current_disk_bucket_scans_queued
-            .saturating_add(other.current_disk_bucket_scans_queued);
-        self.current_disk_bucket_scans_active = self
-            .current_disk_bucket_scans_active
-            .saturating_add(other.current_disk_bucket_scans_active);
-        self.current_cycle_objects_scanned = self
-            .current_cycle_objects_scanned
-            .saturating_add(other.current_cycle_objects_scanned);
-        self.current_cycle_directories_scanned = self
-            .current_cycle_directories_scanned
-            .saturating_add(other.current_cycle_directories_scanned);
-        self.current_cycle_bucket_drive_scans = self
-            .current_cycle_bucket_drive_scans
-            .saturating_add(other.current_cycle_bucket_drive_scans);
-        self.current_cycle_bucket_drive_failures = self
-            .current_cycle_bucket_drive_failures
-            .saturating_add(other.current_cycle_bucket_drive_failures);
-        self.current_cycle_yield_events = self
-            .current_cycle_yield_events
-            .saturating_add(other.current_cycle_yield_events);
+        saturating_add_fields!(self, other;
+            current_set_scan_concurrency_limit, current_set_scans_queued, current_set_scans_active,
+            current_disk_scan_concurrency_limit,
+            current_disk_bucket_scans_queued, current_disk_bucket_scans_active,
+            current_cycle_objects_scanned, current_cycle_directories_scanned,
+            current_cycle_bucket_drive_scans, current_cycle_bucket_drive_failures,
+            current_cycle_yield_events,
+        );
         self.current_cycle_yield_duration_seconds += other.current_cycle_yield_duration_seconds;
         self.current_cycle_throttle_sleep_events = self
             .current_cycle_throttle_sleep_events
@@ -949,33 +839,16 @@ impl ScannerMetrics {
             .current_cycle_disk_io_budget_wait_events
             .saturating_add(other.current_cycle_disk_io_budget_wait_events);
         self.current_cycle_disk_io_budget_wait_duration_seconds += other.current_cycle_disk_io_budget_wait_duration_seconds;
-        self.current_cycle_ilm_actions = self.current_cycle_ilm_actions.saturating_add(other.current_cycle_ilm_actions);
-        self.current_cycle_lifecycle_expiry_actions = self
-            .current_cycle_lifecycle_expiry_actions
-            .saturating_add(other.current_cycle_lifecycle_expiry_actions);
-        self.current_cycle_lifecycle_transition_actions = self
-            .current_cycle_lifecycle_transition_actions
-            .saturating_add(other.current_cycle_lifecycle_transition_actions);
-        self.current_cycle_heal_objects = self
-            .current_cycle_heal_objects
-            .saturating_add(other.current_cycle_heal_objects);
-        self.current_cycle_replication_checks = self
-            .current_cycle_replication_checks
-            .saturating_add(other.current_cycle_replication_checks);
-        self.current_cycle_usage_saves = self.current_cycle_usage_saves.saturating_add(other.current_cycle_usage_saves);
-        self.last_cycle_objects_scanned = self
-            .last_cycle_objects_scanned
-            .saturating_add(other.last_cycle_objects_scanned);
-        self.last_cycle_directories_scanned = self
-            .last_cycle_directories_scanned
-            .saturating_add(other.last_cycle_directories_scanned);
-        self.last_cycle_bucket_drive_scans = self
-            .last_cycle_bucket_drive_scans
-            .saturating_add(other.last_cycle_bucket_drive_scans);
-        self.last_cycle_bucket_drive_failures = self
-            .last_cycle_bucket_drive_failures
-            .saturating_add(other.last_cycle_bucket_drive_failures);
-        self.last_cycle_yield_events = self.last_cycle_yield_events.saturating_add(other.last_cycle_yield_events);
+        saturating_add_fields!(self, other;
+            current_cycle_ilm_actions,
+            current_cycle_lifecycle_expiry_actions, current_cycle_lifecycle_transition_actions,
+            current_cycle_heal_objects, current_cycle_replication_checks, current_cycle_usage_saves,
+        );
+        saturating_add_fields!(self, other;
+            last_cycle_objects_scanned, last_cycle_directories_scanned,
+            last_cycle_bucket_drive_scans, last_cycle_bucket_drive_failures,
+            last_cycle_yield_events,
+        );
         self.last_cycle_yield_duration_seconds += other.last_cycle_yield_duration_seconds;
         self.last_cycle_throttle_sleep_events = self
             .last_cycle_throttle_sleep_events
@@ -985,47 +858,23 @@ impl ScannerMetrics {
             .last_cycle_disk_io_budget_wait_events
             .saturating_add(other.last_cycle_disk_io_budget_wait_events);
         self.last_cycle_disk_io_budget_wait_duration_seconds += other.last_cycle_disk_io_budget_wait_duration_seconds;
-        self.last_cycle_ilm_actions = self.last_cycle_ilm_actions.saturating_add(other.last_cycle_ilm_actions);
-        self.last_cycle_lifecycle_expiry_actions = self
-            .last_cycle_lifecycle_expiry_actions
-            .saturating_add(other.last_cycle_lifecycle_expiry_actions);
-        self.last_cycle_lifecycle_transition_actions = self
-            .last_cycle_lifecycle_transition_actions
-            .saturating_add(other.last_cycle_lifecycle_transition_actions);
-        self.last_cycle_heal_objects = self.last_cycle_heal_objects.saturating_add(other.last_cycle_heal_objects);
-        self.last_cycle_replication_checks = self
-            .last_cycle_replication_checks
-            .saturating_add(other.last_cycle_replication_checks);
-        self.last_cycle_usage_saves = self.last_cycle_usage_saves.saturating_add(other.last_cycle_usage_saves);
-        self.failed_cycles = self.failed_cycles.saturating_add(other.failed_cycles);
-        self.cycle_timeout_total = self.cycle_timeout_total.saturating_add(other.cycle_timeout_total);
-        self.cycle_recovery_required_total = self
-            .cycle_recovery_required_total
-            .saturating_add(other.cycle_recovery_required_total);
+        saturating_add_fields!(self, other;
+            last_cycle_ilm_actions,
+            last_cycle_lifecycle_expiry_actions, last_cycle_lifecycle_transition_actions,
+            last_cycle_heal_objects, last_cycle_replication_checks, last_cycle_usage_saves,
+            failed_cycles, cycle_timeout_total, cycle_recovery_required_total,
+        );
         self.cycle_last_progress_age = self.cycle_last_progress_age.max(other.cycle_last_progress_age);
         self.leader_lease_without_progress |= other.leader_lease_without_progress;
-        self.superseded_cycles = self.superseded_cycles.saturating_add(other.superseded_cycles);
-        self.partial_cycles_unknown = self.partial_cycles_unknown.saturating_add(other.partial_cycles_unknown);
-        self.partial_cycles_runtime = self.partial_cycles_runtime.saturating_add(other.partial_cycles_runtime);
-        self.partial_cycles_objects = self.partial_cycles_objects.saturating_add(other.partial_cycles_objects);
-        self.partial_cycles_directories = self
-            .partial_cycles_directories
-            .saturating_add(other.partial_cycles_directories);
-        self.partial_cycles_cache_cycle_ahead = self
-            .partial_cycles_cache_cycle_ahead
-            .saturating_add(other.partial_cycles_cache_cycle_ahead);
-        self.partial_cycles_activity_unverified = self
-            .partial_cycles_activity_unverified
-            .saturating_add(other.partial_cycles_activity_unverified);
-        self.partial_cycles_incomplete_coverage = self
-            .partial_cycles_incomplete_coverage
-            .saturating_add(other.partial_cycles_incomplete_coverage);
-        self.partial_cycles_cancelled = self.partial_cycles_cancelled.saturating_add(other.partial_cycles_cancelled);
-        self.scan_checkpoint_used = self.scan_checkpoint_used.saturating_add(other.scan_checkpoint_used);
-        self.scan_checkpoint_cleared = self.scan_checkpoint_cleared.saturating_add(other.scan_checkpoint_cleared);
-        self.scan_checkpoint_ignored = self.scan_checkpoint_ignored.saturating_add(other.scan_checkpoint_ignored);
-        self.scan_checkpoint_stale = self.scan_checkpoint_stale.saturating_add(other.scan_checkpoint_stale);
-        self.partial_cycles = self.partial_cycles.saturating_add(other.partial_cycles);
+        saturating_add_fields!(self, other;
+            superseded_cycles,
+            partial_cycles_unknown, partial_cycles_runtime, partial_cycles_objects, partial_cycles_directories,
+            partial_cycles_cache_cycle_ahead, partial_cycles_activity_unverified,
+            partial_cycles_incomplete_coverage, partial_cycles_cancelled,
+            scan_checkpoint_used, scan_checkpoint_cleared,
+            scan_checkpoint_ignored, scan_checkpoint_stale,
+            partial_cycles,
+        );
         merge_source_work_snapshots(&mut self.source_work, &other.source_work);
         merge_source_work_snapshots(&mut self.current_cycle_source_work, &other.current_cycle_source_work);
         merge_source_work_snapshots(&mut self.last_cycle_source_work, &other.last_cycle_source_work);
