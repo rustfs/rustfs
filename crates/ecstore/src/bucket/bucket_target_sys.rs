@@ -78,6 +78,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -277,6 +278,10 @@ fn same_replication_service(edited: &BucketTarget, previous: &BucketTarget) -> b
 /// More versions than a site deletes with one recursive request.
 const MAX_LATE_PREFIX_DELETE_VERSIONS: usize = 16_384;
 const LATE_PREFIX_DELETE_CONCURRENCY: usize = 16;
+const LATE_PREFIX_DELETE_PAGE_SIZE: i32 = 1000;
+/// A folder comes before the keys in it, and most keys have few versions. A short page keeps the time between the
+/// look at a null version and its delete short.
+const NULL_VERSION_PAGE_SIZE: i32 = 100;
 /// Page size and page budget for [`TargetClient::replica_candidates`].
 const FIND_VERSION_BY_ETAG_PAGE_SIZE: i32 = 1000;
 const FIND_VERSION_BY_ETAG_MAX_PAGES: usize = 8;
@@ -2569,6 +2574,25 @@ pub struct TargetClient {
     pub timeouts: TargetRequestTimeouts,
 }
 
+/// A version or delete marker as the listing of a target shows it.
+struct ListedVersion {
+    key: String,
+    version_id: Option<String>,
+    written: Option<aws_sdk_s3::primitives::DateTime>,
+}
+
+impl ListedVersion {
+    /// The listing has no more than milliseconds. A version of the same moment is not older.
+    fn is_older_than(&self, time: OffsetDateTime) -> bool {
+        self.written
+            .is_some_and(|written| written.as_nanos() / 1_000_000 < time.unix_timestamp_nanos() / 1_000_000)
+    }
+
+    fn is_null(&self) -> bool {
+        self.version_id.as_deref().is_none_or(|id| id.is_empty() || id == "null")
+    }
+}
+
 impl TargetClient {
     /// Wait for a slot to upload one object version (all of its parts) to this
     /// client's endpoint. Hold it until the upload is finished; take it before
@@ -3141,61 +3165,38 @@ impl TargetClient {
         Box::pin(async move {
             let descendants = format!("{}/", prefix.trim_end_matches('/'));
             let (mut old, mut more) = (Vec::new(), false);
-            let (mut key_marker, mut version_marker) = (None, None);
-            while !more {
-                let page = self
-                    .client
-                    .list_object_versions()
-                    .bucket(&self.bucket)
-                    .prefix(prefix)
-                    .set_key_marker(key_marker.take())
-                    .set_version_id_marker(version_marker.take())
-                    .send()
-                    .await
-                    .map_err(|error| S3ClientError::new(format!("list_object_versions failed: {error:?}")))?;
-                let versions = page
-                    .versions()
-                    .iter()
-                    .map(|version| (version.key(), version.version_id(), version.last_modified()));
-                let markers = page
-                    .delete_markers()
-                    .iter()
-                    .map(|marker| (marker.key(), marker.version_id(), marker.last_modified()));
-                for (key, version_id, written) in versions.chain(markers) {
-                    let Some(key) = key.filter(|key| *key == prefix || key.starts_with(&descendants)) else {
-                        continue;
-                    };
-                    // The listing has no more than milliseconds. A version of the same moment stays.
-                    let is_old = written
-                        .is_some_and(|written| written.as_nanos() / 1_000_000 < deleted_at.unix_timestamp_nanos() / 1_000_000);
-                    if !is_old {
+            self.visit_version_pages(prefix, LATE_PREFIX_DELETE_PAGE_SIZE, |page| {
+                for version in page {
+                    let is_in_prefix = version.key == prefix || version.key.starts_with(&descendants);
+                    if !is_in_prefix || !version.is_older_than(deleted_at) {
                         continue;
                     }
-                    if old.len() < MAX_LATE_PREFIX_DELETE_VERSIONS {
-                        old.push((key.to_owned(), version_id.map(str::to_owned)));
-                    } else {
-                        // The next replay goes on with them.
+                    if old.len() == MAX_LATE_PREFIX_DELETE_VERSIONS {
+                        // The next replay goes on with the rest.
                         more = true;
+                        return ControlFlow::Break(());
                     }
+                    old.push(version);
                 }
-                if !page.is_truncated().unwrap_or(false) {
-                    break;
-                }
-                key_marker = page.next_key_marker().map(str::to_owned);
-                version_marker = page.next_version_id_marker().map(str::to_owned);
-                if key_marker.is_none() {
-                    return Err(S3ClientError::new("the listing of the target did not advance".to_string()));
-                }
-            }
+                ControlFlow::Continue(())
+            })
+            .await?;
             let opts = RemoveObjectOptions {
                 force_delete: false,
                 ..opts
             };
             stream::iter(old)
-                .map(|(key, version_id)| {
+                .map(|version| {
                     let opts = opts.clone();
                     async move {
-                        match self.remove_object(&self.bucket, &key, version_id, opts).await {
+                        let removed = if version.is_null() {
+                            self.remove_null_version_written_before(version, deleted_at, opts).await
+                        } else {
+                            self.remove_object(&self.bucket, &version.key, version.version_id, opts)
+                                .await
+                                .map(|_| ())
+                        };
+                        match removed {
                             Err(error) if !matches!(error.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion")) => Err(error),
                             _ => Ok(()),
                         }
@@ -3206,10 +3207,98 @@ impl TargetClient {
                 .fold(Ok(()), |result, removed| async { result.and(removed) })
                 .await?;
             if more {
-                return Err(S3ClientError::new("the prefix holds more versions than one replay removes".to_string()));
+                return Err(S3ClientError::new("the prefix holds more versions than one replay removes"));
             }
             Ok(())
         })
+    }
+
+    /// Removes the null version that was `listed` under a prefix, unless it was written again after `deleted_at`. Every
+    /// write of a folder, or of a key in an excluded prefix, replaces the null version, so its id does not tell one
+    /// write from the next. Only a target that compares the times itself closes the gap between this look and the delete.
+    async fn remove_null_version_written_before(
+        &self,
+        listed: ListedVersion,
+        deleted_at: OffsetDateTime,
+        opts: RemoveObjectOptions,
+    ) -> Result<(), S3ClientError> {
+        let mut current = None;
+        self.visit_version_pages(&listed.key, NULL_VERSION_PAGE_SIZE, |page| {
+            // The delete markers of a page come after its versions, so a later key does not end the page.
+            let is_past_key = page.iter().any(|version| version.key > listed.key);
+            current = page
+                .into_iter()
+                .find(|version| version.key == listed.key && version.is_null());
+            if current.is_some() || is_past_key {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await?;
+        let Some(current) = current.filter(|current| current.written.is_some()) else {
+            // Nothing tells what a delete would remove now. The next replay starts with a new listing.
+            return Err(S3ClientError::new("the target does not show the null version that it has listed"));
+        };
+        if !current.is_older_than(deleted_at) {
+            return Ok(());
+        }
+        // The client sends a request that failed again by itself, and then without another look.
+        let once = aws_sdk_s3::config::Builder::new().retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled());
+        self.remove_object_with_config(&self.bucket, &listed.key, listed.version_id, opts, Some(once))
+            .await
+            .map(|_| ())
+    }
+
+    /// Hands the versions and delete markers under `prefix` to `visit`, page by page, until that breaks or the listing
+    /// ends. A listing that comes back to a page it has shown before would never end, and is an error.
+    async fn visit_version_pages(
+        &self,
+        prefix: &str,
+        page_size: i32,
+        mut visit: impl FnMut(Vec<ListedVersion>) -> ControlFlow<()> + Send,
+    ) -> Result<(), S3ClientError> {
+        let mut shown = HashSet::new();
+        let (mut key_marker, mut version_marker) = (None, None);
+        loop {
+            let page = self
+                .client
+                .list_object_versions()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .max_keys(page_size)
+                .set_key_marker(key_marker.take())
+                .set_version_id_marker(version_marker.take())
+                .send()
+                .await
+                .map_err(|error| S3ClientError::new(format!("list_object_versions failed: {error:?}")))?;
+            let versions = page
+                .versions()
+                .iter()
+                .map(|version| (version.key(), version.version_id(), version.last_modified()));
+            let markers = page
+                .delete_markers()
+                .iter()
+                .map(|marker| (marker.key(), marker.version_id(), marker.last_modified()));
+            let listed = versions
+                .chain(markers)
+                .filter_map(|(key, version_id, written)| {
+                    Some(ListedVersion {
+                        key: key?.to_owned(),
+                        version_id: version_id.map(str::to_owned),
+                        written: written.copied(),
+                    })
+                })
+                .collect();
+            if visit(listed).is_break() || !page.is_truncated().unwrap_or(false) {
+                return Ok(());
+            }
+            key_marker = page.next_key_marker().map(str::to_owned);
+            version_marker = page.next_version_id_marker().map(str::to_owned);
+            if key_marker.is_none() || !shown.insert((key_marker.clone(), version_marker.clone())) {
+                return Err(S3ClientError::new("the listing of the target did not advance"));
+            }
+        }
     }
 
     pub(super) fn replica_history_suffix(&self, version: Uuid) -> String {
@@ -4090,11 +4179,23 @@ impl TargetClient {
         version_id: Option<String>,
         opts: RemoveObjectOptions,
     ) -> BoxFuture<'a, Result<Option<String>, S3ClientError>> {
+        self.remove_object_with_config(bucket, object, version_id, opts, None)
+    }
+
+    /// [`Self::remove_object`] with `config` laid over the configuration of the client for this request.
+    fn remove_object_with_config<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: Option<String>,
+        opts: RemoveObjectOptions,
+        config: Option<aws_sdk_s3::config::Builder>,
+    ) -> BoxFuture<'a, Result<Option<String>, S3ClientError>> {
         Box::pin(async move {
             let headers = build_remove_object_headers(version_id.as_deref(), &opts);
             let api_version_id = resolve_delete_api_version_id(version_id, &opts);
 
-            match self
+            let mut operation = self
                 .client
                 .delete_object()
                 .bucket(bucket)
@@ -4109,10 +4210,11 @@ impl TargetClient {
                         }
                     }
                     Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
-                })
-                .send()
-                .await
-            {
+                });
+            if let Some(config) = config {
+                operation = operation.config_override(config);
+            }
+            match operation.send().await {
                 // A DELETE without a version id on a versioned target creates a delete
                 // marker and reports the version it assigned. That id is the only
                 // reliable handle for purging the marker later: a generic S3 target

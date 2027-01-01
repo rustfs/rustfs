@@ -716,6 +716,7 @@ use rustfs_rio::EtagResolvable;
 use rustfs_rio::HashReaderMut;
 use rustfs_rio::TryGetIndex;
 use rustfs_utils::http::HeaderExt;
+use rustfs_utils::path::is_dir_object;
 use tokio::io::AsyncWriteExt;
 
 // Keep the mid-size reader separate from the codec-streaming rollout. The
@@ -5219,6 +5220,30 @@ fn delete_file_info_with_replication_transport_metadata(fi: &FileInfo) -> FileIn
         rustfs_utils::http::insert_str(&mut transported.metadata, &suffix, version_id.clone());
     }
     transported
+}
+
+/// How the stored version compares in age with the one that `opts` is about. Only for the null
+/// version, which every write replaces, so that its id does not tell which write is meant. `None` if
+/// one of the times is not known.
+fn stored_null_version_age(opts: &ObjectOptions, stored: &ObjectInfo) -> Option<std::cmp::Ordering> {
+    let is_null = stored.version_id.is_none_or(|version| version.is_nil());
+    is_null.then_some(())?;
+    Some(stored.mod_time?.cmp(&opts.mod_time?))
+}
+
+/// A replicated purge, or this site's record of its own purge, is about a null version that was
+/// written again since. The new one was never deleted. Every write replaces the null version of a
+/// folder key, and of a key that is not versioned because of an excluded prefix or a suspended
+/// bucket. A versioned key keeps the one from before versioning, and a newer one there is a copy
+/// that was made on this site on its own; the purge of another site removes that as well.
+fn purges_replaced_null_version(object: &str, opts: &ObjectOptions, stored: &ObjectInfo) -> bool {
+    let by_peer = opts.delete_marker_replication_status() == ReplicationStatusType::Replica;
+    let is_overwritten = is_dir_object(object) || !opts.versioned;
+    !opts.data_movement
+        && opts.version_id.is_some()
+        && opts.delete_replication.is_some()
+        && (is_overwritten || !by_peer)
+        && stored_null_version_age(opts, stored).is_some_and(std::cmp::Ordering::is_gt)
 }
 
 /// True when an authorized replication write carries at least one per-category
@@ -15996,6 +16021,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         if version_found {
+            if purges_replaced_null_version(object, &opts, &goi) {
+                return Err(StorageError::ObjectVersionPurged { explicit_version: true });
+            }
             opts.precondition_check(&goi)?;
             check_object_lock_delete(&self.ctx, bucket, object, &goi, &opts).await?;
         }
@@ -39864,6 +39892,62 @@ mod replica_delete_marker_redelivery_tests {
         assert!(current_is_hidden(&set, bucket, key).await);
         for versions in versions_on_every_disk(&disks[1..], bucket, key).await {
             assert_eq!(versions, vec![(Some(marker), VersionType::Delete), (Some(data), VersionType::Object)]);
+        }
+    }
+
+    /// Every write replaces the null version of a folder, and of a key in an excluded prefix. A purge that comes late
+    /// names the version that was deleted and the one that replaced it alike.
+    #[tokio::test]
+    async fn a_late_replica_purge_leaves_a_null_version_that_was_written_since() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "late-replica-purge";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let folder = rustfs_utils::path::encode_dir_object("logs/x/");
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time of the deletion");
+        let written = deleted + time::Duration::nanoseconds(1);
+        for (key, versioned) in [(folder.as_str(), true), ("excluded/object", false)] {
+            let null = ObjectOptions {
+                versioned,
+                version_suspended: !versioned,
+                version_id: versioned.then(|| Uuid::nil().to_string()),
+                mod_time: Some(written),
+                object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(
+                    ObjectLockConfigState::ConfirmedAbsent,
+                ))),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            set.put_object(bucket, key, &mut PutObjReader::from_vec(b"written again".to_vec()), &null)
+                .await
+                .expect("write the null version again");
+            // A delete in an excluded prefix reads the status of the bucket, which is not suspended.
+            let purge = |mod_time| ObjectOptions {
+                versioned,
+                ..replica_version_delete_options(Uuid::nil(), mod_time)
+            };
+            let before = versions_on_every_disk(&disks, bucket, key).await;
+            assert!(before.iter().all(|versions| versions.len() == 1), "{key}: {before:?}");
+
+            let late = set.delete_object(bucket, key, purge(deleted)).await;
+            // The sender gets a 204 for it and takes the purge for finished.
+            assert!(late.is_err_and(|error| is_err_version_not_found(&error)), "{key}");
+            assert_eq!(versions_on_every_disk(&disks, bucket, key).await, before, "{key}");
+
+            set.delete_object(bucket, key, purge(written))
+                .await
+                .expect("purge the version of that time");
+            let read = ObjectOptions {
+                versioned,
+                version_id: Some(Uuid::nil().to_string()),
+                ..Default::default()
+            };
+            let gone = set.get_object_info(bucket, key, &read).await;
+            assert!(
+                gone.is_err_and(|error| is_err_object_not_found(&error) || is_err_version_not_found(&error)),
+                "{key}"
+            );
         }
     }
 

@@ -13588,19 +13588,162 @@ mod tests {
         server.join().expect("test HTTP server should finish");
     }
 
-    /// A listing that does not go on is not the whole prefix. The delete must not count as completed.
+    /// A listing that does not go on is not the whole prefix. The delete must not count as completed, and the replay
+    /// of every other delete waits for this one.
     #[tokio::test]
     async fn a_late_prefix_delete_fails_on_a_listing_that_does_not_advance() {
-        let (endpoint, server) = spawn_scripted_target_server(1, |line| {
-            assert!(line.starts_with("GET "), "nothing may be removed: {line}");
-            prefix_listing_response(true, "", &[("logs/a", "a-older", "2026-09-06T10:00:00.004Z", false)])
-        });
-        let target = test_target_client(endpoint);
+        const TO_A: &str = "<NextKeyMarker>logs/a</NextKeyMarker><NextVersionIdMarker>1</NextVersionIdMarker>";
+        const TO_B: &str = "<NextKeyMarker>logs/b</NextKeyMarker>";
+        const OLDER: &str = "2026-09-06T10:00:00.004Z";
+        const NEWER: &str = "2026-09-06T10:00:02.000Z";
+        type Next = fn(&str) -> &'static str;
+        let cases: [(&str, &str, usize, Next); 3] = [
+            ("no marker", OLDER, 1, |_| ""),
+            ("the same marker again", NEWER, 2, |_| TO_A),
+            ("a marker from before", NEWER, 3, |line| {
+                if line.contains("key-marker=logs%2Fa") { TO_B } else { TO_A }
+            }),
+        ];
         let deleted_at = OffsetDateTime::parse("2026-09-06T10:00:01Z", &Rfc3339).expect("time of the deletion");
-        let options = replication_force_delete_remove_options(Some(deleted_at));
-        let result = target.remove_prefix_written_before("logs", deleted_at, options).await;
-        assert!(result.is_err_and(|error| error.to_string().contains("did not advance")));
-        assert_eq!(server.join().expect("test HTTP server should finish").len(), 1);
+        for (case, written, requests, next) in cases {
+            let (endpoint, server) = spawn_scripted_target_server(requests, move |line| {
+                assert!(line.starts_with("GET "), "nothing may be removed: {line}");
+                prefix_listing_response(true, next(line), &[("logs/a", "1", written, false)])
+            });
+            let target = test_target_client(endpoint);
+            let options = replication_force_delete_remove_options(Some(deleted_at));
+            let result = target.remove_prefix_written_before("logs", deleted_at, options).await;
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("did not advance")),
+                "{case}: {result:?}"
+            );
+            assert_eq!(server.join().expect("test HTTP server should finish").len(), requests, "{case}");
+        }
+    }
+
+    /// Every write of a folder replaces its null version. One that was made again after the listing of the prefix is
+    /// not part of the deletion, and while it is unclear what a delete would remove, the deletion is not completed.
+    #[tokio::test]
+    async fn a_late_prefix_delete_looks_at_a_null_version_again_before_it_removes_it() {
+        const FOLDER: &str = "logs/x/";
+        const OLDER: &str = "2026-09-06T10:00:00.004Z";
+        const NEWER: &str = "2026-09-06T10:00:02.000Z";
+        type Look = fn() -> String;
+        let unchanged: Look = || prefix_listing_response(false, "", &[(FOLDER, "null", OLDER, false)]);
+        let cases: [(&str, Look, &str, bool, usize); 6] = [
+            ("unchanged", unchanged, "204 No Content", true, 1),
+            (
+                "made again",
+                || prefix_listing_response(false, "", &[(FOLDER, "null", NEWER, false)]),
+                "204 No Content",
+                true,
+                0,
+            ),
+            (
+                // The markers of a page come after the versions, also after those of later keys.
+                "a delete marker",
+                || prefix_listing_response(true, "", &[("logs/x/a", "1", OLDER, false), (FOLDER, "null", OLDER, true)]),
+                "204 No Content",
+                true,
+                1,
+            ),
+            (
+                "not shown",
+                || prefix_listing_response(true, "", &[("logs/x/a", "1", OLDER, false)]),
+                "204 No Content",
+                false,
+                0,
+            ),
+            ("no answer", || empty_response("403 Forbidden"), "204 No Content", false, 0),
+            // A repeated request would need another look.
+            ("the delete fails", unchanged, "503 Service Unavailable", false, 1),
+        ];
+        let deleted_at = OffsetDateTime::parse("2026-09-06T10:00:01Z", &Rfc3339).expect("time of the deletion");
+        for (case, look, answer, completed, deletes) in cases {
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                if line.starts_with("DELETE ") {
+                    assert!(line.contains("/logs/x/?") && line.contains("versionId=null"), "{line}");
+                    empty_response(answer)
+                } else if line.contains("prefix=logs%2Fx%2F") {
+                    look()
+                } else {
+                    prefix_listing_response(false, "", &[(FOLDER, "null", OLDER, false)])
+                }
+            });
+            let target = test_target_client(endpoint.clone());
+            let options = replication_force_delete_remove_options(Some(deleted_at));
+            let result = target.remove_prefix_written_before("logs/", deleted_at, options).await;
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+
+            assert_eq!(result.is_ok(), completed, "{case}: {result:?}");
+            let sent = seen.iter().filter(|line| line.starts_with("DELETE ")).count();
+            assert_eq!(sent, deletes, "{case}: {seen:?}");
+        }
+    }
+
+    /// The intent stays while the target does not show what a delete would remove, and the next pass asks again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_prefix_delete_stays_while_a_null_version_is_in_doubt() {
+        use super::super::replication_config_store::ReplicationConfigStore;
+        use super::super::replication_filemeta_boundary::MrfOpKind;
+        use super::super::replication_pool::{
+            commit_force_delete_intent, persist_force_delete_intent, replay_force_delete_intents,
+        };
+        use super::super::replication_resync_boundary::decode_mrf_file;
+
+        let in_doubt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let refuses = in_doubt.clone();
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+            assert!(line.starts_with("GET "), "nothing may be removed: {line}");
+            let looks_again = line.contains("prefix=logs%2Fx%2F");
+            if looks_again && refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return empty_response("403 Forbidden");
+            }
+            // The folder is made again after each listing of the prefix.
+            let written = if looks_again {
+                "2026-09-06T10:00:02.000Z"
+            } else {
+                "2026-09-06T10:00:00.000Z"
+            };
+            prefix_listing_response(false, "", &[("logs/x/", "null", written, false)])
+        });
+        let target = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
+        register_test_target(&target).await;
+
+        let operation = Uuid::new_v4();
+        let deleted_at = OffsetDateTime::parse("2026-09-06T10:00:01Z", &Rfc3339).expect("time of the deletion");
+        let intent = MrfReplicateEntry {
+            bucket: "source".to_owned(),
+            object: "logs/".to_owned(),
+            target_arns: vec![target.arn.clone()],
+            force_delete_id: Some(operation),
+            delete_marker_mtime: i64::try_from(deleted_at.unix_timestamp_nanos()).ok(),
+            op: MrfOpKind::Delete,
+            ..Default::default()
+        };
+        persist_force_delete_intent(store.clone(), intent)
+            .await
+            .expect("record the forced delete");
+        commit_force_delete_intent(store.clone(), operation)
+            .await
+            .expect("commit the forced delete");
+
+        for left in [1, 0] {
+            replay_force_delete_intents(&store).await;
+            let intents = ReplicationConfigStore::read(store.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
+                .await
+                .expect("read the intents");
+            assert_eq!(decode_mrf_file(&intents).expect("decode the intents").len(), left);
+            in_doubt.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        stop_scripted_target_server(&endpoint);
+        server.join().expect("test HTTP server should finish");
     }
 
     /// A replay pass sends the forced delete to the targets that can be reached. The intent keeps the one that
