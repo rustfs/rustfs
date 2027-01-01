@@ -53,6 +53,7 @@ pub(super) struct RetryConfig {
     pub(super) edit_received: Option<Arc<AtomicBool>>,
     /// The buckets of this site. The metadata of none can be read.
     unreadable_buckets: Option<Vec<BucketSummary>>,
+    deployment_id: Option<String>,
 }
 
 impl RetryConfig {
@@ -149,7 +150,7 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     fn current_deployment_id(&self) -> Option<String> {
-        None
+        RETRY_CONFIG.try_with(|config| config.deployment_id.clone()).ok().flatten()
     }
 
     fn current_runtime_port(&self) -> u16 {
@@ -1815,10 +1816,11 @@ fn test_delete_bucket_broadcast_resolves_its_target_under_the_state_lock_and_sen
     // The members can change before the request arrives. A peer that left the group meanwhile refuses it
     // because its site replication is off, one that stays refuses it if this site has left.
     let (_, after_lock) = delete_broadcast
-        .split_once("let wire_path = bucket_op_wire_path(host, &state, &recorded_path);")
-        .expect("the locked part should end with the resolved request");
+        .split_once("Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))")
+        .expect("the locked part should end with the resolved target");
     assert!(
-        after_lock.contains("PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)"),
+        after_lock.contains("let wire_path = bucket_op_wire_path(host, &request_path);")
+            && after_lock.contains("PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)"),
         "a peer that does not answer must not hold the state lock that every other failure needs to be recorded"
     );
     assert!(
@@ -5433,15 +5435,44 @@ async fn a_bucket_deletion_names_its_sender_on_the_wire_only() {
         (recorded, replayed)
     };
     let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
-    let (recorded, replayed) = RETRY_CONFIG
-        .scope(retry_config(&target, &endpoint, 1), temp_env::async_with_vars(loopback, deliver))
-        .await;
+    let config = RetryConfig {
+        deployment_id: Some(local.deployment_id.clone()),
+        ..retry_config(&target, &endpoint, 1)
+    };
+    let (recorded, replayed) = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, deliver)).await;
 
     assert!(!recorded.contains("origin="), "{recorded}");
     let deletion = |path: &str| format!("PUT {path}&origin={} HTTP/1.1", local.deployment_id);
     assert_eq!(
         *requests.lock().expect("recorded requests"),
         [deletion(&recorded), deletion(&replayed), format!("PUT {make} HTTP/1.1")]
+    );
+}
+
+/// A site that was removed under another name can have dropped only itself from its member list. It is the
+/// sender that the remaining sites have to refuse, and they can only if it names itself.
+#[tokio::test]
+#[serial]
+async fn a_site_missing_from_its_own_member_list_names_itself_too() {
+    let (endpoint, requests, server) = spawn_recording_peer().await;
+    let target = retry_peer();
+    let id = Uuid::new_v4().to_string();
+    let config = RetryConfig {
+        deployment_id: Some(id.clone()),
+        ..retry_config(&target, &endpoint, 1)
+    };
+    let replay = async {
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
+        retry_send(&target, &transport).await
+    };
+    let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
+    let sent = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, replay)).await;
+    server.abort();
+
+    assert!(sent.expect("replay"), "the peer is a member");
+    assert_eq!(
+        *requests.lock().expect("recorded requests"),
+        [format!("PUT {BROADCAST_PROBE_DELETE_BUCKET_PATH}&origin={id} HTTP/1.1")]
     );
 }
 
