@@ -18667,30 +18667,33 @@ async fn scan_dir_cached_listing_follows_every_namespace_mutation_route() {
     );
 }
 
-/// Run with RUSTFS_LIST_OBJECT_CACHE_ENABLE=false cargo test -p rustfs-ecstore --lib xldir_wide_walk -- --ignored --nocapture
+/// Set RUSTFS_TEST_WIDE_XLDIR=1 and RUSTFS_LIST_OBJECT_CACHE_ENABLE=false for the 580,000-object timing run.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "creates 580,000 object directories and metadata files"]
 async fn xldir_wide_walk() {
+    let wide = std::env::var("RUSTFS_TEST_WIDE_XLDIR").as_deref() == Ok("1");
+    let count = if wide { 580_000 } else { 1100 };
+    let middle = count / 2;
     let b = frozen_bucket(0).await;
     let path = b.dir.path().join(FROZEN_BUCKET);
-    for i in 0..580_000 {
+    for i in 0..count {
         put_raw_object(&path, &format!("{i:072}"));
     }
-    put_raw_object(&path, &format!("{:072}{GLOBAL_DIR_SUFFIX}", 290_000));
-    let marker = format!("{:072}", 289_500);
+    put_raw_object(&path, &format!("{:072}{GLOBAL_DIR_SUFFIX}", middle));
+    let marker = format!("{:072}", middle - 500);
     let scan = || scan_cached_stream(&b.disk, FROZEN_BUCKET, Some(&marker), 1000);
     let start = std::time::Instant::now();
     let expected = dir_listing_cache::bypassed(scan()).await;
     eprintln!("bypassed: {:?}", start.elapsed());
-    for _ in 0..4 {
+    let repeats = if wide { 5 } else { 1 };
+    for _ in 1..repeats {
         let start = std::time::Instant::now();
         let actual = dir_listing_cache::bypassed(scan()).await;
         eprintln!("bypassed: {:?}", start.elapsed());
         assert_eq!(actual, expected);
     }
-    assert!(expected.contains(&(format!("{:072}/", 290_000), true)));
-    for i in 0..6 {
+    assert!(expected.contains(&(format!("{:072}/", middle), true)));
+    for i in 0..=repeats {
         let start = std::time::Instant::now();
         let actual = scan().await;
         eprintln!("page {i}: {:?}, cached={}", start.elapsed(), dir_listing_cache::is_cached(&b.listing_dir));
