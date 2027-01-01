@@ -575,7 +575,7 @@ fn insert_vector_bucket<'a, B: TableCatalogObjectBackend>(
                 ))),
                 VectorBucketDirectoryPhase::Reserved
                 | VectorBucketDirectoryPhase::Aborting
-                | VectorBucketDirectoryPhase::Deleting => Err(TableCatalogStoreError::Conflict(format!(
+                | VectorBucketDirectoryPhase::Deleting => Err(error::conflict(format!(
                     "Vector bucket {} creation is already in progress",
                     handle.public_name().as_str()
                 ))),
@@ -625,9 +625,7 @@ fn insert_vector_bucket<'a, B: TableCatalogObjectBackend>(
                 TableCatalogStoreError::Unavailable("Vector bucket reservation write has no read-back confirmation".to_string())
             })?;
         if stored.data != bytes {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket reservation changed concurrently".to_string(),
-            ));
+            return Err(error::conflict("Vector bucket reservation changed concurrently"));
         }
         fence.ensure_held()?;
         VectorBucketDirectorySnapshot::from_stored_object(&path, &stored)
@@ -656,23 +654,17 @@ pub fn publish_vector_bucket<'a, B: TableCatalogObjectBackend>(
         let current_obj = backend
             .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
             .await?
-            .ok_or_else(|| {
-                TableCatalogStoreError::Conflict("Vector bucket reservation disappeared before publication".to_string())
-            })?;
+            .ok_or_else(|| error::conflict("Vector bucket reservation disappeared before publication"))?;
         let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
         if current.record.reservation_id != reservation.record.reservation_id || current.handle != *handle {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket reservation was superseded before publication".to_string(),
-            ));
+            return Err(error::conflict("Vector bucket reservation was superseded before publication"));
         }
         if current.is_committed() {
             fence.ensure_held()?;
             return Ok(current);
         }
         if current.record.phase != VectorBucketDirectoryPhase::Reserved || current.etag()? != expected_etag {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket reservation ETag changed before publication".to_string(),
-            ));
+            return Err(error::conflict("Vector bucket reservation ETag changed before publication"));
         }
 
         let mut published = current.record.clone();
@@ -695,7 +687,7 @@ pub async fn verify_vector_bucket_snapshot<B: TableCatalogObjectBackend>(
         lookup_vector_bucket_directory_entry(backend, handle.account_namespace_id(), handle.region(), handle.public_name())
             .await?;
     if current.as_ref() != Some(expected) {
-        return Err(TableCatalogStoreError::Conflict("Vector bucket directory entry changed".into()));
+        return Err(error::conflict("Vector bucket directory entry changed"));
     }
     Ok(())
 }
@@ -712,7 +704,7 @@ pub async fn begin_vector_bucket_cleanup<B: TableCatalogObjectBackend>(
 ) -> TableCatalogStoreResult<VectorBucketDirectorySnapshot> {
     begin_vector_bucket_cleanup_if_present(backend, expected)
         .await?
-        .ok_or_else(|| TableCatalogStoreError::Conflict("Vector bucket directory entry disappeared".into()))
+        .ok_or_else(|| error::conflict("Vector bucket directory entry disappeared"))
 }
 
 /// Claim cleanup under the physical lifecycle lock and directory entry lock,
@@ -737,9 +729,7 @@ pub async fn begin_vector_bucket_cleanup_if_present<B: TableCatalogObjectBackend
     };
     let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
     if current != *expected {
-        return Err(TableCatalogStoreError::Conflict(
-            "Vector bucket directory entry changed before cleanup".into(),
-        ));
+        return Err(error::conflict("Vector bucket directory entry changed before cleanup"));
     }
     let phase = match expected.record.phase {
         Phase::Reserved => Phase::Aborting,
@@ -770,7 +760,7 @@ pub async fn finish_vector_bucket_cleanup<B: TableCatalogObjectBackend>(
         pending.record.phase,
         VectorBucketDirectoryPhase::Aborting | VectorBucketDirectoryPhase::Deleting
     ) {
-        return Err(TableCatalogStoreError::Conflict("Vector bucket has no pending cleanup".into()));
+        return Err(error::conflict("Vector bucket has no pending cleanup"));
     }
     let expected_etag = pending.etag()?;
     let handle = pending.bucket_handle();
@@ -791,7 +781,7 @@ pub async fn finish_vector_bucket_cleanup<B: TableCatalogObjectBackend>(
         return Ok(());
     }
     if current != *pending {
-        return Err(TableCatalogStoreError::Conflict("Vector bucket cleanup snapshot ETag changed".into()));
+        return Err(error::conflict("Vector bucket cleanup snapshot ETag changed"));
     }
     match backend
         .delete_object_unlocked_if_match_fenced(RUSTFS_META_BUCKET, &path, expected_etag, lock.write_commit_guards(), &fence)
@@ -843,7 +833,7 @@ async fn write_directory_transition<B: TableCatalogObjectBackend>(
         .await?
         .ok_or_else(|| TableCatalogStoreError::Unavailable("Vector bucket update has no read-back confirmation".into()))?;
     if stored.data != bytes {
-        return Err(TableCatalogStoreError::Conflict("Vector bucket directory changed concurrently".into()));
+        return Err(error::conflict("Vector bucket directory changed concurrently"));
     }
     fence.ensure_held()?;
     VectorBucketDirectorySnapshot::from_stored_object(path, &stored)
@@ -885,25 +875,19 @@ pub fn conditionally_update_vector_bucket_directory<'a, B: TableCatalogObjectBac
                     .await?
                 else {
                     if expected_etag.is_some() {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "Vector bucket directory entry disappeared before conditional unbind".to_string(),
-                        ));
+                        return Err(error::conflict("Vector bucket directory entry disappeared before conditional unbind"));
                     }
                     return Ok(None);
                 };
                 let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
                 if !current.is_committed() || current.bucket_handle() != expected {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Vector bucket directory entry no longer binds the expected instance".to_string(),
-                    ));
+                    return Err(error::conflict("Vector bucket directory entry no longer binds the expected instance"));
                 }
                 let current_etag = current.etag()?.to_owned();
                 if let Some(expected_etag) = expected_etag
                     && current_etag != expected_etag
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Vector bucket directory ETag changed before conditional unbind".to_string(),
-                    ));
+                    return Err(error::conflict("Vector bucket directory ETag changed before conditional unbind"));
                 }
                 fence.ensure_held()?;
                 backend
@@ -930,24 +914,16 @@ pub fn conditionally_update_vector_bucket_directory<'a, B: TableCatalogObjectBac
                 let current_obj = backend
                     .read_object_unlocked_limited(RUSTFS_META_BUCKET, &path, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
                     .await?
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Conflict(
-                            "Vector bucket directory entry disappeared before conditional replacement".to_string(),
-                        )
-                    })?;
+                    .ok_or_else(|| error::conflict("Vector bucket directory entry disappeared before conditional replacement"))?;
                 let current = VectorBucketDirectorySnapshot::from_stored_object(&path, &current_obj)?;
                 if !current.is_committed() || current.bucket_handle() != expected {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Vector bucket directory entry no longer binds the expected instance".to_string(),
-                    ));
+                    return Err(error::conflict("Vector bucket directory entry no longer binds the expected instance"));
                 }
                 let current_etag = current.etag()?.to_owned();
                 if let Some(expected_etag) = expected_etag
                     && current_etag != expected_etag
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Vector bucket directory ETag changed before conditional replacement".to_string(),
-                    ));
+                    return Err(error::conflict("Vector bucket directory ETag changed before conditional replacement"));
                 }
 
                 write_directory_transition(backend, &path, &current, *next, lock, &fence)
@@ -1347,17 +1323,13 @@ where
             )));
         }
         if !current.is_committed() {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket directory entry is not in Committed phase".to_string(),
-            ));
+            return Err(error::conflict("Vector bucket directory entry is not in Committed phase"));
         }
         let current_etag = current.etag()?.to_owned();
         if let Some(expected_etag) = expected_etag
             && current_etag != expected_etag
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket directory ETag changed before conditional unbind".to_string(),
-            ));
+            return Err(error::conflict("Vector bucket directory ETag changed before conditional unbind"));
         }
 
         let retirement_snapshot = {
@@ -1377,9 +1349,7 @@ where
                 Some(existing_obj) => {
                     let parsed = VectorBucketPendingRetirementSnapshot::from_stored_object(&retirement_path, &existing_obj)?;
                     if parsed.bucket_handle() != expected {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "Vector bucket pending retirement belongs to another handle".to_string(),
-                        ));
+                        return Err(error::conflict("Vector bucket pending retirement belongs to another handle"));
                     }
                     TableCatalogPutPrecondition::IfMatch(parsed.etag()?.to_owned())
                 }
@@ -1419,9 +1389,7 @@ where
                     )
                 })?;
             if stored.data != bytes {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Vector bucket pending retirement changed concurrently".to_string(),
-                ));
+                return Err(error::conflict("Vector bucket pending retirement changed concurrently"));
             }
             retirement_fence.ensure_held()?;
             VectorBucketPendingRetirementSnapshot::from_stored_object(&retirement_path, &stored)?
@@ -1565,12 +1533,10 @@ pub fn finish_pending_vector_bucket_retirement<'a, B: TableCatalogObjectBackend>
         };
         let current = VectorBucketPendingRetirementSnapshot::from_stored_object(&path, &current_obj)?;
         if current.bucket_handle() != handle {
-            return Err(TableCatalogStoreError::Conflict(
-                "Vector bucket pending retirement identity changed".into(),
-            ));
+            return Err(error::conflict("Vector bucket pending retirement identity changed"));
         }
         if current != *pending {
-            return Err(TableCatalogStoreError::Conflict("Vector bucket pending retirement ETag changed".into()));
+            return Err(error::conflict("Vector bucket pending retirement ETag changed"));
         }
         match backend
             .delete_object_unlocked_if_match_fenced(RUSTFS_META_BUCKET, &path, expected_etag, lock.write_commit_guards(), &fence)

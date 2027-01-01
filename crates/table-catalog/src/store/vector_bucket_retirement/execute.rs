@@ -71,13 +71,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .backend
                 .read_object_limited(self.catalog_bucket(), &target.object_key, limit)
                 .await?
-                .ok_or_else(|| TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into()))?;
+                .ok_or_else(|| error::conflict("pending Catalog retirement source is absent"))?;
             reference.verify_read(&object)?;
             let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
             if CatalogMetadataRefRecordV1::from(&observed) != catalog_retirement_target_reference(target) {
-                return Err(TableCatalogStoreError::Conflict(
-                    "pending Catalog retirement native identity changed".into(),
-                ));
+                return Err(error::conflict("pending Catalog retirement native identity changed"));
             }
             fence.ensure_held()
         })
@@ -124,15 +122,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         if limit > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
                             return Err(maintenance_error("Catalog source exceeds its validated byte bound"));
                         }
-                        let object = live_sources.get(&planned.target.object_key).ok_or_else(|| {
-                            TableCatalogStoreError::Conflict("pending Catalog retirement source is absent".into())
-                        })?;
+                        let object = live_sources
+                            .get(&planned.target.object_key)
+                            .ok_or_else(|| error::conflict("pending Catalog retirement source is absent"))?;
                         reference.verify_read(object)?;
                         let observed = CatalogMetadataRef::from_read(reference.object_key().clone(), object)?;
                         if CatalogMetadataRefRecordV1::from(&observed) != expected {
-                            return Err(TableCatalogStoreError::Conflict(
-                                "pending Catalog retirement native identity changed".into(),
-                            ));
+                            return Err(error::conflict("pending Catalog retirement native identity changed"));
                         }
                     }
                     VectorCatalogRetirementTargetState::DeleteAcknowledged => {
@@ -152,20 +148,19 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             // Reconcile the current source inventory against the retained exact plan.
             // Completed targets may be absent; new or reappearing sources block cleanup.
             for (key, object) in &live_sources {
-                let (page_index, planned) = plan.targets_by_key.get(key).ok_or_else(|| {
-                    TableCatalogStoreError::Conflict("Catalog source is outside the retirement inventory".into())
-                })?;
+                let (page_index, planned) = plan
+                    .targets_by_key
+                    .get(key)
+                    .ok_or_else(|| error::conflict("Catalog source is outside the retirement inventory"))?;
                 if progress_pages[*page_index].1.targets[usize::from(planned.ordinal)].state
                     != VectorCatalogRetirementTargetState::Pending
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "acknowledged Catalog retirement source is present".into(),
-                    ));
+                    return Err(error::conflict("acknowledged Catalog retirement source is present"));
                 }
                 let expected = catalog_retirement_target_reference(&planned.target);
                 let observed = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key.clone())?, object)?;
                 if CatalogMetadataRefRecordV1::from(&observed) != expected {
-                    return Err(TableCatalogStoreError::Conflict("Catalog inventory native identity changed".into()));
+                    return Err(error::conflict("Catalog inventory native identity changed"));
                 }
             }
             self.backend.revalidate_bucket_handle(&bucket).await?;
@@ -343,7 +338,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_bucket_retirement_record(&(&validated.reference).into(), fence)
                 .await?;
             if original != *authority {
-                return Err(TableCatalogStoreError::Conflict("Catalog authority changed before execution".into()));
+                return Err(error::conflict("Catalog authority changed before execution"));
             }
             let mut progress_pages = self
                 .load_bucket_retirement_progress_pages(authority, &validated.plan, fence)

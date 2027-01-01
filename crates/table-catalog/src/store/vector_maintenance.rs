@@ -536,9 +536,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         self.vector_bucket
             .as_ref()
             .filter(|bucket| resource.vector_bucket() == Some(*bucket))
-            .ok_or_else(|| {
-                TableCatalogStoreError::Conflict("maintenance resource differs from the installed Vector bucket".into())
-            })
+            .ok_or_else(|| error::conflict("maintenance resource differs from the installed Vector bucket"))
     }
     // Both modes acquire this resource-local lock before lifecycle, dispatch and GC locks.
     // Publication still checks the exact resource identity and Catalog version.
@@ -624,7 +622,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             };
             let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&object.data)?;
             if job.resource().identity()? != *resource || *job.job_id() != job_id {
-                return Err(TableCatalogStoreError::Conflict("maintenance job path or resource mismatch".into()));
+                return Err(error::conflict("maintenance job path or resource mismatch"));
             }
             let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
             let etag = object
@@ -713,7 +711,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         || entry.namespace != namespace.public_name()
                         || entry.table != name.as_str()
                     {
-                        return Err(TableCatalogStoreError::Conflict("maintenance resource binding changed".into()));
+                        return Err(error::conflict("maintenance resource binding changed"));
                     }
                     if entry.state == TableCatalogEntryState::Active {
                         let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
@@ -747,7 +745,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     || intent.namespace != namespace.public_name()
                     || intent.name != name.as_str()
                 {
-                    return Err(TableCatalogStoreError::Conflict("maintenance delete intent identity changed".into()));
+                    return Err(error::conflict("maintenance delete intent identity changed"));
                 }
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
                 let state = if intent.phase == VectorIndexDeletePhase::Prepared {
@@ -783,7 +781,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     || intent.namespace != namespace.public_name()
                     || intent.name != name.as_str()
                 {
-                    return Err(TableCatalogStoreError::Conflict("maintenance create intent identity changed".into()));
+                    return Err(error::conflict("maintenance create intent identity changed"));
                 }
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object)?;
                 let snapshot = VectorMaintenanceResourceSnapshot {
@@ -809,15 +807,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
             if spec.resource.identity()? != observed.resource {
-                return Err(TableCatalogStoreError::Conflict(
-                    "maintenance resource differs from observed identity".into(),
-                ));
+                return Err(error::conflict("maintenance resource differs from observed identity"));
             }
             if require_exact_base_head
                 && let Some(expected) = spec.input.base_head()
                 && observed.head.as_ref() != Some(expected)
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance input head changed".into()));
+                return Err(error::conflict("maintenance input head changed"));
             }
             if let Some(source) = spec.input.source() {
                 let reference = CatalogMetadataRef::try_from(source.reference())?;
@@ -837,7 +833,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                         intent.validate()?;
                         if intent.bucket != spec.resource.bucket || intent.table_id != spec.resource.table_id {
-                            return Err(TableCatalogStoreError::Conflict("create source identity mismatch".into()));
+                            return Err(error::conflict("create source identity mismatch"));
                         }
                     }
                     VectorMaintenanceSourceKind::DeleteIntent => {
@@ -845,19 +841,19 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                         intent.validate()?;
                         if intent.bucket != spec.resource.bucket || intent.table_id != spec.resource.table_id {
-                            return Err(TableCatalogStoreError::Conflict("delete source identity mismatch".into()));
+                            return Err(error::conflict("delete source identity mismatch"));
                         }
                     }
                     VectorMaintenanceSourceKind::MaintenanceJob => {
                         let source_job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&object.data)?;
                         if source_job.resource() != &spec.resource {
-                            return Err(TableCatalogStoreError::Conflict("recovery job source identity mismatch".into()));
+                            return Err(error::conflict("recovery job source identity mismatch"));
                         }
                     }
                     VectorMaintenanceSourceKind::RetirementAuthorization => {
                         let authorization = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;
                         if authorization.resource() != &spec.resource {
-                            return Err(TableCatalogStoreError::Conflict("retirement source identity mismatch".into()));
+                            return Err(error::conflict("retirement source identity mismatch"));
                         }
                     }
                     VectorMaintenanceSourceKind::CommitLog => {
@@ -875,7 +871,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
                 let plan = decode_vector_maintenance_record::<VectorRetirementPlanV1>(&object.data)?;
                 if plan.resource() != &spec.resource {
-                    return Err(TableCatalogStoreError::Conflict("maintenance plan identity mismatch".into()));
+                    return Err(error::conflict("maintenance plan identity mismatch"));
                 }
             }
             Ok(())
@@ -947,7 +943,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             ]);
             if let Some(existing) = self.maintenance_read_job(&resource, spec.job_id, true).await? {
                 if existing.job.spec() != spec {
-                    return Err(TableCatalogStoreError::Conflict("maintenance job ID already binds another spec".into()));
+                    return Err(error::conflict("maintenance job ID already binds another spec"));
                 }
                 fence.ensure_held()?;
                 return Ok(existing);
@@ -1021,7 +1017,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let resource = next.resource.identity()?;
             if current.job.spec() != next.spec() {
-                return Err(TableCatalogStoreError::Conflict("maintenance update changed immutable spec".into()));
+                return Err(error::conflict("maintenance update changed immutable spec"));
             }
             let path = self.paths.vector_maintenance_job_path(&resource, next.job_id)?;
             let bytes = encode_vector_maintenance_record(next)?;
@@ -1066,7 +1062,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             || log.idempotency_key.is_some()
             || log.status == CommitLogStatus::Committed
         {
-            return Err(TableCatalogStoreError::Conflict("text build publication is unresolved".into()));
+            return Err(error::conflict("text build publication is unresolved"));
         }
         let base = job
             .input
@@ -1109,7 +1105,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 self.verify_vector_deleted_history(&intent, None).await?;
                 intent.deleted_entry.clone()
             }
-            _ => return Err(TableCatalogStoreError::Conflict("text build resource is transitioning".into())),
+            _ => return Err(error::conflict("text build resource is transitioning")),
         };
         let id = job.stage_commit_id("text-build")?;
         let path = self
@@ -1139,7 +1135,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || log.operation != "text-build"
                 || published.as_ref().is_some_and(|receipt| receipt != &log)
             {
-                return Err(TableCatalogStoreError::Conflict("text build stage history changed".into()));
+                return Err(error::conflict("text build stage history changed"));
             }
             if published.is_some() {
                 let base = job
@@ -1167,7 +1163,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let verified: CommitLogEntry =
                         serde_json::from_slice(&saved.data).map_err(|error| maintenance_error(&error.to_string()))?;
                     if verified != committed {
-                        return Err(TableCatalogStoreError::Conflict("finalized text build log changed".into()));
+                        return Err(error::conflict("finalized text build log changed"));
                     }
                     saved
                 } else {
@@ -1196,7 +1192,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 None
             }
         } else if published.is_some() {
-            return Err(TableCatalogStoreError::Conflict("text build stage disappeared".into()));
+            return Err(error::conflict("text build stage disappeared"));
         } else {
             None
         };
@@ -1403,7 +1399,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || job.attempt != condition.expected_attempt
                 || job.lease.as_ref().map(|l| l.lease_id) != condition.expected_lease_id
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance claim revision changed".into()));
+                return Err(error::conflict("maintenance claim revision changed"));
             }
             if observed != condition.expected_resource {
                 return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::ResourceChanged));
@@ -1449,7 +1445,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .attempt
                 .checked_add(1)
                 .filter(|value| *value <= next.policy.max_attempts)
-                .ok_or_else(|| TableCatalogStoreError::Conflict("maintenance attempts exhausted".into()))?;
+                .ok_or_else(|| error::conflict("maintenance attempts exhausted"))?;
             let time = maintenance_format_time(now);
             next.state = S::Running;
             next.updated_at = time.clone();
@@ -1480,7 +1476,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     }
     fn maintenance_dispatch_matches(&self, guard: &VectorMaintenanceDispatchGuard) -> TableCatalogStoreResult<()> {
         if !Arc::ptr_eq(&self.vector_owner, &guard.inner.owner) {
-            return Err(TableCatalogStoreError::Conflict("maintenance dispatch belongs to another store".into()));
+            return Err(error::conflict("maintenance dispatch belongs to another store"));
         }
         self.maintenance_bucket(guard.lease().resource())?;
         guard.check_held()
@@ -1501,7 +1497,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("maintenance job".into()))?;
             if !lease.matches(&job.job)? {
-                return Err(TableCatalogStoreError::Conflict("maintenance dispatch lease changed".into()));
+                return Err(error::conflict("maintenance dispatch lease changed"));
             }
             let prior_dispatch_jobs = self.maintenance_prior_dispatch_jobs(&job.job).await?;
             self.lock_recovery_dispatch_set(lease, &job.job, lifecycle_owner, prior_dispatch_jobs)
@@ -1548,7 +1544,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 break (dispatch_owner, prior_dispatch_owners);
             }
             if retries == 0 {
-                return Err(TableCatalogStoreError::Conflict("maintenance recovery dispatch set changed".into()));
+                return Err(error::conflict("maintenance recovery dispatch set changed"));
             }
             retries -= 1;
             prior_dispatch_jobs = observed;
@@ -1582,7 +1578,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("maintenance job".into()))?;
             if !guard.lease().matches(&snapshot.job)? {
-                return Err(TableCatalogStoreError::Conflict("maintenance dispatch claim changed".into()));
+                return Err(error::conflict("maintenance dispatch claim changed"));
             }
             guard.check_held()?;
             Ok(snapshot)
@@ -1602,7 +1598,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         if snapshot.job.state != VectorMaintenanceJobState::Running
             || vector_maintenance_timestamp(&lease.expires_at)? <= OffsetDateTime::now_utc()
         {
-            return Err(TableCatalogStoreError::Conflict("maintenance publication lease expired".into()));
+            return Err(error::conflict("maintenance publication lease expired"));
         }
         guard.check_held()
     }
@@ -1631,7 +1627,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("maintenance job".into()))?;
             if !lease.matches(&current.job)? || current.job.state != VectorMaintenanceJobState::Running {
-                return Err(TableCatalogStoreError::Conflict("maintenance heartbeat claim or state changed".into()));
+                return Err(error::conflict("maintenance heartbeat claim or state changed"));
             }
             if current.job.revision != expected_revision {
                 let mut replay = current.job.clone();
@@ -1641,7 +1637,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 {
                     return Ok(current);
                 }
-                return Err(TableCatalogStoreError::Conflict("maintenance heartbeat revision changed".into()));
+                return Err(error::conflict("maintenance heartbeat revision changed"));
             }
             let previous = current
                 .job
@@ -1739,7 +1735,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     table_catalog_path_hash(&authorization.retirement_id.to_string())
                 );
                 if path != reference.object_key || authorization.resource.identity()? != *resource {
-                    return Err(TableCatalogStoreError::Conflict("retirement chain identity or path mismatch".into()));
+                    return Err(error::conflict("retirement chain identity or path mismatch"));
                 }
                 inspect(&authorization)?;
                 next = authorization.previous_ref;
@@ -1784,7 +1780,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .iter()
                         .any(|target| identities.contains(&(target.object_key.clone(), target.body_revision)))
                     {
-                        return Err(TableCatalogStoreError::Conflict("candidate references an already retired object".into()));
+                        return Err(error::conflict("candidate references an already retired object"));
                     }
                     Ok(())
                 })
@@ -1816,9 +1812,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             || proof.metadata != *prepared.candidate_metadata()
             || proof.maintenance != entry.vector_maintenance_binding
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "candidate retirement proof belongs to another guard or head".into(),
-            ));
+            return Err(error::conflict("candidate retirement proof belongs to another guard or head"));
         }
         guard.check_held()
     }
@@ -1850,9 +1844,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<Arc<VectorCatalogOperationGuard>>> {
         Box::pin(async move {
             if expected.entry.version != 3 {
-                return Err(TableCatalogStoreError::Conflict(
-                    "maintenance enrollment requires an exact v3 entry".into(),
-                ));
+                return Err(error::conflict("maintenance enrollment requires an exact v3 entry"));
             }
             let resource = expected.head().resource_identity().clone();
             let bucket = self.maintenance_bucket(&resource)?;
@@ -1884,7 +1876,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             });
             let current = self.read_vector_entry_with_guard(&guard).await?;
             if current.entry != expected.entry {
-                return Err(TableCatalogStoreError::Conflict("enrollment expected entry changed".into()));
+                return Err(error::conflict("enrollment expected entry changed"));
             }
             Ok(guard)
         })
@@ -1920,7 +1912,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             let current = self.read_vector_entry_with_guard(guard).await?;
             if current.entry != expected.entry {
-                return Err(TableCatalogStoreError::Conflict("enrollment expected entry changed".into()));
+                return Err(error::conflict("enrollment expected entry changed"));
             }
             let prepared = PreparedCatalogCommit::try_from_validated_parts(
                 CatalogCommitParts {
@@ -2136,9 +2128,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
             {
                 if object.data != bytes {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "immutable maintenance object has different bytes".into(),
-                    ));
+                    return Err(error::conflict("immutable maintenance object has different bytes"));
                 }
                 fence.ensure_held()?;
                 return CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &object);
@@ -2183,7 +2173,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || result.text_retry_generation != job.text_retry_generation
                 || result.resource != job.resource
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance result belongs to another execution".into()));
+                return Err(error::conflict("maintenance result belongs to another execution"));
             }
             if result.effect == VectorMaintenanceResultEffect::PartialRecovered {
                 return Err(maintenance_error(
@@ -2244,7 +2234,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .ok_or_else(|| TableCatalogStoreError::NotFound("maintenance publication head".into()))?;
                 let entry: TableEntry = serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                 if CatalogHead::from_vector_entry(&entry)?.resource_identity() != guard.lease().resource() {
-                    return Err(TableCatalogStoreError::Conflict("maintenance publication resource changed".into()));
+                    return Err(error::conflict("maintenance publication resource changed"));
                 }
                 self.maintenance_verify_stages(&entry, job, &result.stages).await?;
             }
@@ -2270,11 +2260,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if log.commit_id != stage.commit_id
                 || stage.candidate.as_ref() != log.vector_commit_binding.as_ref().map(|b| &b.candidate_metadata)
             {
-                return Err(TableCatalogStoreError::Conflict("publication stage differs from its log".into()));
+                return Err(error::conflict("publication stage differs from its log"));
             }
             if job.kind == VectorMaintenanceKind::TextBuild {
                 if log.status != CommitLogStatus::Committed || log.operation != "text-build" {
-                    return Err(TableCatalogStoreError::Conflict("text build publication is not finalized".into()));
+                    return Err(error::conflict("text build publication is not finalized"));
                 }
                 let base = job
                     .input
@@ -2288,9 +2278,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     continue;
                 }
                 if entry.generation <= next.generation {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "text build successor differs from the current head".into(),
-                    ));
+                    return Err(error::conflict("text build successor differs from the current head"));
                 }
             }
             historical.push(log);
@@ -2299,9 +2287,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let records = self.read_table_commit_logs(entry).await?;
             let history = TableCommitHistoryIndex::new(entry, records.iter().map(|(_, log)| log));
             if !historical.iter().all(|log| history.proves_committed(log)) {
-                return Err(TableCatalogStoreError::Conflict(
-                    "publication stage is not proven by complete Catalog history".into(),
-                ));
+                return Err(error::conflict("publication stage is not proven by complete Catalog history"));
             }
         }
         Ok(())
@@ -2340,7 +2326,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         observed: &VectorMaintenanceResourceSnapshot,
         current: &VectorMaintenanceResourceSnapshot,
     ) -> TableCatalogStoreResult<()> {
-        let changed = || TableCatalogStoreError::Conflict("NoWork observation changed".into());
+        let changed = || error::conflict("NoWork observation changed");
         if !matches!(job.kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc)
             || observed.state != VectorMaintenanceResourceState::Deleted
             || current.state != VectorMaintenanceResourceState::Deleted
@@ -2413,10 +2399,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 {
                     return Ok(current);
                 }
-                return Err(TableCatalogStoreError::Conflict("maintenance finish revision changed".into()));
+                return Err(error::conflict("maintenance finish revision changed"));
             }
             if current.job.state != VectorMaintenanceJobState::Running {
-                return Err(TableCatalogStoreError::Conflict("maintenance finish state changed".into()));
+                return Err(error::conflict("maintenance finish state changed"));
             }
             let mut next = current.job.clone();
             let now = OffsetDateTime::now_utc();
@@ -2429,7 +2415,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .await?;
                     if live != *observed {
                         if reason != VectorMaintenanceNoWorkReason::Superseded {
-                            return Err(TableCatalogStoreError::Conflict("NoWork observation changed".into()));
+                            return Err(error::conflict("NoWork observation changed"));
                         }
                         self.verify_superseded_gc(&next, &observed, &live).await?;
                     }
@@ -2482,7 +2468,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("maintenance job".into()))?;
             if observed != current {
-                return Err(TableCatalogStoreError::Conflict("maintenance finish raced another update".into()));
+                return Err(error::conflict("maintenance finish raced another update"));
             }
             let mut fence = fence;
             fence.extend_signals([lock.lock_lost_signal()]);
@@ -2677,19 +2663,19 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                 intent.validate()?;
                 if intent.table_id != resource.table_id().as_str() || intent.bucket.to_handle()? != *bucket {
-                    return Err(TableCatalogStoreError::Conflict("source delete identity mismatch".into()));
+                    return Err(error::conflict("source delete identity mismatch"));
                 }
             } else if key.starts_with(&format!("{prefix}jobs/")) {
                 let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&object.data)?;
                 if job.resource.identity()? != *resource || key != self.paths.vector_maintenance_job_path(resource, job.job_id)? {
-                    return Err(TableCatalogStoreError::Conflict("source job identity mismatch".into()));
+                    return Err(error::conflict("source job identity mismatch"));
                 }
             } else if key.starts_with(&format!("{prefix}authorizations/")) {
                 let auth = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;
                 if auth.resource.identity()? != *resource
                     || key != format!("{prefix}authorizations/{}.json", table_catalog_path_hash(&auth.retirement_id.to_string()))
                 {
-                    return Err(TableCatalogStoreError::Conflict("source retirement identity mismatch".into()));
+                    return Err(error::conflict("source retirement identity mismatch"));
                 }
             } else if key.starts_with(&format!("{prefix}progress/")) {
                 let progress = decode_vector_maintenance_record::<VectorRetirementProgressV1>(&object.data)?;
@@ -2697,9 +2683,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     || progress.state != VectorRetirementProgressState::Completed
                     || key != format!("{prefix}progress/{}.json", table_catalog_path_hash(&progress.retirement_id.to_string()))
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "source progress is not the exact completed retirement".into(),
-                    ));
+                    return Err(error::conflict("source progress is not the exact completed retirement"));
                 }
             } else {
                 let intent: VectorIndexCreateIntentV1 = serde_json::from_slice(&object.data)
@@ -2714,7 +2698,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             .paths
                             .vector_create_intent_path(resource.storage_bucket_id(), &namespace, &name)
                 {
-                    return Err(TableCatalogStoreError::Conflict("source create identity mismatch".into()));
+                    return Err(error::conflict("source create identity mismatch"));
                 }
             }
             let sha = hex_simd::encode_to_string(Sha256::digest(&object.data), hex_simd::AsciiCase::Lower);
@@ -2893,7 +2877,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || self.vector_bucket.as_ref() != Some(bucket)
                 || cursor.is_some_and(|c| &c.bucket != bucket)
             {
-                return Err(TableCatalogStoreError::Conflict("maintenance discovery bucket changed".into()));
+                return Err(error::conflict("maintenance discovery bucket changed"));
             }
             let phase = cursor.map_or(VectorMaintenanceResourceDiscoveryPhase::Entries, |c| c.phase);
             let prefix = match phase {
@@ -2990,7 +2974,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             != object.key
                             || head.resource_identity().vector_bucket() != Some(bucket)
                         {
-                            return Err(TableCatalogStoreError::Conflict("discovered Vector entry identity mismatch".into()));
+                            return Err(error::conflict("discovered Vector entry identity mismatch"));
                         }
                         if entry.state != TableCatalogEntryState::Active {
                             after = Some(object.key);
@@ -3019,7 +3003,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                 .vector_create_intent_path(bucket.storage_bucket_id().as_str(), &namespace, &name)
                                 != object.key
                         {
-                            return Err(TableCatalogStoreError::Conflict("discovered create intent identity mismatch".into()));
+                            return Err(error::conflict("discovered create intent identity mismatch"));
                         }
                         if matches!(intent.phase, VectorIndexCreatePhase::Published | VectorIndexCreatePhase::Aborted) {
                             after = Some(object.key);
@@ -3053,7 +3037,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                 .vector_delete_intent_path(bucket.storage_bucket_id().as_str(), &intent.table_id)
                                 != object.key
                         {
-                            return Err(TableCatalogStoreError::Conflict("discovered delete intent identity mismatch".into()));
+                            return Err(error::conflict("discovered delete intent identity mismatch"));
                         }
                         VectorMaintenanceResourceSnapshot {
                             resource: head.resource_identity().clone(),
@@ -3113,7 +3097,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let limit = maintenance_discovery_limit(limit)?;
             let bucket = self.maintenance_bucket(resource)?;
             if cursor.is_some_and(|c| c.resource != *resource) {
-                return Err(TableCatalogStoreError::Conflict("maintenance job discovery resource changed".into()));
+                return Err(error::conflict("maintenance job discovery resource changed"));
             }
             let prefix = format!("{}jobs/", self.paths.vector_maintenance_prefix(resource)?);
             let mut after = cursor.and_then(|c| c.continuation.clone());
@@ -3172,7 +3156,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if job.resource.identity()? != *resource
                     || object.key != self.paths.vector_maintenance_job_path(resource, job.job_id)?
                 {
-                    return Err(TableCatalogStoreError::Conflict("discovered job identity mismatch".into()));
+                    return Err(error::conflict("discovered job identity mismatch"));
                 }
                 if !budget.try_start_call() {
                     return Ok(VectorMaintenanceJobPage {
@@ -3312,14 +3296,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         )
                         .await;
                 }
-                return Err(TableCatalogStoreError::Conflict("deleted enrollment already changed".into()));
+                return Err(error::conflict("deleted enrollment already changed"));
             }
             if &reference != expected_intent
                 || intent.bucket.to_handle()? != *bucket
                 || intent.table_id != resource.table_id().as_str()
                 || !matches!(intent.phase, VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete)
             {
-                return Err(TableCatalogStoreError::Conflict("deleted enrollment expected intent changed".into()));
+                return Err(error::conflict("deleted enrollment expected intent changed"));
             }
             self.verify_vector_deleted_history(&intent, None).await?;
             let VectorIndexDeleteIntent::V1(deletion) = intent else {
@@ -3398,7 +3382,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
             if job.job.kind != VectorMaintenanceKind::CreateRecovery || job.job.state != VectorMaintenanceJobState::Running {
-                return Err(TableCatalogStoreError::Conflict("creation recovery requires its running task".into()));
+                return Err(error::conflict("creation recovery requires its running task"));
             }
             let source = job
                 .job
@@ -3416,7 +3400,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
             intent.validate()?;
             if intent.resource_identity()? != guard.lease().resource {
-                return Err(TableCatalogStoreError::Conflict("creation recovery identity mismatch".into()));
+                return Err(error::conflict("creation recovery identity mismatch"));
             }
             let bucket = self.maintenance_bucket(&guard.lease().resource)?.clone();
             let lifecycle = self
@@ -3440,7 +3424,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if result.0.resource_identity() != dispatch.lease().resource()
                     || result.0.create_id().as_str() != intent.create_id
                 {
-                    return Err(TableCatalogStoreError::Conflict("creation recovery reservation changed".into()));
+                    return Err(error::conflict("creation recovery reservation changed"));
                 }
                 dispatch.check_held()?;
                 Ok(result)
@@ -3455,7 +3439,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
             if job.job.kind != VectorMaintenanceKind::DeleteRecovery || job.job.state != VectorMaintenanceJobState::Running {
-                return Err(TableCatalogStoreError::Conflict("deletion recovery requires its running task".into()));
+                return Err(error::conflict("deletion recovery requires its running task"));
             }
             let source = job
                 .job
@@ -3474,7 +3458,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if intent.bucket.to_handle()? != *self.maintenance_bucket(&guard.lease().resource)?
                 || intent.table_id != guard.lease().resource.table_id().as_str()
             {
-                return Err(TableCatalogStoreError::Conflict("deletion recovery identity mismatch".into()));
+                return Err(error::conflict("deletion recovery identity mismatch"));
             }
             let bucket = self.maintenance_bucket(&guard.lease().resource)?.clone();
             let lifecycle = self
