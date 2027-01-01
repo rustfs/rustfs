@@ -124,15 +124,10 @@ impl VectorMaintenanceLeaseToken {
         Self::from_job(job)
     }
     fn from_job(job: &VectorMaintenanceJobV1) -> TableCatalogStoreResult<Self> {
-        let lease = job
-            .lease()
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("job has no lease".into()))?;
+        let lease = job.lease().as_ref().ok_or_else(|| error::invalid("job has no lease"))?;
         let bytes = hex_simd::decode_to_vec(lease.claim_digest_sha256().as_bytes())
             .map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
-        let digest: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid claim digest length".into()))?;
+        let digest: [u8; 32] = bytes.try_into().map_err(|_| error::invalid("invalid claim digest length"))?;
         Ok(Self {
             resource: job.resource().identity()?,
             job_id: *job.job_id(),
@@ -174,7 +169,7 @@ impl VectorMaintenanceWorker {
         execution_identity: VectorMaintenanceExecutionIdentityV1,
     ) -> TableCatalogStoreResult<Self> {
         if worker_id.is_empty() || worker_id.len() > 4096 || worker_id.chars().any(char::is_control) || worker_boot_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid("invalid maintenance worker identity".into()));
+            return Err(error::invalid("invalid maintenance worker identity"));
         }
         execution_identity.validate()?;
         Ok(Self {
@@ -432,7 +427,7 @@ page_getters!(VectorMaintenanceJobPage, VectorMaintenanceJobSnapshot, VectorMain
 impl TableCatalogObjectPaths {
     pub(crate) fn vector_maintenance_prefix(&self, resource: &CatalogResourceIdentity) -> TableCatalogStoreResult<String> {
         if self.scope != CatalogScope::Vector || resource.format() != CatalogFormat::Lance {
-            return Err(TableCatalogStoreError::Invalid("maintenance requires Vector scope".into()));
+            return Err(error::invalid("maintenance requires Vector scope"));
         }
         Ok(format!(
             "{}resources/{}/maintenance/v1/",
@@ -446,7 +441,7 @@ impl TableCatalogObjectPaths {
         job_id: Uuid,
     ) -> TableCatalogStoreResult<String> {
         if job_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid("nil maintenance job ID".into()));
+            return Err(error::invalid("nil maintenance job ID"));
         }
         Ok(format!(
             "{}jobs/{}.json",
@@ -481,7 +476,7 @@ impl VectorMaintenanceHeadV1 {
             binding: entry
                 .vector_head_binding
                 .clone()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("missing Vector head binding".into()))?,
+                .ok_or_else(|| error::invalid("missing Vector head binding"))?,
             maintenance: entry.vector_maintenance_binding.clone(),
         };
         value.validate()?;

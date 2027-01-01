@@ -124,9 +124,7 @@ fn maintenance_rename_data(
     data: &serde_json::Value,
 ) -> TableCatalogStoreResult<serde_json::Value> {
     if !maintenance_rename_suffix_is_valid(suffix) {
-        return Err(TableCatalogStoreError::Invalid(
-            "unexpected table maintenance rename object path".to_string(),
-        ));
+        return Err(error::invalid("unexpected table maintenance rename object path"));
     }
     if suffix == MAINTENANCE_CONFIG_FILE {
         let config = serde_json::from_value::<TableMaintenanceConfig>(data.clone())
@@ -142,9 +140,7 @@ fn maintenance_rename_data(
     if suffix.starts_with(&format!("{MAINTENANCE_JOB_ROOT}/"))
         && suffix != format!("{MAINTENANCE_JOB_ROOT}/{}.json", table_catalog_path_hash(&report.job.job_id))
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "maintenance rename job does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("maintenance rename job does not match its object path"));
     }
     // Preserve every report field, including audit records and unknown additive fields.
     // Only catalog owner identifiers change; physical locations and generations do not.
@@ -158,9 +154,7 @@ fn maintenance_rename_data(
             || owner.get("table").and_then(serde_json::Value::as_str) != Some(entry.table.as_str())
             || owner.get("table_id").and_then(serde_json::Value::as_str) != Some(entry.table_id.as_str())
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "maintenance rename nested report owner does not match its table".to_string(),
-            ));
+            return Err(error::invalid("maintenance rename nested report owner does not match its table"));
         }
         owner["namespace"] = serde_json::Value::String(destination.namespace.clone());
         owner["table"] = serde_json::Value::String(destination.table.clone());
@@ -205,9 +199,7 @@ pub fn validate_table_bucket_entry_object(
 ) -> TableCatalogStoreResult<()> {
     paths.validate_bucket_entry(entry)?;
     if paths.table_bucket_entry_path(&entry.table_bucket) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table bucket entry identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog table bucket entry identity does not match its object path"));
     }
     Ok(())
 }
@@ -219,9 +211,7 @@ pub fn validate_namespace_entry_object(
 ) -> TableCatalogStoreResult<()> {
     let namespace = validate_namespace_entry_identity(entry)?;
     if paths.namespace_entry_path(&entry.table_bucket, &namespace) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog namespace entry identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog namespace entry identity does not match its object path"));
     }
     Ok(())
 }
@@ -235,9 +225,7 @@ pub fn validate_table_entry_object(
     let namespace = parse_namespace_for_store(&entry.namespace)?;
     let table = paths.parse_name(&entry.table)?;
     if paths.table_entry_path(&entry.table_bucket, &namespace, &table) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table entry identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog table entry identity does not match its object path"));
     }
     Ok(namespace)
 }
@@ -255,14 +243,10 @@ pub(super) fn validate_table_rename_intent_object(
         || intent.created_at.is_empty()
         || intent.updated_at.is_empty()
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table rename intent has invalid required fields".to_string(),
-        ));
+        return Err(error::invalid("catalog table rename intent has invalid required fields"));
     }
     if paths.table_rename_intent_path(&intent.table_bucket, &intent.rename_id) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table rename intent identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog table rename intent identity does not match its object path"));
     }
     validate_table_entry_version_and_id(&intent.source)?;
     validate_table_entry_version_and_id(&intent.destination)?;
@@ -271,9 +255,7 @@ pub(super) fn validate_table_rename_intent_object(
         || intent.source.state != TableCatalogEntryState::Active
         || intent.destination.state != TableCatalogEntryState::Active
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table rename intent has invalid table ownership or state".to_string(),
-        ));
+        return Err(error::invalid("catalog table rename intent has invalid table ownership or state"));
     }
     let mut expected_destination = intent.source.clone();
     expected_destination.namespace.clone_from(&intent.destination.namespace);
@@ -283,8 +265,8 @@ pub(super) fn validate_table_rename_intent_object(
         || intent.destination.updated_at.as_deref() != Some(intent.created_at.as_str())
         || (intent.source.namespace == intent.destination.namespace && intent.source.table == intent.destination.table)
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog table rename intent changes fields other than the table identifier and update time".to_string(),
+        return Err(error::invalid(
+            "catalog table rename intent changes fields other than the table identifier and update time",
         ));
     }
     Ok(())
@@ -310,9 +292,7 @@ pub(super) fn validate_view_entry_object(
     let namespace = parse_namespace_for_store(&entry.namespace)?;
     let view = parse_table_for_store(&entry.view)?;
     if paths.view_entry_path(&entry.table_bucket, &namespace, &view) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog view entry identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog view entry identity does not match its object path"));
     }
     Ok(namespace)
 }
@@ -326,9 +306,7 @@ pub(super) fn validate_commit_log_entry_object(
 ) -> TableCatalogStoreResult<()> {
     paths.validate_commit_entry(entry, table_bucket, table_id)?;
     if entry.table_id != table_id || paths.commit_log_entry_path(table_bucket, table_id, &entry.commit_id) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog commit log identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog commit log identity does not match its object path"));
     }
     Ok(())
 }
@@ -344,11 +322,9 @@ pub(super) fn validate_commit_idempotency_entry_object(
     let idempotency_key = entry
         .idempotency_key
         .as_deref()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("catalog commit idempotency index has no idempotency key".to_string()))?;
+        .ok_or_else(|| error::invalid("catalog commit idempotency index has no idempotency key"))?;
     if entry.table_id != table_id || paths.commit_idempotency_entry_path(table_bucket, table_id, idempotency_key) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog commit idempotency identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog commit idempotency identity does not match its object path"));
     }
     Ok(())
 }
@@ -362,9 +338,7 @@ pub(super) fn validate_external_catalog_bridge_entry_object(
     let namespace = parse_namespace_for_store(&entry.namespace)?;
     let table = parse_table_for_store(&entry.table)?;
     if paths.external_catalog_bridge_path(&entry.table_bucket, &namespace, &table) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "external catalog bridge identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("external catalog bridge identity does not match its object path"));
     }
     Ok(())
 }
@@ -382,9 +356,7 @@ pub fn validate_table_maintenance_report_owner(
         || report.job.table != table.as_str()
         || report.job.table_id != table_id
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "table maintenance report identity does not match its catalog owner".to_string(),
-        ));
+        return Err(error::invalid("table maintenance report identity does not match its catalog owner"));
     }
     Ok(())
 }
@@ -406,9 +378,7 @@ pub fn validate_table_maintenance_report_path(
         _ => paths.table_maintenance_job_path(bucket, &namespace, &table, &job.table_id, &job.job_id),
     };
     if job.table_id.is_empty() || key != expected {
-        return Err(TableCatalogStoreError::Invalid(
-            "maintenance report does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("maintenance report does not match its object path"));
     }
     Ok(())
 }
@@ -420,9 +390,7 @@ pub fn validate_table_warehouse_index_entry_object(
 ) -> TableCatalogStoreResult<()> {
     validate_catalog_entry_version("warehouse index", index.version)?;
     if paths.warehouse_index_entry_path(&index.table_bucket, &index.warehouse_object_prefix) != object {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog warehouse index identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("catalog warehouse index identity does not match its object path"));
     }
     Ok(())
 }
@@ -438,9 +406,7 @@ pub fn table_warehouse_index_state_ready(
         )));
     }
     if state.table_bucket != table_bucket {
-        return Err(TableCatalogStoreError::Invalid(
-            "warehouse index state identity does not match its object path".to_string(),
-        ));
+        return Err(error::invalid("warehouse index state identity does not match its object path"));
     }
     Ok(state.version == TABLE_WAREHOUSE_INDEX_STATE_VERSION && state.state == TableCatalogEntryState::Active)
 }
@@ -572,7 +538,7 @@ where
     pub fn for_vector_scope(backend: B, bucket: BucketHandle) -> BoxFuture<'static, TableCatalogStoreResult<Self>> {
         Box::pin(async move {
             if bucket.kind() != BucketKind::Vector {
-                return Err(TableCatalogStoreError::Invalid("Vector catalog requires a Vector bucket".to_string()));
+                return Err(error::invalid("Vector catalog requires a Vector bucket"));
             }
             backend.revalidate_bucket_handle(&bucket).await?;
             Ok(Self::for_vector_handle_unchecked(backend, TableCatalogObjectPaths::for_vector(), bucket))
@@ -768,9 +734,7 @@ where
                 let page = match prefix {
                     Some(VectorIndexListPrefix::Unmatchable) => {
                         if cursor.is_some() {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "page cursor does not match this vector index list operation".to_string(),
-                            ));
+                            return Err(error::invalid("page cursor does not match this vector index list operation"));
                         }
                         VectorIndexCatalogListPage {
                             entries: Vec::new(),
@@ -828,9 +792,7 @@ where
             if let Some(cursor) = cursor
                 && (!cursor.starts_with(&scan_prefix) || upper_bound.as_deref().is_some_and(|upper| cursor >= upper))
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "page cursor does not match this vector index list operation".to_string(),
-                ));
+                return Err(error::invalid("page cursor does not match this vector index list operation"));
             }
 
             let mut entries = Vec::with_capacity(limit.get());
@@ -867,9 +829,7 @@ where
                 }
                 last_in_range_path = Some(object.clone());
                 let Some(relative) = object.strip_prefix(&table_entries_prefix) else {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog table entry object is outside its table entries prefix".to_string(),
-                    ));
+                    return Err(error::invalid("catalog table entry object is outside its table entries prefix"));
                 };
                 let Some(candidate_name) = relative.strip_suffix(&entry_suffix) else {
                     skipped_objects += 1;
@@ -905,9 +865,7 @@ where
                 if let Some(index_prefix) = index_prefix
                     && !index_prefix.matches(&entry.table)
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog vector index entry name contradicts its prefixed object path".to_string(),
-                    ));
+                    return Err(error::invalid("catalog vector index entry name contradicts its prefixed object path"));
                 }
                 if entry.state != TableCatalogEntryState::Active {
                     skipped_objects += 1;
@@ -952,7 +910,7 @@ where
             let actual = entry
                 .vector_bucket_binding
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector bucket binding is required".to_string()))?
+                .ok_or_else(|| error::invalid("Vector bucket binding is required"))?
                 .to_handle()?;
             if &actual != self.vector_bucket_for(&entry.table_bucket)? {
                 return Err(TableCatalogStoreError::Conflict("stored Vector bucket identity changed".to_string()));
@@ -1186,9 +1144,7 @@ where
         Box::pin(async move {
             let cursor = catalog_list_cursor(cursor, OBJECT_CATALOG_LIST_CURSOR_PREFIX)?;
             if cursor.is_some_and(|cursor| !cursor.starts_with(prefix)) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "page cursor does not match this table catalog list operation".to_string(),
-                ));
+                return Err(error::invalid("page cursor does not match this table catalog list operation"));
             }
 
             let scan_limit = NonZeroUsize::new(TABLE_CATALOG_LIST_MAX_KEYS)
@@ -1491,9 +1447,7 @@ where
             };
             let mut scan_cursor = catalog_list_cursor(cursor, OBJECT_CATALOG_LIST_CURSOR_PREFIX)?.map(str::to_string);
             if scan_cursor.as_ref().is_some_and(|cursor| !cursor.starts_with(&scan_prefix)) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "page cursor does not match this namespace child list operation".to_string(),
-                ));
+                return Err(error::invalid("page cursor does not match this namespace child list operation"));
             }
             let scan_limit = NonZeroUsize::new(TABLE_CATALOG_LIST_MAX_KEYS)
                 .ok_or_else(|| TableCatalogStoreError::Internal("catalog object scan limit must be positive".to_string()))?;
@@ -1510,9 +1464,7 @@ where
 
                 for object in page.objects {
                     let Some(relative) = object.strip_prefix(&scan_prefix) else {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "catalog namespace child object is outside its list prefix".to_string(),
-                        ));
+                        return Err(error::invalid("catalog namespace child object is outside its list prefix"));
                     };
                     let Some((segment, _)) = relative.split_once('/') else {
                         continue;
@@ -1623,22 +1575,18 @@ where
                     .list_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), limit)
                     .await?;
                 if page.objects.len() > limit.get() || (page.is_truncated && page.objects.is_empty()) {
-                    return Err(TableCatalogStoreError::Invalid("invalid maintenance rename listing page".to_string()));
+                    return Err(error::invalid("invalid maintenance rename listing page"));
                 }
                 for object in page.objects {
                     if cursor.as_ref().is_some_and(|cursor| object <= *cursor) {
-                        return Err(TableCatalogStoreError::Invalid("maintenance rename listing did not advance".to_string()));
+                        return Err(error::invalid("maintenance rename listing did not advance"));
                     }
                     let suffix = object
                         .strip_prefix(&prefix)
                         .filter(|suffix| maintenance_rename_suffix_is_valid(suffix))
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("maintenance rename listing escaped its owner paths".to_string())
-                        })?;
+                        .ok_or_else(|| error::invalid("maintenance rename listing escaped its owner paths"))?;
                     if objects.len() >= TABLE_MAINTENANCE_RENAME_MAX_OBJECTS {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "maintenance rename object count exceeds its limit".to_string(),
-                        ));
+                        return Err(error::invalid("maintenance rename object count exceeds its limit"));
                     }
                     let value = self
                         .backend
@@ -1651,9 +1599,7 @@ where
                         })?;
                     total_bytes = total_bytes.saturating_add(value.data.len());
                     if total_bytes > TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_BYTES {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "maintenance rename content exceeds its byte limit".to_string(),
-                        ));
+                        return Err(error::invalid("maintenance rename content exceeds its byte limit"));
                     }
                     let etag = value
                         .etag
@@ -1706,9 +1652,7 @@ where
                 || intent.source_objects.len() > TABLE_MAINTENANCE_RENAME_MAX_OBJECTS
                 || intent.destination_etags.len() > TABLE_MAINTENANCE_RENAME_MAX_OBJECTS
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "invalid maintenance rename intent identity, version, or count".to_string(),
-                ));
+                return Err(error::invalid("invalid maintenance rename intent identity, version, or count"));
             }
             maintenance_rename_prefix(&intent.source)?;
             maintenance_rename_prefix(&intent.destination)?;
@@ -1722,9 +1666,7 @@ where
                     || size > TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_OBJECT_SIZE
                     || total_bytes > TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_BYTES
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "maintenance rename intent object exceeds its limits".to_string(),
-                    ));
+                    return Err(error::invalid("maintenance rename intent object exceeds its limits"));
                 }
                 maintenance_rename_data(&intent.source, &intent.destination, suffix, &value.data)?;
             }
@@ -1733,9 +1675,7 @@ where
                 .iter()
                 .any(|(suffix, etag)| !maintenance_rename_suffix_is_valid(suffix) || etag.is_empty())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "invalid maintenance rename destination watermark".to_string(),
-                ));
+                return Err(error::invalid("invalid maintenance rename destination watermark"));
             }
             Ok(Some((intent, etag)))
         })
@@ -1782,9 +1722,7 @@ where
                     TableCatalogStoreError::Internal(format!("failed to serialize maintenance rename intent: {err}"))
                 })?;
                 if data.len() > TABLE_CATALOG_BACKUP_MAX_SIZE {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "maintenance rename intent exceeds its byte limit".to_string(),
-                    ));
+                    return Err(error::invalid("maintenance rename intent exceeds its byte limit"));
                 }
                 self.backend
                     .put_object_fenced(self.catalog_bucket(), &object, data, TableCatalogPutPrecondition::IfAbsent, fence)
@@ -2359,13 +2297,13 @@ where
                 .strip_prefix(&prefix)
                 .and_then(|suffix| suffix.split_once('/'))
                 .map(|(directory, _)| directory)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("invalid catalog bucket object path".to_string()))?;
+                .ok_or_else(|| error::invalid("invalid catalog bucket object path"))?;
             *cursor = Some(format!("{prefix}{directory}/\u{10ffff}"));
             let entry_object = format!("{prefix}{directory}/{TABLE_BUCKET_ENTRY_FILE}");
             let (entry, _) = self
                 .read_entry::<TableBucketEntry>(self.catalog_bucket(), &entry_object)
                 .await?
-                .ok_or_else(|| TableCatalogStoreError::Invalid("catalog bucket entry missing during discovery".to_string()))?;
+                .ok_or_else(|| error::invalid("catalog bucket entry missing during discovery"))?;
             validate_table_bucket_entry_object(&self.paths, &entry_object, &entry)?;
             Ok(Some(entry))
         })
@@ -2451,9 +2389,7 @@ where
             };
             validate_table_rename_intent_object(&self.paths, &intent_object, &intent)?;
             if intent.table_bucket != table_bucket || intent.rename_id != rename_id {
-                return Err(TableCatalogStoreError::Invalid(
-                    "active table rename does not belong to its table bucket fence".to_string(),
-                ));
+                return Err(error::invalid("active table rename does not belong to its table bucket fence"));
             }
             if bucket_entry.state != TableCatalogEntryState::Active {
                 return Err(TableCatalogStoreError::Conflict(format!(
@@ -4109,7 +4045,7 @@ where
                 } else {
                     let head = CatalogHead::from_vector_entry(&entry)?;
                     if entry.generation != 1 {
-                        return Err(TableCatalogStoreError::Invalid("initial Vector generation must be one".to_string()));
+                        return Err(error::invalid("initial Vector generation must be one"));
                     }
                     if head.resource_identity().vector_bucket() != Some(self.vector_bucket_for(&entry.table_bucket)?) {
                         return Err(TableCatalogStoreError::Conflict("initial Vector head bucket binding changed".to_string()));
@@ -4123,9 +4059,7 @@ where
                     let limit = usize::try_from(head.metadata().content_length())
                         .ok()
                         .and_then(|size| size.checked_add(1))
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("initial metadata size exceeds address space".to_string())
-                        })?;
+                        .ok_or_else(|| error::invalid("initial metadata size exceeds address space"))?;
                     let object = self
                         .backend
                         .read_managed_candidate(
@@ -5079,14 +5013,12 @@ where
                     .list_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), limit)
                     .await?;
                 if page.objects.len() > limit.get() || (page.is_truncated && page.objects.is_empty()) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "invalid maintenance scheduler history listing page".to_string(),
-                    ));
+                    return Err(error::invalid("invalid maintenance scheduler history listing page"));
                 }
                 for object in page.objects {
                     if !object.starts_with(&prefix) || cursor.as_ref().is_some_and(|cursor| object <= *cursor) {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "maintenance scheduler history listing escaped its prefix or did not advance".to_string(),
+                        return Err(error::invalid(
+                            "maintenance scheduler history listing escaped its prefix or did not advance",
                         ));
                     }
                     if objects.len() == TABLE_MAINTENANCE_SCHEDULER_HISTORY_MAX_OBJECTS {
@@ -5147,9 +5079,7 @@ where
                         .table_maintenance_job_path(table_bucket, namespace, table, table_id, &report.job.job_id)
                         != *object
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "table maintenance report identity does not match its object path".to_string(),
-                        ));
+                        return Err(error::invalid("table maintenance report identity does not match its object path"));
                     }
                     reports.push(table_maintenance_report_with_recommended_actions(report));
                 } else if require_present {
@@ -6295,9 +6225,7 @@ where
                     )));
                 }
                 if !is_valid_table_metadata_location_for_entry(&source, &source.metadata_location) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "current metadata location must be inside the table metadata directory".to_string(),
-                    ));
+                    return Err(error::invalid("current metadata location must be inside the table metadata directory"));
                 }
                 let destination_etag = match self
                     .read_table_with_etag_unlocked(table_bucket, &destination_namespace, &destination_table)
@@ -6719,9 +6647,7 @@ where
             ));
         }
         if table_bucket.is_empty() {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency table_bucket must not be empty".to_string(),
-            ));
+            return Err(error::invalid("REST idempotency table_bucket must not be empty"));
         }
         crate::validate_rest_idempotency_principal_scope(principal_scope)?;
         let idempotency_key = parse_iceberg_rest_idempotency_key(idempotency_key)?;
@@ -6783,9 +6709,7 @@ where
             || receipt.principal_scope != lease_principal_scope
             || receipt.idempotency_key != lease_key
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency receipt identity does not match acquired lease".to_string(),
-            ));
+            return Err(error::invalid("REST idempotency receipt identity does not match acquired lease"));
         }
         let object =
             self.paths
@@ -6915,7 +6839,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let bucket = head
                 .resource_identity()
                 .vector_bucket()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history requires a Vector identity".to_string()))?;
+                .ok_or_else(|| error::invalid("Vector history requires a Vector identity"))?;
             if self.vector_bucket_for(bucket.storage_bucket_id().as_str())? != bucket {
                 return Err(TableCatalogStoreError::Conflict("Vector history belongs to another bucket".to_string()));
             }
@@ -7036,8 +6960,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .await?
                 };
                 let _gc_guard = if self.paths.scope == CatalogScope::Vector && operation_guard.is_none() {
-                    let prepared = supplied
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector commit requires prepared metadata".into()))?;
+                    let prepared = supplied.ok_or_else(|| error::invalid("Vector commit requires prepared metadata"))?;
                     Some(
                         self.backend
                             .acquire_read_lock(
@@ -7074,12 +6997,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 // Keep its result until after the existing replay and complete expected-head checks.
                 let vector_candidate = if self.paths.scope == CatalogScope::Vector {
                     let candidate = supplied
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector commit requires prepared metadata".into()))?
+                        .ok_or_else(|| error::invalid("Vector commit requires prepared metadata"))?
                         .candidate_metadata();
                     let limit = usize::try_from(candidate.content_length())
                         .ok()
                         .and_then(|size| size.checked_add(1))
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("candidate length exceeds address space".into()))?;
+                        .ok_or_else(|| error::invalid("candidate length exceeds address space"))?;
                     Some(
                         self.backend
                             .read_managed_candidate(
@@ -7275,9 +7198,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                     .is_some_and(|commit_id| commit_id.as_str() == existing.commit_id)
                             });
                             if matches!(existing.status, CommitLogStatus::Committed) && !committed {
-                                return Err(TableCatalogStoreError::Invalid(
-                                    "Vector committed record is detached from the current history".to_string(),
-                                ));
+                                return Err(error::invalid("Vector committed record is detached from the current history"));
                             }
                             committed
                         } else {
@@ -7397,9 +7318,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             .vector_resource_mutation()
                             .is_some_and(|m| m.kind() == VectorResourceMutationKind::Dataset)
                     {
-                        let guard = operation_guard.ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("v4 Dataset publication requires its reference guard".into())
-                        })?;
+                        let guard = operation_guard
+                            .ok_or_else(|| error::invalid("v4 Dataset publication requires its reference guard"))?;
                         self.validate_prepared_retirement_proof(guard, &prepared, &current)?;
                     }
                     let head = CatalogHead::from_vector_entry(&current)?;
@@ -7411,7 +7331,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let limit = usize::try_from(candidate.content_length())
                     .ok()
                     .and_then(|size| size.checked_add(1))
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("candidate length exceeds address space".to_string()))?;
+                    .ok_or_else(|| error::invalid("candidate length exceeds address space"))?;
                 let candidate_object = if self.paths.scope == CatalogScope::Vector {
                     vector_candidate
                         .ok_or_else(|| TableCatalogStoreError::Internal("Vector candidate read was not prepared".into()))??
@@ -7717,10 +7637,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if entry.state != TableCatalogEntryState::Active || entry.namespace != "indexes" {
                 return Err(TableCatalogStoreError::NotFound("active Vector Index namespace".into()));
             }
-            Ok((
-                parent,
-                etag.ok_or_else(|| TableCatalogStoreError::Invalid("Vector parent entry has no ETag".into()))?,
-            ))
+            Ok((parent, etag.ok_or_else(|| error::invalid("Vector parent entry has no ETag"))?))
         })
     }
 
@@ -7979,7 +7896,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return self.finalize_commit_log(commit_path, idempotency_path, committed).await;
             };
             if self.paths.scope != CatalogScope::Vector || committed.status != CommitLogStatus::Committed {
-                return Err(TableCatalogStoreError::Invalid("invalid fenced Vector commit finalization".into()));
+                return Err(error::invalid("invalid fenced Vector commit finalization"));
             }
             for (path, require_existing) in std::iter::once((commit_path, true)).chain(idempotency_path.map(|path| (path, false)))
             {
@@ -7995,15 +7912,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         if current == *committed {
                             continue;
                         }
-                        TableCatalogPutPrecondition::IfMatch(etag.ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("Vector commit receipt has no conditional-write ETag".into())
-                        })?)
+                        TableCatalogPutPrecondition::IfMatch(
+                            etag.ok_or_else(|| error::invalid("Vector commit receipt has no conditional-write ETag"))?,
+                        )
                     }
                     None if !require_existing => TableCatalogPutPrecondition::IfAbsent,
                     None => {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Vector commit log disappeared before finalization".into(),
-                        ));
+                        return Err(error::invalid("Vector commit log disappeared before finalization"));
                     }
                 };
                 self.write_vector_record_fenced(path, committed, precondition, fence).await?;
@@ -8038,9 +7953,7 @@ fn validate_vector_create_intent_object(
     if paths.scope != CatalogScope::Vector
         || paths.vector_create_intent_path(&intent.bucket.storage_bucket_id, &namespace, &name) != object
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector create intent differs from its canonical path".into(),
-        ));
+        return Err(error::invalid("Vector create intent differs from its canonical path"));
     }
     Ok(())
 }
@@ -8054,9 +7967,7 @@ fn validate_vector_delete_intent_object(
     if paths.scope != CatalogScope::Vector
         || paths.vector_delete_intent_path(&intent.bucket.storage_bucket_id, &intent.table_id) != object
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector delete intent differs from its resource path".into(),
-        ));
+        return Err(error::invalid("Vector delete intent differs from its resource path"));
     }
     Ok(())
 }
@@ -8219,7 +8130,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 name: reservation.name,
                 create_id: reservation.create_id,
                 request_id: Uuid::parse_str(&reservation.intent.request_id)
-                    .map_err(|_| TableCatalogStoreError::Invalid("Vector create request ID is invalid".into()))?,
+                    .map_err(|_| error::invalid("Vector create request ID is invalid"))?,
                 definition: reservation.intent.definition,
                 initialization_payload: reservation.initialization_payload,
                 planned_manifest: reservation.planned_manifest,
@@ -8255,10 +8166,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     "Vector creation belongs to another bucket lifetime".into(),
                 ));
             }
-            Ok(Some((
-                intent,
-                etag.ok_or_else(|| TableCatalogStoreError::Invalid("Vector create intent has no ETag".into()))?,
-            )))
+            Ok(Some((intent, etag.ok_or_else(|| error::invalid("Vector create intent has no ETag"))?)))
         })
     }
 
@@ -8312,33 +8220,33 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         versions
                             .len()
                             .checked_sub(2)
-                            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector creation history is incomplete".into()))?,
+                            .ok_or_else(|| error::invalid("Vector creation history is incomplete"))?,
                     )
                     .and_then(CatalogCommittedVersion::commit_id)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Vector creation history has no first commit".into()))?;
+                    .ok_or_else(|| error::invalid("Vector creation history has no first commit"))?;
                 let first = logs
                     .iter()
                     .find(|log| log.commit_id == first_commit_id.as_str())
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial predecessor record is missing".into()))?;
+                    .ok_or_else(|| error::invalid("Vector initial predecessor record is missing"))?;
                 let binding = first
                     .vector_commit_binding
                     .as_ref()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial predecessor has no binding".into()))?;
+                    .ok_or_else(|| error::invalid("Vector initial predecessor has no binding"))?;
                 let mutation = first
                     .vector_resource_mutation
                     .as_ref()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial predecessor has no resource state".into()))?;
+                    .ok_or_else(|| error::invalid("Vector initial predecessor has no resource state"))?;
                 let metadata = CatalogMetadataRef::try_from(
                     binding
                         .expected_metadata
                         .as_ref()
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial metadata is missing".into()))?,
+                        .ok_or_else(|| error::invalid("Vector initial metadata is missing"))?,
                 )?;
                 let descriptor = CatalogFormatDescriptor::try_from(
                     binding
                         .expected_descriptor
                         .as_ref()
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial descriptor is missing".into()))?,
+                        .ok_or_else(|| error::invalid("Vector initial descriptor is missing"))?,
                 )?;
                 let resource = CatalogHead::from_vector_entry(current)?.resource_identity().clone();
                 recovered.metadata_location = metadata.object_key().as_str().to_string();
@@ -8350,9 +8258,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 recovered.updated_at.clone_from(&initial.updated_at);
             }
             if recovered != *initial {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector history does not prove the exact initial publication".into(),
-                ));
+                return Err(error::invalid("Vector history does not prove the exact initial publication"));
             }
             Ok(())
         })
@@ -8479,7 +8385,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             bucket_entry_etag: parent_etag,
                             bucket: parent
                                 .vector_bucket_binding
-                                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector parent has no binding".into()))?,
+                                .ok_or_else(|| error::invalid("Vector parent has no binding"))?,
                             state: parent.state,
                         },
                         expected_name,
@@ -8509,10 +8415,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             let initial = existing
                                 .published_head
                                 .as_ref()
-                                .ok_or_else(|| TableCatalogStoreError::Invalid("completed Vector creation has no head".into()))?;
-                            let (current, _) = current.as_ref().ok_or_else(|| {
-                                TableCatalogStoreError::Invalid("completed Vector creation lost its head".into())
-                            })?;
+                                .ok_or_else(|| error::invalid("completed Vector creation has no head"))?;
+                            let (current, _) = current
+                                .as_ref()
+                                .ok_or_else(|| error::invalid("completed Vector creation lost its head"))?;
                             self.verify_vector_initial_history(current, initial).await?;
                             reservation.published_entry = Some(VectorCatalogEntry::from_entry(initial.clone())?);
                         } else if current.as_ref().is_some_and(|(entry, _)| entry.table_id != existing.table_id)
@@ -8616,9 +8522,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || candidate.content_sha256() != planned.content_sha256()
                 || candidate.body_revision().is_none()
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector initial candidate differs from the reserved bytes".into(),
-                ));
+                return Err(error::invalid("Vector initial candidate differs from the reserved bytes"));
             }
             let store = self.clone();
             let guard = guard.clone();
@@ -8653,7 +8557,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let limit = usize::try_from(prepared.candidate_metadata().content_length())
                     .ok()
                     .and_then(|size| size.checked_add(1))
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("Vector initial candidate exceeds address space".into()))?;
+                    .ok_or_else(|| error::invalid("Vector initial candidate exceeds address space"))?;
                 let mut lifecycle = guard.inner.lifecycle.lock().await;
                 let object = self
                     .backend
@@ -8716,9 +8620,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         && current.table_id == intent.table_id
                     {
                         if intent.candidate.is_none() {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "Vector initial head has no preceding candidate record".into(),
-                            ));
+                            return Err(error::invalid("Vector initial head has no preceding candidate record"));
                         }
                         self.verify_vector_initial_history(current, &initial).await?;
                     } else {
@@ -8740,9 +8642,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             let (saved, saved_etag) = self
                                 .read_vector_create_intent(bucket, guard.namespace(), guard.name())
                                 .await?
-                                .ok_or_else(|| {
-                                    TableCatalogStoreError::Invalid("Vector candidate-ready record disappeared".into())
-                                })?;
+                                .ok_or_else(|| error::invalid("Vector candidate-ready record disappeared"))?;
                             if saved != intent {
                                 return Err(TableCatalogStoreError::Conflict("Vector candidate-ready record changed".into()));
                             }
@@ -8764,9 +8664,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         let (published, _) = self
                             .read_table_with_etag_unlocked(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name())
                             .await?
-                            .ok_or_else(|| {
-                                TableCatalogStoreError::Invalid("Vector initial head disappeared after publication".into())
-                            })?;
+                            .ok_or_else(|| error::invalid("Vector initial head disappeared after publication"))?;
                         if published != initial {
                             return Err(TableCatalogStoreError::Conflict("Vector initial head differs after publication".into()));
                         }
@@ -8851,10 +8749,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     "Vector deletion belongs to another bucket lifetime".into(),
                 ));
             }
-            Ok(Some((
-                intent,
-                etag.ok_or_else(|| TableCatalogStoreError::Invalid("Vector delete intent has no ETag".into()))?,
-            )))
+            Ok(Some((intent, etag.ok_or_else(|| error::invalid("Vector delete intent has no ETag"))?)))
         })
     }
 
@@ -8874,7 +8769,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 Ok(())
             })
             .await?;
-            receipt.ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no exact commit receipt".into()))
+            receipt.ok_or_else(|| error::invalid("Vector deletion has no exact commit receipt"))
         })
     }
 
@@ -8915,7 +8810,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     guard
                         .resource_identity()
                         .vector_bucket()
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no bucket".into()))?,
+                        .ok_or_else(|| error::invalid("Vector deletion has no bucket"))?,
                 )?,
                 namespace: guard.namespace().public_name(),
                 name: guard.name().as_str().into(),
@@ -9058,7 +8953,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let (mut saved, etag) = self
                         .read_vector_delete_intent(bucket, &intent.table_id)
                         .await?
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion intent disappeared".into()))?;
+                        .ok_or_else(|| error::invalid("Vector deletion intent disappeared"))?;
                     if saved.delete_id != intent.delete_id || saved.request_sha256 != intent.request_sha256 {
                         return Err(TableCatalogStoreError::Conflict("Vector deletion identity changed".into()));
                     }
@@ -9126,7 +9021,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .expected_entry
                 .vector_index_definition
                 .clone()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no definition".into()))?;
+                .ok_or_else(|| error::invalid("Vector deletion has no definition"))?;
             let mutation = VectorResourceMutationBindingV1 {
                 version: 1,
                 kind: VectorResourceMutationKind::Delete,
@@ -9262,18 +9157,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                     for object in page.objects {
                         if !object.key.starts_with(&prefix) || cursor.as_ref().is_some_and(|previous| object.key <= *previous) {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "Vector deletion Catalog scan did not advance within its prefix".into(),
-                            ));
+                            return Err(error::invalid("Vector deletion Catalog scan did not advance within its prefix"));
                         }
                         if object.delete_marker || object.version_id.is_some() {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "Vector deletion encountered versioned or deleted Catalog metadata".into(),
-                            ));
+                            return Err(error::invalid("Vector deletion encountered versioned or deleted Catalog metadata"));
                         }
-                        let etag = object.etag.filter(|etag| !etag.is_empty()).ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("Vector deletion Catalog record has no ETag".into())
-                        })?;
+                        let etag = object
+                            .etag
+                            .filter(|etag| !etag.is_empty())
+                            .ok_or_else(|| error::invalid("Vector deletion Catalog record has no ETag"))?;
                         if object.key == parent_path {
                             let data = self
                                 .backend
@@ -9334,7 +9226,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                 }
                 if namespace_etag.is_some() && parent_etag.is_none() {
-                    return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
+                    return Err(error::invalid("Vector namespace has no parent registration"));
                 }
                 self.backend.revalidate_bucket_handle(bucket).await?;
                 fence.ensure_held()?;
@@ -9412,7 +9304,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?;
             if let Some((entry, _)) = decode_catalog_entry::<NamespaceEntry>(&namespace_path, data)? {
                 if !parent_present {
-                    return Err(TableCatalogStoreError::Invalid("Vector namespace has no parent registration".into()));
+                    return Err(error::invalid("Vector namespace has no parent registration"));
                 }
                 validate_namespace_entry_object(&self.paths, &namespace_path, &entry)?;
                 let expected_namespace = canonical_vector_namespace_v1(bucket, &namespace);
@@ -9440,24 +9332,18 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 for object in page.objects {
                     if !object.key.starts_with(&entries_prefix) || cursor.as_ref().is_some_and(|previous| object.key <= *previous)
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Vector deletion Catalog scan did not advance within its prefix".into(),
-                        ));
+                        return Err(error::invalid("Vector deletion Catalog scan did not advance within its prefix"));
                     }
                     if object.delete_marker || object.version_id.is_some() {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Vector deletion encountered versioned or deleted Catalog metadata".into(),
-                        ));
+                        return Err(error::invalid("Vector deletion encountered versioned or deleted Catalog metadata"));
                     }
                     let tail = object
                         .key
                         .strip_prefix(&entries_prefix)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("Vector table entry key escaped its prefix".into()))?;
+                        .ok_or_else(|| error::invalid("Vector table entry key escaped its prefix"))?;
                     let mut parts = tail.split('/');
                     let (Some(raw_name), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "unexpected object path under Vector table entries prefix".into(),
-                        ));
+                        return Err(error::invalid("unexpected object path under Vector table entries prefix"));
                     };
                     let parsed_name =
                         CatalogName::parse(raw_name).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
@@ -9475,9 +9361,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                 || entry.namespace != namespace.public_name()
                                 || entry.table != parsed_name.as_str()
                             {
-                                return Err(TableCatalogStoreError::Invalid(
-                                    "Vector table entry identity does not match its Catalog path".into(),
-                                ));
+                                return Err(error::invalid("Vector table entry identity does not match its Catalog path"));
                             }
                             self.verify_vector_replaced_entry(&entry).await?;
                         }
@@ -9526,9 +9410,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             }
                         }
                         _ => {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "unrecognized record under Vector table entries prefix".into(),
-                            ));
+                            return Err(error::invalid("unrecognized record under Vector table entries prefix"));
                         }
                     }
                     cursor = Some(object.key);
@@ -9556,13 +9438,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     if !object.key.starts_with(&resources_prefix)
                         || resource_cursor.as_ref().is_some_and(|previous| object.key <= *previous)
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Vector deletion resource scan did not advance within its prefix".into(),
-                        ));
+                        return Err(error::invalid("Vector deletion resource scan did not advance within its prefix"));
                     }
                     if object.delete_marker || object.version_id.is_some() {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "Vector deletion encountered versioned or deleted Catalog resource metadata".into(),
+                        return Err(error::invalid(
+                            "Vector deletion encountered versioned or deleted Catalog resource metadata",
                         ));
                     }
                     if let Some(tail) = object.key.strip_prefix(&resources_prefix)
@@ -9752,12 +9632,12 @@ pub(super) fn verify_vector_delete_receipt(
             .expected_entry
             .vector_index_definition
             .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no definition".into()))?,
+            .ok_or_else(|| error::invalid("Vector deletion has no definition"))?,
         next_definition: intent
             .deleted_entry
             .vector_index_definition
             .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion has no terminal definition".into()))?,
+            .ok_or_else(|| error::invalid("Vector deletion has no terminal definition"))?,
         expected_state: TableCatalogEntryState::Active,
         next_state: TableCatalogEntryState::Deleted,
     };
@@ -9772,9 +9652,7 @@ pub(super) fn verify_vector_delete_receipt(
         || !table_matches_staged_base(&intent.expected_entry, log)
         || log.status == CommitLogStatus::Failed
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector delete receipt differs from its exact resource transition".into(),
-        ));
+        return Err(error::invalid("Vector delete receipt differs from its exact resource transition"));
     }
     let observed_terminal = authoritative.is_some_and(|entry| *entry == intent.deleted_entry);
     let retained_terminal = matches!(

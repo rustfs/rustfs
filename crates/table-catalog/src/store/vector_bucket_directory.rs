@@ -96,7 +96,7 @@ pub fn allocate_vector_bucket_handle(
 
 fn validate_directory_region(region: &str) -> TableCatalogStoreResult<()> {
     if region.is_empty() || region.len() > 255 || region.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err(TableCatalogStoreError::Invalid("invalid Vector bucket directory region".to_string()));
+        return Err(error::invalid("invalid Vector bucket directory region"));
     }
     Ok(())
 }
@@ -106,8 +106,7 @@ pub fn vector_bucket_directory_scope_hash(account: &AccountNamespaceId, region: 
     let mut digest = Sha256::new();
     digest.update(b"rustfs.s3vectors.bucket-directory-scope.v1");
     for part in [account.as_str(), region] {
-        let len = u32::try_from(part.len())
-            .map_err(|_| TableCatalogStoreError::Invalid("Vector bucket directory scope component overflow".to_string()))?;
+        let len = u32::try_from(part.len()).map_err(|_| error::invalid("Vector bucket directory scope component overflow"))?;
         digest.update(len.to_be_bytes());
         digest.update(part.as_bytes());
     }
@@ -128,7 +127,7 @@ pub fn vector_bucket_directory_entry_path(
     public_name: &BucketPublicName,
 ) -> TableCatalogStoreResult<String> {
     if !is_valid_vector_bucket_public_name(public_name.as_str()) {
-        return Err(TableCatalogStoreError::Invalid("invalid Vector bucket public name".to_string()));
+        return Err(error::invalid("invalid Vector bucket public name"));
     }
     Ok(format!(
         "{}{}",
@@ -190,9 +189,7 @@ impl VectorBucketDirectoryRecordV1 {
         validate_vector_bucket_handle_syntax(&handle)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket directory handle: {err}")))?;
         if self.reservation_id.is_nil() || self.owner_boot_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket directory reservation identity cannot be nil".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket directory reservation identity cannot be nil"));
         }
         parse_utc_rfc3339(&self.lease_expires_at, "lease_expires_at")?;
         parse_utc_rfc3339(&self.reserved_at, "reserved_at")?;
@@ -200,15 +197,14 @@ impl VectorBucketDirectoryRecordV1 {
         match self.phase {
             VectorBucketDirectoryPhase::Reserved | VectorBucketDirectoryPhase::Aborting => {
                 if self.created_at.is_some() {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "reserved Vector bucket directory entry must not carry created_at".to_string(),
-                    ));
+                    return Err(error::invalid("reserved Vector bucket directory entry must not carry created_at"));
                 }
             }
             VectorBucketDirectoryPhase::Committed | VectorBucketDirectoryPhase::Deleting => {
-                let created_at = self.created_at.as_deref().ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("committed Vector bucket directory entry requires created_at".to_string())
-                })?;
+                let created_at = self
+                    .created_at
+                    .as_deref()
+                    .ok_or_else(|| error::invalid("committed Vector bucket directory entry requires created_at"))?;
                 parse_utc_rfc3339(created_at, "created_at")?;
             }
         }
@@ -220,9 +216,10 @@ impl VectorBucketDirectoryRecordV1 {
     }
 
     pub fn created_at_utc(&self) -> TableCatalogStoreResult<OffsetDateTime> {
-        let created = self.created_at.as_deref().ok_or_else(|| {
-            TableCatalogStoreError::Invalid("Vector bucket directory entry has no committed creation time".to_string())
-        })?;
+        let created = self
+            .created_at
+            .as_deref()
+            .ok_or_else(|| error::invalid("Vector bucket directory entry has no committed creation time"))?;
         parse_utc_rfc3339(created, "created_at")
     }
 }
@@ -243,9 +240,7 @@ impl VectorBucketDirectorySnapshot {
         let canonical_path =
             vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
         if canonical_path != expected_path {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket directory record identity does not match its object path".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket directory record identity does not match its object path"));
         }
         let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(expected_path.to_owned())?, object)?;
         if reference.etag().is_none_or(str::is_empty) {
@@ -484,9 +479,7 @@ pub fn verify_committed_vector_bucket<'a, B: TableCatalogObjectBackend>(
 ) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectorySnapshot>> {
     Box::pin(async move {
         if expected.kind() != BucketKind::Vector {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket verification requires Vector kind".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket verification requires Vector kind"));
         }
         validate_vector_bucket_handle_syntax(expected)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
@@ -549,16 +542,12 @@ fn insert_vector_bucket<'a, B: TableCatalogObjectBackend>(
 ) -> BoxFuture<'a, TableCatalogStoreResult<VectorBucketDirectorySnapshot>> {
     Box::pin(async move {
         if handle.kind() != BucketKind::Vector {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket reservation requires Vector kind".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket reservation requires Vector kind"));
         }
         validate_vector_bucket_handle_syntax(handle)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
         if reservation_id.is_nil() || owner_boot_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket reservation requires non-nil reservation and boot IDs".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket reservation requires non-nil reservation and boot IDs"));
         }
         let path = vector_bucket_directory_entry_path(handle.account_namespace_id(), handle.region(), handle.public_name())?;
         let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
@@ -873,9 +862,7 @@ pub fn conditionally_update_vector_bucket_directory<'a, B: TableCatalogObjectBac
 ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorBucketDirectorySnapshot>>> {
     Box::pin(async move {
         if expected.kind() != BucketKind::Vector {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket directory conditional update requires Vector kind".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket directory conditional update requires Vector kind"));
         }
         validate_vector_bucket_handle_syntax(expected)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket handle: {err}")))?;
@@ -932,8 +919,8 @@ pub fn conditionally_update_vector_bucket_directory<'a, B: TableCatalogObjectBac
                     || next_handle.public_name() != expected.public_name()
                     || next.phase != VectorBucketDirectoryPhase::Committed
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "replacement Vector bucket directory record must remain Committed for the same public name".to_string(),
+                    return Err(error::invalid(
+                        "replacement Vector bucket directory record must remain Committed for the same public name",
                     ));
                 }
                 let lock = backend.acquire_write_lock(RUSTFS_META_BUCKET, &path).await?;
@@ -989,9 +976,7 @@ pub fn list_committed_vector_buckets_raw_page<'a, B: TableCatalogObjectBackend>(
         if let Some(after) = start_after
             && (!is_valid_vector_bucket_public_name(after) || prefix.is_some_and(|p| !after.starts_with(p)))
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket directory continuation cursor is invalid".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket directory continuation cursor is invalid"));
         }
         if let Some(prefix) = prefix
             && !is_valid_vector_bucket_prefix(prefix)
@@ -1033,18 +1018,19 @@ pub fn list_committed_vector_buckets_raw_page<'a, B: TableCatalogObjectBackend>(
 
         for object in page.objects {
             if !object.key.starts_with(&scan_prefix) || previous_key.as_ref().is_some_and(|prev| object.key <= *prev) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector bucket directory scan did not advance monotonically within its prefix".to_string(),
+                return Err(error::invalid(
+                    "Vector bucket directory scan did not advance monotonically within its prefix",
                 ));
             }
             if object.delete_marker || object.version_id.is_some() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector bucket directory encountered versioned or delete-marked Catalog metadata".to_string(),
+                return Err(error::invalid(
+                    "Vector bucket directory encountered versioned or delete-marked Catalog metadata",
                 ));
             }
-            let name = object.key.strip_prefix(&scope_prefix).ok_or_else(|| {
-                TableCatalogStoreError::Invalid("Vector bucket directory key escaped its scope prefix".to_string())
-            })?;
+            let name = object
+                .key
+                .strip_prefix(&scope_prefix)
+                .ok_or_else(|| error::invalid("Vector bucket directory key escaped its scope prefix"))?;
             if !is_valid_vector_bucket_public_name(name) {
                 return Err(TableCatalogStoreError::Invalid(format!(
                     "Vector bucket directory contains unexpected object path: {}",
@@ -1110,7 +1096,7 @@ pub async fn list_pending_vector_buckets<B: TableCatalogObjectBackend>(
     let mut previous = marker.map(str::to_owned);
     for object in page.objects {
         if !object.key.starts_with(&scope) || previous.as_ref().is_some_and(|prev| object.key <= *prev) {
-            return Err(TableCatalogStoreError::Invalid("Vector bucket recovery scan did not advance".into()));
+            return Err(error::invalid("Vector bucket recovery scan did not advance"));
         }
         previous = Some(object.key.clone());
         let read = async {
@@ -1118,7 +1104,7 @@ pub async fn list_pending_vector_buckets<B: TableCatalogObjectBackend>(
                 || object.version_id.is_some()
                 || !is_valid_vector_bucket_public_name(&object.key[scope.len()..])
             {
-                return Err(TableCatalogStoreError::Invalid("Invalid Vector bucket directory object".into()));
+                return Err(error::invalid("Invalid Vector bucket directory object"));
             }
             backend
                 .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_BUCKET_DIRECTORY_RECORD_MAX_BYTES)
@@ -1151,9 +1137,7 @@ pub fn vector_bucket_pending_retirement_scope_prefix(
 
 pub fn vector_bucket_pending_retirement_entry_path(handle: &BucketHandle) -> TableCatalogStoreResult<String> {
     if handle.kind() != BucketKind::Vector {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector bucket pending retirement requires Vector kind".to_string(),
-        ));
+        return Err(error::invalid("Vector bucket pending retirement requires Vector kind"));
     }
     validate_vector_bucket_handle_syntax(handle)
         .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket pending retirement handle: {err}")))?;
@@ -1207,8 +1191,8 @@ impl VectorBucketPendingRetirementRecordV1 {
         validate_vector_bucket_handle_syntax(&handle)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid Vector bucket retirement handle: {err}")))?;
         if self.directory_reservation_id.is_nil() || self.directory_etag.is_empty() {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket pending retirement requires non-empty directory reservation and ETag".to_string(),
+            return Err(error::invalid(
+                "Vector bucket pending retirement requires non-empty directory reservation and ETag",
             ));
         }
         parse_utc_rfc3339(&self.requested_at, "requested_at")?;
@@ -1231,9 +1215,7 @@ impl VectorBucketPendingRetirementSnapshot {
         let handle = record.validate()?;
         let canonical_path = vector_bucket_pending_retirement_entry_path(&handle)?;
         if canonical_path != expected_path {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket pending retirement identity does not match its object path".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket pending retirement identity does not match its object path"));
         }
         let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(expected_path.to_owned())?, object)?;
         if reference.etag().is_none_or(str::is_empty) {
@@ -1632,9 +1614,7 @@ pub async fn list_pending_vector_bucket_retirements<B: TableCatalogObjectBackend
     let mut previous = marker.map(str::to_owned);
     for object in page.objects {
         if !object.key.starts_with(&scope) || previous.as_ref().is_some_and(|prev| object.key <= *prev) {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket pending retirement scan did not advance".into(),
-            ));
+            return Err(error::invalid("Vector bucket pending retirement scan did not advance"));
         }
         previous = Some(object.key.clone());
         let read = async {
@@ -1642,7 +1622,7 @@ pub async fn list_pending_vector_bucket_retirements<B: TableCatalogObjectBackend
                 || object.version_id.is_some()
                 || !is_valid_pending_retirement_relative_path(&object.key[scope.len()..])
             {
-                return Err(TableCatalogStoreError::Invalid("Invalid Vector bucket pending retirement object".into()));
+                return Err(error::invalid("Invalid Vector bucket pending retirement object"));
             }
             backend
                 .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_BUCKET_PENDING_RETIREMENT_RECORD_MAX_BYTES)

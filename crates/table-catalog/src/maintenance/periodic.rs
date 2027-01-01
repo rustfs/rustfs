@@ -558,12 +558,9 @@ impl VectorMaintenanceQueue {
         let base_bytes = lane_capacity
             .checked_mul(std::mem::size_of::<VectorMaintenanceQueueSlot>())
             .filter(|bytes| *bytes <= lane_bytes)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance queue storage exceeds its byte limit".into()))?;
+            .ok_or_else(|| error::invalid("maintenance queue storage exceeds its byte limit"))?;
         let allocation = budgets
-            .try_reserve_memory(
-                u64::try_from(base_bytes * 2)
-                    .map_err(|_| TableCatalogStoreError::Invalid("maintenance queue size overflow".into()))?,
-            )
+            .try_reserve_memory(u64::try_from(base_bytes * 2).map_err(|_| error::invalid("maintenance queue size overflow"))?)
             .map_err(|_| TableCatalogStoreError::Unavailable("maintenance queue memory is unavailable".into()))?;
         Ok(Self {
             compute: Vec::with_capacity(lane_capacity),
@@ -863,10 +860,9 @@ fn vector_retirement_cursor_reference_bytes(reference: &CatalogMetadataRefRecord
         || reference.content_sha256.len() > 4096
         || reference.etag.as_ref().is_some_and(|etag| etag.len() > 4096)
     {
-        return Err(TableCatalogStoreError::Invalid("retirement cursor reference exceeds 4096 bytes".into()));
+        return Err(error::invalid("retirement cursor reference exceeds 4096 bytes"));
     }
-    vector_reference_heap_bytes(reference)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))
+    vector_reference_heap_bytes(reference).ok_or_else(|| error::invalid("maintenance reference size overflow"))
 }
 
 fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> TableCatalogStoreResult<u64> {
@@ -878,9 +874,9 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
                 .active_buckets
                 .capacity()
                 .checked_mul(std::mem::size_of::<VectorMaintenanceActiveBucketCursor>())
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?,
+                .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?,
         )
-        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+        .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
     let reference_bytes = |reference: &CatalogMetadataRefRecordV1| -> Option<usize> {
         reference
             .object_key
@@ -894,7 +890,7 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
             // The cursor retains another validated resource identity and two independent exact references.
             retained = retained
                 .checked_add(32_768)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
             for reference in [
                 retirements.binding().and_then(|binding| binding.retirement_tip().as_ref()),
                 retirements.next(),
@@ -904,14 +900,14 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
             {
                 retained = retained
                     .checked_add(vector_retirement_cursor_reference_bytes(reference)?)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                    .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
             }
         }
         if let Some(resource) = &active.current_resource {
             // The non-serialized exact references have individually bounded keys/ETags.
             retained = retained
                 .checked_add(32_768)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
             if let Some(head) = resource.head() {
                 let binding = head.binding();
                 let bucket = &binding.bucket;
@@ -924,14 +920,13 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
                     bucket.public_name.capacity(),
                     binding.descriptor.format.capacity(),
                     binding.descriptor.payload_base64.capacity(),
-                    reference_bytes(&binding.metadata)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
+                    reference_bytes(&binding.metadata).ok_or_else(|| error::invalid("maintenance reference size overflow"))?,
                     reference_bytes(&binding.descriptor.metadata)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
+                        .ok_or_else(|| error::invalid("maintenance reference size overflow"))?,
                 ] {
                     retained = retained
                         .checked_add(capacity)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                        .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
                 }
             }
             for maintenance in [
@@ -944,18 +939,17 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
                 if let Some(reference) = maintenance.retirement_tip() {
                     retained = retained
                         .checked_add(
-                            reference_bytes(reference)
-                                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
+                            reference_bytes(reference).ok_or_else(|| error::invalid("maintenance reference size overflow"))?,
                         )
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                        .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
                 }
             }
         }
         bytes = bytes
             .checked_add(retained)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+            .ok_or_else(|| error::invalid("maintenance cursor size overflow"))?;
     }
-    u64::try_from(bytes).map_err(|_| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))
+    u64::try_from(bytes).map_err(|_| error::invalid("maintenance cursor size overflow"))
 }
 
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -1024,9 +1018,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         if (!config.enabled && config.text_build_requests.is_none())
             || !identity.matches_configured_account(&config.execution_account)
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector maintenance requires its configured execution identity".into(),
-            ));
+            return Err(error::invalid("Vector maintenance requires its configured execution identity"));
         }
         let budgets = VectorMaintenanceBudgets::new(&config, node_admission)?;
         let diagnostics = config.diagnostics.clone().unwrap_or_else(global_vector_diagnostics);
@@ -1136,7 +1128,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 return Ok(report);
             }
             let page_limit = NonZeroUsize::new(self.config.resources_per_pass.get().min(available_slots.max(1)))
-                .ok_or_else(|| TableCatalogStoreError::Invalid("empty maintenance discovery page limit".into()))?;
+                .ok_or_else(|| error::invalid("empty maintenance discovery page limit"))?;
             let page = self.source.next_targets(cursor.as_ref(), page_limit, &budget).await?;
             if page
                 .targets
@@ -1148,15 +1140,11 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     .as_ref()
                     .is_some_and(|cursor| cursor.active_buckets.len() > 32 || cursor.next_bucket > cursor.active_buckets.len())
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector maintenance discovery exceeded its page bounds".into(),
-                ));
+                return Err(error::invalid("Vector maintenance discovery exceeded its page bounds"));
             }
             for failure in page.failures {
                 if failure.bucket.kind() != BucketKind::Vector {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "maintenance discovery failure belongs to another bucket scope".into(),
-                    ));
+                    return Err(error::invalid("maintenance discovery failure belongs to another bucket scope"));
                 }
                 report.failed = report.failed.saturating_add(1);
                 report.first_error.get_or_insert(failure.category);
@@ -1181,7 +1169,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 };
                 let identity = resource.identity()?;
                 if visited.contains(&identity) {
-                    return Err(TableCatalogStoreError::Invalid("duplicate resource in maintenance discovery page".into()));
+                    return Err(error::invalid("duplicate resource in maintenance discovery page"));
                 }
                 visited.push(identity);
                 report.discovered = report.discovered.saturating_add(1);
@@ -1190,9 +1178,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         if !budget.include_optimizations()
                             && target.kind().is_some_and(|kind| kind.is_performance_optimization()) =>
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "disabled performance optimization emitted an optimization target".into(),
-                        ));
+                        return Err(error::invalid("disabled performance optimization emitted an optimization target"));
                     }
                     Ok(Some(target)) => match self.queue.push(target) {
                         Ok(true) => report.queued = report.queued.saturating_add(1),
@@ -1808,7 +1794,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
             } => {
                 resource.validate()?;
                 if job_id.is_nil() || expected_revision.is_nil() {
-                    return Err(TableCatalogStoreError::Invalid("invalid retirement inspection identity".into()));
+                    return Err(error::invalid("invalid retirement inspection identity"));
                 }
                 return Ok(Some(with_default(
                     VectorMaintenanceQueuedTarget::new(
@@ -1834,7 +1820,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
                         | VectorMaintenanceKind::CreateRecovery
                         | VectorMaintenanceKind::DeleteRecovery
                 ) {
-                    return Err(TableCatalogStoreError::Invalid("invalid maintenance recovery preparation kind".into()));
+                    return Err(error::invalid("invalid maintenance recovery preparation kind"));
                 }
                 return Ok(Some(with_default(
                     VectorMaintenanceQueuedTarget::new(
@@ -1852,7 +1838,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
                 resource.validate()?;
                 expected_head.validate()?;
                 if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
-                    return Err(TableCatalogStoreError::Invalid("invalid maintenance GC preparation kind".into()));
+                    return Err(error::invalid("invalid maintenance GC preparation kind"));
                 }
                 return Ok(Some(with_default(
                     VectorMaintenanceQueuedTarget::new(
@@ -1970,7 +1956,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
         } else if let Some(value) = snapshot.job().next_retry_at() {
             Some(
                 OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))?,
+                    .map_err(|_| error::invalid("invalid maintenance retry time"))?,
             )
         } else if *snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired
             && snapshot.job().is_catalog_only_recovery()
