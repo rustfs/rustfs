@@ -39,6 +39,7 @@ impl From<Option<String>> for DeleteSelection {
 }
 
 const EVENT_DELETE_OBJECTS_STORAGE_RESULT: &str = "delete_objects_storage_result";
+const EVENT_REPLICATION_FORCE_DELETE_SKIPPED: &str = "replication_force_delete_skipped";
 
 // Keep the all-or-nothing authorization pass bounded even for deep version histories.
 const MAX_RECURSIVE_DELETE_VERSIONS: usize = 16_384;
@@ -1719,6 +1720,23 @@ impl DefaultObjectUsecase {
             let _ = invalidate_object_data_cache_prefix_after_delete(&cache_adapter, &bucket, &key).await;
         } else {
             let _ = invalidate_object_data_cache_after_delete_success(&cache_adapter, &bucket, &key).await;
+        }
+
+        if replicate_force_delete {
+            // Nothing else records that these targets were not told of the deletion.
+            let left_out = force_delete_targets_left_out(&delete_config_snapshot, &key);
+            if !left_out.is_empty() {
+                warn!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_APP,
+                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                    reason = "rules_disagree",
+                    bucket = %bucket,
+                    object = %key,
+                    targets = ?left_out,
+                    "Force-delete is not sent to targets whose rules disagree about deletions; they keep the prefix"
+                );
+            }
         }
 
         // Fast in-memory update for immediate quota and admin usage consistency.

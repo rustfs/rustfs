@@ -1011,6 +1011,13 @@ pub(crate) mod bucket {
             ReplicationObjectBridge::force_delete_target_set(snapshot, prefix)
         }
 
+        pub(crate) fn force_delete_targets_left_out(snapshot: &DeleteReplicationConfigSnapshot, prefix: &str) -> Vec<String> {
+            snapshot
+                .replication_config()
+                .map(|config| replication_contracts::ReplicationConfigurationExt::force_delete_targets_left_out(config, prefix))
+                .unwrap_or_default()
+        }
+
         pub(crate) fn delete_replication_version_id(
             replication_source: &crate::storage::storage_api::StorageObjectInfo,
             deleted_delete_marker_version: bool,
