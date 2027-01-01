@@ -6762,6 +6762,29 @@ fn persist_site_resync_status<'a>(peer_id: &'a str, status: &'a SRResyncOpStatus
     .boxed()
 }
 
+/// Cancels the open buckets of an operation and records every step. A bucket that has ended keeps its result: its run has
+/// nothing left to cancel, and once the bucket target no longer names that run, a cancel reports it as failed.
+fn cancel_site_resync<'a>(mut status: SRResyncOpStatus, peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<SRResyncOpStatus>> {
+    Box::pin(async move {
+        status.op_type = SITE_REPL_RESYNC_CANCEL.to_string();
+        status.state = "canceling".to_string();
+        status.updated_at = Some(OffsetDateTime::now_utc());
+        persist_site_resync_status(&peer.deployment_id, &status).await?;
+        for index in 0..status.buckets.len() {
+            let previous = &status.buckets[index];
+            if previous.target_arn.is_empty() || !matches!(previous.status.as_str(), "pending" | "running" | "started") {
+                continue;
+            }
+            status.buckets[index] = cancel_recorded_site_bucket_resync(previous, &status.resync_id, status.generation).await;
+            summarize_site_resync_status(&mut status, OffsetDateTime::now_utc());
+            persist_site_resync_status(&peer.deployment_id, &status).await?;
+        }
+        let status = refresh_site_resync_status(status, peer).await;
+        persist_site_resync_status(&peer.deployment_id, &status).await?;
+        Ok(status)
+    })
+}
+
 fn persist_new_site_resync_status<'a>(peer_id: &'a str, status: &'a SRResyncOpStatus) -> BoxFuture<'a, S3Result<()>> {
     async move {
         let peer_id = peer_id.to_string();
@@ -9708,25 +9731,7 @@ impl Operation for SiteReplicationResyncOpHandler {
                     if !site_resync_is_active(&status) {
                         return Err(s3_error!(InvalidRequest, "no active resync to cancel"));
                     }
-                    status.op_type = SITE_REPL_RESYNC_CANCEL.to_string();
-                    status.state = "canceling".to_string();
-                    status.updated_at = Some(OffsetDateTime::now_utc());
-                    persist_site_resync_status(&peer.deployment_id, &status).await?;
-                    for index in 0..status.buckets.len() {
-                        if status.buckets[index].target_arn.is_empty()
-                            || matches!(status.buckets[index].status.as_str(), "failed" | "canceled")
-                        {
-                            continue;
-                        }
-                        status.buckets[index] =
-                            cancel_recorded_site_bucket_resync(&status.buckets[index], &status.resync_id, status.generation)
-                                .await;
-                        summarize_site_resync_status(&mut status, OffsetDateTime::now_utc());
-                        persist_site_resync_status(&peer.deployment_id, &status).await?;
-                    }
-                    status = refresh_site_resync_status(status, &peer).await;
-                    persist_site_resync_status(&peer.deployment_id, &status).await?;
-                    status
+                    cancel_site_resync(status, &peer).await?
                 }
             }
             SITE_REPL_RESYNC_STATUS => {
