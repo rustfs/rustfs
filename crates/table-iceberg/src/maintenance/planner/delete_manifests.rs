@@ -19,10 +19,6 @@ use apache_avro::{Reader, Schema, Writer, types::Value};
 mod tests;
 mod write;
 
-fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(message.into())
-}
-
 #[derive(Debug)]
 pub(crate) struct CompactionDeleteFile {
     pub(crate) object_key: String,

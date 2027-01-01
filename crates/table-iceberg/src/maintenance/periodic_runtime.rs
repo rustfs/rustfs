@@ -15,8 +15,8 @@
 use super::periodic::PeriodicMaintenanceScheduler;
 use crate::{
     CatalogBackgroundTask, CatalogServerContext, ConfiguredTableCatalogStore, EcStoreTableCatalogObjectBackend,
-    ObjectTableCatalogStore, TableCatalogBackingMode, TableCatalogStoreError, TableCatalogStoreResult, finish_owned_catalog_pass,
-    tick_delay, validate_catalog_bucket_name, wait_for_tick,
+    ObjectTableCatalogStore, TableCatalogBackingMode, TableCatalogStoreResult, finish_owned_catalog_pass, invalid, tick_delay,
+    validate_catalog_bucket_name, wait_for_tick,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
@@ -44,9 +44,7 @@ impl PeriodicMaintenanceConfig {
             |key| match std::env::var(key) {
                 Ok(value) => Ok(Some(value)),
                 Err(std::env::VarError::NotPresent) => Ok(None),
-                Err(std::env::VarError::NotUnicode(_)) => {
-                    Err(TableCatalogStoreError::Invalid(format!("{key} must be valid UTF-8")))
-                }
+                Err(std::env::VarError::NotUnicode(_)) => Err(invalid(format!("{key} must be valid UTF-8"))),
             },
             TableCatalogBackingMode::from_env,
         )
@@ -59,21 +57,18 @@ impl PeriodicMaintenanceConfig {
         match read(ENV_ENABLED)?.as_deref().map(str::trim) {
             None | Some("false") => return Ok(None),
             Some("true") => {}
-            _ => return Err(TableCatalogStoreError::Invalid(format!("{ENV_ENABLED} must be true or false"))),
+            _ => return Err(invalid(format!("{ENV_ENABLED} must be true or false"))),
         }
-        let raw = read(ENV_BUCKETS)?
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{ENV_BUCKETS} is required when scheduling is enabled")))?;
+        let raw = read(ENV_BUCKETS)?.ok_or_else(|| invalid(format!("{ENV_BUCKETS} is required when scheduling is enabled")))?;
         if raw.len() > 2048 {
-            return Err(TableCatalogStoreError::Invalid(format!("{ENV_BUCKETS} exceeds the allowlist size limit")));
+            return Err(invalid(format!("{ENV_BUCKETS} exceeds the allowlist size limit")));
         }
         let mut buckets = BTreeSet::new();
         for bucket in raw.split(',').map(str::trim) {
             validate_catalog_bucket_name(bucket)
-                .map_err(|_| TableCatalogStoreError::Invalid(format!("{ENV_BUCKETS} contains an invalid bucket name")))?;
+                .map_err(|_| invalid(format!("{ENV_BUCKETS} contains an invalid bucket name")))?;
             if !buckets.insert(bucket.to_string()) || buckets.len() > 32 {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "{ENV_BUCKETS} requires 1 to 32 distinct bucket names"
-                )));
+                return Err(invalid(format!("{ENV_BUCKETS} requires 1 to 32 distinct bucket names")));
             }
         }
         let interval = read(ENV_INTERVAL)?.unwrap_or_else(|| "300".to_string());
@@ -82,7 +77,7 @@ impl PeriodicMaintenanceConfig {
             .parse::<u64>()
             .ok()
             .filter(|seconds| (30..=86_400).contains(seconds))
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{ENV_INTERVAL} must be between 30 and 86400")))?;
+            .ok_or_else(|| invalid(format!("{ENV_INTERVAL} must be between 30 and 86400")))?;
         Ok(Some(Self {
             buckets: buckets.into_iter().collect(),
             interval: Duration::from_secs(seconds),

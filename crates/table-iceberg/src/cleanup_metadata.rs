@@ -20,9 +20,8 @@ pub(super) fn validate_empty_table_cleanup_metadata(
     object_key: &str,
     metadata: &[u8],
 ) -> TableCatalogStoreResult<()> {
-    let (namespace, table) = table_identity_from_metadata_object_key(object_key).ok_or_else(|| {
-        TableCatalogStoreError::Invalid("cleanup metadata must use the default table metadata directory".to_string())
-    })?;
+    let (namespace, table) = table_identity_from_metadata_object_key(object_key)
+        .ok_or_else(|| invalid("cleanup metadata must use the default table metadata directory"))?;
     let metadata = decode_table_metadata_json(object_key, metadata)?;
     validate_supported_table_metadata(&metadata)?;
 
@@ -66,7 +65,7 @@ pub(super) fn validate_empty_table_cleanup_metadata(
         };
         let entries = value
             .as_array()
-            .ok_or_else(|| TableCatalogStoreError::Invalid(format!("cleanup metadata field {field} must be an array")))?;
+            .ok_or_else(|| invalid(format!("cleanup metadata field {field} must be an array")))?;
         if !entries.is_empty() {
             return Err(TableCatalogStoreError::Conflict(format!(
                 "empty table cleanup requires metadata field {field} to be empty"
@@ -76,7 +75,7 @@ pub(super) fn validate_empty_table_cleanup_metadata(
     if let Some(value) = metadata.get("refs") {
         let refs = value
             .as_object()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("cleanup metadata refs must be an object".to_string()))?;
+            .ok_or_else(|| invalid("cleanup metadata refs must be an object"))?;
         if !refs.is_empty() {
             return Err(TableCatalogStoreError::Conflict(
                 "empty table cleanup requires metadata refs to be empty".to_string(),
@@ -85,9 +84,7 @@ pub(super) fn validate_empty_table_cleanup_metadata(
     }
     let table_uuid = table_metadata_uuid(&metadata)?;
     if Uuid::parse_str(table_uuid).ok().filter(|uuid| !uuid.is_nil()).is_none() {
-        return Err(TableCatalogStoreError::Invalid(
-            "cleanup metadata table-uuid must be a non-nil UUID".to_string(),
-        ));
+        return Err(invalid("cleanup metadata table-uuid must be a non-nil UUID"));
     }
     let warehouse_prefix = table_warehouse_object_prefix_from_location(table_bucket, table_metadata_location(&metadata)?)?;
     if warehouse_prefix
@@ -119,9 +116,7 @@ pub(super) fn validate_empty_table_cleanup_metadata(
                 .filter(|location| is_valid_table_metadata_location(&namespace, &table, location))
                 .filter(|location| location != object_key)
                 .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid(
-                        "cleanup metadata-log must reference another file in the same table metadata directory".to_string(),
-                    )
+                    invalid("cleanup metadata-log must reference another file in the same table metadata directory")
                 })?;
         }
     }

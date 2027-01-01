@@ -85,7 +85,7 @@ fn table_prefix_from_metadata_dir(metadata_dir: &str) -> Option<&str> {
 pub fn maintenance_cleanup_roots(entry: &TableEntry) -> TableCatalogStoreResult<Vec<String>> {
     let metadata_dir = table_metadata_dir_path_for_entry(entry)?;
     let table_prefix = table_prefix_from_metadata_dir(&metadata_dir)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance metadata directory has no table root".to_string()))?;
+        .ok_or_else(|| invalid("maintenance metadata directory has no table root"))?;
     let warehouse = table_warehouse_object_prefix(entry)?;
     Ok([table_prefix, &warehouse]
         .into_iter()
@@ -108,9 +108,8 @@ impl<'a> TableMaintenanceObjectScope<'a> {
 
     fn for_entry(entry: &TableEntry, warehouse_prefix: Option<&'a str>) -> TableCatalogStoreResult<Self> {
         let metadata_dir = table_metadata_dir_path_for_entry(entry)?;
-        let prefix = table_prefix_from_metadata_dir(&metadata_dir).ok_or_else(|| {
-            TableCatalogStoreError::Invalid("current metadata location must be inside a table metadata directory".to_string())
-        })?;
+        let prefix = table_prefix_from_metadata_dir(&metadata_dir)
+            .ok_or_else(|| invalid("current metadata location must be inside a table metadata directory"))?;
         Ok(Self {
             table_prefix: prefix.to_owned(),
             warehouse_prefix,

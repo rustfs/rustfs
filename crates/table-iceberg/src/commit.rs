@@ -102,17 +102,13 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
             || request.namespace != current.namespace
             || request.table != current.table
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Iceberg preparation requires the matching Table entry".to_string(),
-            ));
+            return Err(invalid("Iceberg preparation requires the matching Table entry"));
         }
         if !is_valid_table_metadata_location_for_entry(current, &request.new_metadata_location)
             || (!request.expected_metadata_location.is_empty()
                 && !is_valid_table_metadata_location_for_entry(current, &request.expected_metadata_location))
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "metadata location must be inside the table metadata directory".to_string(),
-            ));
+            return Err(invalid("metadata location must be inside the table metadata directory"));
         }
         let candidate_object = reader
             .read_object_limited(&request.table_bucket, &request.new_metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
@@ -171,7 +167,7 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
                 return Err(TableCatalogStoreError::Conflict("table uuid changed across metadata commit".to_string()));
             }
         } else if !client_requirements.is_empty() {
-            return Err(TableCatalogStoreError::Invalid("commit requirements need base metadata".to_string()));
+            return Err(invalid("commit requirements need base metadata"));
         }
         if table_metadata_uuid(&candidate)? != current.table_uuid {
             return Err(TableCatalogStoreError::Conflict(
@@ -209,7 +205,7 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
                 current.table_bucket.clone(),
                 bucket_incarnation,
                 rustfs_storage_api::bucket::ManagedTableId::try_new(current.table_id.clone())
-                    .map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?,
+                    .map_err(|err| invalid(err.to_string()))?,
             )?,
             namespace: parse_namespace_for_store(&request.namespace)?,
             name: CatalogName::from(&parse_table_for_store(&request.table)?),
@@ -224,9 +220,8 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
             candidate_ref,
             descriptor,
             CatalogEntryUpdates::try_new(state.warehouse_location, state.format_version)?,
-            serde_json::to_vec(&request.requirements).map_err(|err| {
-                TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
-            })?,
+            serde_json::to_vec(&request.requirements)
+                .map_err(|err| invalid(format!("failed to encode Iceberg compatibility requirements: {err}")))?,
         )
     })
 }
@@ -243,7 +238,7 @@ fn iceberg_format_descriptor(
         "table_uuid": table_metadata_uuid(metadata)?,
         "format_version": version,
     }))
-    .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to encode Iceberg descriptor: {err}")))?;
+    .map_err(|err| invalid(format!("failed to encode Iceberg descriptor: {err}")))?;
     CatalogFormatDescriptor::try_new(1, CatalogFormat::Iceberg, version, reference, payload)
 }
 
@@ -418,9 +413,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
             ));
         }
         if !is_valid_view_metadata_location(&namespace, &view, &request.new_metadata_location) {
-            return Err(TableCatalogStoreError::Invalid(
-                "new metadata location must be inside the view metadata directory".to_string(),
-            ));
+            return Err(invalid("new metadata location must be inside the view metadata directory"));
         }
         let Some(new_metadata_object) = self
             .backend
@@ -501,10 +494,10 @@ fn commit_iceberg_with_graph<'a, B: TableCatalogObjectBackend>(
     graph: Option<IcebergGraphPublicationRef<'a>>,
 ) -> BoxFuture<'a, TableCatalogStoreResult<TableCommitResult>> {
     Box::pin(async move {
-        let compatibility =
-            CatalogJsonArray::from_canonical_bytes(&serde_json::to_vec(&request.requirements).map_err(|err| {
-                TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
-            })?)?;
+        let compatibility = CatalogJsonArray::from_canonical_bytes(
+            &serde_json::to_vec(&request.requirements)
+                .map_err(|err| invalid(format!("failed to encode Iceberg compatibility requirements: {err}")))?,
+        )?;
         let fields = CatalogCommitFields {
             table_bucket: request.table_bucket.clone(),
             namespace: request.namespace.clone(),
