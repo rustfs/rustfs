@@ -6660,6 +6660,16 @@ fn judge_iam_item_staleness(
     }
 }
 
+/// What stands in for a record that is not here: the time of its deletion. A change that brings the record back has to be
+/// later. If both have the same time the deletion wins, as on a site that has the record when it hears of the deletion.
+fn deletion_to_beat(deleted_at: Option<OffsetDateTime>, is_deletion: bool) -> Option<OffsetDateTime> {
+    if is_deletion {
+        deleted_at
+    } else {
+        deleted_at.map(|deleted_at| deleted_at.saturating_add(time::Duration::NANOSECOND))
+    }
+}
+
 fn bucket_meta_local_updated_at(
     bucket_meta: &crate::admin::storage_api::bucket::metadata::BucketMetadata,
     config_file: &str,
@@ -7201,7 +7211,7 @@ fn apply_iam_policy_item<'a>(
         let local_updated_at = match iam_sys.get_policy_doc(name).await {
             Ok(doc) => Some(doc.update_date.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
             Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {
-                iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)])
+                deletion_to_beat(iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)]), policy.is_none())
             }
             Err(err) => return Err(ApiError::from(err).into()),
         };
@@ -7263,14 +7273,10 @@ fn apply_iam_policy_mapping_item<'a>(
             .await
         {
             Some(record) => Some(record.update_at),
-            None => iam_deletion_mark(
-                marks,
-                &[iam_policy_mapping_deletion_mark_entity(
-                    &mapping.user_or_group,
-                    mapping.user_type,
-                    mapping.is_group,
-                )],
-            ),
+            None => {
+                let entity = iam_policy_mapping_deletion_mark_entity(&mapping.user_or_group, mapping.user_type, mapping.is_group);
+                deletion_to_beat(iam_deletion_mark(marks, &[entity]), mapping.policy.is_empty())
+            }
         };
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
@@ -7317,7 +7323,7 @@ fn apply_iam_group_info_item<'a>(
                             .map(|member| iam_group_member_deletion_mark_entity(&update.group, member)),
                     )
                     .collect();
-                iam_deletion_mark(marks, &entities)
+                deletion_to_beat(iam_deletion_mark(marks, &entities), update.is_remove)
             }
         };
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
@@ -7358,8 +7364,17 @@ fn apply_iam_group_info_item<'a>(
         // to a peer that does not have it yet — `GroupInfo::new` would otherwise
         // create it enabled and hand its members live access.
         let status_is_explicit = update.members.is_empty() || matches!(update.status, GroupStatus::Disabled);
+        let mut members = update.members;
+        if let Some(added_at) = incoming_updated_at {
+            // The group may have got its time from the removal of one of them at the same moment. The removal wins, as on the
+            // site that hears of it last.
+            members.retain(|member| {
+                iam_deletion_mark(marks, &[iam_group_member_deletion_mark_entity(&update.group, member)])
+                    .is_none_or(|removed_at| removed_at < added_at)
+            });
+        }
         iam_sys
-            .add_users_to_group_at(&update.group, update.members, stamp)
+            .add_users_to_group_at(&update.group, members, stamp)
             .await
             .map_err(ApiError::from)?;
         if status_is_explicit {
@@ -7438,7 +7453,10 @@ fn apply_iam_user_item<'a>(
         // record so a stale re-create cannot resurrect it (backlog#2291).
         let local_updated_at = match iam_sys.get_user(&user.access_key).await {
             Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-            None => iam_deletion_mark(marks, &[iam_user_deletion_mark_entity(&user.access_key)]),
+            None => deletion_to_beat(
+                iam_deletion_mark(marks, &[iam_user_deletion_mark_entity(&user.access_key)]),
+                user.is_delete_req,
+            ),
         };
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
@@ -7494,7 +7512,7 @@ fn apply_iam_service_account_item<'a>(
             let local_updated_at = match iam_sys.get_user(&create.access_key).await {
                 Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
                 None if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT => None,
-                None => iam_deletion_mark(marks, &[format!("svc-acc:{}", create.access_key)]),
+                None => deletion_to_beat(iam_deletion_mark(marks, &[format!("svc-acc:{}", create.access_key)]), false),
             };
             let replicated_policy = if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
                 if local_updated_at.is_some_and(|local_updated_at| is_stale_update(local_updated_at, incoming_updated_at)) {

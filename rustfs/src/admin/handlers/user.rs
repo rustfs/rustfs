@@ -373,6 +373,7 @@ impl Operation for AddUser {
             args.status = status;
             updated_at
         } else {
+            crate::site_replication::recall_iam_deletions().await;
             if validate_admin_request(
                 req.headers(),
                 &cred,
@@ -1079,6 +1080,8 @@ impl Operation for ImportIam {
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InvalidRequest, "iam not init"));
         };
+
+        crate::site_replication::recall_iam_deletions().await;
 
         let skipped = IAMEntities::default();
         let mut removed = IAMEntities::default();

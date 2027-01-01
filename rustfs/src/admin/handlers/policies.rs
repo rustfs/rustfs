@@ -223,6 +223,7 @@ impl Operation for AddCannedPolicy {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
+        crate::site_replication::recall_iam_deletions().await;
         let updated_at = iam_store.set_policy(&query.name, policy.clone()).await.map_err(|e| {
             warn!(
                 component = LOG_COMPONENT_ADMIN,

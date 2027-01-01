@@ -110,22 +110,24 @@ impl ObjectStore {
                 Error::ConfigNotFound => Error::NoSuchUser(name.to_owned()),
                 other => other,
             })?;
-        if group {
-            Self::decode_iam_config_strict::<GroupInfo>(&bytes)?;
+        let owner_at = if group {
+            Self::decode_iam_config_strict::<GroupInfo>(&bytes)?.update_at
         } else {
             let mut regular = Self::decode_iam_config_strict::<UserIdentity>(&bytes)?;
             validate_regular_user_identity(name, &mut regular)?;
             if regular.credentials.is_temp() || regular.credentials.is_service_account() {
                 return Err(Error::IAMActionNotAllowed);
             }
-        }
+            regular.update_at
+        };
         let principal_revision = metadata
             .data_dir
             .filter(|v| !v.is_nil())
             .ok_or_else(|| Error::other("missing principal generation"))?
             .into_bytes();
         let mapping = self.mapping_with_generation(name, group, edit, transaction).await?;
-        let edit_at = local_edit_stamp(mapping.as_ref().map(|(mapping, _)| mapping.update_at));
+        // Also later than the owner, who may have been made again after a deletion that took an earlier mapping along.
+        let edit_at = local_edit_stamp(mapping.as_ref().map(|(mapping, _)| mapping.update_at).max(owner_at));
         let (mapping_revision, policies) = match mapping {
             Some((mapping, generation)) => {
                 let mut policies = mapping.to_slice();

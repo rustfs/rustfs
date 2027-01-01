@@ -35,7 +35,7 @@ use crate::manager::{IamCache, IamSyncMetricsSnapshot, UserPolicySnapshot};
 use crate::store::MappedPolicy;
 use crate::store::Store;
 use crate::store::UserType;
-use crate::store::{GroupChange, GroupInfo};
+use crate::store::{DeletedRecord, GroupChange, GroupInfo};
 use crate::utils::{extract_claims, extract_claims_allow_expired, extract_claims_allow_missing_exp};
 use crate::{
     notify_iam_delete_policy, notify_iam_delete_user, notify_iam_load_group, notify_iam_load_policy,
@@ -885,7 +885,9 @@ where
         Box::pin(async move { self.store.user_notification_handler(name, UserType::Svc).await })
     }
 
-    /// Returns when the policy was deleted. The other nodes of the site hear of it after that.
+    /// Returns when the policy was deleted. The other nodes of the site hear of it after that. The time is later than that
+    /// of the removed document, also if that came from a site whose clock is ahead: a peer ignores the deletion otherwise.
+    /// The same goes for the other deletions made here.
     pub fn delete_policy<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
             let deleted_at = self.remove_policy(name, notify, None).await?;
@@ -1032,6 +1034,12 @@ where
 
             Ok((arn, policy.clone()))
         })
+    }
+
+    /// Notes that `record` was deleted at `deleted_at`. If that is ahead of the clock here, a record that is made again under
+    /// the same name gets a later time. Deletions that go through this instance are noted already.
+    pub fn remember_deletion(&self, record: DeletedRecord, deleted_at: OffsetDateTime) {
+        self.store.cache.remember_deletion(record, deleted_at);
     }
 
     /// Returns when the user was deleted. The other nodes of the site hear of it after that.
@@ -1501,10 +1509,7 @@ where
         groups: Option<Vec<String>>,
         opts: NewServiceAccountOpts,
     ) -> BoxFuture<'a, Result<(Credentials, OffsetDateTime)>> {
-        Box::pin(async move {
-            self.new_service_account_at(parent_user, groups, opts, OffsetDateTime::now_utc())
-                .await
-        })
+        self.create_service_account(parent_user, groups, opts, None)
     }
 
     /// [`Self::new_service_account`] stamping the identity with `updated_at`
@@ -1517,9 +1522,19 @@ where
         opts: NewServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<(Credentials, OffsetDateTime)>> {
+        self.create_service_account(parent_user, groups, opts, Some(updated_at))
+    }
+
+    fn create_service_account<'a>(
+        &'a self,
+        parent_user: &'a str,
+        groups: Option<Vec<String>>,
+        opts: NewServiceAccountOpts,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<(Credentials, OffsetDateTime)>> {
         Box::pin(async move {
             let cred = Self::service_account_credentials(parent_user, groups, opts)?;
-            let create_at = self.store.add_service_account_at(cred.clone(), updated_at).await?;
+            let create_at = self.store.create_service_account(cred.clone(), source).await?;
 
             self.notify_for_service_account(&cred.access_key).await;
 
@@ -2445,10 +2460,7 @@ where
     }
 
     pub fn add_users_to_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move {
-            self.add_users_to_group_at(group, users, crate::storage_api::local_edit_stamp(None))
-                .await
-        })
+        self.write_group_members(group, users, None)
     }
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at` (a
@@ -2459,11 +2471,20 @@ where
         users: Vec<String>,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.write_group_members(group, users, Some(updated_at))
+    }
+
+    fn write_group_members<'a>(
+        &'a self,
+        group: &'a str,
+        users: Vec<String>,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
             if contains_reserved_chars(group) || group.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
                 return Err(IamError::GroupNameContainsReservedChars);
             }
-            let updated_at = self.store.add_users_to_group_at(group, users, updated_at).await?;
+            let updated_at = self.store.write_group_members(group, users, source).await?;
 
             self.notify_for_group(group).await;
 
@@ -2471,11 +2492,10 @@ where
         })
     }
 
+    /// Returns the time of the removal, or of the deletion of the group if no users are named. It is later than the last
+    /// change of the group: a peer ignores it otherwise.
     pub fn remove_users_from_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move {
-            self.remove_users_from_group_at(group, users, crate::storage_api::local_edit_stamp(None))
-                .await
-        })
+        self.take_users_from_group(group, users, None)
     }
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
@@ -2487,8 +2507,17 @@ where
         users: Vec<String>,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.take_users_from_group(group, users, Some(updated_at))
+    }
+
+    fn take_users_from_group<'a>(
+        &'a self,
+        group: &'a str,
+        users: Vec<String>,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
-            let updated_at = self.store.remove_users_from_group_at(group, users, updated_at).await?;
+            let updated_at = self.store.take_users_from_group(group, users, source).await?;
 
             self.notify_for_group(group).await;
 
@@ -2513,10 +2542,7 @@ where
     }
 
     pub fn set_group_status<'a>(&'a self, group: &'a str, enable: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move {
-            self.set_group_status_at(group, enable, crate::storage_api::local_edit_stamp(None))
-                .await
-        })
+        self.write_group_status(group, enable, None)
     }
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` (a
@@ -2527,8 +2553,17 @@ where
         enable: bool,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.write_group_status(group, enable, Some(updated_at))
+    }
+
+    fn write_group_status<'a>(
+        &'a self,
+        group: &'a str,
+        enable: bool,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
-            let updated_at = self.store.set_group_status_at(group, enable, updated_at).await?;
+            let updated_at = self.store.write_group_status(group, enable, source).await?;
 
             self.notify_for_group(group).await;
 

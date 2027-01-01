@@ -953,6 +953,365 @@ fn peer_revision_a_late_deletion_spares_what_another_node_has_changed() {
     });
 }
 
+/// A record may come from a site whose clock is ahead. A peer that has it keeps it if the deletion made here is not later.
+#[test]
+#[serial]
+fn peer_revision_a_deletion_is_later_than_what_it_removes() {
+    use crate::store::UserType;
+    use crate::sys::{NewServiceAccountOpts, UpdateServiceAccountOpts};
+    use rustfs_madmin::AccountStatus;
+
+    run_cascade_test(async || {
+        let (_temp, store) = initialized_user_store().await;
+        let writer = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let start = time::OffsetDateTime::now_utc();
+        let ahead = |hours| start + time::Duration::hours(hours);
+        let (policy, owner, group) = ("ahead-policy", "ahead-owner", "ahead-group");
+        create_local_user(&writer, owner).await;
+        writer
+            .set_policy_at(policy, policy_fixture(), ahead(1))
+            .await
+            .expect("policy from a peer");
+        let (account, _) = writer
+            .new_service_account_at(owner, None, NewServiceAccountOpts::default(), ahead(1))
+            .await
+            .expect("account from a peer");
+        let account = account.access_key.as_str();
+        writer
+            .add_users_to_group_at(group, vec![owner.to_owned()], ahead(1))
+            .await
+            .expect("group from a peer");
+        // The cache of this node lacks what the other one stores from here on.
+        let node = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+
+        writer
+            .set_policy_at(policy, policy_fixture(), ahead(2))
+            .await
+            .expect("change policy");
+        let deleted_at = node.delete_policy(policy, true).await.expect("delete policy");
+        assert!(deleted_at > ahead(2), "policy: {deleted_at}");
+
+        let change = UpdateServiceAccountOpts {
+            session_policy: None,
+            secret_key: None,
+            name: Some("changed".to_owned()),
+            description: None,
+            expiration: None,
+            status: None,
+            parent_user: None,
+            allow_site_replicator_account: false,
+        };
+        writer
+            .update_service_account_at(account, change, ahead(2))
+            .await
+            .expect("change account");
+        let deleted_at = node
+            .delete_service_account_with_revision(account, false)
+            .await
+            .expect("delete account");
+        assert!(deleted_at > Some(ahead(2)), "account: {deleted_at:?}");
+        assert!(store.service_account_revision(account).await.expect("read account").is_none());
+
+        let members = || vec![owner.to_owned()];
+        let disable = |hours| writer.set_group_status_at(group, false, ahead(hours));
+        disable(2).await.expect("disable group");
+        let edited_at = node.set_group_status(group, true).await.expect("enable group");
+        assert!(edited_at > ahead(2), "group status: {edited_at}");
+        disable(4).await.expect("disable group");
+        let edited_at = node.add_users_to_group(group, members()).await.expect("add member");
+        assert!(edited_at > ahead(4), "group add: {edited_at}");
+        disable(6).await.expect("disable group");
+        let edited_at = node.remove_users_from_group(group, members()).await.expect("remove member");
+        assert!(edited_at > ahead(6), "group removal: {edited_at}");
+        let stored = store.group_record(group).await.expect("read group").group;
+        assert_eq!(stored.update_at, Some(edited_at));
+        writer
+            .policy_db_set_at(group, UserType::Reg, true, "readonly", ahead(8))
+            .await
+            .expect("policy of the group");
+        let deleted_at = node.remove_users_from_group(group, Vec::new()).await.expect("delete group");
+        assert!(deleted_at > ahead(8), "group: {deleted_at}");
+
+        // The deletion takes the membership and the policy along.
+        let (owner, group) = ("ahead-deleted-owner", "ahead-kept-group");
+        for (hours, last) in [(1, "user"), (4, "policy"), (7, "group")] {
+            create_local_user(&writer, owner).await;
+            writer
+                .set_user_status_at(owner, AccountStatus::Enabled, ahead(hours))
+                .await
+                .expect("status from a peer");
+            let mut removed_at = ahead(hours);
+            if last == "policy" {
+                removed_at = ahead(hours + 1);
+                writer
+                    .policy_db_set_at(owner, UserType::Reg, false, "readonly", removed_at)
+                    .await
+                    .expect("policy from a peer");
+            }
+            if last == "group" {
+                removed_at = ahead(hours + 2);
+                writer
+                    .add_users_to_group_at(group, vec![owner.to_owned()], removed_at)
+                    .await
+                    .expect("membership from a peer");
+            }
+            let deleted_at = writer.delete_user(owner, false).await.expect("delete user");
+            assert!(deleted_at > removed_at, "{last}: {deleted_at}");
+            if last == "group" {
+                let stored = store.group_record(group).await.expect("read group").group;
+                assert!(stored.members.is_empty());
+                assert_eq!(stored.update_at, Some(deleted_at));
+            }
+        }
+
+        let owner = "ahead-emptied-owner";
+        create_local_user(&writer, owner).await;
+        let attach = |policy, hours| writer.policy_db_set_at(owner, UserType::Reg, false, policy, ahead(hours));
+        attach("readonly", 10).await.expect("attach policy");
+        attach("", 11).await.expect("detach policy");
+        let edit = writer
+            .prepare_user_change(owner, UserChange::Delete, |_| true)
+            .await
+            .expect("prepare deletion");
+        let (_, deleted_at) = edit.checked();
+        edit.commit().await.expect("delete user");
+        assert!(deleted_at > ahead(11), "user: {deleted_at}");
+    });
+}
+
+/// On shared storage the cache of the node that deletes a user can lack the last change of another node.
+#[test]
+#[serial]
+fn peer_revision_a_shared_user_deletion_is_later_than_what_another_node_stored() {
+    use super::test_cred;
+    use crate::store::{MappedPolicy, UserType};
+
+    run_cascade_test(async || {
+        let _credentials = test_cred();
+        let (_temp, store) = Box::pin(initialized_dist_lock_user_store()).await;
+        let iam = IamSys::new(Box::pin(IamCache::new(store.clone())).await.expect("create IAM cache"));
+        let user = "ahead-shared-owner";
+        create_local_user(&iam, user).await;
+        let observed = store
+            .regular_user_revision(user)
+            .await
+            .expect("read user")
+            .expect("user exists")
+            .0;
+        let attached_at = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let mapping = MappedPolicy {
+            update_at: attached_at,
+            ..MappedPolicy::new("readonly")
+        };
+        store
+            .save_mapped_policy(user, UserType::Reg, false, mapping, None)
+            .await
+            .expect("mapping of another node");
+
+        let deleted_at = Box::pin(store.delete_shared_user_at(user, Some(Some(&observed)), None, observed.update_at))
+            .await
+            .expect("delete shared user");
+        assert!(deleted_at > attached_at, "{deleted_at}");
+    });
+}
+
+/// The deletion of such a record is ahead of the clock as well, and the peers ignore one of the same name that is not later.
+#[test]
+#[serial]
+fn peer_revision_a_record_made_again_is_later_than_its_deletion() {
+    use crate::store::{DeletedRecord, UserType};
+    use crate::sys::NewServiceAccountOpts;
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+    run_cascade_test(async || {
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let ahead = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+
+        let policy = "again-policy";
+        iam.set_policy_at(policy, policy_fixture(), ahead)
+            .await
+            .expect("policy from a peer");
+        let deleted_at = iam.delete_policy(policy, true).await.expect("delete policy");
+        let made_at = iam.set_policy(policy, policy_fixture()).await.expect("make policy again");
+        assert!(made_at > deleted_at, "policy: {made_at} {deleted_at}");
+        let deleted_at = iam.delete_policy(policy, true).await.expect("delete policy again");
+        iam.prepare_policy_change(policy, PolicyChange::Create(policy_fixture()), |_| true)
+            .await
+            .expect("prepare policy")
+            .commit()
+            .await
+            .expect("create policy");
+        let stored = store.load_policy(policy).await.expect("policy").update_date;
+        assert!(stored > Some(deleted_at), "policy: {stored:?} {deleted_at}");
+
+        let group = "again-group";
+        iam.add_users_to_group_at(group, Vec::new(), ahead)
+            .await
+            .expect("group from a peer");
+        let deleted_at = iam.remove_users_from_group(group, Vec::new()).await.expect("delete group");
+        let made_at = iam.add_users_to_group(group, Vec::new()).await.expect("make group again");
+        assert!(made_at > deleted_at, "group: {made_at} {deleted_at}");
+
+        let owner = "again-owner";
+        let req = AddOrUpdateUserReq {
+            secret_key: "again-fixture-secret".to_owned(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        iam.create_user_at(owner, &req, ahead + time::Duration::hours(1))
+            .await
+            .expect("user from a peer");
+        let account = || NewServiceAccountOpts {
+            access_key: "again-account".to_owned(),
+            secret_key: "again-account-secret".to_owned(),
+            ..Default::default()
+        };
+        iam.new_service_account_at(owner, None, account(), ahead)
+            .await
+            .expect("account from a peer");
+        let deleted_at = iam
+            .delete_service_account_with_revision("again-account", false)
+            .await
+            .expect("delete account");
+        let (_, made_at) = iam
+            .new_service_account(owner, None, account())
+            .await
+            .expect("make account again");
+        assert!(Some(made_at) > deleted_at, "account: {made_at} {deleted_at:?}");
+
+        // What the user gets then is later than the deletion too, which took all that the earlier one had.
+        let deleted_at = iam.delete_user(owner, false).await.expect("delete user");
+        let made_at = iam.create_user(owner, &req).await.expect("make user again");
+        assert!(made_at > deleted_at, "user: {made_at} {deleted_at}");
+        let (_, made_at) = iam.new_service_account(owner, None, account()).await.expect("account");
+        assert!(made_at > deleted_at, "account of the user: {made_at} {deleted_at}");
+        let made_at = iam
+            .policy_db_set(owner, UserType::Reg, false, "readonly")
+            .await
+            .expect("attach policy");
+        assert!(made_at > deleted_at, "policy of the user: {made_at} {deleted_at}");
+        let made_at = iam
+            .add_users_to_group("again-other-group", vec![owner.to_owned()])
+            .await
+            .expect("add user to a group");
+        assert!(made_at > deleted_at, "group of the user: {made_at} {deleted_at}");
+
+        let deleted_at = iam.delete_user(owner, false).await.expect("delete user again");
+        create_local_user(&iam, owner).await;
+        let (stored, _) = store.user_record(owner).await.expect("read user");
+        assert!(stored.update_at > Some(deleted_at), "user: {:?} {deleted_at}", stored.update_at);
+
+        // A node that has not seen the deletion itself hears of it from the site state.
+        let other = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        other.remember_deletion(DeletedRecord::Policy("again-unseen".to_owned()), ahead);
+        let made_at = other
+            .set_policy("again-unseen", policy_fixture())
+            .await
+            .expect("make unseen policy");
+        assert!(made_at > ahead, "{made_at}");
+    });
+}
+
+/// Two sites can give different edits of a record the same time. Each of them receives the edit of the other one.
+#[test]
+#[serial]
+fn peer_revision_edits_with_the_same_time_end_alike_in_both_orders() {
+    use crate::store::UserType;
+    use crate::sys::{NewServiceAccountOpts, UpdateServiceAccountOpts};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::{Policy, canonical_policy_json};
+
+    run_cascade_test(async || {
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let start = time::OffsetDateTime::now_utc();
+        let at = |minutes| start + time::Duration::minutes(minutes);
+        let other_policy = || {
+            Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"admin:GetPolicy"}]}"#)
+                .expect("parse policy")
+        };
+        let canonical = |policy: &Policy| canonical_policy_json(serde_json::to_value(policy).expect("encode policy"));
+        let document = |edit| if edit == 0 { policy_fixture() } else { other_policy() };
+        let mut kept = Vec::new();
+        for (round, order) in [[0, 1], [1, 0]].into_iter().enumerate() {
+            let policy = format!("tied-policy-{round}");
+            for edit in order {
+                let stamp = iam.set_policy_at(&policy, document(edit), at(1)).await.expect("policy edit");
+                assert_eq!(stamp, at(1));
+            }
+            let stored_policy = canonical(&store.load_policy(&policy).await.expect("policy").policy);
+
+            let user = format!("tied-user-{round}");
+            let secrets = ["first-tied-secret", "second-tied-secret"];
+            for edit in order {
+                let req = AddOrUpdateUserReq {
+                    secret_key: secrets[edit].to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                };
+                iam.create_user_at(&user, &req, at(1)).await.expect("user edit");
+            }
+            let secret = iam.get_user(&user).await.expect("user").credentials.secret_key;
+
+            let attach = |policy, minutes| iam.policy_db_set_at(&user, UserType::Reg, false, policy, at(minutes));
+            for edit in order {
+                attach(["readonly", "readwrite,readonly"][edit], 1)
+                    .await
+                    .expect("mapping edit");
+            }
+            let mapping = iam.get_mapped_policy_record(&user, UserType::Reg, false).await;
+            let mapping = mapping.expect("mapping").policies;
+            for edit in order {
+                attach(["readonly", ""][edit], 2).await.expect("mapping edit");
+            }
+            let detached = iam.get_mapped_policy_record(&user, UserType::Reg, false).await.is_none();
+            assert!(detached, "round {round}: a detachment wins");
+
+            let account = format!("tied-account-{round}");
+            let opts = NewServiceAccountOpts {
+                access_key: account.clone(),
+                secret_key: "tied-account-secret".to_owned(),
+                ..Default::default()
+            };
+            iam.new_service_account_at(&user, None, opts, at(1))
+                .await
+                .expect("create account");
+            for edit in order {
+                let change = UpdateServiceAccountOpts {
+                    session_policy: Some(document(edit)),
+                    secret_key: None,
+                    name: Some(["first", "second"][edit].to_owned()),
+                    description: None,
+                    expiration: None,
+                    status: None,
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                };
+                iam.update_service_account_at(&account, change, at(2))
+                    .await
+                    .expect("account edit");
+            }
+            let (credentials, session_policy) = iam.get_service_account(&account).await.expect("account");
+            let session_policy = canonical(&session_policy.expect("session policy"));
+
+            for edit in order {
+                let status = if edit == 0 {
+                    AccountStatus::Enabled
+                } else {
+                    AccountStatus::Disabled
+                };
+                iam.set_user_status_at(&user, status, at(3)).await.expect("status edit");
+            }
+            let status = iam.get_user(&user).await.expect("user").credentials.status;
+            assert_eq!(status, rustfs_policy::auth::ACCOUNT_OFF, "round {round}: a disabled user stays disabled");
+
+            kept.push((stored_policy, secret, mapping, credentials.name, session_policy));
+        }
+        assert_eq!(kept[0], kept[1]);
+    });
+}
+
 /// An older edit on one node has read the stored policy when another node makes a newer one.
 #[tokio::test]
 #[serial]
@@ -992,6 +1351,15 @@ async fn peer_revision_a_policy_keeps_the_newest_edit_of_two_nodes() {
             .expect("late edit"),
         at(2)
     );
+}
+
+async fn create_local_user(iam: &IamSys<super::ObjectStore>, name: &str) {
+    Box::pin(iam.prepare_user_creation(name, "local-fixture-secret".into()))
+        .await
+        .expect("prepare user")
+        .commit()
+        .await
+        .expect("create user");
 }
 
 async fn initialized_dist_lock_user_store() -> (tempfile::TempDir, super::ObjectStore) {
