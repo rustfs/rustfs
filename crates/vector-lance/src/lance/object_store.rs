@@ -152,9 +152,9 @@ impl ManagedObjectStore {
         control: crate::table_catalog::VectorMaintenanceControl,
     ) -> Result<(), LanceManifestError> {
         control.check_admission()?;
-        self.control.set(control).map_err(|_| LanceManifestError::ReferenceMismatch {
-            reason: "maintenance adapter is already bound to an execution",
-        })
+        self.control
+            .set(control)
+            .map_err(|_| LanceManifestError::reference_mismatch("maintenance adapter is already bound to an execution"))
     }
 
     pub(super) fn has_maintenance_control(&self) -> bool {
@@ -326,9 +326,7 @@ impl ManagedObjectStore {
 
     pub(super) fn bound_data_metadata(&self, key: &CatalogObjectKey) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
         self.data_reference(&Path::from(key.as_str()))?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "object reference is unbound",
-            })
+            .ok_or(LanceManifestError::reference_mismatch("object reference is unbound"))
     }
 
     pub(super) fn bound_data_identity(
@@ -350,9 +348,9 @@ impl ManagedObjectStore {
     ) -> BoxFuture<'a, Result<Bytes, LanceManifestError>> {
         Box::pin(async move {
             let path = Path::from(key.as_str());
-            let reference = self.data_reference(&path)?.ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "auxiliary object has no validated manifest reference",
-            })?;
+            let reference = self.data_reference(&path)?.ok_or(LanceManifestError::reference_mismatch(
+                "auxiliary object has no validated manifest reference",
+            ))?;
             if reference.size > limit {
                 return Err(LanceManifestError::ReadLimitExceeded {
                     length: reference.size,
@@ -380,9 +378,7 @@ impl ManagedObjectStore {
         let relative = path
             .as_ref()
             .strip_prefix(self.access.allowed_prefix())
-            .ok_or(LanceManifestError::ResourceMismatch {
-                reason: "Dataset object is outside the bound prefix",
-            })?;
+            .ok_or(LanceManifestError::resource_mismatch("Dataset object is outside the bound prefix"))?;
         super::files::validate_writable_relative_path(relative)?;
         Ok(CatalogObjectKey::try_new(path.to_string())?)
     }
@@ -412,9 +408,9 @@ impl ManagedObjectStore {
                 let actual = self.head_owned(&key).await.map_err(object_error)?;
                 if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag
                 {
-                    return Err(object_error(LanceManifestError::ReferenceMismatch {
-                        reason: "Dataset object differs from its bound identity",
-                    }));
+                    return Err(object_error(LanceManifestError::reference_mismatch(
+                        "Dataset object differs from its bound identity",
+                    )));
                 }
                 actual
             } else {
@@ -491,9 +487,9 @@ impl ManagedObjectStore {
                         || object.etag != expected_etag
                         || object.data.len() as u64 != end - start
                     {
-                        return Err(object_error(LanceManifestError::ReferenceMismatch {
-                            reason: "Dataset range differs from the bound identity or requested length",
-                        }));
+                        return Err(object_error(LanceManifestError::reference_mismatch(
+                            "Dataset range differs from the bound identity or requested length",
+                        )));
                     }
                     io_counters.record_read(end - start, control.as_ref());
                     Ok(Some((object.into_bytes(), end)))
@@ -523,9 +519,9 @@ impl ManagedObjectStore {
             .strip_prefix(self.access.allowed_prefix())
             .is_some_and(|relative| relative.starts_with("_versions/"))
         {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "manifest reference is outside the Dataset versions directory",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "manifest reference is outside the Dataset versions directory",
+            ));
         }
         require_revision(reference.body_revision().map(|revision| revision.as_uuid()))?;
         self.check_length(reference.content_length())?;
@@ -535,9 +531,9 @@ impl ManagedObjectStore {
             source: source.to_string().into(),
         })?;
         if references.get(&path).is_some_and(|existing| existing != reference) {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "an immutable path was rebound to different content",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "an immutable path was rebound to different content",
+            ));
         }
         references.insert(path, reference.clone());
         Ok(())
@@ -578,9 +574,9 @@ impl ManagedObjectStore {
             self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
             let object = self.read_owned(key, None, revision, content.len() as u64).await?;
             if object.body_revision != Some(revision) || object.data.as_slice() != content.as_ref() {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "candidate readback differs from its create-only result",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "candidate readback differs from its create-only result",
+                ));
             }
             let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
             self.bind_reference(&reference)?;
@@ -643,9 +639,9 @@ impl ManagedObjectStore {
                 || object.data.as_slice() != content.as_ref()
                 || object.etag != metadata.etag
             {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "existing candidate differs from the exact attempted content",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "existing candidate differs from the exact attempted content",
+                ));
             }
             let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
             self.bind_reference(&reference)?;
@@ -687,9 +683,9 @@ impl ManagedObjectStore {
                 return Err(LanceManifestError::DigestMismatch);
             }
             if actual.body_revision() != reference.body_revision() || actual.etag() != reference.etag() {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "body revision or ETag differs from the committed reference",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "body revision or ETag differs from the committed reference",
+                ));
             }
             Ok(object)
         })
@@ -697,9 +693,7 @@ impl ManagedObjectStore {
 
     fn reference(&self, location: &Path) -> Result<CatalogMetadataRef, LanceManifestError> {
         self.registered_reference(location)?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "object path has no Catalog manifest reference",
-            })
+            .ok_or(LanceManifestError::reference_mismatch("object path has no Catalog manifest reference"))
     }
 
     fn registered_reference(&self, location: &Path) -> Result<Option<CatalogMetadataRef>, LanceManifestError> {
@@ -724,9 +718,9 @@ fn bind_data_identity(
     if references.get(&path).is_some_and(|existing| {
         existing.body_revision != metadata.body_revision || existing.size != metadata.size || existing.etag != metadata.etag
     }) {
-        return Err(LanceManifestError::ReferenceMismatch {
-            reason: "immutable Dataset path was rebound to different content",
-        });
+        return Err(LanceManifestError::reference_mismatch(
+            "immutable Dataset path was rebound to different content",
+        ));
     }
     references.insert(path, metadata);
     Ok(())
@@ -880,9 +874,7 @@ impl MultipartUpload for DatasetMultipart {
 fn require_revision(revision: Option<uuid::Uuid>) -> Result<uuid::Uuid, LanceManifestError> {
     revision
         .filter(|value| !value.is_nil())
-        .ok_or(LanceManifestError::ReferenceMismatch {
-            reason: "Vector manifest requires a non-nil body revision",
-        })
+        .ok_or(LanceManifestError::reference_mismatch("Vector manifest requires a non-nil body revision"))
 }
 
 fn check_metadata(reference: &CatalogMetadataRef, metadata: &TableCatalogObjectMetadata) -> Result<(), LanceManifestError> {
@@ -895,9 +887,7 @@ fn check_metadata(reference: &CatalogMetadataRef, metadata: &TableCatalogObjectM
     if metadata.body_revision != reference.body_revision().map(|value| value.as_uuid())
         || metadata.etag.as_deref() != reference.etag()
     {
-        return Err(LanceManifestError::ReferenceMismatch {
-            reason: "HEAD differs from the committed body identity",
-        });
+        return Err(LanceManifestError::reference_mismatch("HEAD differs from the committed body identity"));
     }
     Ok(())
 }
@@ -930,9 +920,7 @@ fn object_meta(location: &Path, metadata: &TableCatalogObjectMetadata) -> Result
         .mod_time
         .map(|value| DateTime::from_timestamp(value.unix_timestamp(), value.nanosecond()))
         .unwrap_or(Some(DateTime::<Utc>::UNIX_EPOCH))
-        .ok_or(LanceManifestError::ReferenceMismatch {
-            reason: "object timestamp is outside the supported range",
-        })?;
+        .ok_or(LanceManifestError::reference_mismatch("object timestamp is outside the supported range"))?;
     Ok(ObjectMeta {
         location: location.clone(),
         last_modified,

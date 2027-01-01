@@ -418,10 +418,9 @@ impl Ranking<'_> {
         let projection = ProjectionRequest::from_columns(columns, self.dataset.schema());
         let batch = self.dataset.take_rows(&ids, projection).await?;
         if batch.num_rows() != ids.len() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "inverted index candidate is not live in the committed fragment",
-            }
-            .into());
+            return Err(
+                LanceManifestError::reference_mismatch("inverted index candidate is not live in the committed fragment").into(),
+            );
         }
         self.rows_read = self.rows_read.saturating_add(ids.len() as u64);
         let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;

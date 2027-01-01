@@ -83,18 +83,14 @@ impl SearchConfiguration {
                     || !build.fields.iter().all(|key| self.fields.contains_key(key))
             })
         {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "invalid text search configuration",
-            });
+            return Err(LanceManifestError::schema_mismatch("invalid text search configuration"));
         }
         Ok(())
     }
 
     pub(super) fn validate_initial(&self) -> Result<(), LanceManifestError> {
         if self.build.is_some() {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "initial index cannot contain build progress",
-            });
+            return Err(LanceManifestError::schema_mismatch("initial index cannot contain build progress"));
         }
         Ok(())
     }
@@ -114,9 +110,7 @@ impl SearchConfiguration {
                 None => !additions.is_empty(),
             })
         {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "invalid change to text search configuration",
-            });
+            return Err(LanceManifestError::schema_mismatch("invalid change to text search configuration"));
         }
         let build = if additions.is_empty() || source.fragments.is_empty() {
             None
@@ -125,9 +119,9 @@ impl SearchConfiguration {
                 id,
                 fields: additions,
                 source_version: source.version,
-                max_fragment_id: source.max_fragment_id().ok_or(LanceManifestError::CorruptManifest {
-                    reason: "missing text build source fragment range",
-                })?,
+                max_fragment_id: source
+                    .max_fragment_id()
+                    .ok_or(LanceManifestError::corrupt_manifest("missing text build source fragment range"))?,
                 completed_batches: 0,
             }))
         };
@@ -142,18 +136,17 @@ impl SearchConfiguration {
 
     pub(super) fn after_batch(&self, activate: bool) -> Result<Self, LanceManifestError> {
         let mut next = self.clone();
-        let build = next.build.as_mut().ok_or(LanceManifestError::ReferenceMismatch {
-            reason: "text build has no matching checkpoint",
-        })?;
+        let build = next
+            .build
+            .as_mut()
+            .ok_or(LanceManifestError::reference_mismatch("text build has no matching checkpoint"))?;
         if activate {
             next.build = None;
         } else {
             build.completed_batches = build
                 .completed_batches
                 .checked_add(1)
-                .ok_or(LanceManifestError::CorruptManifest {
-                    reason: "text build batch count overflow",
-                })?;
+                .ok_or(LanceManifestError::corrupt_manifest("text build batch count overflow"))?;
         }
         Ok(next)
     }
@@ -176,9 +169,7 @@ pub struct VectorIndexManifestSpec {
 impl VectorIndexManifestSpec {
     pub(super) fn validate(&self) -> Result<(), LanceManifestError> {
         if self.schema_version != 1 {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "Index schema version must be 1",
-            });
+            return Err(LanceManifestError::unsupported_format("Index schema version must be 1"));
         }
         if !self.non_filterable_metadata_keys.is_empty() {
             let keys = self.non_filterable_metadata_keys.iter().cloned().collect::<Vec<_>>();
@@ -195,13 +186,10 @@ impl VectorIndexManifestSpec {
 
 pub(super) fn arrow_vector_schema(dimension: NonZeroU32) -> Result<ArrowSchema, LanceManifestError> {
     if dimension.get() > 4096 {
-        return Err(LanceManifestError::SchemaMismatch {
-            reason: "vector dimension exceeds 4096",
-        });
+        return Err(LanceManifestError::schema_mismatch("vector dimension exceeds 4096"));
     }
-    let dimension = i32::try_from(dimension.get()).map_err(|_| LanceManifestError::SchemaMismatch {
-        reason: "vector dimension cannot be represented by Arrow",
-    })?;
+    let dimension = i32::try_from(dimension.get())
+        .map_err(|_| LanceManifestError::schema_mismatch("vector dimension cannot be represented by Arrow"))?;
     let fields = vec![
         Field::new(KEY_COLUMN, DataType::Utf8, false),
         Field::new(
@@ -235,9 +223,9 @@ pub(super) fn validate_schema(
     }
     // Primitive fixed-size list item nullability is not preserved by Lance's logical type encoding.
     if schema != &expected {
-        return Err(LanceManifestError::SchemaMismatch {
-            reason: "fields, field IDs, nullability, vector type, dimension or metadata columns differ",
-        });
+        return Err(LanceManifestError::schema_mismatch(
+            "fields, field IDs, nullability, vector type, dimension or metadata columns differ",
+        ));
     }
     schema
         .validate()

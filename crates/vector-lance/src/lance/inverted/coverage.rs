@@ -56,9 +56,7 @@ impl InvertedArtifactRef {
     /// Returns [`LanceManifestError`] if the resulting key fails Catalog key validation.
     pub fn object_key(&self, resource: &CatalogResourceIdentity) -> Result<CatalogObjectKey, LanceManifestError> {
         if self.artifact_id.is_nil() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "inverted artifact identifier must be non-nil",
-            });
+            return Err(LanceManifestError::reference_mismatch("inverted artifact identifier must be non-nil"));
         }
         Ok(CatalogObjectKey::try_new(format!(
             "{}_indices/{}/{}",
@@ -79,16 +77,13 @@ impl InvertedArtifactRef {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact SHA-256 must contain 64 lowercase hexadecimal characters",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact SHA-256 must contain 64 lowercase hexadecimal characters",
+            ));
         }
         let mut out = [0_u8; 32];
-        hex_simd::decode(self.content_sha256.as_bytes(), hex_simd::Out::from_slice(&mut out)).map_err(|_| {
-            LanceManifestError::CorruptManifest {
-                reason: "inverted artifact SHA-256 hexadecimal decoding failed",
-            }
-        })?;
+        hex_simd::decode(self.content_sha256.as_bytes(), hex_simd::Out::from_slice(&mut out))
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact SHA-256 hexadecimal decoding failed"))?;
         Ok(out)
     }
 
@@ -113,9 +108,9 @@ impl InvertedArtifactRef {
         resource: &CatalogResourceIdentity,
         expected_language: Option<&str>,
     ) -> Result<(), LanceManifestError> {
-        let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
-            reason: "inverted index requires a Vector bucket identity",
-        })?;
+        let bucket = resource
+            .vector_bucket()
+            .ok_or(LanceManifestError::resource_mismatch("inverted index requires a Vector bucket identity"))?;
         if header.bucket_incarnation != bucket.incarnation().as_uuid()
             || header.table_id != resource.table_id().as_str()
             || header.field_name != self.field_name
@@ -129,9 +124,9 @@ impl InvertedArtifactRef {
             || stats.total_tokens != self.total_tokens
             || stats.term_count != self.term_count
         {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "decoded inverted artifact header or BM25 summary differs from its manifest reference",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "decoded inverted artifact header or BM25 summary differs from its manifest reference",
+            ));
         }
         Ok(())
     }
@@ -179,13 +174,11 @@ impl InvertedIndexManifest {
         if search.fields.is_empty() {
             return Ok(None);
         }
-        let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
-            reason: "Lance inverted index requires a Vector bucket identity",
-        })?;
+        let bucket = resource.vector_bucket().ok_or(LanceManifestError::resource_mismatch(
+            "Lance inverted index requires a Vector bucket identity",
+        ))?;
         if resource.format() != CatalogFormat::Lance {
-            return Err(LanceManifestError::ResourceMismatch {
-                reason: "resource format must be Lance",
-            });
+            return Err(LanceManifestError::resource_mismatch("resource format must be Lance"));
         }
         let mut next_config_version = 1_u64;
         let mut fields = BTreeMap::new();
@@ -199,9 +192,7 @@ impl InvertedIndexManifest {
             );
             next_config_version = next_config_version
                 .checked_add(1)
-                .ok_or(LanceManifestError::CorruptManifest {
-                    reason: "inverted field config version overflow",
-                })?;
+                .ok_or(LanceManifestError::corrupt_manifest("inverted field config version overflow"))?;
         }
         Ok(Some(Self {
             encoding_version: 1,
@@ -225,9 +216,8 @@ impl InvertedIndexManifest {
         search: &SearchConfiguration,
         fragments: &[Fragment],
     ) -> Result<InvertedDescriptorSummaryV1, LanceManifestError> {
-        let total_fragments = u32::try_from(fragments.len()).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "fragment count exceeds u32",
-        })?;
+        let total_fragments =
+            u32::try_from(fragments.len()).map_err(|_| LanceManifestError::corrupt_manifest("fragment count exceeds u32"))?;
         let mut fields = BTreeMap::new();
         for (field_name, cfg) in &self.fields {
             let covered = self
@@ -235,9 +225,8 @@ impl InvertedIndexManifest {
                 .iter()
                 .filter(|art| art.field_name == *field_name && art.field_config_version == cfg.config_version)
                 .count();
-            let covered_fragments = u32::try_from(covered).map_err(|_| LanceManifestError::CorruptManifest {
-                reason: "covered fragment count exceeds u32",
-            })?;
+            let covered_fragments =
+                u32::try_from(covered).map_err(|_| LanceManifestError::corrupt_manifest("covered fragment count exceeds u32"))?;
             fields.insert(
                 field_name.clone(),
                 FieldCoverageSummaryV1 {
@@ -315,23 +304,23 @@ impl InvertedIndexManifest {
         fragments: &[Fragment],
     ) -> Result<(), LanceManifestError> {
         if self.encoding_version != 1 {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "unsupported inverted index manifest encoding version",
-            });
+            return Err(LanceManifestError::unsupported_format(
+                "unsupported inverted index manifest encoding version",
+            ));
         }
         if self.bucket_incarnation.is_nil() || self.table_id.is_empty() || self.next_config_version == 0 {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted index manifest identity or config version counter is invalid",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted index manifest identity or config version counter is invalid",
+            ));
         }
         if let Some(resource) = resource {
-            let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
-                reason: "inverted index manifest requires a Vector bucket",
-            })?;
+            let bucket = resource
+                .vector_bucket()
+                .ok_or(LanceManifestError::resource_mismatch("inverted index manifest requires a Vector bucket"))?;
             if self.bucket_incarnation != bucket.incarnation().as_uuid() || self.table_id != resource.table_id().as_str() {
-                return Err(LanceManifestError::ResourceMismatch {
-                    reason: "inverted index manifest binding differs from resource identity",
-                });
+                return Err(LanceManifestError::resource_mismatch(
+                    "inverted index manifest binding differs from resource identity",
+                ));
             }
         }
 
@@ -342,16 +331,16 @@ impl InvertedIndexManifest {
                 || cfg.config_version >= self.next_config_version
                 || !seen_versions.insert(cfg.config_version)
             {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted index field configuration version is invalid or duplicated",
-                });
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted index field configuration version is invalid or duplicated",
+                ));
             }
             if let Some(lang) = cfg.language.as_deref()
                 && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
             {
-                return Err(LanceManifestError::SchemaMismatch {
-                    reason: "inverted index field configuration language is unsupported",
-                });
+                return Err(LanceManifestError::schema_mismatch(
+                    "inverted index field configuration language is unsupported",
+                ));
             }
         }
 
@@ -362,9 +351,9 @@ impl InvertedIndexManifest {
                     .iter()
                     .any(|(name, lang)| self.fields.get(name).is_none_or(|cfg| &cfg.language != lang)))
         {
-            return Err(LanceManifestError::ResourceMismatch {
-                reason: "inverted index field set differs from bound search configuration",
-            });
+            return Err(LanceManifestError::resource_mismatch(
+                "inverted index field set differs from bound search configuration",
+            ));
         }
 
         let mut fragment_states = BTreeMap::new();
@@ -373,9 +362,7 @@ impl InvertedIndexManifest {
                 .physical_rows
                 .and_then(|rows| u32::try_from(rows).ok())
                 .filter(|rows| *rows > 0)
-                .ok_or(LanceManifestError::CorruptManifest {
-                    reason: "fragment physical_rows is missing or invalid",
-                })?;
+                .ok_or(LanceManifestError::corrupt_manifest("fragment physical_rows is missing or invalid"))?;
             let deletion = FragmentDeletionState::from_lance(fragment.deletion_file.as_ref(), physical_rows)?;
             fragment_states.insert(fragment.id, (physical_rows, deletion));
         }
@@ -390,40 +377,40 @@ impl InvertedIndexManifest {
                 || artifact.size_bytes == 0
                 || artifact.size_bytes > super::format::MAX_INVERTED_ARTIFACT_BYTES as u64
             {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted index artifact reference is unsorted, duplicated, or has invalid size",
-                });
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted index artifact reference is unsorted, duplicated, or has invalid size",
+                ));
             }
             prev_key = Some(key);
             let _ = artifact.content_sha256_bytes()?;
             let Some(field_cfg) = self.fields.get(&artifact.field_name) else {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "inverted artifact references an unconfigured field",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "inverted artifact references an unconfigured field",
+                ));
             };
             if field_cfg.config_version != artifact.field_config_version {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "inverted artifact config_version differs from active field config_version",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "inverted artifact config_version differs from active field config_version",
+                ));
             }
             let Some(&(expected_physical_rows, expected_deletion)) = fragment_states.get(&artifact.fragment_id) else {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "inverted artifact references a non-existent fragment",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "inverted artifact references a non-existent fragment",
+                ));
             };
             if artifact.physical_rows != expected_physical_rows || artifact.deletion != expected_deletion {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "inverted artifact physical rows or deletion vector differs from fragment state",
-                });
+                return Err(LanceManifestError::reference_mismatch(
+                    "inverted artifact physical rows or deletion vector differs from fragment state",
+                ));
             }
             let max_live = expected_physical_rows - expected_deletion.map_or(0, |d| d.num_deleted_rows);
             if artifact.live_rows > max_live
                 || artifact.num_docs > artifact.live_rows
                 || (artifact.num_docs == 0 && (artifact.total_tokens != 0 || artifact.term_count != 0))
             {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted artifact live row or BM25 summary counts are inconsistent",
-                });
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted artifact live row or BM25 summary counts are inconsistent",
+                ));
             }
         }
 
@@ -493,9 +480,7 @@ pub(crate) fn plan_inverted_coverage_transition(
             let assigned = next_config_version;
             next_config_version = next_config_version
                 .checked_add(1)
-                .ok_or(LanceManifestError::CorruptManifest {
-                    reason: "inverted field config version overflow",
-                })?;
+                .ok_or(LanceManifestError::corrupt_manifest("inverted field config version overflow"))?;
             fields.insert(
                 field_name.clone(),
                 FieldInvertedConfiguration {
@@ -517,9 +502,9 @@ pub(crate) fn plan_inverted_coverage_transition(
             .physical_rows
             .and_then(|rows| u32::try_from(rows).ok())
             .filter(|rows| *rows > 0)
-            .ok_or(LanceManifestError::CorruptManifest {
-                reason: "candidate fragment physical_rows is missing or invalid",
-            })?;
+            .ok_or(LanceManifestError::corrupt_manifest(
+                "candidate fragment physical_rows is missing or invalid",
+            ))?;
         let deletion = FragmentDeletionState::from_lance(fragment.deletion_file.as_ref(), physical_rows)?;
         let mut needed_fields = Vec::new();
 
