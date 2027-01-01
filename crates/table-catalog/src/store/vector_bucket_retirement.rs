@@ -160,7 +160,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let authority = self.read_bucket_retirement_authority(bucket, &fence).await?;
             fence.ensure_held()?;
             if authority.is_some() {
-                return Err(TableCatalogStoreError::Conflict(RETIREMENT_ADMISSION_CONFLICT.into()));
+                return Err(error::conflict(RETIREMENT_ADMISSION_CONFLICT));
             }
             Ok(())
         })
@@ -168,9 +168,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 
     fn require_bucket_retirement_identity(&self, bucket: &BucketHandle) -> TableCatalogStoreResult<()> {
         if self.paths.scope != CatalogScope::Vector || self.vector_bucket.as_ref() != Some(bucket) {
-            return Err(TableCatalogStoreError::Conflict(
-                "Catalog retirement differs from the installed Vector bucket".into(),
-            ));
+            return Err(error::conflict("Catalog retirement differs from the installed Vector bucket"));
         }
         Ok(())
     }
@@ -302,9 +300,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             };
             let record = decode_vector_maintenance_record::<VectorBucketCatalogRetirementV1>(&object.data)?;
             if record.bucket.to_handle()? != *bucket {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Catalog retirement authority belongs to another bucket identity".into(),
-                ));
+                return Err(error::conflict("Catalog retirement authority belongs to another bucket identity"));
             }
             let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key)?, &object)?;
             fence.ensure_held()?;
@@ -333,9 +329,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             exact.verify_read(&object)?;
             let observed = CatalogMetadataRef::from_read(exact.object_key().clone(), &object)?;
             if CatalogMetadataRefRecordV1::from(&observed) != *reference {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Catalog retirement record native identity changed".into(),
-                ));
+                return Err(error::conflict("Catalog retirement record native identity changed"));
             }
             let record = decode_vector_maintenance_record::<T>(&object.data)?;
             fence.ensure_held()?;
@@ -365,15 +359,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     fence.ensure_held()?;
                     return CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path.to_owned())?, current);
                 }
-                let expected = expected.ok_or_else(|| {
-                    TableCatalogStoreError::Conflict("immutable Catalog retirement record already differs".into())
-                })?;
+                let expected = expected.ok_or_else(|| error::conflict("immutable Catalog retirement record already differs"))?;
                 if expected.object_key().as_str() != path {
                     return Err(maintenance_error("Catalog progress precondition belongs to another path"));
                 }
                 expected.verify_read(current)?;
             } else if expected.is_some() {
-                return Err(TableCatalogStoreError::Conflict("Catalog retirement progress disappeared".into()));
+                return Err(error::conflict("Catalog retirement progress disappeared"));
             }
             let condition = match expected {
                 None => TableCatalogPutPrecondition::IfAbsent,
@@ -423,7 +415,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             self.require_bucket_retirement_identity(bucket)?;
             fence.ensure_held()?;
             if self.read_bucket_retirement_authority(bucket, fence).await?.is_some() {
-                return Err(TableCatalogStoreError::Conflict("Catalog retirement authority already exists".into()));
+                return Err(error::conflict("Catalog retirement authority already exists"));
             }
             let root = self.paths.vector_bucket_retirement_root(bucket)?;
             let authority_path = self.paths.vector_bucket_retirement_authority_path(bucket)?;
@@ -452,9 +444,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         ));
                     }
                     if candidate.key == authority_path {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "Catalog retirement authority appeared during uncommitted cleanup".into(),
-                        ));
+                        return Err(error::conflict("Catalog retirement authority appeared during uncommitted cleanup"));
                     }
                     if !self.paths.is_uncommitted_retirement_page_subpath(&root, &candidate.key) {
                         return Err(maintenance_error("unrecognized record under Catalog retirement prefix"));

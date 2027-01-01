@@ -106,6 +106,10 @@ impl fmt::Display for TableCatalogStoreError {
     }
 }
 
+pub fn conflict(message: impl Into<String>) -> TableCatalogStoreError {
+    TableCatalogStoreError::Conflict(message.into())
+}
+
 impl TableCatalogStoreError {
     const VERSION_TOKEN_CONFLICT: &'static str = "current table version token does not match expected token";
 
