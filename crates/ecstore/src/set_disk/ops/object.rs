@@ -5245,13 +5245,17 @@ pub(in crate::set_disk) fn replica_of_replaced_folder(object: &str, opts: &Objec
 }
 
 /// A replicated purge, or this site's record of its own purge, is about a null version that was
-/// written again since. The new one was never deleted.
+/// written again since. The new one was never deleted. Every write replaces the null version of a
+/// folder key, and of a key that is not versioned because of an excluded prefix or a suspended
+/// bucket. A versioned key keeps the one from before versioning, and a newer one there is a copy
+/// that was made on this site on its own; the purge of another site removes that as well.
 fn purges_replaced_null_version(object: &str, opts: &ObjectOptions, stored: &ObjectInfo) -> bool {
     let by_peer = opts.delete_marker_replication_status() == ReplicationStatusType::Replica;
+    let is_overwritten = is_dir_object(object) || !opts.versioned;
     !opts.data_movement
         && opts.version_id.is_some()
         && opts.delete_replication.is_some()
-        && (is_dir_object(object) || !by_peer)
+        && (is_overwritten || !by_peer)
         && stored_null_version_age(opts, stored).is_some_and(std::cmp::Ordering::is_gt)
 }
 
@@ -19745,6 +19749,43 @@ mod replication_lww_tests {
             .await
             .expect("purge the copy");
         assert_eq!(object.stored().await, None);
+    }
+
+    /// Under an excluded prefix, or while versioning is suspended, a key that is not a folder is also
+    /// written to its null version again and again.
+    #[tokio::test]
+    async fn a_late_purge_leaves_an_unversioned_object_that_was_written_since() {
+        let object = NullVersion {
+            object: "object".to_owned(),
+            ..NullVersion::new().await
+        };
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let written = deleted + time::Duration::nanoseconds(1);
+        // A delete in an excluded prefix reads the status of the bucket, which is not suspended.
+        for version_suspended in [false, true] {
+            let purge = |mod_time| ObjectOptions {
+                versioned: false,
+                version_suspended,
+                ..NullVersion::from_peer(Some(mod_time))
+            };
+            let write = ObjectOptions {
+                versioned: false,
+                version_suspended: true,
+                version_id: None,
+                ..NullVersion::opts(Some(written))
+            };
+            object.put("new", write).await.expect("write");
+
+            let answer = object.delete(purge(deleted)).await;
+            assert!(
+                answer.is_err_and(|error| is_err_version_not_found(&error)),
+                "suspended: {version_suspended}"
+            );
+            assert_eq!(object.stored().await, Some((3, written)), "suspended: {version_suspended}");
+
+            object.delete(purge(written)).await.expect("purge of this version");
+            assert_eq!(object.stored().await, None, "suspended: {version_suspended}");
+        }
     }
 
     /// A folder was deleted here, and its purge is still under way. Another site has written it again.

@@ -38,7 +38,7 @@ A target that does not compare the times, such as MinIO, would still lose the ne
 
 A folder counts as delivered only once it was sent. The HEAD before an upload gives the time in whole seconds, so a folder that is made again within the same second looks like the deleted one (`target_may_hold_the_deleted_folder`).
 
-The null version of any other key dates from before versioning and is not written again in a versioned bucket. A newer one on the receiving site is an independent copy, and a purge removes it.
+The null version of any other versioned key dates from before versioning and is not written again. A newer one on the receiving site is an independent copy, and a purge removes it. A key that is not versioned, because of an excluded prefix or because versioning is suspended, is written to its null version every time, so a purge leaves a newer one alone there, like a newer folder.
 
 ## Main path
 
