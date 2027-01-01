@@ -3171,6 +3171,13 @@ impl TargetClient {
             let Some((marker, _)) = replica_write_marker(version, history) else {
                 return;
             };
+            // A user value under this name stays the user's, even if it is too long to be sent: the replica would show
+            // the marker in its place.
+            if opts.user_metadata.keys().any(|key| {
+                key.eq_ignore_ascii_case(REPLICA_SOURCE_VERSION_META) || key.eq_ignore_ascii_case(REPLICA_SOURCE_VERSION_HEADER)
+            }) {
+                return;
+            }
             // Without the marker the replica of a target that assigns its own version ids cannot be identified. Encoded
             // values do not take its room.
             let limit = opts.user_metadata_limit;
