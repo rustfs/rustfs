@@ -28,6 +28,10 @@ pub struct VectorMaintenanceJobSnapshot {
     observed_object: CatalogMetadataRef,
 }
 impl VectorMaintenanceJobV1 {
+    fn required_source(&self, missing: &str) -> TableCatalogStoreResult<&VectorMaintenanceSourceV1> {
+        self.input.source.as_ref().ok_or_else(|| maintenance_error(missing))
+    }
+
     fn interrupted_text_batch(&self, now: OffsetDateTime) -> TableCatalogStoreResult<bool> {
         if self.kind != VectorMaintenanceKind::TextBuild {
             return Ok(false);
@@ -3384,12 +3388,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if job.job.kind != VectorMaintenanceKind::CreateRecovery || job.job.state != VectorMaintenanceJobState::Running {
                 return Err(error::conflict("creation recovery requires its running task"));
             }
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("creation recovery source missing"))?;
+            let source = job.job.required_source("creation recovery source missing")?;
             if source.kind != VectorMaintenanceSourceKind::CreateIntent {
                 return Err(maintenance_error("creation recovery source kind mismatch"));
             }
@@ -3441,12 +3440,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if job.job.kind != VectorMaintenanceKind::DeleteRecovery || job.job.state != VectorMaintenanceJobState::Running {
                 return Err(error::conflict("deletion recovery requires its running task"));
             }
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("deletion recovery source missing"))?;
+            let source = job.job.required_source("deletion recovery source missing")?;
             if source.kind != VectorMaintenanceSourceKind::DeleteIntent {
                 return Err(maintenance_error("deletion recovery source kind mismatch"));
             }
