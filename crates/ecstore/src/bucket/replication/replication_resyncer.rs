@@ -4533,43 +4533,12 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
             let incarnation_id = dobj.notification_bucket_incarnation;
             let bucket = &dobj.bucket;
             let object_name = &dobj.delete_object.object_name;
-            let admitted_target_arns = dobj.admitted_target_arns();
-
-            let legacy_target_arns = if admitted_target_arns.is_empty() {
-                match get_replication_config(bucket).await {
-                    Ok(Some(config)) => config.filter_target_arns(&ObjectOpts {
-                        name: object_name.clone(),
-                        ..Default::default()
-                    }),
-                    Ok(None) => {
-                        debug!(
-                            event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                            bucket = %bucket,
-                            reason = "replication_config_missing",
-                            "Skipping replication force-delete because replication config is missing"
-                        );
-                        notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
-                        Vec::new()
-                    }
-                    Err(err) => {
-                        debug!(
-                            event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                            bucket = %bucket,
-                            error = %err,
-                            reason = "replication_config_lookup_failed",
-                            "Skipping replication force-delete because replication config lookup failed"
-                        );
-                        notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
-                        Vec::new()
-                    }
-                }
-            } else {
-                Vec::new()
-            };
+            // The request decided which targets get the delete. The rules cannot stand in for that later: they also
+            // name targets that keep what is deleted here.
+            let tgt_arns = dobj.admitted_target_arns();
+            if tgt_arns.is_empty() {
+                return false;
+            }
 
             let force_delete_lock_key = replication_lock_key(object_name, None);
             let ns_lock = match storage.new_ns_lock(bucket, &force_delete_lock_key).await {
@@ -4607,15 +4576,6 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                     return false;
                 }
             };
-
-            let tgt_arns = if admitted_target_arns.is_empty() {
-                legacy_target_arns
-            } else {
-                admitted_target_arns
-            };
-            if tgt_arns.is_empty() {
-                return false;
-            }
 
             let mut join_set = JoinSet::new();
             let mut all_succeeded = true;
@@ -13586,6 +13546,25 @@ mod tests {
 
         stop_scripted_target_server(&endpoint);
         server.join().expect("test HTTP server should finish");
+    }
+
+    /// A forced delete reaches the targets it names and no others. The rules also name the targets that keep what is
+    /// deleted here, so they do not replace a list that is empty.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_forced_delete_without_targets_is_not_sent() {
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |_| empty_response("204 No Content"));
+        let target = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
+        register_test_target(&target).await;
+
+        let mut untargeted = forced_delete("logs/", ReplicationType::Delete, &target.arn);
+        untargeted.delete_object.force_delete_target_arns.clear();
+        assert!(!replicate_force_delete_to_targets(&untargeted, store).await);
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(seen.is_empty(), "the target keeps the prefix: {seen:?}");
     }
 
     /// A listing that does not go on is not the whole prefix. The delete must not count as completed, and the replay

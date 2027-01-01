@@ -1767,34 +1767,6 @@ impl DefaultObjectUsecase {
                     opts.expected_bucket_incarnation_id,
                 )
                 .await;
-            } else if replicate_force_delete {
-                let mut delete_object = StorageDeletedObject {
-                    object_name: key.clone(),
-                    force_delete: true,
-                    delete_marker_mtime: Some(prefix_deleted_at),
-                    ..Default::default()
-                };
-                if let Some(replication_state) = delete_replication_state_from_config(
-                    delete_config_snapshot
-                        .replication_config()
-                        .unwrap_or_else(|| unreachable!("force-delete requires a replication config")),
-                    &ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: key.clone(),
-                        ..Default::default()
-                    },
-                    None,
-                    false,
-                ) {
-                    set_deleted_object_replication_state(&mut delete_object, &replication_state);
-                }
-                schedule_replication_delete(
-                    delete_object,
-                    bucket.clone(),
-                    REPLICATE_INCOMING_DELETE.to_string(),
-                    opts.expected_bucket_incarnation_id,
-                )
-                .await;
             }
             // Prefix/force-delete returns empty ObjectInfo; still emit bucket notification so webhooks match S3 DELETE.
             helper = helper
