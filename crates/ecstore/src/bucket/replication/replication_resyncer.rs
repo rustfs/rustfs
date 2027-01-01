@@ -26,7 +26,10 @@ use super::replication_filemeta_boundary::{
     replicate_decision_for_admitted_targets, replication_statuses_map,
 };
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
-use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
+use super::replication_logging::{
+    EVENT_REPLICATION_FORCE_DELETE_SKIPPED, EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE,
+    LOG_SUBSYSTEM_REPLICATION_RESYNC,
+};
 use super::replication_metadata_boundary::ReplicationMetadataStore;
 #[cfg(test)]
 use super::replication_msgp_boundary::ReplicationMsgpCodec;
@@ -150,7 +153,6 @@ const EVENT_RESYNC_STATUS_UPDATE_SKIPPED: &str = "replication_resync_status_upda
 const EVENT_RESYNC_OBJECT_PROCESSED: &str = "replication_resync_object_processed";
 const EVENT_RESYNC_RUNTIME_SKIPPED: &str = "replication_resync_runtime_skipped";
 const EVENT_REPLICATION_DELETE_SKIPPED: &str = "replication_delete_skipped";
-const EVENT_REPLICATION_FORCE_DELETE_SKIPPED: &str = "replication_force_delete_skipped";
 const EVENT_RESYNC_TASK_FAILED: &str = "replication_resync_task_failed";
 const EVENT_RESYNC_TARGET_OPERATION_FAILED: &str = "replication_resync_target_operation_failed";
 const EVENT_REPLICATION_ABORT_RETRY_RESOLVED: &str = "replication_abort_retry_resolved";
@@ -13561,6 +13563,40 @@ mod tests {
         let mut untargeted = forced_delete("logs/", ReplicationType::Delete, &target.arn);
         untargeted.delete_object.force_delete_target_arns.clear();
         assert!(!replicate_force_delete_to_targets(&untargeted, store).await);
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(seen.is_empty(), "the target keeps the prefix: {seen:?}");
+    }
+
+    /// An older version also queued forced deletes that belong to no intent. They do not tell when the prefix was
+    /// deleted, so a replay would remove what the target got since.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_forced_delete_without_an_intent_is_not_replayed() {
+        use super::super::replication_filemeta_boundary::MrfOpKind;
+        use super::super::replication_pool::replay_mrf_entry;
+
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |_| empty_response("204 No Content"));
+        let target = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
+        register_test_target(&target).await;
+
+        for target_arns in [Vec::new(), vec![target.arn.clone()]] {
+            let entry = MrfReplicateEntry {
+                bucket: "source".to_owned(),
+                object: "logs/".to_owned(),
+                op: MrfOpKind::Delete,
+                force_delete: true,
+                force_delete_local_commit: true,
+                target_arns,
+                ..Default::default()
+            };
+            let mut retained = Vec::new();
+            let admission = replay_mrf_entry(&entry, &store, &mut retained).await;
+            assert_eq!(admission, Some(ReplicationQueueAdmission::Skipped), "{entry:?}");
+            assert!(retained.is_empty(), "{entry:?}");
+        }
 
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("test HTTP server should finish");

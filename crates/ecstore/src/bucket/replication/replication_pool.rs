@@ -21,7 +21,10 @@ use super::replication_filemeta_boundary::{
     ReplicationType, ReplicationWorkerOperation, ResyncDecision, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
-use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
+use super::replication_logging::{
+    EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, EVENT_REPLICATION_FORCE_DELETE_SKIPPED, LOG_COMPONENT_ECSTORE,
+    LOG_SUBSYSTEM_REPLICATION,
+};
 use super::replication_metadata_boundary::ReplicationMetadataStore;
 use super::replication_object_config::{ReplicationConfig, check_replicate_delete_strict, must_replicate};
 use super::replication_object_decision_boundary::MustReplicateOptions;
@@ -909,7 +912,7 @@ fn load_mrf_recovery_entries<S: ReplicationStorage>(storage: &Arc<S>) -> BoxFutu
 /// Replays one MRF recovery entry by operation kind.
 /// Returns `None` when the entry is skipped entirely (no admission outcome);
 /// entries that must be retried later are pushed onto `retry_entries`.
-fn replay_mrf_entry<'a, S: ReplicationStorage>(
+pub(super) fn replay_mrf_entry<'a, S: ReplicationStorage>(
     entry: &'a MrfReplicateEntry,
     storage: &'a Arc<S>,
     retry_entries: &'a mut Vec<MrfReplicateEntry>,
@@ -925,8 +928,8 @@ fn replay_mrf_entry<'a, S: ReplicationStorage>(
 }
 
 /// Replays a delete-kind MRF entry: force-delete intents replay directly,
-/// stale force-delete generations are skipped, and plain deletes are
-/// reconstructed as heal deletes.
+/// any other force-delete is skipped, and plain deletes are reconstructed as
+/// heal deletes.
 fn replay_mrf_delete_entry<'a, S: ReplicationStorage>(
     entry: &'a MrfReplicateEntry,
     storage: &'a Arc<S>,
@@ -941,7 +944,21 @@ fn replay_mrf_delete_entry<'a, S: ReplicationStorage>(
             } else {
                 Some(ReplicationQueueAdmission::Missed)
             }
-        } else if entry.force_delete_id.is_some() {
+        } else if entry.force_delete || entry.force_delete_id.is_some() {
+            // An older version queued forced deletes without an intent, without the time of the deletion and even for
+            // targets whose rule leaves deletions out. This entry is their only trace, so its end is reported.
+            if entry.force_delete_id.is_none() {
+                warn!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    reason = "intent_missing",
+                    bucket = %entry.bucket,
+                    object = %entry.object,
+                    targets = ?entry.target_arns,
+                    "Dropping a queued force-delete of an older version; a target may still hold the prefix"
+                );
+            }
             Some(ReplicationQueueAdmission::Skipped)
         } else {
             replay_mrf_reconstructed_delete(entry, storage, retry_entries).await
