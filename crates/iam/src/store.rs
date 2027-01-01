@@ -18,11 +18,11 @@ use crate::cache::Cache;
 use crate::error::Result;
 use crate::storage_api::local_edit_stamp;
 use rustfs_policy::{
-    auth::UserIdentity,
-    policy::{Policy, PolicyDoc},
+    auth::{ACCOUNT_ON, UserIdentity},
+    policy::{Policy, PolicyDoc, canonical_policy_json},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 
 pub(crate) enum WriteOrder {
@@ -42,12 +42,65 @@ pub(crate) fn order_write(stored: Option<OffsetDateTime>, source: Option<OffsetD
     }
 }
 
-/// The document that is stored after an edit of `stored`, and whether that has to be written.
-pub(crate) fn apply_policy_edit(stored: Option<PolicyDoc>, policy: Policy, source: Option<OffsetDateTime>) -> (PolicyDoc, bool) {
+/// [`order_write`] for a write whose content is known. Two sites can give different edits of one record the same time, see
+/// [`local_edit_stamp`], and each of them receives the edit of the other one. Then `stored_wins` tells whether the stored
+/// content comes out ahead, by a rule that has the same result on every site. What takes rights away wins.
+pub(crate) fn order_edit(
+    stored: Option<OffsetDateTime>,
+    source: Option<OffsetDateTime>,
+    stored_wins: impl FnOnce() -> bool,
+) -> WriteOrder {
+    let order = order_write(stored, source);
+    if let WriteOrder::Write(at) = order
+        && source.is_some()
+        && stored == source
+        && stored_wins()
+    {
+        return WriteOrder::Superseded(at);
+    }
+    order
+}
+
+/// What decides between two regular users that have the same time.
+pub(crate) fn user_rank(user: &UserIdentity) -> (bool, &str) {
+    let credentials = &user.credentials;
+    (credentials.status != ACCOUNT_ON, credentials.secret_key.as_str())
+}
+
+/// What decides between two policy mappings that have the same time. None at all wins.
+pub(crate) fn mapping_rank(policies: &str) -> (bool, BTreeSet<&str>) {
+    let names: BTreeSet<&str> = policies.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
+    (names.is_empty(), names)
+}
+
+fn policy_rank(policy: &Policy) -> Option<Vec<u8>> {
+    serde_json::to_value(policy).ok().map(canonical_policy_json)
+}
+
+/// A record whose name can be used again after it was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeletedRecord {
+    Policy(String),
+    User(String),
+    ServiceAccount(String),
+    Group(String),
+}
+
+/// The document that is stored after an edit of `stored`, and whether that has to be written. An edit made here is later than
+/// `deleted_at`, the time at which an earlier policy of this name was deleted.
+pub(crate) fn apply_policy_edit(
+    stored: Option<PolicyDoc>,
+    policy: Policy,
+    source: Option<OffsetDateTime>,
+    deleted_at: Option<OffsetDateTime>,
+) -> (PolicyDoc, bool) {
+    let deleted_at = deleted_at.filter(|_| source.is_none());
     let Some(mut doc) = stored else {
-        return (PolicyDoc::new_at(policy, source.unwrap_or_else(|| local_edit_stamp(None))), true);
+        return (PolicyDoc::new_at(policy, source.unwrap_or_else(|| local_edit_stamp(deleted_at))), true);
     };
-    match order_write(doc.update_date, source) {
+    match order_edit(doc.update_date.max(deleted_at), source, || {
+        policy_rank(&doc.policy) > policy_rank(&policy)
+    }) {
         WriteOrder::Write(updated_at) => {
             doc.update_at(policy, updated_at);
             (doc, true)
@@ -149,7 +202,8 @@ pub trait Store: Clone + Send + Sync + 'static {
     /// upsert preserves sessions, including those predating generation tracking.
     ///
     /// `source` is the time of a replicated edit, `None` for an edit made here. The record on disk decides about the
-    /// order, and `item` gets the resulting stamp.
+    /// order, and `item` gets the resulting stamp. An edit made here is also later than the time that `item` comes with: an
+    /// earlier user of this name may have been deleted then.
     async fn upsert_regular_user(
         &self,
         name: &str,
@@ -157,11 +211,15 @@ pub trait Store: Clone + Send + Sync + 'static {
         source: Option<OffsetDateTime>,
         allow_status_change: bool,
     ) -> Result<RegularUserWrite> {
-        self.upsert_observed_user(name, item, source, allow_status_change, None).await
+        let current = self.regular_user_revision(name).await?;
+        self.replace_regular_user(name, item, source, allow_status_change, None, current)
+            .await
     }
 
     /// An observed absence permits creation only. A cached owner that has
     /// since been removed or replaced cannot authorize a stale legacy update.
+    ///
+    /// This is how the change of an administrator or a peer is written. Equal times are settled as in [`order_edit`].
     async fn upsert_observed_user(
         &self,
         name: &str,
@@ -171,8 +229,33 @@ pub trait Store: Clone + Send + Sync + 'static {
         observed: Option<Option<&UserIdentity>>,
     ) -> Result<RegularUserWrite> {
         let current = self.regular_user_revision(name).await?;
+        if let Some((user, _)) = &current
+            && let WriteOrder::Superseded(stored) = order_edit(user.update_at, source, || user_rank(user) > user_rank(item))
+        {
+            return Ok(RegularUserWrite::Superseded(stored));
+        }
+        self.replace_regular_user(name, item, source, allow_status_change, observed, current)
+            .await
+    }
+
+    /// The write of [`Self::upsert_observed_user`] over `current`, the record that is stored.
+    async fn replace_regular_user(
+        &self,
+        name: &str,
+        item: &mut UserIdentity,
+        source: Option<OffsetDateTime>,
+        allow_status_change: bool,
+        observed: Option<Option<&UserIdentity>>,
+        current: Option<(UserIdentity, String)>,
+    ) -> Result<RegularUserWrite> {
         let previous = current.as_ref().map(|(user, _)| user);
-        let updated_at = match order_write(previous.and_then(|user| user.update_at), source) {
+        let replaced = previous.and_then(|user| user.update_at);
+        let replaced = if source.is_none() {
+            replaced.max(item.update_at)
+        } else {
+            replaced
+        };
+        let updated_at = match order_write(replaced, source) {
             WriteOrder::Write(updated_at) => updated_at,
             WriteOrder::Superseded(stored) => return Ok(RegularUserWrite::Superseded(stored)),
         };
@@ -230,18 +313,22 @@ pub trait Store: Clone + Send + Sync + 'static {
     /// cache miss (Some(None)) must never authorize deletion of a live owner.
     /// A retry after a partial commit may finish only the same generation.
     async fn delete_shared_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
-        self.delete_shared_user_at(name, observed, OffsetDateTime::now_utc()).await
+        self.delete_shared_user_at(name, observed, None, None).await.map(|_| ())
     }
 
-    /// [`Self::delete_shared_user`] stamping the groups that lose the user with the time of the deletion. For a
-    /// replicated one that is the time at its source: the local clock would make the groups newer than changes that the
-    /// source made to them after the deletion and that arrive next.
+    /// [`Self::delete_shared_user`] that returns the time of the deletion. The groups that lose the user get it as well.
+    ///
+    /// For a replicated one that is `source`, the time at its source: the local clock would make the groups newer than
+    /// changes that the source made to them after the deletion and that arrive next. A deletion made here is later than all
+    /// records that it removes, also than `removed_at`, the last change of those that the caller knows. A peer keeps what is
+    /// newer than the deletion.
     async fn delete_shared_user_at(
         &self,
         _name: &str,
         _observed: Option<Option<&UserIdentity>>,
-        _deleted_at: OffsetDateTime,
-    ) -> Result<()> {
+        _source: Option<OffsetDateTime>,
+        _removed_at: Option<OffsetDateTime>,
+    ) -> Result<OffsetDateTime> {
         Err(crate::error::Error::IAMActionNotAllowed)
     }
 
@@ -299,22 +386,30 @@ pub trait Store: Clone + Send + Sync + 'static {
     async fn save_policy_doc(&self, name: &str, item: PolicyDoc) -> Result<()>;
     /// Write `policy` unless the stored document is newer than the replicated edit `source`, and return the document that
     /// is stored then. A shared backend decides under a lock that all its nodes take. `cached` stands in for a stored
-    /// document that cannot be decoded, and for an edit made here also for one that cannot be read.
+    /// document that cannot be decoded, and for an edit made here also for one that cannot be read. See [`apply_policy_edit`]
+    /// for `deleted_at`.
     async fn edit_policy_doc(
         &self,
         name: &str,
         policy: Policy,
         source: Option<OffsetDateTime>,
+        deleted_at: Option<OffsetDateTime>,
         cached: Option<&PolicyDoc>,
     ) -> Result<PolicyDoc> {
         let stored = self.load_policy(name).await.ok().or_else(|| cached.cloned());
-        let (doc, changed) = apply_policy_edit(stored, policy, source);
+        let (doc, changed) = apply_policy_edit(stored, policy, source, deleted_at);
         if changed {
             self.save_policy_doc(name, doc.clone()).await?;
         }
         Ok(doc)
     }
     async fn delete_policy_doc(&self, name: &str) -> Result<()>;
+    /// [`Self::delete_policy_doc`] that returns when the removed document was last changed. A shared backend reads that under
+    /// the lock that it deletes under.
+    async fn take_policy_doc(&self, name: &str) -> Result<Option<OffsetDateTime>> {
+        let removed_at = self.load_policy(name).await.ok().and_then(|doc| doc.update_date);
+        self.delete_policy_doc(name).await.map(|()| removed_at)
+    }
     /// [`Self::delete_policy_doc`] for a replicated deletion made at `deleted_at`. `false` if the stored document is newer
     /// and stays, decided in the same way as in [`Self::edit_policy_doc`].
     async fn delete_policy_doc_at(&self, name: &str, deleted_at: OffsetDateTime) -> Result<bool> {
@@ -336,15 +431,20 @@ pub trait Store: Clone + Send + Sync + 'static {
         item: MappedPolicy,
         ttl: Option<usize>,
     ) -> Result<()>;
-    /// When the stored mapping was last changed. That includes a detached one: its empty record grants nothing, but keeps
-    /// the time that an older attachment is judged by.
-    async fn mapping_updated_at(&self, name: &str, kind: UserType, group: bool) -> Result<Option<OffsetDateTime>> {
+    /// The stored mapping. That includes a detached one: its empty record grants nothing, but keeps the time that an older
+    /// attachment is judged by.
+    async fn stored_mapping(&self, name: &str, kind: UserType, group: bool) -> Result<Option<MappedPolicy>> {
         let mut stored = HashMap::new();
         match self.load_mapped_policy(name, kind, group, &mut stored).await {
-            Ok(()) => Ok(stored.get(name).map(|mapping| mapping.update_at)),
+            Ok(()) => Ok(stored.remove(name)),
             Err(err) if crate::error::is_err_no_such_policy(&err) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+    /// When [`Self::stored_mapping`] was last changed.
+    async fn mapping_updated_at(&self, name: &str, kind: UserType, group: bool) -> Result<Option<OffsetDateTime>> {
+        let stored = self.stored_mapping(name, kind, group).await?;
+        Ok(stored.map(|mapping| mapping.update_at))
     }
     /// Check the cached owner and assignment against durable state on shared storage.
     async fn publish_mapping(

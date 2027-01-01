@@ -10,9 +10,10 @@ pub use access::{PreparedUserAccess, UserAccessRecord};
 
 use super::{Credentials, Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
 use crate::cache::MutationLockState;
+use crate::storage_api::local_edit_stamp;
 use crate::storage_api::object_store::WriteCommitGuard;
-use crate::store::Store;
 use crate::store::object::{ObjectStore, initial_access::Activation, user_edit::UserEdit, validate_iam_record_name};
+use crate::store::{DeletedRecord, Store, UserType};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::auth::{ACCOUNT_OFF, ACCOUNT_ON, contains_reserved_chars, is_access_key_valid, is_secret_key_valid};
 use std::collections::BTreeSet;
@@ -31,6 +32,7 @@ pub struct PreparedUserChange<'a> {
     current: UserIdentity,
     revision: [u8; 16],
     edit: UserEdit,
+    edited_at: OffsetDateTime,
     _policies: Option<RwLockWriteGuard<'a, ()>>,
     _service: Option<MutexGuard<'a, ()>>,
     _parent: OwnedMutexGuard<MutationLockState>,
@@ -154,6 +156,7 @@ impl IamSys<ObjectStore> {
             status: ACCOUNT_ON.to_owned(),
             ..Default::default()
         });
+        identity.update_at = Some(local_edit_stamp(cache.deletion_ahead(&DeletedRecord::User(name.to_owned()))));
         let generation = rand::random();
         identity.sts_generation = Some(generation);
         let access = if groups.is_empty() && policies.is_empty() {
@@ -231,7 +234,7 @@ impl IamSys<ObjectStore> {
         }
         current.credentials.secret_key = secret_key;
         current.sts_generation = Some(rand::random());
-        current.update_at = Some(OffsetDateTime::now_utc());
+        current.update_at = Some(local_edit_stamp(current.update_at));
         if let Some(guard) = site {
             if guard.lock_lost_signal().is_none() {
                 return Err(Error::other("missing site fence"));
@@ -249,7 +252,7 @@ impl IamSys<ObjectStore> {
             let count = self
                 .store
                 .api
-                .remove_children(name, crate::store::UserType::Sts, &edit, Some(site), None)
+                .remove_children(name, UserType::Sts, &edit, Some(site), None)
                 .await
                 .ok();
             edit.ensure_live()?;
@@ -325,8 +328,11 @@ impl IamSys<ObjectStore> {
         if !matches(revision) {
             return Err(Error::UserRevisionMismatch);
         }
+        let mut replaced = current.update_at;
         if matches!(change, UserChange::Delete) {
             self.ensure_unbound_user(name).await?;
+            // The last change may be that of the mapping, which is empty by now.
+            replaced = replaced.max(self.store.api.mapping_updated_at(name, UserType::Reg, false).await?);
         }
         Ok(PreparedUserChange {
             iam: self,
@@ -335,6 +341,7 @@ impl IamSys<ObjectStore> {
             current,
             revision,
             edit,
+            edited_at: local_edit_stamp(replaced),
             _policies: policies,
             _service: service,
             _parent: parent,
@@ -433,6 +440,12 @@ impl PreparedUserCreation<'_> {
 }
 
 impl PreparedUserChange<'_> {
+    /// The generation that this change was checked against, and the time that the change gets. That is later than the
+    /// records which it replaces or removes, also if they came from a site whose clock is ahead.
+    pub fn checked(&self) -> ([u8; 16], OffsetDateTime) {
+        (self.revision, self.edited_at)
+    }
+
     /// Publish a single identity change before releasing its guards. A
     /// deletion has no successor generation. An unchanged status is a no-op.
     ///
@@ -479,6 +492,7 @@ impl PreparedUserChange<'_> {
                     snapshot.delete_sts_policy(self.name, now);
                     snapshot.delete_user(self.name, now);
                 });
+                cache.remember_deletion(DeletedRecord::User(self.name.to_owned()), self.edited_at);
                 if let Some(site) = site
                     && (!matches!(self.edit.current(self.name).await, Err(Error::NoSuchUser(_))) || site.is_lock_lost())
                 {
@@ -492,7 +506,7 @@ impl PreparedUserChange<'_> {
             return Ok(Some(self.revision));
         }
         self.current.credentials.status = status.to_owned();
-        self.current.update_at = Some(crate::storage_api::local_edit_stamp(self.current.update_at));
+        self.current.update_at = Some(self.edited_at);
         self.edit.save_with_assignments(&self.current, false, site.as_slice()).await?;
         *changed = true;
         cache.add_or_update_user(self.name, &self.current, OffsetDateTime::now_utc());

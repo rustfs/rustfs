@@ -13,8 +13,10 @@ use super::{
 };
 use super::{IamObjectInfo, NamespaceLocking, ObjectOperations, get_lock_acquire_timeout, user_edit::UserEdit};
 use crate::cache::CacheState;
+use crate::error::is_err_undecodable;
 use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
-use crate::store::CachedOwnerReferences;
+use crate::storage_api::local_edit_stamp;
+use crate::store::{CachedOwnerReferences, Store as _};
 use crate::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
@@ -197,17 +199,24 @@ impl ObjectStore {
     }
 
     pub(crate) async fn durable_memberships(&self, name: &str) -> Result<Vec<String>> {
+        self.dated_memberships(name).await.map(|(groups, _)| groups)
+    }
+
+    // Also returns when one of these groups was last changed.
+    async fn dated_memberships(&self, name: &str) -> Result<(Vec<String>, Option<time::OffsetDateTime>)> {
         let mut groups = Vec::new();
+        let mut changed_at = None;
         let opts = LoadMode::BootstrapNoLock.read_opts();
         let mut walk = self.reference_items(&IAM_CONFIG_GROUPS_PREFIX, IAM_GROUP_MEMBERS_FILE).await;
         while let Some(group) = walk.next().await? {
             let record = Self::read_group_record(self.api(), &group, &opts).await?;
             if record.group.members.iter().any(|member| member == name) {
+                changed_at = changed_at.max(record.group.update_at);
                 groups.push(group);
             }
         }
         groups.sort_unstable();
-        Ok(groups)
+        Ok((groups, changed_at))
     }
 
     pub(crate) async fn ensure_no_references(&self, name: &str) -> Result<()> {
@@ -447,8 +456,9 @@ impl ObjectStore {
         &self,
         name: &str,
         observed: Option<Option<&UserIdentity>>,
-        deleted_at: time::OffsetDateTime,
-    ) -> Result<()> {
+        source: Option<time::OffsetDateTime>,
+        removed_at: Option<time::OffsetDateTime>,
+    ) -> Result<time::OffsetDateTime> {
         validate_iam_record_name(name)?;
         if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
             return Err(Error::IAMActionNotAllowed);
@@ -477,15 +487,25 @@ impl ObjectStore {
         let enrollment = enrollment.ok_or(Error::UserRevisionMismatch)?;
         let transactions = self.lock_initial_groups(&groups).await?;
         let owner = self.lock_user(name).await?;
-        match owner.current(name).await {
-            Ok((_, current)) if Some(current) == revision => {}
-            Err(Error::NoSuchUser(_)) if revision.is_none() => {}
+        // Nothing here can change any more: the locks of the groups and of the user are held.
+        let changed_at = match owner.current(name).await {
+            Ok((identity, current)) if Some(current) == revision => identity.update_at,
+            Err(Error::NoSuchUser(_)) if revision.is_none() => None,
             Ok(_) | Err(Error::NoSuchUser(_)) => return Err(Error::UserRevisionMismatch),
             Err(error) => return Err(error),
-        }
-        if self.durable_memberships(name).await? != groups {
+        };
+        let (members_of, grouped_at) = self.dated_memberships(name).await?;
+        if members_of != groups {
             return Err(Error::UserRevisionMismatch);
         }
+        let mapped_at = match self.mapping_updated_at(name, UserType::Reg, false).await {
+            Ok(mapped_at) => mapped_at,
+            // It has no time and is removed all the same.
+            Err(error) if is_err_undecodable(&error) => None,
+            Err(error) => return Err(error),
+        };
+        let removed_at = removed_at.max(changed_at).max(grouped_at).max(mapped_at);
+        let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
         let path = record_path(name);
         let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
         let (_, current) = read_enrollment_with_opts(self.api(), name, &mfa_opts).await?;
@@ -585,7 +605,7 @@ impl ObjectStore {
                 );
             }
         }
-        Ok(())
+        Ok(deleted_at)
     }
 
     async fn finish_mfa_removal(

@@ -5,7 +5,9 @@
 //! replication for the whole transaction, including any request receipt.
 
 use super::{Error, IamSys, OffsetDateTime, Policy, PolicyDoc, Result};
+use crate::storage_api::local_edit_stamp;
 use crate::storage_api::object_store::WriteCommitGuard;
+use crate::store::DeletedRecord;
 use crate::store::object::{ObjectStore, policy_edit::PolicyEdit};
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use tokio::sync::RwLockWriteGuard;
@@ -113,7 +115,10 @@ impl IamSys<ObjectStore> {
         let create = matches!(change, PolicyChange::Create(_));
         let document = match (change, edit.current().await) {
             (PolicyChange::Create(_), Ok(_)) => return Err(Error::PolicyAlreadyExists),
-            (PolicyChange::Create(policy), Err(Error::NoSuchPolicy)) => Some(PolicyDoc::new(policy)),
+            (PolicyChange::Create(policy), Err(Error::NoSuchPolicy)) => {
+                let deleted_at = self.store.cache.deletion_ahead(&DeletedRecord::Policy(name.to_owned()));
+                Some(PolicyDoc::new_at(policy, local_edit_stamp(deleted_at)))
+            }
             (_, Err(error)) => return Err(error),
             (change, Ok(record)) => {
                 let revision = record.revision.ok_or_else(|| Error::other("missing policy revision"))?;
@@ -125,7 +130,8 @@ impl IamSys<ObjectStore> {
                     if doc.version == i64::MAX {
                         return Err(Error::other("invalid policy version"));
                     }
-                    doc.update(policy);
+                    let edited_at = local_edit_stamp(doc.update_date);
+                    doc.update_at(policy, edited_at);
                     Some(doc)
                 } else {
                     None

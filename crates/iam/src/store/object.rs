@@ -1604,9 +1604,10 @@ impl Store for ObjectStore {
         &self,
         name: &str,
         observed: Option<Option<&UserIdentity>>,
-        deleted_at: time::OffsetDateTime,
-    ) -> Result<()> {
-        self.delete_referenced_user(name, observed, deleted_at).await
+        source: Option<time::OffsetDateTime>,
+        removed_at: Option<time::OffsetDateTime>,
+    ) -> Result<time::OffsetDateTime> {
+        self.delete_referenced_user(name, observed, source, removed_at).await
     }
 
     async fn delete_user_identity(&self, name: &str, user_type: UserType) -> Result<()> {
@@ -1764,6 +1765,7 @@ impl Store for ObjectStore {
         name: &str,
         policy: Policy,
         source: Option<time::OffsetDateTime>,
+        deleted_at: Option<time::OffsetDateTime>,
         cached: Option<&PolicyDoc>,
     ) -> Result<PolicyDoc> {
         let edit = self.lock_policy(name).await?;
@@ -1778,7 +1780,7 @@ impl Store for ObjectStore {
             barrier.0.notify_one();
             barrier.1.notified().await;
         }
-        let (doc, changed) = super::apply_policy_edit(stored, policy, source);
+        let (doc, changed) = super::apply_policy_edit(stored, policy, source, deleted_at);
         if changed {
             edit.save(&doc, false, None).await?;
         }
@@ -1801,12 +1803,23 @@ impl Store for ObjectStore {
         edit.delete(None).await?;
         Ok(true)
     }
+    async fn take_policy_doc(&self, name: &str) -> Result<Option<time::OffsetDateTime>> {
+        let edit = self.lock_policy(name).await?;
+        let removed_at = match edit.current().await {
+            Ok(record) => record.doc.update_date,
+            // What a single node cannot read goes as well. Another node may hold the key that this one lacks.
+            Err(err) if !self.distributed() && !matches!(err, Error::NoSuchPolicy) => None,
+            Err(err) => return Err(err),
+        };
+        if self.distributed() {
+            self.ensure_policy_unbound(name).await?;
+        }
+        edit.delete(None).await?;
+        Ok(removed_at)
+    }
     async fn delete_policy_doc(&self, name: &str) -> Result<()> {
         if self.distributed() {
-            let edit = self.lock_policy(name).await?;
-            edit.current().await?;
-            self.ensure_policy_unbound(name).await?;
-            return edit.delete(None).await;
+            return self.take_policy_doc(name).await.map(|_| ());
         }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {
@@ -1851,10 +1864,10 @@ impl Store for ObjectStore {
         Ok(())
     }
 
-    async fn mapping_updated_at(&self, name: &str, kind: UserType, group: bool) -> Result<Option<time::OffsetDateTime>> {
+    async fn stored_mapping(&self, name: &str, kind: UserType, group: bool) -> Result<Option<MappedPolicy>> {
         let path = get_mapped_policy_path(name, kind, group);
         match self.load_iam_config_strict::<MappedPolicy>(path).await {
-            Ok(mapping) => Ok(Some(mapping.update_at)),
+            Ok(mapping) => Ok(Some(mapping)),
             Err(err) if is_err_config_not_found(&err) => Ok(None),
             Err(err) => Err(err),
         }

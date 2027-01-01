@@ -6667,6 +6667,16 @@ fn judge_iam_item_staleness(
     }
 }
 
+/// What stands in for a record that is not here: the time of its deletion. A change that brings the record back has to be
+/// later. If both have the same time the deletion wins, as on a site that has the record when it hears of the deletion.
+fn deletion_to_beat(deleted_at: Option<OffsetDateTime>, is_deletion: bool) -> Option<OffsetDateTime> {
+    if is_deletion {
+        deleted_at
+    } else {
+        deleted_at.map(|deleted_at| deleted_at.saturating_add(time::Duration::NANOSECOND))
+    }
+}
+
 fn bucket_meta_local_updated_at(
     bucket_meta: &crate::admin::storage_api::bucket::metadata::BucketMetadata,
     config_file: &str,
@@ -7327,7 +7337,7 @@ fn apply_iam_policy_item<'a>(
         let local_updated_at = match iam_sys.get_policy_doc(name).await {
             Ok(doc) => Some(doc.update_date.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
             Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {
-                iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)])
+                deletion_to_beat(iam_deletion_mark(marks, &[iam_policy_deletion_mark_entity(name)]), policy.is_none())
             }
             Err(err) => return Err(ApiError::from(err).into()),
         };
@@ -7391,7 +7401,8 @@ fn apply_iam_policy_mapping_item<'a>(
             Some(record) => Some(record.update_at),
             None => {
                 let own = iam_policy_mapping_deletion_mark_entity(&mapping.user_or_group, mapping.user_type, mapping.is_group);
-                iam_deletion_mark(state, &[own, iam_policy_mapping_owner_mark_entity(&mapping)])
+                let deleted_at = iam_deletion_mark(state, &[own, iam_policy_mapping_owner_mark_entity(&mapping)]);
+                deletion_to_beat(deleted_at, mapping.policy.is_empty())
             }
         };
         let of_user = !mapping.is_group && user_type == UserType::Reg;
@@ -7643,15 +7654,15 @@ fn apply_older_group_member_change<'a>(
     })
 }
 
-/// Whether `member` was removed from the group after `item` knew it as a member. The description of a whole group says
-/// for each member when it was added, if that is known; an older member may have been removed since.
+/// Whether `member` was removed from the group after `item` knew it as a member, or at the same time. The description of a
+/// whole group says for each member when it was added, if that is known; an older member may have been removed since.
 fn member_was_removed_since(marks: &SiteReplicationState, item: &SRGroupInfo, member: &str, changed_at: OffsetDateTime) -> bool {
     let removed = iam_group_member_removed_at(marks, &item.update_req.group, member);
     let added = match &item.member_added_at {
         Some(times) => times.get(member).copied().and_then(group_time),
         None => Some(changed_at),
     };
-    removed.is_some_and(|removed| added.is_none_or(|added| removed > added))
+    removed.is_some_and(|removed| added.is_none_or(|added| removed >= added))
 }
 
 /// The status that `item`, which is not older than the group here, sets. `exists` tells whether the group is here.
@@ -7705,7 +7716,10 @@ fn apply_iam_group_info_item<'a>(
         let local = iam_sys.get_group_info(&update.group).await;
         let local_updated_at = match &local {
             Some(group) => Some(group.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-            None => iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]),
+            None => deletion_to_beat(
+                iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]),
+                update.is_remove,
+            ),
         };
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return apply_older_group_member_change(iam_sys, marks, group_info, incoming_updated_at).await;
@@ -7768,8 +7782,9 @@ fn apply_iam_group_info_item<'a>(
         // create it enabled and hand its members live access.
         // That goes for an older version. This one says when the status was set.
         let status = incoming_group_status(marks, &group_info, local.is_some());
-        if group_info.member_added_at.is_some() || local.is_none() {
-            // The sender may not have heard yet that a member was removed here.
+        if group_info.member_added_at.is_some() || local.is_none() || incoming_updated_at.is_some() {
+            // The sender may not have heard yet that a member was removed here. An older version does not say when it added
+            // the members. Its time still shows whether one of them was removed at the same moment.
             let present = local.as_ref().map(|group| &group.members);
             let members: Vec<String> = update
                 .members
@@ -7866,7 +7881,10 @@ fn apply_iam_user_item<'a>(
         // record so a stale re-create cannot resurrect it (backlog#2291).
         let local_updated_at = match iam_sys.get_user(&user.access_key).await {
             Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-            None => iam_deletion_mark(state, &[iam_user_deletion_mark_entity(&user.access_key)]),
+            None => deletion_to_beat(
+                iam_deletion_mark(state, &[iam_user_deletion_mark_entity(&user.access_key)]),
+                user.is_delete_req,
+            ),
         };
         let stale = judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale;
         let stamp = replicated_write_stamp(incoming_updated_at);
@@ -7945,13 +7963,11 @@ fn apply_iam_service_account_item<'a>(
                 Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
                 None if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT => None,
                 // Deleting the parent removed the account without a mark of its own.
-                None => iam_deletion_mark(
-                    marks,
-                    &[
-                        format!("svc-acc:{}", create.access_key),
-                        iam_user_deletion_mark_entity(&create.parent),
-                    ],
-                ),
+                None => {
+                    let own = format!("svc-acc:{}", create.access_key);
+                    let parent = iam_user_deletion_mark_entity(&create.parent);
+                    deletion_to_beat(iam_deletion_mark(marks, &[own, parent]), false)
+                }
             };
             let replicated_policy = if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
                 if local_updated_at.is_some_and(|local_updated_at| is_stale_update(local_updated_at, incoming_updated_at)) {

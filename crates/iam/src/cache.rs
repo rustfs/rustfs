@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
 
-use crate::store::{GroupInfo, MappedPolicy};
+use crate::store::{DeletedRecord, GroupInfo, MappedPolicy};
 
 /// Immutable IAM cache snapshot published atomically by [`Cache`].
 ///
@@ -59,6 +59,8 @@ pub struct Cache {
     // activation excludes those projections through its sole cache swap.
     pub(crate) initial_access: tokio::sync::RwLock<Option<crate::store::object::initial_access::Activation>>,
     reload_changes: Mutex<Weak<Mutex<ReloadChanges>>>,
+    // Deletions whose time is ahead of the clock here. See `remember_deletion`.
+    deletions_ahead: Mutex<HashMap<DeletedRecord, OffsetDateTime>>,
     service_account_mutation_lock: AsyncMutex<()>,
     policy_mutation_lock: AsyncMutex<()>,
     sts_account_mutation_locks: Arc<MutationLockRegistry>,
@@ -118,6 +120,7 @@ impl Default for Cache {
             policy_edit: tokio::sync::RwLock::new(()),
             initial_access: tokio::sync::RwLock::new(None),
             reload_changes: Mutex::new(Weak::new()),
+            deletions_ahead: Mutex::new(HashMap::new()),
             service_account_mutation_lock: AsyncMutex::new(()),
             policy_mutation_lock: AsyncMutex::new(()),
             sts_account_mutation_locks: Arc::new(MutationLockRegistry::default()),
@@ -201,6 +204,25 @@ impl Cache {
     /// its record. A mapping is not: two nodes can judge an edit by the same stored time, and the one that writes last wins.
     pub(crate) fn policy_mutation_lock(&self) -> &AsyncMutex<()> {
         &self.policy_mutation_lock
+    }
+
+    /// Keeps the time of a deletion that is ahead of the clock here, because the deleted record came from a site whose
+    /// clock is. The other sites ignore a record that is made again under the same name unless it is later. Any other
+    /// deletion is in the past of the next edit anyway.
+    pub(crate) fn remember_deletion(&self, record: DeletedRecord, deleted_at: OffsetDateTime) {
+        let now = OffsetDateTime::now_utc();
+        let mut deletions = self.deletions_ahead.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        deletions.retain(|_, at| *at >= now);
+        if deleted_at >= now {
+            let at = deletions.entry(record).or_insert(deleted_at);
+            *at = deleted_at.max(*at);
+        }
+    }
+
+    /// When `record` was deleted, if that is ahead of the clock here.
+    pub(crate) fn deletion_ahead(&self, record: &DeletedRecord) -> Option<OffsetDateTime> {
+        let deletions = self.deletions_ahead.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        deletions.get(record).copied()
     }
 
     pub(crate) fn sts_account_mutation_lock(&self, access_key: &str) -> Arc<AsyncMutex<MutationLockState>> {

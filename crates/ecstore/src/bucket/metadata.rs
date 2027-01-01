@@ -1646,25 +1646,27 @@ impl BucketMetadata {
             BUCKET_ETAG_CONFIG => Some(self.etag_config_updated_at),
             BUCKET_ENGINE_CONFIG => Some(self.engine_config_updated_at),
             BUCKET_ON_DEMAND_MIGRATION_CONFIG => Some(self.on_demand_migration_config_updated_at),
-            _ => self.replicated_config_updated_at(config_file),
+            _ => self.replicated_config(config_file).map(|(_, updated_at)| updated_at),
         };
         let updated = local_edit_stamp(replaced);
         self.update_config_at(config_file, data, updated)
     }
 
-    /// The stamp of a config that sites exchange as a whole and order by its
-    /// time. Lifecycle and replication rules are merged and not listed here.
-    pub(crate) fn replicated_config_updated_at(&self, config_file: &str) -> Option<OffsetDateTime> {
-        match config_file {
-            BUCKET_POLICY_CONFIG => Some(self.policy_config_updated_at),
-            BUCKET_TAGGING_CONFIG => Some(self.tagging_config_updated_at),
-            BUCKET_VERSIONING_CONFIG => Some(self.versioning_config_updated_at),
-            OBJECT_LOCK_CONFIG => Some(self.object_lock_config_updated_at),
-            BUCKET_SSECONFIG => Some(self.encryption_config_updated_at),
-            BUCKET_QUOTA_CONFIG_FILE => Some(self.quota_config_updated_at),
-            BUCKET_CORS_CONFIG => Some(self.cors_config_updated_at),
-            _ => None,
-        }
+    /// The bytes and the stamp of a config that sites exchange as a whole and
+    /// order by its time. Lifecycle and replication rules are merged and not
+    /// listed here.
+    pub(crate) fn replicated_config(&self, config_file: &str) -> Option<(&[u8], OffsetDateTime)> {
+        let (data, updated_at) = match config_file {
+            BUCKET_POLICY_CONFIG => (&self.policy_config_json, self.policy_config_updated_at),
+            BUCKET_TAGGING_CONFIG => (&self.tagging_config_xml, self.tagging_config_updated_at),
+            BUCKET_VERSIONING_CONFIG => (&self.versioning_config_xml, self.versioning_config_updated_at),
+            OBJECT_LOCK_CONFIG => (&self.object_lock_config_xml, self.object_lock_config_updated_at),
+            BUCKET_SSECONFIG => (&self.encryption_config_xml, self.encryption_config_updated_at),
+            BUCKET_QUOTA_CONFIG_FILE => (&self.quota_config_json, self.quota_config_updated_at),
+            BUCKET_CORS_CONFIG => (&self.cors_config_xml, self.cors_config_updated_at),
+            _ => return None,
+        };
+        Some((data.as_slice(), updated_at))
     }
 
     /// [`Self::update_config`] with an explicit `updated_at` stamp.
@@ -2489,6 +2491,17 @@ mod test {
         }
         let precise = now + time::Duration::nanoseconds(123);
         assert_eq!(edit_stamp(precise, None, first), precise, "a clock that counts nanoseconds needs no help");
+    }
+
+    /// Nothing but the writer tells the edits of two sites apart while the record that both replace is ahead of their clocks,
+    /// and two processes can draw the same digits. The receiver has to decide by the content then.
+    #[test]
+    fn two_sites_with_the_same_digits_stamp_different_edits_alike() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let ahead = now + time::Duration::seconds(2);
+        let later = now + time::Duration::seconds(1);
+        let writer = time::Duration::nanoseconds(7);
+        assert_eq!(edit_stamp(now, Some(ahead), writer), edit_stamp(later, Some(ahead), writer));
     }
 
     #[test]

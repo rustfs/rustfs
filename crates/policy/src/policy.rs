@@ -28,7 +28,7 @@ pub(crate) mod utils;
 pub mod variables;
 
 pub use action::ActionSet;
-pub use doc::PolicyDoc;
+pub use doc::{PolicyDoc, canonical_policy_json};
 pub use effect::Effect;
 pub use function::key_name::SVC_TARGET_USER;
 pub use function::{Functions, is_server_derived_condition_key};
