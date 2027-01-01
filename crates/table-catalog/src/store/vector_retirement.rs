@@ -940,12 +940,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 && auth.created_by_attempt == job.job.attempt
                 && auth.execution_identity == job.job.execution_identity;
             if !original {
-                let source = job
-                    .job
-                    .input
-                    .source
-                    .as_ref()
-                    .ok_or_else(|| maintenance_error("retirement recovery has no original authorization"))?;
+                let source = job.job.required_source("retirement recovery has no original authorization")?;
                 if job.job.kind != VectorMaintenanceKind::DeleteRecovery
                     || source.kind != VectorMaintenanceSourceKind::RetirementAuthorization
                 {
@@ -1922,12 +1917,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     "maintenance recovery lacks exact original execution protection".into(),
                 ));
             }
-            let source = current_recovery
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("maintenance recovery source missing"))?;
+            let source = current_recovery.job.required_source("maintenance recovery source missing")?;
             if source.kind != VectorMaintenanceSourceKind::MaintenanceJob
                 || CatalogMetadataRef::try_from(&source.reference)? != recovery.original_job_ref
             {
@@ -2323,11 +2313,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             if result.effect != VectorMaintenanceResultEffect::Recovered {
                 return Ok(());
             }
-            let source = job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("recovery completion source missing"))?;
+            let source = job.required_source("recovery completion source missing")?;
             let source_object = self
                 .maintenance_read_ref(&CatalogMetadataRef::try_from(&source.reference)?)
                 .await?;
@@ -2577,12 +2563,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorMaintenanceJobSnapshot, VectorMaintenanceLeaseToken)>> {
         Box::pin(async move {
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("original job source missing"))?;
+            let source = job.job.required_source("original job source missing")?;
             if job.job.kind != VectorMaintenanceKind::CommitRecovery || source.kind != VectorMaintenanceSourceKind::MaintenanceJob
             {
                 return Err(maintenance_error("task does not recover a maintenance job"));
@@ -2612,12 +2593,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<CatalogMetadataRef>> {
         Box::pin(async move {
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("completed recovery source missing"))?;
+            let source = job.job.required_source("completed recovery source missing")?;
             let source_object = self
                 .maintenance_read_ref(&CatalogMetadataRef::try_from(&source.reference)?)
                 .await?;
@@ -2790,12 +2766,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<VectorRetirementRecoveryRequest>>> {
         Box::pin(async move {
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
+            let source = job.job.required_source("retirement recovery source missing")?;
             if job.job.kind != VectorMaintenanceKind::DeleteRecovery
                 || source.kind != VectorMaintenanceSourceKind::RetirementAuthorization
             {
@@ -2858,12 +2829,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(maintenance_error("retirement recovery dispatch identity mismatch"));
             }
             let job = self.read_vector_maintenance_job_with_guard(guard).await?;
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
+            let source = job.job.required_source("retirement recovery source missing")?;
             if job.job.kind != VectorMaintenanceKind::DeleteRecovery
                 || job.job.state != VectorMaintenanceJobState::Running
                 || source.kind != VectorMaintenanceSourceKind::RetirementAuthorization
@@ -3034,12 +3000,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<CatalogMetadataRef>>> {
         Box::pin(async move {
             let recovery = self.read_vector_maintenance_job_with_guard(guard).await?;
-            let source = recovery
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("original job recovery source missing"))?;
+            let source = recovery.job.required_source("original job recovery source missing")?;
             if recovery.job.kind != VectorMaintenanceKind::CommitRecovery
                 || source.kind != VectorMaintenanceSourceKind::MaintenanceJob
             {
@@ -3323,12 +3284,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(TableCatalogStoreError::Conflict("retirement lookup requires a running job".into()));
             }
             let expected = if job.job.kind == VectorMaintenanceKind::DeleteRecovery {
-                let source = job
-                    .job
-                    .input
-                    .source
-                    .as_ref()
-                    .ok_or_else(|| maintenance_error("recovery source missing"))?;
+                let source = job.job.required_source("recovery source missing")?;
                 if source.kind != VectorMaintenanceSourceKind::RetirementAuthorization {
                     return Ok(None);
                 }
@@ -3411,12 +3367,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(maintenance_error("commit recovery operation owner differs"));
             }
             let job = self.read_vector_maintenance_job_with_guard(dispatch).await?;
-            let source = job
-                .job
-                .input
-                .source
-                .as_ref()
-                .ok_or_else(|| maintenance_error("commit recovery source missing"))?;
+            let source = job.job.required_source("commit recovery source missing")?;
             if job.job.kind != VectorMaintenanceKind::CommitRecovery
                 || job.job.state != VectorMaintenanceJobState::Running
                 || source.kind != VectorMaintenanceSourceKind::CommitLog

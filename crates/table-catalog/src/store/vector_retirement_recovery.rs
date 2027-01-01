@@ -228,12 +228,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 ));
             }
             let auth = if job.job.kind == VectorMaintenanceKind::DeleteRecovery {
-                let source = job
-                    .job
-                    .input
-                    .source
-                    .as_ref()
-                    .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
+                let source = job.job.required_source("retirement recovery source missing")?;
                 if source.kind != VectorMaintenanceSourceKind::RetirementAuthorization {
                     return Err(maintenance_error("retirement inspection requires exact authorization source"));
                 }
