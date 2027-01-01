@@ -22,7 +22,7 @@
 //! Every request goes over TCP, so response headers added by a handler but dropped by the server
 //! stack fail here (`rustfs/rustfs#10666`: the state cookie was lost and no login could complete).
 
-use crate::common::{AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, build_test_s3_config, init_logging};
+use crate::common::{RustFSTestEnvironment, admin_ok, build_test_s3_config, init_logging};
 use crate::console_smoke_test::wait_for_console_ready;
 use crate::oidc_web_identity_e2e_test::Es256Signer;
 use aws_sdk_s3::Client as S3Client;
@@ -290,15 +290,15 @@ impl LoginHarness {
                 {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": [format!("arn:aws:s3:::{bucket}/*")]}
             ]
         });
-        admin_add_canned_policy_via(
-            AdminTransport::Signed,
-            &self.env.url,
-            &self.env.access_key,
-            &self.env.secret_key,
-            TEAM_POLICY,
-            &document.to_string(),
+        // This suite exercises the historical browser flow on both listeners.
+        admin_ok(
+            &self.env,
+            http::Method::PUT,
+            &format!("/rustfs/admin/v3/add-canned-policy?name={TEAM_POLICY}"),
+            Some(document.to_string()),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn seed_buckets(&self) -> TestResult {

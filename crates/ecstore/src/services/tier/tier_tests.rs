@@ -1493,13 +1493,8 @@ async fn candidate_add_honors_the_caller_validation_deadline() {
                 deadline,
             ),
         );
-        tokio::pin!(add);
-        tokio::task::yield_now().await;
-
-        let result = tokio::time::timeout(Duration::from_secs(2), &mut add);
-        tokio::pin!(result);
-        tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(1)).await;
-        result
+        // Poll Add before the paused clock advances so the timeout exercises in_use.
+        tokio::time::timeout(Duration::from_secs(2), add)
             .await
             .expect("the add mutation must finish within its caller deadline")
             .expect_err("a hanging in-use check must fail the add mutation")
@@ -1507,6 +1502,7 @@ async fn candidate_add_honors_the_caller_validation_deadline() {
 
     assert_eq!(err.code, ERR_TIER_BACKEND_IN_USE.code);
     assert!(err.message.contains("Timed out checking"));
+    assert!(Instant::now() >= deadline);
     assert!(candidate.tiers.is_empty());
 }
 

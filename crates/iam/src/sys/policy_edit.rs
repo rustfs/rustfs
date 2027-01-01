@@ -59,7 +59,29 @@ impl IamSys<ObjectStore> {
         edit.ensure_live()
     }
 
-    /// Prepare a change on a standalone server without publishing it. The
+    /// Evict a deleted policy only while its storage key is still absent.
+    /// Delayed acknowledgements must not evict a recreated policy.
+    ///
+    /// # Errors
+    /// Rejects reserved names, unreadable storage and any live generation.
+    pub async fn refresh_policy_absence(&self, name: &str) -> Result<()> {
+        if DEFAULT_POLICIES.iter().any(|(reserved, _)| *reserved == name) {
+            return Err(Error::InvalidArgument);
+        }
+        let cache = &self.store.cache;
+        let _documents = cache.policy_edit.write().await;
+        let edit = self.store.api.lock_policy(name).await?;
+        match edit.current().await {
+            Err(Error::NoSuchPolicy) => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(Error::PolicyRevisionMismatch),
+        }
+        edit.ensure_live()?;
+        cache.delete_policy_doc(name, OffsetDateTime::now_utc());
+        edit.ensure_live()
+    }
+
+    /// Prepare a change without publishing it. The
     /// predicate is evaluated only for a stored update or deletion target.
     ///
     /// # Errors
@@ -157,10 +179,10 @@ impl PreparedPolicyChange<'_> {
         self.commit_inner(changed, None).await
     }
 
-    /// Commit a create or update while the caller holds the site state lock.
+    /// Commit an edit while the caller holds the site state lock.
     ///
     /// # Errors
-    /// Refuses deletion and a missing or lost distributed lease. A failed
+    /// Refuses a missing or lost distributed lease. A failed
     /// readback may follow a successful write, reported through `changed`.
     pub async fn commit_fenced(self, changed: &mut bool, site: &WriteCommitGuard) -> Result<Option<[u8; 16]>> {
         self.commit_inner(changed, Some(site)).await
@@ -183,12 +205,13 @@ impl PreparedPolicyChange<'_> {
             }
             Ok(Some(revision))
         } else {
-            if site.is_some() {
-                return Err(Error::IAMActionNotAllowed);
-            }
-            self.edit.delete().await?;
+            self.edit.delete(site).await?;
             *changed = true;
             cache.delete_policy_doc(self.name, OffsetDateTime::now_utc());
+            self.edit.ensure_live()?;
+            if site.is_some_and(WriteCommitGuard::is_lock_lost) {
+                return Err(Error::other("site lock lost"));
+            }
             Ok(None)
         }
     }

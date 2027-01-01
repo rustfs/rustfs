@@ -38,7 +38,7 @@ A container restart can change the Linux mount ID. If only that ID changed and e
 
 If the successor exhausts its rebuild budget, another remount cannot grant a new retry. A readiness deferral on an exhausted pass requires the original target identities. Recovery checks readiness and available lineage space before it validates the old checkpoint or lists buckets for a remounted timeout.
 
-Keep the fixed version on the recovering node through verification and marker cleanup. Check `GET /rustfs/admin/v4/heal/replacement-recovery` for the successor's `completed` record with a `verifiedAt` timestamp on the expected slots. The predecessor can report `transferred` before the scan finishes. Leave `healing.bin` and `.rustfs-replacement.lock` in place.
+Keep the fixed version on the recovering node through verification and marker cleanup. Check the V5 replacement recovery detail view for the successor's `COMPLETED` record with a `verifiedAt` timestamp on the expected slots. The predecessor can report `TRANSFERRED` before the scan finishes. Leave `healing.bin` and `.rustfs-replacement.lock` in place.
 
 `max_retries` counts rebuild attempts only. A rebuild attempt starts after the
 target is formatted and the generation is `rebuilding`; a failure in that phase
@@ -58,11 +58,9 @@ handoff lineage bound (32 links) limits repeated interruptions.
 
 ### Retry an exhausted rebuild
 
-After correcting the cause, use a signed `GET /rustfs/admin/v4/heal/replacement-recovery`. Check that `cluster.definitive` is true and identify the `unrecoverable` record for the replaced drive in `cluster.records`. Confirm the reason is retry exhaustion. Send a signed `POST /rustfs/admin/v3/heal/?retryReplacement=true` to the upgraded node mounting all of the listed `targetSlots`. Both calls require `admin:Heal`. Copy only the record's exact `setDiskId` and `generation` into the JSON body, as in the following example. Do not combine this selector with ordinary heal options.
+After correcting the cause, check the V5 replacement recovery detail view. Match `generation`, `setDiskId` and the digests of the expected target slots. `UNRECOVERABLE` alone cannot prove retry exhaustion. Establish the cause from the retained evidence. V5 replacement status is read-only. A new Heal job is not a way to reset a generation’s retry budget.
 
-```json
-{"setDiskId":"pool_0_set_0","generation":"00000000-0000-4000-8000-000000000001"}
-```
+**Historical retry receipts.** Interpret earlier retries only against the server build that issued the receipt. The checks below describe that compatibility path.
 
 All drives in the set must be available and formatted. A retry requires a single surviving intent with no duplicate, unmigrated copy or completion proof. Leave recovery records in place if the check fails.
 
@@ -137,16 +135,9 @@ remaining accepted responsibilities are still replayed. A conflicting task ID
 is refused for new admission, and its status query reports `failed` with the
 same reason until an operator repairs the record.
 
-The authenticated `GET /rustfs/admin/v4/heal/replacement-recovery` response
-includes `localDiagnostics` with `scope: "local_disks"`, `rootBlocked`, and
-`checkpointBlocked`. Root entries identify conflicting or quarantined task IDs
-and their reasons. Checkpoint entries include the task ID, available disk UUID,
-reason, and any recorded block/revalidation times. Legacy or unreadable marker
-contents have an explicit unknown reason; invalid task filenames are reported
-without opening their paths. An inventory failure sets `definitive: false` and
-an explicit reason. These lists describe only the receiving node and do not
-change the cluster's replacement proof. Querying them never admits root work,
-writes quarantine markers, or revalidates, resets or removes checkpoints.
+The V5 detail view redacts paths and free-form diagnostics. For each generation it reports the set identity, target slot digests, state and whether a reason exists. A verified completion includes `verifiedAt`. An unknown or incomplete observation must not be counted as recovery.
+
+**Reading older diagnostic captures.** Historical `localDiagnostics` sections cover only the responding node. Their `rootBlocked` and `checkpointBlocked` entries identify quarantined tasks, reasons and recorded times. Treat unavailable or unreadable evidence as unknown. These observations cannot establish cluster-wide recovery.
 
 Each checkpoint entry's `validation` summarizes a bounded read of the original
 snapshot and, when applicable, its legacy digest sidecar. It reports the schema,
@@ -188,9 +179,9 @@ remain visible in task status and counters.
 
 ## Recover selected historical delete markers
 
-Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true` with the heal administrative permission. The bucket and object in the JSON body must match the URI exactly. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+An ordinary V5 Heal job does not authorize the reconstruction of selected historical delete markers. Preserve the affected journal and approval evidence. Do not substitute a recursive repair or manually modify the markers. The following interpretation is limited to historical recovery records with an exact bucket, key, incarnation and one to sixteen distinct transaction UUIDs. Transaction UUIDs are independent of S3 version IDs.
 
-Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
+In historical preflight records, `dryRun` distinguishes the inspection from execution. A fingerprint is present only when the entire selection had sufficient evidence. Compare it to the recorded `expectedFingerprint` and verify that all approvals cover the same selected transactions. Reject stale or incomplete evidence.
 
 Recovery checks every disk and reads sibling journals to account for purge evidence. An unselected sibling in the prepared or quorum-committed state on any disk blocks recovery until ordinary delete recovery settles it. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
 

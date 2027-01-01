@@ -48,11 +48,17 @@ struct Selection {
     directory: Directory,
     page: DirectoryPage,
     arn_only: bool,
+    online: bool,
     include_module: bool,
 }
 
 impl Selection {
     fn select(&self, req: &AdminRequest, targets: BTreeMap<String, Target>) -> S3Result<(Vec<Target>, Option<String>)> {
+        if self.online {
+            return self
+                .page
+                .select(req, self.directory.method(), &("ONLINE", self.include_module), targets);
+        }
         self.page
             .select(req, self.directory.method(), &(self.arn_only, self.include_module), targets)
     }
@@ -71,7 +77,7 @@ impl Directory {
         let (collection, arn_only) = match (self, query.view.as_deref()) {
             (Self::Audit, None) => ("auditTargets", false),
             (Self::Notification, None | Some("FULL")) => ("notificationTargets", false),
-            (Self::Notification, Some("ARN")) => ("notificationTargets", true),
+            (Self::Notification, Some("ARN" | "ONLINE")) => ("notificationTargets", true),
             _ => return Err(s3_error!(InvalidArgument, "invalid target view")),
         };
         let page = DirectoryPage::new(collection, query.filter.as_deref(), false, query.page_size.as_deref(), query.page_token)?;
@@ -79,6 +85,7 @@ impl Directory {
             directory: self,
             page,
             arn_only,
+            online: query.view.as_deref() == Some("ONLINE"),
             include_module: query.include_module_state,
         })
     }
@@ -162,7 +169,25 @@ async fn list(mut req: AdminRequest, directory: Directory) -> S3Result<AdminResp
         Directory::Audit => (TargetDomain::Audit, audit_targets(&req, &app).await?),
         Directory::Notification => (TargetDomain::Notify, notification_targets(&req, &app, selection.arn_only).await?),
     };
-    let targets = visible_targets(&req, domain, targets).await?;
+    let mut targets = visible_targets(&req, domain, targets).await?;
+    if selection.online && !targets.is_empty() {
+        // A health probe can contact the destination. Scope it to registered
+        // instances this caller can list, before any probe is scheduled.
+        let ids = targets
+            .keys()
+            .map(|key| {
+                let (kind, account) = key.split_once(':').ok_or_else(|| s3_error!(ServiceUnavailable))?;
+                Ok(rustfs_targets::arn::TargetID::new(account.to_owned(), kind.to_owned()))
+            })
+            .collect::<S3Result<_>>()?;
+        let online = app
+            .notify()
+            .online_targets(&ids)
+            .await
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let names: std::collections::HashSet<_> = online.into_iter().map(|id| format!("{}:{}", id.name, id.id)).collect();
+        targets.retain(|key, _| names.contains(key));
+    }
     let (rows, next_page_token) = selection.select(&req, targets)?;
     let mut response = Response {
         rows: match directory {
@@ -226,7 +251,10 @@ mod tests {
         let selection = Directory::Notification
             .selection(Some("view=ARN&includeModuleState=true"))
             .unwrap();
-        assert!(selection.arn_only && selection.include_module);
+        assert!(selection.arn_only && selection.include_module && !selection.online);
+        let selection = Directory::Notification.selection(Some("view=ONLINE")).unwrap();
+        assert!(selection.online && selection.arn_only);
+        assert!(Directory::Audit.selection(Some("view=ONLINE")).is_err());
         let selection = Directory::Notification.selection(None).unwrap();
         assert!(!selection.arn_only && !selection.include_module);
         for query in [

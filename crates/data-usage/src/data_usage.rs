@@ -19,7 +19,7 @@ use serde::{
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, SystemTime},
 };
@@ -2241,62 +2241,14 @@ impl DataUsageCache {
 
     /// Convert cache to DataUsageInfo for a specific path
     pub fn dui(&self, path: &str, buckets: &[String]) -> DataUsageInfo {
-        let Some(e) = self.cache.get(&hash_path(path).0) else {
+        let flattened = |key: &str| self.cache.get(&hash_path(key).0).map(|entry| self.flatten(entry));
+        let Some(root) = flattened(path) else {
             return DataUsageInfo::default();
         };
-        let flat = self.flatten(e);
-
-        let mut buckets_usage = HashMap::new();
-        for bucket_name in buckets.iter() {
-            let Some(e) = self.cache.get(&hash_path(bucket_name).0) else {
-                continue;
-            };
-            let flat = self.flatten(e);
-            let mut bui = BucketUsageInfo {
-                size: flat.size as u64,
-                versions_count: flat.versions as u64,
-                objects_count: flat.objects as u64,
-                delete_markers_count: flat.delete_markers as u64,
-                object_size_histogram: flat.obj_sizes.to_map(),
-                object_versions_histogram: flat.obj_versions.to_map(),
-                ..Default::default()
-            };
-
-            if let Some(rs) = &flat.replication_stats {
-                bui.replica_size = rs.replica_size;
-                bui.replica_count = rs.replica_count;
-
-                for (arn, stat) in rs.targets.iter() {
-                    bui.replication_info.insert(
-                        clone_cache_value(arn),
-                        BucketTargetUsageInfo {
-                            replication_pending_size: stat.pending_size,
-                            replicated_size: stat.replicated_size,
-                            replication_failed_size: stat.failed_size,
-                            replication_pending_count: stat.pending_count,
-                            replication_failed_count: stat.failed_count,
-                            replicated_count: stat.replicated_count,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            buckets_usage.insert(clone_cache_value(bucket_name), bui);
-        }
-
-        DataUsageInfo {
-            last_update: self.info.last_update,
-            objects_total_count: flat.objects as u64,
-            versions_total_count: flat.versions as u64,
-            delete_markers_total_count: flat.delete_markers as u64,
-            objects_total_size: flat.size as u64,
-            tier_stats: flat.all_tier_stats.filter(|tiers| !tiers.is_empty()),
-            unknown_tier_stats: flat.unknown_tier_stats.filter(|stats| !stats.is_empty()),
-            buckets_count: u64::try_from(buckets.len()).unwrap_or(u64::MAX),
-            buckets_usage,
-            usage_snapshot_complete: self.info.snapshot_complete,
-            ..Default::default()
-        }
+        let mut usage = DataUsageInfo::from_flattened_entries(root, buckets, flattened);
+        usage.last_update = self.info.last_update;
+        usage.usage_snapshot_complete = self.info.snapshot_complete;
+        usage
     }
 
     pub fn unmarshal(buf: &[u8]) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -2402,6 +2354,63 @@ impl DataUsageInfo {
         Self::default()
     }
 
+    /// Project flattened cache entries without asserting snapshot completeness.
+    /// Requested buckets count even when compaction removed their individual entries.
+    pub fn from_flattened_entries(
+        root: DataUsageEntry,
+        buckets: &[String],
+        lookup: impl Fn(&str) -> Option<DataUsageEntry>,
+    ) -> Self {
+        let mut buckets_usage = HashMap::new();
+        for bucket_name in buckets {
+            let Some(flat) = lookup(bucket_name) else {
+                continue;
+            };
+            let mut usage = BucketUsageInfo {
+                size: flat.size as u64,
+                versions_count: flat.versions as u64,
+                objects_count: flat.objects as u64,
+                delete_markers_count: flat.delete_markers as u64,
+                object_size_histogram: flat.obj_sizes.to_map(),
+                object_versions_histogram: flat.obj_versions.to_map(),
+                ..Default::default()
+            };
+
+            if let Some(stats) = &flat.replication_stats {
+                usage.replica_size = stats.replica_size;
+                usage.replica_count = stats.replica_count;
+
+                for (arn, stat) in stats.targets.iter() {
+                    usage.replication_info.insert(
+                        clone_cache_value(arn),
+                        BucketTargetUsageInfo {
+                            replication_pending_size: stat.pending_size,
+                            replicated_size: stat.replicated_size,
+                            replication_failed_size: stat.failed_size,
+                            replication_pending_count: stat.pending_count,
+                            replication_failed_count: stat.failed_count,
+                            replicated_count: stat.replicated_count,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            buckets_usage.insert(clone_cache_value(bucket_name), usage);
+        }
+
+        Self {
+            objects_total_count: root.objects as u64,
+            versions_total_count: root.versions as u64,
+            delete_markers_total_count: root.delete_markers as u64,
+            objects_total_size: root.size as u64,
+            tier_stats: root.all_tier_stats.filter(|tiers| !tiers.is_empty()),
+            unknown_tier_stats: root.unknown_tier_stats.filter(|stats| !stats.is_empty()),
+            buckets_count: u64::try_from(buckets.len()).unwrap_or(u64::MAX),
+            buckets_usage,
+            ..Default::default()
+        }
+    }
+
     /// Whether this snapshot authoritatively covers every reported bucket.
     pub fn is_complete_bucket_usage_snapshot(&self) -> bool {
         !self.usage_snapshot_admin_projection
@@ -2464,23 +2473,7 @@ impl DataUsageInfo {
             bucket_usage.objects_count += 1;
             bucket_usage.versions_count += 1; // Simplified: assume 1 version per object
 
-            // Update size histogram
-            let total_size = meta_object.size as u64;
-            let size_ranges = [
-                ("0-1KB", 0, 1024),
-                ("1KB-1MB", 1024, 1024 * 1024),
-                ("1MB-10MB", 1024 * 1024, 10 * 1024 * 1024),
-                ("10MB-100MB", 10 * 1024 * 1024, 100 * 1024 * 1024),
-                ("100MB-1GB", 100 * 1024 * 1024, 1024 * 1024 * 1024),
-                ("1GB+", 1024 * 1024 * 1024, u64::MAX),
-            ];
-
-            for (range_name, min_size, max_size) in size_ranges {
-                if total_size >= min_size && total_size < max_size {
-                    *bucket_usage.object_size_histogram.entry(range_name.to_string()).or_insert(0) += 1;
-                    break;
-                }
-            }
+            bucket_usage.record_object_size(meta_object.size as u64);
 
             // Update version histogram (simplified - count as single version)
             *bucket_usage
@@ -2495,6 +2488,7 @@ impl DataUsageInfo {
                 versions_count: 1,
                 ..Default::default()
             };
+            // The legacy single-version API always starts a new bucket in the first size range.
             bucket_usage.object_size_histogram.insert("0-1KB".to_string(), 1);
             bucket_usage.object_versions_histogram.insert("SINGLE_VERSION".to_string(), 1);
             self.buckets_usage.insert(bucket_name, bucket_usage);
@@ -2539,96 +2533,16 @@ impl DataUsageInfo {
             }
         }
 
-        // Update bucket statistics
-        if let Some(bucket_usage) = self.buckets_usage.get_mut(&bucket_name) {
-            bucket_usage.mark_observed();
-            bucket_usage.size += total_size;
-            bucket_usage.objects_count += 1;
-            bucket_usage.versions_count += versions_count;
-            bucket_usage.delete_markers_count += delete_markers_count;
-
-            // Update size histogram based on latest object size
-            let size_ranges = [
-                ("0-1KB", 0, 1024),
-                ("1KB-1MB", 1024, 1024 * 1024),
-                ("1MB-10MB", 1024 * 1024, 10 * 1024 * 1024),
-                ("10MB-100MB", 10 * 1024 * 1024, 100 * 1024 * 1024),
-                ("100MB-1GB", 100 * 1024 * 1024, 1024 * 1024 * 1024),
-                ("1GB+", 1024 * 1024 * 1024, u64::MAX),
-            ];
-
-            for (range_name, min_size, max_size) in size_ranges {
-                if latest_object_size >= min_size && latest_object_size < max_size {
-                    *bucket_usage.object_size_histogram.entry(range_name.to_string()).or_insert(0) += 1;
-                    break;
-                }
-            }
-
-            // Update version histogram based on actual version count
-            let version_ranges = [
-                ("1", 1, 1),
-                ("2-5", 2, 5),
-                ("6-10", 6, 10),
-                ("11-50", 11, 50),
-                ("51-100", 51, 100),
-                ("100+", 101, usize::MAX),
-            ];
-
-            for (range_name, min_versions, max_versions) in version_ranges {
-                if versions_count as usize >= min_versions && versions_count as usize <= max_versions {
-                    *bucket_usage
-                        .object_versions_histogram
-                        .entry(range_name.to_string())
-                        .or_insert(0) += 1;
-                    break;
-                }
-            }
-        } else {
-            // Create new bucket usage
-            let mut bucket_usage = BucketUsageInfo {
-                size: total_size,
-                objects_count: 1,
-                versions_count,
-                delete_markers_count,
-                ..Default::default()
-            };
-
-            // Set size histogram
-            let size_ranges = [
-                ("0-1KB", 0, 1024),
-                ("1KB-1MB", 1024, 1024 * 1024),
-                ("1MB-10MB", 1024 * 1024, 10 * 1024 * 1024),
-                ("10MB-100MB", 10 * 1024 * 1024, 100 * 1024 * 1024),
-                ("100MB-1GB", 100 * 1024 * 1024, 1024 * 1024 * 1024),
-                ("1GB+", 1024 * 1024 * 1024, u64::MAX),
-            ];
-
-            for (range_name, min_size, max_size) in size_ranges {
-                if latest_object_size >= min_size && latest_object_size < max_size {
-                    bucket_usage.object_size_histogram.insert(range_name.to_string(), 1);
-                    break;
-                }
-            }
-
-            // Set version histogram
-            let version_ranges = [
-                ("1", 1, 1),
-                ("2-5", 2, 5),
-                ("6-10", 6, 10),
-                ("11-50", 11, 50),
-                ("51-100", 51, 100),
-                ("100+", 101, usize::MAX),
-            ];
-
-            for (range_name, min_versions, max_versions) in version_ranges {
-                if versions_count as usize >= min_versions && versions_count as usize <= max_versions {
-                    bucket_usage.object_versions_histogram.insert(range_name.to_string(), 1);
-                    break;
-                }
-            }
-
-            self.buckets_usage.insert(bucket_name, bucket_usage);
-            // Update buckets count when adding new bucket
+        let entry = self.buckets_usage.entry(bucket_name);
+        let is_new = matches!(entry, Entry::Vacant(_));
+        let usage = entry.and_modify(BucketUsageInfo::mark_observed).or_default();
+        usage.size += total_size;
+        usage.objects_count += 1;
+        usage.versions_count += versions_count;
+        usage.delete_markers_count += delete_markers_count;
+        usage.record_object_size(latest_object_size);
+        usage.record_version_count(versions_count);
+        if is_new {
             self.buckets_count = self.buckets_usage.len() as u64;
         }
 
@@ -2732,6 +2646,37 @@ impl DataUsageInfo {
 }
 
 impl BucketUsageInfo {
+    fn record_object_size(&mut self, size: u64) {
+        let size_ranges = [
+            ("0-1KB", 0, 1024),
+            ("1KB-1MB", 1024, 1024 * 1024),
+            ("1MB-10MB", 1024 * 1024, 10 * 1024 * 1024),
+            ("10MB-100MB", 10 * 1024 * 1024, 100 * 1024 * 1024),
+            ("100MB-1GB", 100 * 1024 * 1024, 1024 * 1024 * 1024),
+            ("1GB+", 1024 * 1024 * 1024, u64::MAX),
+        ];
+
+        for (range_name, min_size, max_size) in size_ranges {
+            if size >= min_size && size < max_size {
+                *self.object_size_histogram.entry(range_name.to_string()).or_default() += 1;
+                break;
+            }
+        }
+    }
+
+    fn record_version_count(&mut self, count: u64) {
+        let range = match count {
+            0 => return,
+            1 => "1",
+            2..=5 => "2-5",
+            6..=10 => "6-10",
+            11..=50 => "11-50",
+            51..=100 => "51-100",
+            _ => "100+",
+        };
+        *self.object_versions_histogram.entry(range.to_string()).or_default() += 1;
+    }
+
     /// Create a new BucketUsageInfo
     pub fn new() -> Self {
         Self::default()

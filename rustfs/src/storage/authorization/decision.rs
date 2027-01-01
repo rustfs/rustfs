@@ -143,16 +143,7 @@ fn authorize_replication_only_put_headers_slow<'a>(
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; what [`authorize_request`]
 /// refuses; then the snapshot's lock or store error.
-pub(crate) fn authorize_bucket_config_mutation<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-    action: Action,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_bucket_config_mutation_erased(server_ctx, req.as_dyn_mut(), bucket, action)
-}
-
-fn authorize_bucket_config_mutation_erased<'a>(
+pub(crate) fn authorize_bucket_config_mutation<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
@@ -168,20 +159,12 @@ fn authorize_bucket_config_mutation_erased<'a>(
 }
 
 /// Authorizes tag deletion under the IAM repair scope for unreadable stored tags.
-pub(crate) fn authorize_bucket_tag_deletion<'a, R: AuthorizationRequest + ?Sized>(
-    server_ctx: &'a ServerContextSlot,
-    req: &'a mut R,
-    bucket: &'a str,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_bucket_tag_deletion_erased(server_ctx, req.as_dyn_mut(), bucket)
-}
-
-fn authorize_bucket_tag_deletion_erased<'a>(
+pub(crate) fn authorize_bucket_tag_deletion<'a>(
     server_ctx: &'a ServerContextSlot,
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    Box::pin(rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation_erased(
+    Box::pin(rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation(
         server_ctx,
         req,
         bucket,
@@ -478,15 +461,7 @@ pub(crate) async fn authorize_write_etag_condition<R: AuthorizationRequest + ?Si
     Ok(())
 }
 
-pub(crate) fn authorize_request_with_location_constraint<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    action: Action,
-    location_constraint: Option<String>,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_request_with_location_constraint_erased(req.as_dyn_mut(), action, location_constraint)
-}
-
-fn authorize_request_with_location_constraint_erased<'a>(
+pub(crate) fn authorize_request_with_location_constraint<'a>(
     req: &'a mut dyn AuthorizationRequest,
     action: Action,
     location_constraint: Option<String>,
@@ -605,13 +580,7 @@ async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> 
 
 /// Checks whether a caller may learn that the current object is absent. Only called
 /// on a terminal read error, after the original object authorization succeeded.
-pub(crate) fn authorize_missing_object_disclosure<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    authorize_missing_object_disclosure_erased(req.as_dyn_mut())
-}
-
-fn authorize_missing_object_disclosure_erased<'a>(
+pub(crate) fn authorize_missing_object_disclosure<'a>(
     req: &'a mut dyn AuthorizationRequest,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {

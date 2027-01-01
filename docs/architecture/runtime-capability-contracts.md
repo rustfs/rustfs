@@ -1,6 +1,6 @@
 # Runtime Capability Contracts
 
-**Use this when:** changing the read-only observability or topology snapshot contracts in `rustfs-storage-api`, their RustFS providers, or the `storage_classes` payload of `GET /rustfs/admin/v4/runtime/capabilities`.
+**Use this when:** changing the read-only observability or topology snapshot contracts in `rustfs-storage-api`, their RustFS providers, or V5 storage-class features and the legacy `storage_classes` snapshot.
 **Source of truth:** `ObservabilitySnapshot` in `crates/storage-api/src/observability.rs`; `TopologySnapshot` in `crates/storage-api/src/topology.rs`; `CapabilityState` and `CapabilitySnapshotError` in `crates/storage-api/src/capability.rs`; providers in `rustfs/src/runtime_capabilities.rs`; storage-class constants in `crates/ecstore/src/config/storageclass.rs`.
 
 ## Snapshot Contracts
@@ -22,7 +22,11 @@ Unsupported, disabled, and unknown states are values of `CapabilityState`, not c
 
 ## Storage-Class Write Contract
 
-Authenticated clients discover the storage-class write contract from `GET /rustfs/admin/v4/runtime/capabilities`. The additive `storage_classes` object is versioned independently from the route:
+V5 clients read `runtimeCapabilities.features` on the management listener. The provider in `rustfs/src/admin/handlers/runtime_v5.rs` advertises supported classes as `storageClasses.write.STANDARD` and `storageClasses.write.REDUCED_REDUNDANCY`. API method discovery alone does not describe which classes the cluster accepts.
+
+### Legacy snapshot
+
+The V4 `storage_classes` object is versioned independently from the route:
 
 ```json
 {

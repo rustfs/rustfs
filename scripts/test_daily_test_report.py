@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -124,6 +128,42 @@ class DstReportTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_publisher_rerun_downloads_the_producer_attempt(self):
+        for path, prefix in [(CI_WORKFLOW, "production"), (ROOT / ".github/workflows/release-test-reports.yml", "release")]:
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                producer = _job(text, "production-dst")
+                publisher = _job(text, "publish-production-dst-report" if prefix == "production" else "publish-dst-report")
+                self.assertIn("evidence_attempt: ${{ github.run_attempt }}", producer)
+                names = re.findall(r"name: (\S+-dst-evidence-.+)", producer + publisher)
+                self.assertEqual(len(names), 2)
+                upload = names[0].replace("${{ github.run_attempt }}", "1")
+                download = names[1].replace("${{ needs.production-dst.outputs.evidence_attempt }}", "1").replace("${{ github.run_attempt }}", "2")
+                self.assertEqual(download, upload)
+
+    def test_nightly_updates_keep_same_day_release_sections(self):
+        for path, job in [(CI_WORKFLOW, "publish-production-dst-report"), (JEPSEN_WORKFLOW, "publish-jepsen-report")]:
+            self.assertIn("scripts/test_report_delivery.py daily-payload", _job(path.read_text(encoding="utf-8"), job))
+        sections = "".join(
+            f"<!-- daily-report-section suite=default run={run} attempt=1 -->\nrelease {run}\n<!-- /daily-report-section -->\n"
+            for run in (23, 42)
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.md"
+            report.write_text("new nightly\n", encoding="utf-8")
+            cmd = [sys.executable, str(ROOT / "scripts/test_report_delivery.py"), "daily-payload",
+                   "--report-file", str(report), "--message", "report"]
+            for previous in ("", "old nightly\n", "# Reports\n\n" + sections, "old nightly\n\n" + sections):
+                with self.subTest(previous=previous[:15]):
+                    old = {"sha": "previous", "encoding": "base64", "content": base64.b64encode(previous.encode()).decode()} if previous else None
+                    result = subprocess.run(cmd, input=json.dumps(old), text=True, check=True, capture_output=True)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload.get("sha"), "previous" if previous else None)
+                    self.assertEqual(base64.b64decode(payload["content"]).decode(), "new nightly\n" + ("\n" + sections if sections in previous else ""))
+            invalid = subprocess.run(cmd, input='{"sha":"previous","encoding":"none","content":""}', text=True, capture_output=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+
     def test_jepsen_publish_is_non_blocking_and_leaves_the_alert_alone(self):
         text = JEPSEN_WORKFLOW.read_text(encoding="utf-8")
         publish = _job(text, "publish-jepsen-report")
@@ -131,9 +171,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Publish daily Jepsen report", publish)
         self.assertIn("always()", publish)
         self.assertIn("continue-on-error: true", publish)
-        self.assertIn("--category jespen", publish)
-        self.assertIn("secrets.PF_TESTING_GH_TOKEN", publish)
-        self.assertIn("PF_TESTING_GH_TOKEN is not configured; daily report was not published", publish)
+        self.assertIn("reports/jespen/", publish)
+        self.assertIn("scripts/test_report_delivery.py email", publish)
+        self.assertIn("vars.TEST_REPORT_EMAIL_RECIPIENTS", publish)
+        self.assertNotIn("publish_daily_report.py", publish)
         self.assertNotIn("BACKLOG_ISSUE_TOKEN", publish)
         self.assertIn("needs: [resolve-candidate, jepsen-expansion-gate]", alert)
         self.assertIn("secrets.BACKLOG_ISSUE_TOKEN", alert)
@@ -159,10 +200,38 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("pull_request", publish)
         self.assertNotIn("merge_group", publish)
         self.assertIn("continue-on-error: true", publish)
-        self.assertIn("--category dst", publish)
-        self.assertIn("PF_TESTING_GH_TOKEN is not configured; daily report was not published", publish)
+        self.assertIn("reports/dst/", publish)
+        self.assertIn("scripts/test_report_delivery.py email", publish)
+        self.assertNotIn("publish_daily_report.py", publish)
         self.assertNotIn("publish-production-dst-report", required)
         self.assertNotIn("publish-production-dst-report", alert)
+
+    def test_formal_release_workflow_publishes_dst_and_jepsen_reports(self):
+        text = (ROOT / ".github/workflows/release-test-reports.yml").read_text(encoding="utf-8")
+        publish = (ROOT / ".github/workflows/release-publish.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_call:", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertNotIn("types: [published]", text)
+        self.assertIn("uses: ./.github/workflows/release-test-reports.yml", publish)
+        self.assertIn("needs: [verify, version]", publish)
+        self.assertIn("scripts/test_report_delivery.py classify", text)
+        self.assertIn("scripts/test_report_delivery.py seal", text)
+        self.assertIn("manifest_sha256: ${{ inputs.manifest_sha256 }}", publish)
+        self.assertIn("source_sha: ${{ needs.verify.outputs.source_sha }}", publish)
+        self.assertIn("tagged source checkout, not the installed Debian package", text)
+        self.assertIn("receiver run", text)
+        self.assertIn("release-manifest.json", text)
+        self.assertIn("--category dst", text)
+        self.assertIn("--category jespen", text)
+        self.assertIn("REPORT_RELEASE_VERSION", text)
+        self.assertIn("REPORT_PACKAGE_URL", text)
+        self.assertIn("REPORT_PACKAGE_SHA256", text)
+        self.assertIn("formal-release-ready", text)
+        self.assertIn('["event_type","package_sha256","package_url","source_repo","source_sha","version"]', text)
+        self.assertNotIn("tag: $tag", text)
+        self.assertIn("HTTP 204 is not proof that a suite ran", text)
+        self.assertIn("rustfs/performance", text)
+        self.assertNotIn("1.1.0-preview", text)
 
 
 if __name__ == "__main__":

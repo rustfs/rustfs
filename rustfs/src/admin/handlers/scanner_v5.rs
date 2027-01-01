@@ -109,6 +109,14 @@ fn expiry_status(report: &ScannerMetricsReport) -> Value {
     status
 }
 
+fn expiry_detail(report: &ScannerMetricsReport) -> Value {
+    let mut status = expiry_status(report);
+    if status.get("sampleTime").is_some() {
+        status["lifecycleExpiry"] = json!(report.lifecycle_expiry);
+    }
+    status
+}
+
 fn validate_intent_id(id: &str) -> S3Result<()> {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return Err(s3_error!(InvalidArgument));
@@ -144,6 +152,10 @@ impl Operation for GetScannerV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetExpiryStatusV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if super::cluster_v5::detail::requested(&req)? {
+            let app = super::cluster_v5::authorize(&req, AdminAction::ServerInfoAdminAction).await?;
+            return owned_json_response(StatusCode::OK, &expiry_detail(&app.scanner_metrics().report().await));
+        }
         let (app, _) = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
         let metrics = app.scanner_metrics().report().await;
         owned_json_response(StatusCode::OK, &expiry_status(&metrics))
@@ -259,8 +271,12 @@ mod tests {
         assert_eq!(expiry_status(&report), missing);
         report.collected_at = "2026-01-03T00:00:00Z".parse().unwrap();
         assert_eq!(expiry_status(&report), missing);
+        assert!(expiry_detail(&report).get("lifecycleExpiry").is_none());
         report.lifecycle_expiry.current_queue_capacity = 64;
         super::super::assert_v5_golden("expiry_empty_queue.json", &expiry_status(&report));
+        report.lifecycle_expiry.delete_failed = 3;
+        assert_eq!(expiry_detail(&report)["lifecycleExpiry"]["delete_failed"], 3);
+        assert!(expiry_status(&report).get("lifecycleExpiry").is_none());
         report.lifecycle_expiry.current_active = 2;
         report.lifecycle_expiry.current_queued = 7;
         assert_eq!(expiry_status(&report)["pending"], "9");

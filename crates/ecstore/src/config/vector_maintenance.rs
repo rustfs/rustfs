@@ -14,6 +14,7 @@
 
 //! Strict, restart-required Vector maintenance configuration.
 
+use super::kv;
 use crate::error::{Error, Result};
 use rustfs_config::server_config::{Config, KV, KVS};
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, S3VECTORS_MAINTENANCE_SUB_SYS};
@@ -23,16 +24,8 @@ use std::{collections::HashSet, sync::LazyLock};
 
 pub(super) static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
-        KV {
-            key: ENABLE_KEY.into(),
-            value: default_enable(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT.into(),
-            value: String::new(),
-            hidden_if_empty: false,
-        },
+        kv(ENABLE_KEY, default_enable(), false),
+        kv(S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, "", false),
     ])
 });
 

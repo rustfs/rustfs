@@ -469,6 +469,50 @@ pub(crate) fn is_cluster_heal_coordination_unavailable(error: &(dyn std::error::
     message.contains("500 Internal Server Error") && message.contains("cluster heal coordination unavailable")
 }
 
+/// Keep the request ID across retries so a missing response cannot cause a second force-start.
+pub(crate) async fn start_heal_job(
+    admin: &str,
+    bucket: Option<&str>,
+    prefix: Option<&str>,
+    options: &str,
+    force_start: bool,
+    access_key: &str,
+    secret_key: &str,
+) -> ChaosResult<serde_json::Value> {
+    let path = format!("/rustfs/admin/v5/healJobs?requestId={}", uuid::Uuid::new_v4());
+    let mut input = serde_json::json!({"forceStart":force_start, "options":serde_json::from_str::<serde_json::Value>(options)?});
+    if let Some(bucket) = bucket {
+        input["bucket"] = serde_json::json!(bucket);
+    }
+    if let Some(prefix) = prefix {
+        input["prefix"] = serde_json::json!(prefix);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let (status, body) =
+            crate::common::admin_request(admin, http::Method::POST, &path, Some(input.to_string()), access_key, secret_key)
+                .await?;
+        if status.is_success() {
+            let job: serde_json::Value = serde_json::from_str(&body)?;
+            let id = job["name"]
+                .as_str()
+                .and_then(|name| name.strip_prefix("healJobs/"))
+                .ok_or("missing heal job name")?;
+            if uuid::Uuid::parse_str(id)?.to_string() != id || job["progress"]["state"] != "ACCEPTED" {
+                return Err("invalid heal job admission".into());
+            }
+            return Ok(job);
+        }
+        let err: Box<dyn std::error::Error + Send + Sync> = format!("heal job admission failed: {status} {body}").into();
+        if tokio::time::Instant::now() >= deadline
+            || !(status == http::StatusCode::SERVICE_UNAVAILABLE || is_cluster_heal_coordination_unavailable(err.as_ref()))
+        {
+            return Err(err);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// Wait for the restarted cluster to admit a root heal request and return its response.
 pub(crate) async fn start_root_heal_when_control_ready(
     heal_url: &str,

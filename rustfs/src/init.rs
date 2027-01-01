@@ -32,6 +32,8 @@ use rustfs_config::{
     ENV_RUSTFS_BUFFER_DEFAULT_SIZE, ENV_RUSTFS_BUFFER_MAX_SIZE, ENV_RUSTFS_BUFFER_MIN_SIZE, ENV_UPDATE_CHECK, RUSTFS_REGION,
 };
 use rustfs_notify::NotificationError;
+#[cfg(feature = "ftps")]
+use rustfs_protocols::{FtpsConfig, FtpsServer, constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS, ftps::config::FtpsInitError};
 use rustfs_s3_types::{EventName, s3_error};
 use rustfs_targets::arn::{ARN, TargetID, TargetIDError};
 use rustfs_utils::get_env_usize;
@@ -553,6 +555,17 @@ async fn configure_and_start_kms(
 /// Returns `std::io::Result<()>` indicating success or failure
 #[instrument(skip(config, store))]
 pub async fn init_kms_system(config: &config::Config, store: Arc<ECStore>) -> std::io::Result<()> {
+    init_kms_system_with_cancel(config, store, tokio_util::sync::CancellationToken::new()).await
+}
+
+/// Initialize KMS system with shutdown cancellation for background startup recovery
+/// when persisted KMS loading or backend startup encounters transient errors.
+#[instrument(skip(config, store, cancel))]
+pub async fn init_kms_system_with_cancel(
+    config: &config::Config,
+    store: Arc<ECStore>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> std::io::Result<()> {
     // Initialize global KMS service manager (starts in NotConfigured state)
     let service_manager = startup_runtime_sources::init_kms_service_manager();
 
@@ -607,7 +620,10 @@ pub async fn init_kms_system(config: &config::Config, store: Arc<ECStore>) -> st
             "Loading persisted KMS configuration"
         );
 
-        match admin::handlers::kms_dynamic::load_kms_config_from_store(store).await {
+        let mut schedule_recovery = false;
+        let mut boot_revision = service_manager.config_revision();
+        let mut boot_config_applied = false;
+        match admin::handlers::kms_dynamic::load_kms_config_from_store(store.clone()).await {
             Ok(Some(persisted_config)) => {
                 info!(
                     target: "rustfs::init",
@@ -618,18 +634,51 @@ pub async fn init_kms_system(config: &config::Config, store: Arc<ECStore>) -> st
                     "Loaded persisted KMS configuration"
                 );
 
-                if let Err(e) = configure_and_start_kms(&service_manager, persisted_config, "persisted configuration").await {
-                    let message = format!("Failed to apply persisted KMS configuration: {e}");
-                    service_manager.record_initialization_error(message.clone()).await;
-                    error!(
-                        target: "rustfs::init",
-                        event = "kms_service_state",
-                        component = LOG_COMPONENT_INIT,
-                        subsystem = LOG_SUBSYSTEM_KMS,
-                        state = "persisted_config_failed",
-                        error = %e,
-                        "KMS service state changed"
-                    );
+                match service_manager.configure_if_revision(boot_revision, persisted_config).await {
+                    Ok(Some(next_rev)) => {
+                        boot_revision = next_rev;
+                        boot_config_applied = true;
+                        match service_manager.start_if_revision(boot_revision).await {
+                            Ok(true) => {
+                                info!(
+                                    target: "rustfs::init",
+                                    event = "kms_service_state",
+                                    component = LOG_COMPONENT_INIT,
+                                    subsystem = LOG_SUBSYSTEM_KMS,
+                                    state = "started",
+                                    config_source = "persisted configuration",
+                                    "KMS service state changed"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                error!(
+                                    target: "rustfs::init",
+                                    event = "kms_service_state",
+                                    component = LOG_COMPONENT_INIT,
+                                    subsystem = LOG_SUBSYSTEM_KMS,
+                                    state = "persisted_config_failed",
+                                    error = %e,
+                                    "KMS backend startup failed transiently; scheduling background recovery"
+                                );
+                                schedule_recovery = true;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let message = format!("Failed to validate persisted KMS configuration: {e}");
+                        service_manager.record_initialization_error(message).await;
+                        error!(
+                            target: "rustfs::init",
+                            event = "kms_service_state",
+                            component = LOG_COMPONENT_INIT,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            state = "persisted_config_invalid",
+                            error = %e,
+                            "Persisted KMS configuration is invalid"
+                        );
+                    }
                 }
             }
             Ok(None) => {
@@ -643,6 +692,11 @@ pub async fn init_kms_system(config: &config::Config, store: Arc<ECStore>) -> st
                 );
             }
             Err(e) => {
+                let transient = matches!(
+                    e,
+                    admin::handlers::kms_dynamic::KmsConfigLoadError::StorageUnavailable
+                        | admin::handlers::kms_dynamic::KmsConfigLoadError::StorageRead(_)
+                );
                 let message = format!("Failed to load persisted KMS configuration: {e}");
                 service_manager.record_initialization_error(message).await;
                 error!(
@@ -651,14 +705,170 @@ pub async fn init_kms_system(config: &config::Config, store: Arc<ECStore>) -> st
                     component = LOG_COMPONENT_INIT,
                     subsystem = LOG_SUBSYSTEM_KMS,
                     state = "load_failed",
+                    transient,
                     error = %e,
                     "Persisted KMS configuration load failed"
                 );
+                schedule_recovery = transient;
             }
+        }
+
+        if schedule_recovery && !cancel.is_cancelled() {
+            let dynamic_store = store.dynamic_handle();
+            drop(store);
+            tokio::spawn(recover_persisted_kms_service_with_retry(
+                service_manager,
+                boot_revision,
+                boot_config_applied,
+                cancel,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
+                move || {
+                    let current = dynamic_store.current();
+                    admin::handlers::kms_dynamic::load_kms_config_from_store(current)
+                },
+            ));
         }
     }
 
     Ok(())
+}
+
+async fn recover_persisted_kms_service_with_retry<LoadFn, LoadFut>(
+    service_manager: std::sync::Arc<rustfs_kms::KmsServiceManager>,
+    mut expected_revision: u64,
+    mut config_applied: bool,
+    cancel: tokio_util::sync::CancellationToken,
+    initial_backoff: std::time::Duration,
+    max_backoff: std::time::Duration,
+    mut load_config: LoadFn,
+) where
+    LoadFn: FnMut() -> LoadFut,
+    LoadFut:
+        std::future::Future<Output = Result<Option<rustfs_kms::KmsConfig>, admin::handlers::kms_dynamic::KmsConfigLoadError>>,
+{
+    let mut backoff = initial_backoff.max(std::time::Duration::from_millis(1));
+    let max_backoff = max_backoff.max(backoff);
+    let mut attempts: u32 = 0;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        if cancel.is_cancelled() || service_manager.is_running() || service_manager.config_revision() != expected_revision {
+            break;
+        }
+        attempts = attempts.saturating_add(1);
+
+        if !config_applied {
+            match load_config().await {
+                Ok(Some(persisted_config)) => {
+                    match service_manager
+                        .configure_if_revision(expected_revision, persisted_config)
+                        .await
+                    {
+                        Ok(Some(next_rev)) => {
+                            expected_revision = next_rev;
+                            config_applied = true;
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let message = format!("Failed to validate persisted KMS configuration: {e}");
+                            service_manager.record_initialization_error(message).await;
+                            error!(
+                                target: "rustfs::init",
+                                event = "kms_service_state",
+                                component = LOG_COMPONENT_INIT,
+                                subsystem = LOG_SUBSYSTEM_KMS,
+                                state = "persisted_config_invalid_on_retry",
+                                attempts,
+                                error = %e,
+                                "Persisted KMS configuration failed validation on retry"
+                            );
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    info!(
+                        target: "rustfs::init",
+                        event = "kms_persisted_config_lookup",
+                        component = LOG_COMPONENT_INIT,
+                        subsystem = LOG_SUBSYSTEM_KMS,
+                        state = "not_found_on_retry",
+                        attempts,
+                        "No persisted KMS configuration present after retry"
+                    );
+                    break;
+                }
+                Err(e) => {
+                    let transient = matches!(
+                        e,
+                        admin::handlers::kms_dynamic::KmsConfigLoadError::StorageUnavailable
+                            | admin::handlers::kms_dynamic::KmsConfigLoadError::StorageRead(_)
+                    );
+                    let message = format!("Failed to load persisted KMS configuration: {e}");
+                    service_manager.record_initialization_error(message.clone()).await;
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        warn!(
+                            target: "rustfs::init",
+                            event = "kms_persisted_config_lookup",
+                            component = LOG_COMPONENT_INIT,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            state = "load_retry_failed",
+                            attempts,
+                            transient,
+                            error = %e,
+                            "Persisted KMS configuration load retry failed"
+                        );
+                        last_error = Some(message);
+                    }
+                    if !transient {
+                        break;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    continue;
+                }
+            }
+        }
+
+        match service_manager.start_if_revision(expected_revision).await {
+            Ok(true) => {
+                info!(
+                    target: "rustfs::init",
+                    event = "kms_service_state",
+                    component = LOG_COMPONENT_INIT,
+                    subsystem = LOG_SUBSYSTEM_KMS,
+                    state = "persisted_config_recovered",
+                    attempts,
+                    "Persisted KMS configuration recovered after startup retry"
+                );
+                break;
+            }
+            Ok(false) => break,
+            Err(e) => {
+                let message = format!("Failed to start persisted KMS service: {e}");
+                if last_error.as_deref() != Some(message.as_str()) {
+                    warn!(
+                        target: "rustfs::init",
+                        event = "kms_service_state",
+                        component = LOG_COMPONENT_INIT,
+                        subsystem = LOG_SUBSYSTEM_KMS,
+                        state = "persisted_config_retry_failed",
+                        attempts,
+                        error = %e,
+                        "Persisted KMS startup recovery attempt failed"
+                    );
+                    last_error = Some(message);
+                }
+            }
+        }
+
+        backoff = backoff.saturating_mul(2).min(max_backoff);
+    }
 }
 
 /// Initialize the adaptive buffer sizing system with workload profile configuration.
@@ -957,108 +1167,44 @@ pub(crate) fn protocol_storage_client_for_server(server_ctx: Arc<ServerContextSl
 pub async fn init_ftp_system(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<Option<ShutdownHandle>, Box<dyn std::error::Error + Send + Sync>> {
-    {
-        use rustfs_config::{DEFAULT_FTP_ADDRESS, ENV_FTP_ADDRESS, ENV_FTP_ENABLE, ENV_FTP_EXTERNAL_IP, ENV_FTP_PASSIVE_PORTS};
-        use rustfs_protocols::constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS;
-        use rustfs_protocols::{FtpsConfig, FtpsServer};
-        // Check if FTP is enabled
-        let ftp_enable = rustfs_utils::get_env_bool(ENV_FTP_ENABLE, false);
-        if !ftp_enable {
-            debug!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_RUNTIME_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftp",
-                state = "disabled",
-                "Protocol runtime disabled"
-            );
-            return Ok(None);
-        }
+    use rustfs_config::{DEFAULT_FTP_ADDRESS, ENV_FTP_ADDRESS, ENV_FTP_ENABLE, ENV_FTP_EXTERNAL_IP, ENV_FTP_PASSIVE_PORTS};
 
-        // Parse FTP address - force IPv4 for libunftp compatibility
-        let ftp_address_str = rustfs_utils::get_env_str(ENV_FTP_ADDRESS, DEFAULT_FTP_ADDRESS);
-        let addr = parse_and_normalize_server_address(&ftp_address_str).await?;
-
-        // Get FTP configuration from environment variables
-        let passive_ports =
-            rustfs_utils::get_env_opt_str(ENV_FTP_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
-        let external_ip = rustfs_utils::get_env_opt_str(ENV_FTP_EXTERNAL_IP);
-
-        // Create FTP configuration (TLS disabled, FTPS not required)
-        let config = FtpsConfig {
-            bind_addr: addr,
-            passive_ports,
-            external_ip,
-            ftps_required: false,
-            tls_enabled: false,
-            cert_dir: None,
-            ca_file: None,
-        };
-
-        // Validate FTP configuration
-        config.validate().await?;
-
-        // Create FTP server with protocol storage client
-        let storage_client = protocol_storage_client_for_server(server_ctx);
-        let server: FtpsServer<ProtocolStorageClient> = FtpsServer::new(config, storage_client).await?;
-        let bind_addr = server.config().bind_addr;
-        let passive_ports = server.config().passive_ports.clone();
-
-        // Log server configuration
+    // Check if FTP is enabled
+    let ftp_enable = rustfs_utils::get_env_bool(ENV_FTP_ENABLE, false);
+    if !ftp_enable {
         debug!(
             target: "rustfs::init",
             event = EVENT_PROTOCOL_RUNTIME_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
             protocol = "ftp",
-            state = "configured",
-            bind_addr = %bind_addr,
-            passive_ports = ?passive_ports,
-            tls_enabled = false,
-            "Protocol runtime configured"
+            state = "disabled",
+            "Protocol runtime disabled"
         );
-
-        // Start FTP server in background task with proper shutdown support
-        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
-
-        let task_handle = tokio::spawn(async move {
-            if let Err(e) = server.start(shutdown_rx).await {
-                error!(
-                    target: "rustfs::init",
-                    event = EVENT_PROTOCOL_SERVER_STATE,
-                    component = LOG_COMPONENT_INIT,
-                    subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                    protocol = "ftp",
-                    state = "runtime_failed",
-                    error = %e,
-                    "Protocol server failed"
-                );
-            }
-            info!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_SERVER_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftp",
-                state = "stopped",
-                "Protocol server stopped"
-            );
-        });
-
-        info!(
-            target: "rustfs::init",
-            event = EVENT_PROTOCOL_RUNTIME_STATE,
-            component = LOG_COMPONENT_INIT,
-            subsystem = LOG_SUBSYSTEM_PROTOCOL,
-            protocol = "ftp",
-            state = "started",
-            bind_addr = %bind_addr,
-            tls_enabled = false,
-            "Protocol runtime started"
-        );
-        Ok(Some(ShutdownHandle::new(shutdown_tx, task_handle)))
+        return Ok(None);
     }
+
+    // Parse FTP address - force IPv4 for libunftp compatibility
+    let ftp_address_str = rustfs_utils::get_env_str(ENV_FTP_ADDRESS, DEFAULT_FTP_ADDRESS);
+    let addr = parse_and_normalize_server_address(&ftp_address_str).await?;
+
+    // Get FTP configuration from environment variables
+    let passive_ports =
+        rustfs_utils::get_env_opt_str(ENV_FTP_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
+    let external_ip = rustfs_utils::get_env_opt_str(ENV_FTP_EXTERNAL_IP);
+
+    // Create FTP configuration (TLS disabled, FTPS not required)
+    let config = FtpsConfig {
+        bind_addr: addr,
+        passive_ports,
+        external_ip,
+        ftps_required: false,
+        tls_enabled: false,
+        cert_dir: None,
+        ca_file: None,
+    };
+
+    Ok(Some(start_ftp_server(server_ctx, config).await?))
 }
 
 /// Initialize the FTPS system
@@ -1071,115 +1217,115 @@ pub async fn init_ftp_system(
 pub async fn init_ftps_system(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<Option<ShutdownHandle>, Box<dyn std::error::Error + Send + Sync>> {
-    {
-        use rustfs_config::{
-            DEFAULT_FTPS_ADDRESS, ENV_FTPS_ADDRESS, ENV_FTPS_CA_FILE, ENV_FTPS_CERTS_DIR, ENV_FTPS_ENABLE, ENV_FTPS_EXTERNAL_IP,
-            ENV_FTPS_PASSIVE_PORTS, ENV_FTPS_TLS_ENABLED,
-        };
-        use rustfs_protocols::constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS;
-        use rustfs_protocols::{FtpsConfig, FtpsServer};
-        // Check if FTPS is enabled
-        let ftps_enable = rustfs_utils::get_env_bool(ENV_FTPS_ENABLE, false);
-        if !ftps_enable {
-            debug!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_RUNTIME_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftps",
-                state = "disabled",
-                "Protocol runtime disabled"
-            );
-            return Ok(None);
-        }
+    use rustfs_config::{
+        DEFAULT_FTPS_ADDRESS, ENV_FTPS_ADDRESS, ENV_FTPS_CA_FILE, ENV_FTPS_CERTS_DIR, ENV_FTPS_ENABLE, ENV_FTPS_EXTERNAL_IP,
+        ENV_FTPS_PASSIVE_PORTS, ENV_FTPS_TLS_ENABLED,
+    };
 
-        // Parse FTPS address - force IPv4 for libunftp compatibility
-        let ftps_address_str = rustfs_utils::get_env_str(ENV_FTPS_ADDRESS, DEFAULT_FTPS_ADDRESS);
-        let addr = parse_and_normalize_server_address(&ftps_address_str).await?;
-
-        // Get FTPS configuration from environment variables
-        let tls_enabled = rustfs_utils::get_env_bool(ENV_FTPS_TLS_ENABLED, true);
-        let cert_dir = rustfs_utils::get_env_opt_str(ENV_FTPS_CERTS_DIR);
-        let ca_file = rustfs_utils::get_env_opt_str(ENV_FTPS_CA_FILE);
-        let passive_ports =
-            rustfs_utils::get_env_opt_str(ENV_FTPS_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
-        let external_ip = rustfs_utils::get_env_opt_str(ENV_FTPS_EXTERNAL_IP);
-
-        // Create FTPS configuration
-        let config = FtpsConfig {
-            bind_addr: addr,
-            passive_ports,
-            external_ip,
-            ftps_required: true,
-            tls_enabled,
-            cert_dir,
-            ca_file,
-        };
-
-        // Validate FTPS configuration
-        config.validate().await?;
-
-        // Create FTPS server with protocol storage client
-        let storage_client = protocol_storage_client_for_server(server_ctx);
-        let server: FtpsServer<ProtocolStorageClient> = FtpsServer::new(config, storage_client).await?;
-        let bind_addr = server.config().bind_addr;
-        let passive_ports = server.config().passive_ports.clone();
-        let tls_enabled = server.config().tls_enabled;
-
-        // Log server configuration
+    // Check if FTPS is enabled
+    let ftps_enable = rustfs_utils::get_env_bool(ENV_FTPS_ENABLE, false);
+    if !ftps_enable {
         debug!(
             target: "rustfs::init",
             event = EVENT_PROTOCOL_RUNTIME_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
             protocol = "ftps",
-            state = "configured",
-            bind_addr = %bind_addr,
-            passive_ports = ?passive_ports,
-            tls_enabled,
-            "Protocol runtime configured"
+            state = "disabled",
+            "Protocol runtime disabled"
         );
+        return Ok(None);
+    }
 
-        // Start FTPS server in background task with proper shutdown support
-        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    // Parse FTPS address - force IPv4 for libunftp compatibility
+    let ftps_address_str = rustfs_utils::get_env_str(ENV_FTPS_ADDRESS, DEFAULT_FTPS_ADDRESS);
+    let addr = parse_and_normalize_server_address(&ftps_address_str).await?;
 
-        let task_handle = tokio::spawn(async move {
-            if let Err(e) = server.start(shutdown_rx).await {
-                error!(
-                    target: "rustfs::init",
-                    event = EVENT_PROTOCOL_SERVER_STATE,
-                    component = LOG_COMPONENT_INIT,
-                    subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                    protocol = "ftps",
-                    state = "runtime_failed",
-                    error = %e,
-                    "Protocol server failed"
-                );
-            }
-            info!(
+    // Get FTPS configuration from environment variables
+    let tls_enabled = rustfs_utils::get_env_bool(ENV_FTPS_TLS_ENABLED, true);
+    let cert_dir = rustfs_utils::get_env_opt_str(ENV_FTPS_CERTS_DIR);
+    let ca_file = rustfs_utils::get_env_opt_str(ENV_FTPS_CA_FILE);
+    let passive_ports =
+        rustfs_utils::get_env_opt_str(ENV_FTPS_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
+    let external_ip = rustfs_utils::get_env_opt_str(ENV_FTPS_EXTERNAL_IP);
+
+    // Create FTPS configuration
+    let config = FtpsConfig {
+        bind_addr: addr,
+        passive_ports,
+        external_ip,
+        ftps_required: true,
+        tls_enabled,
+        cert_dir,
+        ca_file,
+    };
+
+    Ok(Some(start_ftp_server(server_ctx, config).await?))
+}
+
+#[cfg(feature = "ftps")]
+async fn start_ftp_server(server_ctx: Arc<ServerContextSlot>, config: FtpsConfig) -> Result<ShutdownHandle, FtpsInitError> {
+    config.validate().await?;
+
+    let storage_client = protocol_storage_client_for_server(server_ctx);
+    let server = FtpsServer::new(config, storage_client).await?;
+    let protocol = if server.config().ftps_required { "ftps" } else { "ftp" };
+    let bind_addr = server.config().bind_addr;
+    let passive_ports = server.config().passive_ports.clone();
+    let tls_enabled = server.config().tls_enabled;
+
+    // Log server configuration
+    debug!(
+        target: "rustfs::init",
+        event = EVENT_PROTOCOL_RUNTIME_STATE,
+        component = LOG_COMPONENT_INIT,
+        subsystem = LOG_SUBSYSTEM_PROTOCOL,
+        protocol,
+        state = "configured",
+        bind_addr = %bind_addr,
+        passive_ports = ?passive_ports,
+        tls_enabled,
+        "Protocol runtime configured"
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+
+    let task_handle = tokio::spawn(async move {
+        if let Err(e) = server.start(shutdown_rx).await {
+            error!(
                 target: "rustfs::init",
                 event = EVENT_PROTOCOL_SERVER_STATE,
                 component = LOG_COMPONENT_INIT,
                 subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftps",
-                state = "stopped",
-                "Protocol server stopped"
+                protocol,
+                state = "runtime_failed",
+                error = %e,
+                "Protocol server failed"
             );
-        });
-
+        }
         info!(
             target: "rustfs::init",
-            event = EVENT_PROTOCOL_RUNTIME_STATE,
+            event = EVENT_PROTOCOL_SERVER_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
-            protocol = "ftps",
-            state = "started",
-            bind_addr = %bind_addr,
-            tls_enabled,
-            "Protocol runtime started"
+            protocol,
+            state = "stopped",
+            "Protocol server stopped"
         );
-        Ok(Some(ShutdownHandle::new(shutdown_tx, task_handle)))
-    }
+    });
+
+    info!(
+        target: "rustfs::init",
+        event = EVENT_PROTOCOL_RUNTIME_STATE,
+        component = LOG_COMPONENT_INIT,
+        subsystem = LOG_SUBSYSTEM_PROTOCOL,
+        protocol,
+        state = "started",
+        bind_addr = %bind_addr,
+        tls_enabled,
+        "Protocol runtime started"
+    );
+    Ok(ShutdownHandle::new(shutdown_tx, task_handle))
 }
 
 /// Initialize the WebDAV system
@@ -1820,5 +1966,148 @@ mod tests {
                 Some("http://localhost:4566")
             );
         });
+    }
+
+    #[tokio::test]
+    async fn persisted_kms_recovery_retries_transient_load_and_real_start_failure_until_running() {
+        use super::recover_persisted_kms_service_with_retry;
+        use crate::admin::handlers::kms_dynamic::KmsConfigLoadError;
+        use rustfs_kms::{KmsConfig, KmsServiceManager, KmsServiceStatus};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Case 1: `configure` ALREADY succeeded at boot (`config_applied == true`,
+        // `get_config().is_some() == true`), while `start()` failed transiently because
+        // the local key directory parent was temporarily blocked by a regular file.
+        let temp = tempfile::TempDir::new().expect("temp dir for KMS recovery test");
+        let blocker = temp.path().join("blocked-parent");
+        std::fs::write(&blocker, b"not-a-dir").expect("create blocker file");
+        let key_dir = blocker.join("keys");
+        let mut cfg = KmsConfig::local(key_dir.clone());
+        cfg.allow_insecure_dev_defaults = true;
+
+        let sm = Arc::new(KmsServiceManager::new());
+        let boot_rev = sm
+            .configure_if_revision(sm.config_revision(), cfg.clone())
+            .await
+            .expect("configure succeeds in memory")
+            .expect("boot revision assigned");
+        assert!(sm.get_config().await.is_some());
+        assert!(
+            sm.start_if_revision(boot_rev).await.is_err(),
+            "initial start must fail while parent path is blocked by a file"
+        );
+        assert!(!sm.is_running());
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let lc = Arc::clone(&load_calls);
+        let sm_bg = Arc::clone(&sm);
+        let handle = tokio::spawn(recover_persisted_kms_service_with_retry(
+            sm_bg,
+            boot_rev,
+            true,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(15),
+            Duration::from_millis(60),
+            move || {
+                lc.fetch_add(1, Ordering::SeqCst);
+                async { Ok(None) }
+            },
+        ));
+
+        // Let one retry attempt fail while blocked, then unblock the filesystem path.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!sm.is_running());
+        std::fs::remove_file(&blocker).expect("remove blocker file");
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("background KMS recovery completes")
+            .expect("background KMS recovery joins");
+        assert!(sm.is_running(), "real KmsServiceManager must transition to Running");
+        assert_eq!(sm.get_status().await, KmsServiceStatus::Running);
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            0,
+            "when boot configure already succeeded, retry must start directly without re-reading disk"
+        );
+
+        // Case 2: initial load failed transiently (`config_applied == false`), then loads & starts.
+        let sm2 = Arc::new(KmsServiceManager::new());
+        let initial_rev2 = sm2.config_revision();
+        let key_dir2 = temp.path().join("recovered-keys");
+        let mut cfg2 = KmsConfig::local(key_dir2);
+        cfg2.allow_insecure_dev_defaults = true;
+        let load_attempts = Arc::new(AtomicUsize::new(0));
+        let la = Arc::clone(&load_attempts);
+        recover_persisted_kms_service_with_retry(
+            Arc::clone(&sm2),
+            initial_rev2,
+            false,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move || {
+                let la = Arc::clone(&la);
+                let cfg2 = cfg2.clone();
+                async move {
+                    let n = la.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Err(KmsConfigLoadError::StorageUnavailable)
+                    } else {
+                        Ok(Some(cfg2))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(sm2.is_running());
+        assert_eq!(load_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn persisted_kms_recovery_yields_when_admin_reconfigures_or_stops_kms() {
+        use super::recover_persisted_kms_service_with_retry;
+        use rustfs_kms::{KmsConfig, KmsServiceManager};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let temp = tempfile::TempDir::new().expect("temp dir for KMS admin override test");
+        let admin_dir = temp.path().join("admin-keys");
+        let mut admin_cfg = KmsConfig::local(admin_dir);
+        admin_cfg.allow_insecure_dev_defaults = true;
+
+        let sm = Arc::new(KmsServiceManager::new());
+        let boot_rev = sm.config_revision();
+        // Admin configures KMS before background startup retry fires.
+        sm.configure(admin_cfg).await.expect("admin configure succeeds");
+        assert_ne!(sm.config_revision(), boot_rev);
+
+        let load_attempts = Arc::new(AtomicUsize::new(0));
+        let la = Arc::clone(&load_attempts);
+        recover_persisted_kms_service_with_retry(
+            Arc::clone(&sm),
+            boot_rev,
+            false,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move || {
+                la.fetch_add(1, Ordering::SeqCst);
+                async { Ok(None) }
+            },
+        )
+        .await;
+        assert_eq!(
+            load_attempts.load(Ordering::SeqCst),
+            0,
+            "background KMS recovery must exit without overwriting an admin-configured KMS"
+        );
+        assert!(
+            !sm.is_running(),
+            "admin-configured (unstarted) KMS must not be auto-started by stale boot task"
+        );
     }
 }

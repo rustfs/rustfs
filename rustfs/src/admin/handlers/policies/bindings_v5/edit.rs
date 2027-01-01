@@ -4,10 +4,10 @@
 //! Conditional direct assignments on the local IAM provider.
 
 use super::{PolicyBinding, valid_segment};
-use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_limited_json_body, valid_etag};
+use crate::admin::handlers::admin_v5::{etag_mismatch, read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
-use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, authorize, confirm_iam_change};
+use crate::admin::handlers::groups_v5::batch;
+use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, IamWrite, authorize};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -20,6 +20,7 @@ use matchit::Params;
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::sys::BindingChange;
 use rustfs_policy::policy::action::AdminAction;
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::Value;
@@ -126,10 +127,8 @@ async fn apply(
 ) -> S3Result<AdminResponse> {
     let (id, group) = mutation.normalize(change)?;
     let id = id.to_owned();
-    if !can_write_local_settings(&store) {
-        return Err(s3_error!(ServiceUnavailable));
-    }
-    let guards = standalone_write(store.clone()).await?;
+    // Only user mappings have a distributed generation and peer acknowledgement.
+    let guards = IamWrite::acquire(&req, &store, operation, !group).await?;
     let app = DirectoryRequest::resolve(&req).await?.shared_context()?;
     if !group {
         let root = app.action_credentials().get().ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -138,11 +137,8 @@ async fn apply(
         }
     }
     let iam = app.iam().handle();
-    let target = iam.lock_binding_target(&id, group).await.map_err(write_error)?;
     let current = authenticate_settings_request(&mut req).await?;
-    if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
-        return Err(s3_error!(ServiceUnavailable));
-    }
+    guards.check(&current)?;
     let caller = authorize(&req, AdminAction::AttachPolicyAdminAction).await?;
     if !Arc::ptr_eq(&iam, &caller) {
         return Err(s3_error!(ServiceUnavailable));
@@ -161,30 +157,41 @@ async fn apply(
     let claim = Request::for_owner(&req, operation, request_id.as_deref(), &(&principal, &policies, &etag), || {
         owner.ok_or_else(|| s3_error!(AccessDenied))
     })?;
-    if let Some(value) = claim.lookup(&store).await? {
+    if let Some(value) = guards.lookup(&claim, &app, &id).await? {
         return replay(&principal, value);
     }
 
-    let edit = target
+    let target = iam.lock_binding_target(&id, group).await.map_err(write_error)?;
+    let mut edit = target
         .prepare(change, &policies, |record| PolicyBinding::revision(store.id, &principal, record) == etag)
         .await
         .map_err(write_error)?;
+    if let Some(site) = guards.site() {
+        edit.fence_user(site).await.map_err(write_error)?;
+    }
     let permit = match claim.begin(&store).await? {
         Admission::Replay(value) => return replay(&principal, value),
         Admission::Fresh(permit) => permit,
     };
     let mut changed = false;
-    let record = confirm_iam_change(
-        edit.commit_tracked(&mut changed).await.map_err(write_error),
-        changed,
-        revoke_express_binding(&app, &id, group),
-    )
-    .await?;
-    let row = PolicyBinding::from_record(store.id, principal, &record)?;
-    permit
-        .finish(&serde_json::to_value(&row).map_err(|_| s3_error!(ServiceUnavailable))?)
+    let record = guards
+        .confirm(
+            edit.commit_tracked(&mut changed).await.map_err(write_error),
+            changed,
+            revoke_express_binding(&app, &id, group),
+        )
         .await?;
-    drop(guards);
+    let row = PolicyBinding::from_record(store.id, principal, &record)?;
+    let receipt = serde_json::to_value(&row).map_err(|_| s3_error!(ServiceUnavailable))?;
+    if group {
+        permit.finish(&receipt).await?;
+    } else {
+        let revision = IamCacheRevision::UserAccess {
+            principal: record.principal_revision,
+            mapping: record.mapping_revision,
+        };
+        guards.finish(permit, &app, &id, revision, &receipt).await?;
+    }
     owned_json_response(StatusCode::OK, &row)
 }
 

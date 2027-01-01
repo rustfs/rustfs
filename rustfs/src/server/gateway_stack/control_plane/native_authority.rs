@@ -73,11 +73,9 @@ pub(super) async fn authorize(
             | ops::get_v5_batch_jobs::NAME
             | ops::get_v5_batch_jobs_by_job::NAME
             | ops::get_v5_batch_jobs_by_job_status::NAME
-            | ops::get_v5_bucket_engines::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_backfill::NAME
             | ops::get_v5_buckets_by_bucket_durability::NAME
-            | ops::get_v5_buckets_by_bucket_engine::NAME
             | ops::get_v5_buckets_by_bucket_etag_config::NAME
             | ops::get_v5_buckets_by_bucket_hourly_lifecycle::NAME
             | ops::get_v5_buckets_by_bucket_integrity_inventory::NAME
@@ -216,6 +214,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_site_replication::NAME
             | ops::patch_v5_storage_units::NAME
             | ops::patch_v5_tiers_by_tier::NAME
+            | ops::post_v5_access_keys_revoke_sessions::NAME
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_change_password::NAME
@@ -641,7 +640,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_batch_jobs_by_job_status::NAME => {
             Some((ops::get_v5_batch_jobs_by_job_status::AUTH, Some(AdminAction::DescribeBatchJobAction)))
         }
-        ops::get_v5_bucket_engines::NAME => Some((ops::get_v5_bucket_engines::AUTH, None)),
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
         // Vector bucket and index names are not S3 resources. The handler binds
         // the native vector actions to the live index and bucket incarnation.
@@ -895,6 +893,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::patch_v5_storage_units::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::patch_v5_tiers_by_tier::NAME => Some((ops::patch_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
+        ops::post_v5_access_keys_revoke_sessions::NAME => Some((
+            ops::post_v5_access_keys_revoke_sessions::AUTH,
+            Some(AdminAction::RemoveServiceAccountAdminAction),
+        )),
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -1269,7 +1271,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::get_v5_buckets_by_bucket_backfill::NAME => Some(ops::get_v5_buckets_by_bucket_backfill::AUTH),
         ops::get_v5_buckets_by_bucket_durability::NAME => Some(ops::get_v5_buckets_by_bucket_durability::AUTH),
-        ops::get_v5_buckets_by_bucket_engine::NAME => Some(ops::get_v5_buckets_by_bucket_engine::AUTH),
         ops::get_v5_buckets_by_bucket_etag_config::NAME => Some(ops::get_v5_buckets_by_bucket_etag_config::AUTH),
         ops::get_v5_buckets_by_bucket_hourly_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_hourly_lifecycle::AUTH),
         ops::get_v5_buckets_by_bucket_integrity_inventory::NAME => Some(ops::get_v5_buckets_by_bucket_integrity_inventory::AUTH),
@@ -1703,31 +1704,6 @@ mod tests {
         request.subject = None;
         request.action = "admin:EnableGroup";
         assert!(permission(&request).is_err());
-    }
-
-    #[test]
-    fn bucket_engine_reads_keep_service_discovery_separate_from_the_named_bucket() {
-        use ops::{get_v5_bucket_engines as list, get_v5_buckets_by_bucket_engine as get};
-        let bucket = BucketName::new("photos").unwrap();
-        let other = BucketName::new("other-bucket").unwrap();
-        let mut service = route(list::NAME, list::AUTH, None);
-        for action in ["s3:ListAllMyBuckets", "s3:ListBucket", "s3:GetBucketLocation"] {
-            service.action = action;
-            assert_eq!(permission(&service).unwrap(), Permission::SectionRead);
-        }
-        service.route_bucket = Some(&bucket);
-        assert!(permission(&service).is_err());
-        service.route_bucket = None;
-        service.action = "s3:GetObject";
-        assert!(permission(&service).is_err());
-        let mut named = route(get::NAME, get::AUTH, Some(&bucket));
-        assert_eq!(named.action, "s3:GetBucketLocation");
-        assert_eq!(permission(&named).unwrap(), Permission::BucketRead);
-        named.route_bucket = Some(&other);
-        assert!(permission(&named).is_err());
-        named.route_bucket = Some(&bucket);
-        named.action = "s3:ListBucket";
-        assert!(permission(&named).is_err());
     }
 
     #[test]
@@ -2507,6 +2483,11 @@ mod tests {
                 ops::post_v5_identity_providers_validate::NAME,
                 ops::post_v5_identity_providers_validate::AUTH,
                 Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::post_v5_access_keys_revoke_sessions::NAME,
+                ops::post_v5_access_keys_revoke_sessions::AUTH,
+                Some(AdminAction::RemoveServiceAccountAdminAction),
             ),
             (
                 ops::post_v5_identity_providers_by_provider_revoke_tokens::NAME,

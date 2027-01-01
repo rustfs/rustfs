@@ -685,15 +685,15 @@ async fn scanner_heal_topology_decommission_kill_after_responsibility_persisted_
     let leader_url = run.dist.cluster.nodes[SEED_POOL].admin_url();
     let access_key = run.dist.cluster.access_key.clone();
     let secret_key = run.dist.cluster.secret_key.clone();
+    let (path, request_body) = super::harness::decommission_request(&run.dist.cluster, &DECOMMISSION_POOL_ID.to_string()).await?;
     let start_request = tokio::spawn(async move {
         // Mirror start_decommission: the init stage answers 500 with the fleet
         // proof marker until the fleet has proven its capability.
-        let path = format!("/rustfs/admin/v3/pools/decommission?pool={DECOMMISSION_POOL_ID}&by-id=true");
         // A busy movement gate answers a retryable 503; keep retrying within
         // the window budget so a refused start is never read as a reached window.
         let deadline = Instant::now() + PRE_ACK_REACH_TIMEOUT;
         loop {
-            match admin_request(&leader_url, Method::POST, &path, None, &access_key, &secret_key).await {
+            match admin_request(&leader_url, Method::POST, &path, Some(request_body.clone()), &access_key, &secret_key).await {
                 Ok((status, body))
                     if (status.as_u16() == 503
                         || (status.as_u16() == 500 && body.contains("requires a live fleet capability proof")))

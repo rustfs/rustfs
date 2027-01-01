@@ -219,6 +219,11 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 let discovered = read().await;
                 let interrupted = interrupt_text_build(&fixture, &catalog, &discovered).await;
                 put("after-discovery").await;
+                let checkpoint = |entry: &VectorCatalogEntry| {
+                    LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
+                        .expect("decode checkpoint")
+                };
+                let expected = checkpoint(&discovered).expect("pending text build at discovery");
                 let (first, second) = tokio::join!(
                     run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered),
                     run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered)
@@ -237,19 +242,26 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
                 assert_eq!(
                     results
                         .iter()
-                        .filter(|result| matches!(
-                            result,
-                            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
-                        ))
+                        .filter(|result| match result {
+                            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged) => true,
+                            VectorMaintenanceWorkerResult::TextRetry {
+                                resource: deferred,
+                                checkpoint: pending,
+                                diagnostic: None,
+                                ..
+                            } => *pending == expected && deferred.identity().is_ok_and(|id| &id == resource),
+                            _ => false,
+                        })
                         .count(),
-                    1
+                    1,
+                    "competing TextBuild worker must skip or defer the same batch: {results:?}"
                 );
-                let checkpoint = |entry: &VectorCatalogEntry| {
-                    LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
-                        .expect("decode checkpoint")
-                };
                 let pending = read().await;
-                assert_eq!(checkpoint(&pending).expect("one batch completed").1, 1);
+                assert_eq!(
+                    checkpoint(&pending),
+                    Some((expected.0, 1)),
+                    "one batch completed for the discovered build"
+                );
                 let shutdown = CancellationToken::new();
                 // A fresh server slot has no pending notification from the accepted API call.
                 let reopened = crate::runtime_sources::ServerContextSlot::new();
@@ -550,6 +562,105 @@ fn retired_vector_gc_page_is_not_rediscovered_after_another_worker_deletes_the_b
 
 #[test]
 #[serial_test::serial]
+fn vector_gc_skips_lance_reads_for_fresh_pages_before_bucket_deletion() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::contract::object::ObjectOperations as _;
+
+    run_large_stack_test("vector-gc-fresh-page", || async {
+        let (fixture, executor, catalog, initial, control) = fixture().await;
+        let head = initial.head();
+        let identity = head.resource_identity();
+        let resource = VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).unwrap();
+        let bucket = identity.vector_bucket().unwrap().public_name().as_str();
+        let commit_id =
+            vector_maintenance_enroll_commit_id(identity, &VectorMaintenanceHeadV1::from_entry(&initial).unwrap()).unwrap();
+        executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    commit_id,
+                    expected: Box::new(initial.clone()),
+                },
+                control,
+            )
+            .await
+            .expect("enroll the new index");
+
+        let prepare = async |kind, state| {
+            let snapshot = catalog
+                .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+                .await
+                .unwrap();
+            assert_eq!(snapshot.state(), state);
+            let control = fresh_control();
+            executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: resource.clone(),
+                        expected_head: Box::new(snapshot.head().unwrap().clone()),
+                        kind,
+                    },
+                    control.clone(),
+                )
+                .await
+                .expect("prepare GC for a newly created manifest");
+            let io = control.telemetry().snapshot();
+            assert_eq!(io.io_write_ops, 0, "{state:?} {kind:?}");
+            io.io_read_ops
+        };
+        let history = VectorMaintenanceKind::HistoryGc;
+        let orphan = VectorMaintenanceKind::OrphanGc;
+        let deleted = VectorMaintenanceResourceState::Deleted;
+        assert_eq!(prepare(orphan, VectorMaintenanceResourceState::Active).await, 0);
+        fixture
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({"vectorBucketName":bucket,"indexName":head.name().as_str()})).unwrap(),
+            ))
+            .await
+            .expect("delete the last index");
+        assert_eq!(prepare(history, deleted).await, 0);
+        assert_eq!(prepare(orphan, deleted).await, 0);
+
+        // One full page of fresh objects precedes a mixed page with an aged orphan.
+        let storage = identity.storage_bucket_id();
+        let key = |index| format!("{}data/{index:02}.lance", identity.dataset_prefix());
+        for index in 0..=32 {
+            executor
+                .source
+                .backend
+                .put_object(storage, &key(index), vec![0x42; 32], TableCatalogPutPrecondition::Any)
+                .await
+                .expect("seed a fresh dataset object");
+        }
+        fixture
+            .app
+            .object_store()
+            .put_object_metadata(
+                storage,
+                &key(32),
+                &StorageObjectOptions {
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::minutes(20)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("backdate the final orphan");
+        assert_eq!(prepare(history, deleted).await, 0);
+        assert!(executor.source.gc_scan.lock().is_some(), "continue past the fresh page");
+        assert!(prepare(history, deleted).await > 0, "check the mixed page against live references");
+        assert!(executor.source.gc_scan.lock().is_none(), "finish the last page");
+        fixture
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName":bucket})).unwrap(),
+            ))
+            .await
+            .expect("unbind the empty bucket");
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_gc_stale_discovery_preserves_newer_progress() {
     use std::num::NonZeroUsize;
 
@@ -777,6 +888,150 @@ fn vector_maintenance_publication_rechecks_current_vector_policy() {
                 ..
             }))
         ));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_compaction_superseded_before_reservation_preserves_foreground_write() {
+    use crate::app::storage_api::test::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+
+    run_large_stack_test("vector-compaction-before-reservation", || async {
+        let (fixture, executor, catalog, initial, control) = fixture().await;
+        let entry = initial.head();
+        let identity = entry.resource_identity();
+        let bucket = identity.vector_bucket().expect("Vector bucket").public_name().as_str();
+        let resource = VectorMaintenanceResourceV1::try_new(identity, entry.namespace(), entry.name()).expect("resource");
+        let original = VectorMaintenanceHeadV1::from_entry(&initial).expect("initial head");
+        executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    expected: Box::new(initial.clone()),
+                    commit_id: vector_maintenance_enroll_commit_id(identity, &original).expect("enrollment ID"),
+                },
+                control,
+            )
+            .await
+            .expect("enroll index");
+        let put = async |key: &str, data: [f32; 2]| {
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({
+                        "vectorBucketName":bucket,"indexName":"maintenance.index","vectors":[{"key":key,"data":{"float32":data}}]
+                    }))
+                    .expect("PutVectors request"),
+                ))
+                .await
+                .expect("commit foreground vector");
+        };
+        put("first", [1.0, 2.0]).await;
+        put("second", [3.0, 4.0]).await;
+        let current = async || {
+            catalog
+                .read_vector_maintenance_resource(identity, entry.namespace(), entry.name())
+                .await
+                .expect("read active index")
+        };
+        let before = current().await;
+        let base = before.head().expect("compaction input");
+        let spec = VectorMaintenanceSemanticSpec::try_new(
+            resource.clone(),
+            VectorMaintenanceKind::Compaction,
+            VectorMaintenanceOrigin::Periodic,
+            VectorMaintenanceInputV1::try_new(Some(base.clone()), None, None).expect("compaction input"),
+            executor.source.identity.clone(),
+            None,
+            executor.source.policy.clone(),
+        )
+        .expect("compaction spec");
+        let job = catalog
+            .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec).expect("job identity"))
+            .await
+            .expect("queue compaction");
+        let job_id = *job.job().job_id();
+        let stage = vector_maintenance_stage_commit_id(job_id, 1, "reserve-fragments").expect("reservation ID");
+        let version = std::path::Path::new(&base.binding().metadata.object_key)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<u64>().ok())
+            .expect("base manifest version");
+        let candidate = format!("{}_versions/{}/{}.manifest", identity.dataset_prefix(), stage.as_str(), version + 1);
+        // Hold the exact reservation candidate after Lance checked its input and before Catalog publication.
+        let barrier =
+            PutObjectCommitBarrier::install(identity.storage_bucket_id(), &candidate, PutObjectCommitPause::AfterNamespace);
+        let worker =
+            VectorMaintenanceWorker::try_new("compaction".into(), uuid::Uuid::new_v4(), executor.source.identity.clone())
+                .expect("maintenance worker");
+        let mut run = execute_vector_maintenance_job(
+            catalog.as_ref().clone(),
+            resource,
+            job_id,
+            worker,
+            VectorMaintenanceExecutionContext {
+                identity: executor.source.identity.clone(),
+                source: executor.source.clone(),
+                executor: Arc::new(executor),
+            },
+            fresh_control(),
+        );
+        let foreground = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                result = &mut run => panic!("compaction ended before the reservation candidate: {result:?}"),
+                () = barrier.wait_until_paused() => {}
+            }
+            put("first", [5.0, 6.0]).await;
+            current().await
+        })
+        .await
+        .expect("timed out waiting for the reservation candidate and foreground update");
+        assert_ne!(foreground.head(), before.head());
+        barrier.release();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("compaction worker timed out")
+            .expect("a superseded reservation must return its durable outcome");
+        assert!(matches!(
+            result,
+            VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::RecoveryRequired)
+        ));
+        let guard = catalog
+            .begin_vector_maintenance_resource_operation(&foreground)
+            .await
+            .expect("foreground head must remain current");
+        let recorded = catalog
+            .read_vector_maintenance_test_job_with_guard(&guard, job_id)
+            .await
+            .expect("read compaction job")
+            .expect("durable compaction job");
+        assert_eq!(*recorded.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+        assert_eq!(*recorded.job().failure(), Some(VectorMaintenanceFailureCode::Conflict));
+        assert!(
+            catalog
+                .read_vector_maintenance_test_stage_commit_with_guard(&guard, &recorded, "reserve-fragments")
+                .await
+                .expect("read reservation stage")
+                .is_none()
+        );
+        drop(guard);
+        let crate::vector::protocol::Response::GetVectors(mut rows) = fixture
+            .execute(Request::GetVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName":bucket,"indexName":"maintenance.index","keys":["first","second"],"returnData":true
+                }))
+                .expect("GetVectors request"),
+            ))
+            .await
+            .expect("read committed vectors")
+        else {
+            panic!("expected GetVectors response");
+        };
+        rows.vectors.sort_by(|left, right| left.key.cmp(&right.key));
+        assert_eq!(rows.vectors.len(), 2);
+        for (row, (key, data)) in rows.vectors.iter().zip([("first", [5.0, 6.0]), ("second", [3.0, 4.0])]) {
+            assert_eq!(row.key, key);
+            assert_eq!(row.data.as_ref().expect("vector data").float32, data);
+        }
     });
 }
 

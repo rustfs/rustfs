@@ -247,13 +247,25 @@ async fn mixed_contract(mode: ShardIntegrityWriteMode) {
     }
     verify_data(&env, &fixtures).await;
     manager.stop().await.expect("stop manager");
+    // Match graceful server shutdown so crash recovery cannot race the replay check.
+    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
     drop(processor);
     drop(manager);
     let restarted = self::manager(&env);
     restarted.start().await.expect("restart manager");
     let restored = query(&HealChannelProcessor::new(restarted.clone()), &token).await;
     assert_eq!(restored, value, "retain the complete wire response for the same token");
-    assert_eq!(restarted.get_queue_length().await, 0);
+    let snapshot = restarted.operations_snapshot().await;
+    assert_eq!(
+        (
+            snapshot.queue_length,
+            snapshot.active_tasks,
+            snapshot.retrying_tasks,
+            snapshot.admission.accepted
+        ),
+        (0, 0, 0, 0),
+        "terminal batch must not replay: {snapshot:?}"
+    );
     restarted.stop().await.expect("stop restarted manager");
 }
 

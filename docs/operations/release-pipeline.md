@@ -14,7 +14,9 @@ The builder workflows (`build.yml`, `package.yml`, `docker.yml`, `helm-package.y
 
 ## Pin the bundled Console
 
-The RustFS source commit selects the embedded Console through `.config/console.lock.json`. Each branch can retain its own compatible release. The file contains `schema` (integer `1`), `tag` (including `v`), `asset` (`rustfs-console-<tag>.zip`) and `sha256` (64 lowercase hexadecimal characters without a prefix). The download URL is derived from the tag and filename in `rustfs/console`.
+The RustFS source commit selects the embedded Console through `.config/console.lock.json`. Each branch can retain its own compatible release. For a published release, the file contains `schema` (integer `1`), `tag` (including `v`), `asset` (`rustfs-console-<tag>.zip`) and `sha256` (64 lowercase hexadecimal characters without a prefix). The download URL is derived from the tag and filename in `rustfs/console`.
+
+A development branch may instead pin `{"schema": 2, "commit": "<full Console commit>"}`. Development builds use Node.js 22 and the pinned pnpm version to build that revision once for the target matrix. The build rejects missing V5 entry points or legacy Admin calls in JavaScript. Before freezing a release, replace the development pin using the command below and check that both the Console and CLI releases include the required V5 clients. A source pin cannot be used for a frozen candidate.
 
 To update a branch, review the Console changes and their server API requirements. From the RustFS repository root with authenticated `gh`, select the explicit published tag.
 

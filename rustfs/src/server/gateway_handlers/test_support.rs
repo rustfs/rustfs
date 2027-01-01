@@ -198,13 +198,27 @@ pub(crate) fn signed_body_request(
     secret_key: &str,
     body: Bytes,
 ) -> Request<http_body_util::Full<Bytes>> {
+    signed_body_request_with_headers(method, path, query, access_key, secret_key, body, HeaderMap::new())
+}
+
+/// Signs the body and any extension headers required by the operation.
+pub(crate) fn signed_body_request_with_headers(
+    method: Method,
+    path: &str,
+    query: &str,
+    access_key: &str,
+    secret_key: &str,
+    body: Bytes,
+    mut headers: HeaderMap,
+) -> Request<http_body_util::Full<Bytes>> {
     use sha2::{Digest as _, Sha256};
-    let mut headers = HeaderMap::new();
-    headers.insert(http::header::HOST, HeaderValue::from_static("localhost"));
+    headers
+        .entry(http::header::HOST)
+        .or_insert(HeaderValue::from_static("localhost"));
     let probe = Request::builder()
         .method(method.clone())
         .uri(path)
-        .header(http::header::HOST, "localhost")
+        .header(http::header::HOST, headers.get(http::header::HOST).expect("a supplied or default host"))
         .body(Bytes::new())
         .expect("static request");
     let accepted = WireRequest::accept(probe, &Limits::default()).expect("an acceptable host");

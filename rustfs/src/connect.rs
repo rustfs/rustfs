@@ -514,7 +514,8 @@ impl ConnectHost for RustfsConnectHost {
                 };
                 let info = tokio::select! {
                     _ = cancel.cancelled() => return Err(HealthError::Cancelled),
-                    result = disk.disk_info(&options) => result,
+                    // Defer the boxed disk call until this branch is polled.
+                    result = async { disk.disk_info(&options).await } => result,
                 };
                 let Ok(info) = info else {
                     capacity_complete = false;

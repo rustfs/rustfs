@@ -204,6 +204,28 @@ impl VectorMaintenanceClaimCondition {
             expected_resource,
         }
     }
+
+    fn competing_claim(
+        &self,
+        job: &VectorMaintenanceJobV1,
+        lease_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Option<VectorMaintenanceNotEligible> {
+        if job.attempt < self.expected_attempt {
+            return None;
+        }
+        match job.state {
+            VectorMaintenanceJobState::Running => {
+                let lease = job.lease.as_ref()?;
+                (lease.lease_id != lease_id && vector_maintenance_timestamp(&lease.expires_at).ok()? > now)
+                    .then_some(VectorMaintenanceNotEligible::Owned)
+            }
+            VectorMaintenanceJobState::Succeeded if job.revision != self.expected_revision => {
+                Some(VectorMaintenanceNotEligible::Terminal)
+            }
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorMaintenanceNotEligible {
@@ -1218,10 +1240,27 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             worker.execution_identity.validate()?;
             let bucket = self.maintenance_bucket(resource)?;
             let lifecycle = self.admit_maintenance_mutation(bucket).await?;
-            let dispatch = self
-                .backend
-                .acquire_write_lock(self.catalog_bucket(), &self.paths.vector_maintenance_dispatch_path(resource, job_id)?)
-                .await?;
+            let dispatch_path = self.paths.vector_maintenance_dispatch_path(resource, job_id)?;
+            let dispatch = match self.backend.acquire_write_lock(self.catalog_bucket(), &dispatch_path).await {
+                Ok(dispatch) => dispatch,
+                Err(error)
+                    if matches!(&error, TableCatalogStoreError::LockUnavailable { source, .. }
+                    if matches!(source.as_ref(), rustfs_lock::LockError::Timeout { .. })) =>
+                {
+                    // An executor holds this job's dispatch reader through execution. A competing
+                    // writer can time out before reaching the normal eligibility checks below.
+                    // Never grant or replay work without the writer.
+                    if let Ok(Some(current)) = self.maintenance_read_job(resource, job_id, false).await
+                        && !lifecycle.is_lock_lost()
+                        && current.job.execution_identity() == &worker.execution_identity
+                        && let Some(reason) = condition.competing_claim(&current.job, lease_id, OffsetDateTime::now_utc())
+                    {
+                        return Ok(VectorMaintenanceClaimOutcome::NotEligible(reason));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             let gc = self
                 .backend
                 .acquire_read_lock(

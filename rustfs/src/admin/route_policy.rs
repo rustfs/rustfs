@@ -3273,6 +3273,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/accessKeys:revokeSessions",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/accessKeys:search",
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),

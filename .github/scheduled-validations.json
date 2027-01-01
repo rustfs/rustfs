@@ -2075,6 +2075,28 @@
       "origin": "release-candidate-migration"
     },
     {
+      "workflow": ".github/workflows/release-test-reports.yml",
+      "name": "Release Test Reports",
+      "roles": [
+        "manual",
+        "release"
+      ],
+      "events": [
+        "workflow_call",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "release-test-reports.yml",
+      "disposition": "Publishes formal x.y.z DST and Jepsen reports and dispatches the auto-testing release receiver. release-publish.yml calls this workflow after successful finalization.",
+      "monitor_reason": "Release report publication has no periodic freshness obligation.",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/hotpath-recurring-benchmark.yml",
       "name": "hotpath-cloud recurring benchmark",
       "roles": [

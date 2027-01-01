@@ -240,6 +240,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/accessKeys"),
         admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
         admin_route(Method::POST, "/v5/accessKeys:search"),
+        admin_route(Method::POST, "/v5/accessKeys:revokeSessions"),
         admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
         admin_route(Method::GET, "/peer/v5/siteReplication/removalCapabilities"),
         admin_route(Method::PUT, "/peer/v5/siteReplication/removeMember"),

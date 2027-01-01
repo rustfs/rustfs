@@ -5,9 +5,9 @@
 //! recovery-intent discovery must not enqueue a second, unconditional reset.
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, write_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
+    write_operation_record,
 };
-use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_config::com};
 use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
@@ -21,9 +21,7 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/reset-scanner/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "reset-scanner");
 
 impl Key {
     pub(super) fn derive(deployment: Uuid, owner: [u8; 32], kind: Kind, request: Uuid) -> Self {
@@ -60,10 +58,6 @@ impl Key {
         (id.get_version_num() == 4 && key.intent(false) == intent).then_some(key)
     }
 
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
-    }
-
     pub(super) fn lock(self) -> String {
         format!("{}:attempt", self.path())
     }
@@ -76,21 +70,8 @@ impl Key {
         if store.id != self.deployment || store.id.is_nil() {
             return Err(unavailable());
         }
-        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let row: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        row.validate(self)?;
-        Ok(Some((row, info.etag.filter(|v| !v.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |row: &Receipt| row.validate(self))
+            .await
     }
 }
 
@@ -165,11 +146,7 @@ impl Receipt {
             return Err(unavailable());
         }
         self.validate(self.key)?;
-        let conditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(revision);
         write_operation_record(store.clone(), &self.key.path(), self, conditions)
             .await
             .map_err(|_| unavailable())?;
@@ -291,14 +268,4 @@ pub(in crate::admin::handlers) async fn visible(
         return Err(s3_error!(AccessDenied));
     }
     row.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }

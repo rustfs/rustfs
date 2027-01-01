@@ -152,7 +152,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             guards.push(self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?);
             if let Some((current, _)) = self.read_table_bucket_with_etag_unlocked(&entry.table_bucket).await? {
                 if current.active_rename_id.is_some()
-                    || !matches!(current.state, TableCatalogEntryState::Active | TableCatalogEntryState::Deleted)
+                    || !matches!(
+                        current.state,
+                        TableCatalogEntryState::Active | TableCatalogEntryState::Deleted | TableCatalogEntryState::Enabling
+                    )
                 {
                     return Err(cleanup_conflict("table bucket has an operation in progress"));
                 }

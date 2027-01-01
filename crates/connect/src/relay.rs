@@ -685,7 +685,7 @@ fn read_protected_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>, RelayError
         .open(path)
         .map_err(|_| RelayError::InputFile)?;
     let metadata = file.metadata().map_err(|_| RelayError::InputFile)?;
-    if !metadata.is_file() || metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_file() || metadata.uid() != crate::process_uid() || metadata.permissions().mode() & 0o077 != 0 {
         return Err(RelayError::CredentialFileSecurity);
     }
     if metadata.len() == 0 || metadata.len() > maximum {
@@ -699,13 +699,6 @@ fn read_protected_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>, RelayError
         return Err(RelayError::InputFile);
     }
     Ok(bytes)
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(not(unix))]

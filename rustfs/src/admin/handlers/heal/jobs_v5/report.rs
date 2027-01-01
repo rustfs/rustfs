@@ -30,7 +30,7 @@ impl State {
         }
     }
 
-    fn progress(self, payload: &HealTaskStatusPayload) -> Value {
+    pub(super) fn progress(self, payload: &HealTaskStatusPayload) -> Value {
         let mut result = json!({"state":self});
         if let Some(counts) = payload.progress.as_ref()
             && counts["counterUnknown"] != true
@@ -38,11 +38,23 @@ impl State {
             if let Some(scanned) = counts["objectsScanned"].as_u64() {
                 result["completed"] = json!(scanned.to_string());
             }
+            for field in ["objectsHealed", "objectsFailed"] {
+                if let Some(count) = counts[field].as_u64() {
+                    result[field] = json!(count.to_string());
+                }
+            }
             if counts["baselineKnown"] == true
                 && let Some(total) = counts["objectsTotalCount"].as_u64()
             {
                 result["total"] = json!(total.to_string());
             }
+        }
+        // A finished job alone does not prove complete execution and coverage.
+        if self == Self::Succeeded
+            && let Some(outcome) = &payload.outcome
+        {
+            result["executionComplete"] = json!(outcome["execution"]["state"] == "completed");
+            result["coverageComplete"] = json!(outcome["coverage"] == "complete");
         }
         if matches!(self, Self::Failed | Self::Partial) {
             result["lastError"] =
@@ -57,12 +69,27 @@ impl State {
 pub(super) struct Page {
     page_size: Option<String>,
     page_token: Option<String>,
+    view: Option<String>,
+    bucket: Option<String>,
+    object: Option<String>,
+    version_id: Option<String>,
+    #[serde(default, deserialize_with = "sequence")]
+    pub(super) after_sequence: Option<u64>,
+}
+
+fn sequence<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    let raw = String::deserialize(decoder)?;
+    raw.parse::<u64>()
+        .ok()
+        .filter(|value| value.to_string() == raw)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid result sequence"))
 }
 
 // Only the bounded, redacted observations go in the authenticated cursor.
 // The live ring can slide and a legacy terminal marker can lack its report.
 // Pinning this projection keeps continuation stable through both transitions.
-const MAX_ITEMS: usize = 1024;
+pub(super) const MAX_ITEMS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Observation {
@@ -158,6 +185,65 @@ pub(super) struct Window {
 }
 
 impl Page {
+    pub(super) fn execution(&self) -> S3Result<bool> {
+        if self.view.as_deref() != Some("EXECUTION") {
+            if self.after_sequence.is_some() {
+                return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+            }
+            return Ok(false);
+        }
+        if self.page_size.is_some()
+            || self.page_token.is_some()
+            || self.bucket.is_some()
+            || self.object.is_some()
+            || self.version_id.is_some()
+        {
+            return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn repair_target(&self) -> S3Result<Option<(&str, &str, &str)>> {
+        if self.view.as_deref() != Some("REPAIR") {
+            if self.version_id.is_some() {
+                return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+            }
+            return Ok(None);
+        }
+        match (self.bucket.as_deref(), self.object.as_deref(), self.version_id.as_deref()) {
+            (Some(bucket), Some(object), Some(version))
+                if self.page_size.is_none()
+                    && self.page_token.is_none()
+                    && !bucket.is_empty()
+                    && [object, version]
+                        .iter()
+                        .all(|s| !s.is_empty() && s.len() <= 1024 && !s.contains('\0')) =>
+            {
+                validate_heal_target(bucket, object)?;
+                Ok(Some((bucket, object, version)))
+            }
+            _ => Err(rustfs_s3_types::s3_error!(InvalidArgument)),
+        }
+    }
+
+    pub(super) fn automatic_target(&self) -> S3Result<Option<(&str, &str)>> {
+        match (self.view.as_deref(), self.bucket.as_deref(), self.object.as_deref()) {
+            (None, None, None) => Ok(None),
+            (Some("AUTOMATIC"), Some(bucket), Some(object))
+                if self.page_size.is_none()
+                    && self.page_token.is_none()
+                    && !bucket.is_empty()
+                    && !object.is_empty()
+                    && object.len() <= 1024
+                    && !object.contains('\0') =>
+            {
+                validate_heal_target(bucket, object)?;
+                Ok(Some((bucket, object)))
+            }
+            _ => Err(rustfs_s3_types::s3_error!(InvalidArgument)),
+        }
+    }
+
     pub(super) fn open(self, scope: &PageScope) -> S3Result<Window> {
         let details = self.page_size.is_some() || self.page_token.is_some();
         let size = details.then(|| page_size(self.page_size.as_deref())).transpose()?;
@@ -298,7 +384,20 @@ mod tests {
         );
         payload.progress = Some(json!({"baselineKnown":true,"objectsTotalCount":0,"objectsScanned":0}));
         assert_eq!(State::Running.progress(&payload)["total"], "0");
-        payload.progress = Some(json!({"counterUnknown":true,"objectsScanned":4}));
+        assert!(State::Succeeded.progress(&payload).get("coverageComplete").is_none());
+        payload.outcome = Some(json!({"execution":{"state":"completed"},"coverage":"partial","error":"private"}));
+        let progress = State::Succeeded.progress(&payload);
+        assert_eq!(progress["executionComplete"], true);
+        assert_eq!(progress["coverageComplete"], false);
+        assert!(!progress.to_string().contains("private"));
+        payload.outcome = Some(json!({"execution":{"state":"completed"},"coverage":"complete"}));
+        assert_eq!(State::Succeeded.progress(&payload)["coverageComplete"], true);
+        payload.progress = Some(json!({"objectsFailed":0,"objectsHealed":u64::MAX}));
+        assert_eq!(
+            State::Running.progress(&payload),
+            json!({"state":"RUNNING","objectsFailed":"0","objectsHealed":u64::MAX.to_string()})
+        );
+        payload.progress = Some(json!({"counterUnknown":true,"objectsScanned":4,"objectsFailed":0,"objectsHealed":0}));
         assert_eq!(State::Running.progress(&payload), json!({"state":"RUNNING"}));
     }
 }

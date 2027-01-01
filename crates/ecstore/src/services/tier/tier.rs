@@ -52,18 +52,15 @@ use crate::services::tier::{
     tier_config::{TIER_CREDENTIAL_REDACTED, TierConfig, TierType, TierWasabi},
     tier_handlers::{ERR_TIER_ALREADY_EXISTS, ERR_TIER_NAME_NOT_UPPERCASE, ERR_TIER_NOT_FOUND, ERR_TIER_RESERVED_NAME},
     warm_backend::{
-        TransitionCandidateProbe, WARM_BACKEND_PROBE_TIMEOUT, WarmBackend, check_warm_backend, check_warm_backend_until,
-        new_warm_backend,
+        TransitionCandidateProbe, ValidationProbe, WARM_BACKEND_PROBE_TIMEOUT, WarmBackend, check_warm_backend,
+        check_warm_backend_until, new_warm_backend,
     },
 };
 use crate::storage_api_contracts::{
     bucket::BucketOperations,
     list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
     namespace::NamespaceLocking,
-    object::{
-        DeletedObject, EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete,
-    },
-    range::HTTPRangeSpec,
+    object::{EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions},
 };
 use crate::{
     bucket::lifecycle::{
@@ -75,11 +72,20 @@ use crate::{
     config::com::{CONFIG_PREFIX, read_config, read_config_with_metadata},
     disk::{MIGRATING_META_BUCKET, RUSTFS_META_BUCKET},
     layout::endpoints::EndpointServerPools,
-    object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader},
+    object_api::{ObjectInfo, ObjectOptions, PutObjReader},
     runtime::sources as runtime_sources,
     set_disk::get_lock_acquire_timeout,
     store::ECStore,
 };
+#[cfg(test)]
+use crate::{
+    object_api::GetObjectReader,
+    storage_api_contracts::{
+        object::{DeletedObject, ObjectIO, ObjectOperations, ObjectToDelete},
+        range::HTTPRangeSpec,
+    },
+};
+#[cfg(test)]
 use rustfs_filemeta::FileInfo;
 use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
 use rustfs_rio::HashReader;
@@ -120,8 +126,8 @@ const TIER_MUTATION_BLOCK_MESSAGE: &str = "Remote tier configuration is being re
 const TIER_MUTATION_REFRESH_RETRY_BASE: Duration = Duration::from_secs(1);
 const TIER_MUTATION_REFRESH_RETRY_CAP: Duration = Duration::from_secs(30);
 const EVENT_TIER_CONFIG_REFRESH: &str = "tier_config_refresh";
-const LOG_COMPONENT_ECSTORE: &str = "ecstore";
-const LOG_SUBSYSTEM_TIER: &str = "tier";
+pub(super) const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+pub(super) const LOG_SUBSYSTEM_TIER: &str = "tier";
 
 /// Advisory local evidence only; DELETE always reruns its authoritative proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3074,6 +3080,10 @@ struct TierDriverGeneration {
 
 struct SharedWarmBackendProxy(SharedWarmBackend);
 
+pub(super) fn shared_backend_proxy(driver: SharedWarmBackend) -> WarmBackendImpl {
+    Box::new(SharedWarmBackendProxy(driver))
+}
+
 #[async_trait::async_trait]
 impl WarmBackend for SharedWarmBackendProxy {
     async fn probe_legacy_metadata(
@@ -3090,6 +3100,26 @@ impl WarmBackend for SharedWarmBackendProxy {
 
     fn validate_remote_version_id(&self, remote_version_id: &str) -> io::Result<()> {
         self.0.validate_remote_version_id(remote_version_id)
+    }
+
+    fn has_guarded_validation_probe(&self) -> bool {
+        self.0.has_guarded_validation_probe()
+    }
+
+    async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
+        self.0.recover_probe_target(object).await
+    }
+
+    async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> io::Result<ValidationProbe> {
+        self.0.put_validation_probe(object, nonce).await
+    }
+
+    async fn remove_discovered_probe(&self, object: &str, version: &str, nonce: uuid::Uuid) -> io::Result<()> {
+        self.0.remove_discovered_probe(object, version, nonce).await
+    }
+
+    async fn remove_guarded_probe(&self, object: &str, version: &str, etag: Option<&str>) -> io::Result<()> {
+        self.0.remove_guarded_probe(object, version, etag).await
     }
 
     async fn put(&self, object: &str, r: rustfs_s3_client::transition_api::ReaderImpl, length: i64) -> io::Result<String> {
@@ -3553,6 +3583,26 @@ fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<External
         ..Default::default()
     };
 
+    // These providers share the legacy S3 payload and retain their type in the hint.
+    macro_rules! write_s3_alias {
+        ($field:ident) => {{
+            let backend = tier
+                .$field
+                .as_ref()
+                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
+            out.tier_type = EXTERNAL_TIER_TYPE_S3;
+            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
+            out.s3 = Some(external_tier_s3_from_compatible_payload(
+                backend.endpoint.clone(),
+                backend.access_key.clone(),
+                backend.secret_key.clone(),
+                backend.bucket.clone(),
+                backend.prefix.clone(),
+                backend.region.clone(),
+            ));
+        }};
+    }
+
     match tier.tier_type {
         TierType::S3 => {
             let s3 = tier
@@ -3641,86 +3691,11 @@ fn to_external_tier_config(name: &str, tier: &TierConfig) -> io::Result<External
                 backend.region.clone(),
             ));
         }
-        TierType::RustFS => {
-            let backend = tier
-                .rustfs
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Aliyun => {
-            let backend = tier
-                .aliyun
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Tencent => {
-            let backend = tier
-                .tencent
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::Huaweicloud => {
-            let backend = tier
-                .huaweicloud
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
-        TierType::R2 => {
-            let backend = tier
-                .r2
-                .as_ref()
-                .ok_or_else(|| io::Error::other("tier config missing compatible backend payload"))?;
-            out.tier_type = EXTERNAL_TIER_TYPE_S3;
-            out.tier_type_hint = tier_hint_for_type(tier.tier_type.clone()).map(ToString::to_string);
-            out.s3 = Some(external_tier_s3_from_compatible_payload(
-                backend.endpoint.clone(),
-                backend.access_key.clone(),
-                backend.secret_key.clone(),
-                backend.bucket.clone(),
-                backend.prefix.clone(),
-                backend.region.clone(),
-            ));
-        }
+        TierType::RustFS => write_s3_alias!(rustfs),
+        TierType::Aliyun => write_s3_alias!(aliyun),
+        TierType::Tencent => write_s3_alias!(tencent),
+        TierType::Huaweicloud => write_s3_alias!(huaweicloud),
+        TierType::R2 => write_s3_alias!(r2),
         TierType::Unsupported => {
             out.tier_type = EXTERNAL_TIER_TYPE_UNSUPPORTED;
         }
@@ -3800,6 +3775,22 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
     };
 
     cfg.tier_type = tier_type.clone();
+
+    // RustFS also reads the stored storage class, so it keeps its own arm.
+    macro_rules! read_s3_alias {
+        ($backend:ident) => {{
+            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
+            crate::services::tier::tier_config::$backend {
+                name: cfg.name.clone(),
+                endpoint: m.endpoint,
+                access_key: m.access_key,
+                secret_key: m.secret_key,
+                bucket: m.bucket,
+                prefix: m.prefix,
+                region: m.region,
+            }
+        }};
+    }
 
     match tier_type {
         TierType::S3 => {
@@ -3930,54 +3921,10 @@ fn from_external_tier_config(name: String, ext: ExternalTierConfig) -> io::Resul
                 storage_class: m.storage_class,
             });
         }
-        TierType::Aliyun => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.aliyun = Some(crate::services::tier::tier_config::TierAliyun {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::Tencent => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.tencent = Some(crate::services::tier::tier_config::TierTencent {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::Huaweicloud => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.huaweicloud = Some(crate::services::tier::tier_config::TierHuaweicloud {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
-        TierType::R2 => {
-            let m = decode_legacy_s3_like(&cfg.name, &ext)?;
-            cfg.r2 = Some(crate::services::tier::tier_config::TierR2 {
-                name: cfg.name.clone(),
-                endpoint: m.endpoint,
-                access_key: m.access_key,
-                secret_key: m.secret_key,
-                bucket: m.bucket,
-                prefix: m.prefix,
-                region: m.region,
-            });
-        }
+        TierType::Aliyun => cfg.aliyun = Some(read_s3_alias!(TierAliyun)),
+        TierType::Tencent => cfg.tencent = Some(read_s3_alias!(TierTencent)),
+        TierType::Huaweicloud => cfg.huaweicloud = Some(read_s3_alias!(TierHuaweicloud)),
+        TierType::R2 => cfg.r2 = Some(read_s3_alias!(TierR2)),
         TierType::Unsupported => {}
     }
     Ok(cfg)
@@ -5025,7 +4972,7 @@ impl TierConfigMgr {
             runtime.next_generation = generation;
             manager
                 .driver_cache
-                .insert(prepared.tier_name, Box::new(SharedWarmBackendProxy(prepared.driver)));
+                .insert(prepared.tier_name, shared_backend_proxy(prepared.driver));
         }
         drop(runtime);
         transition.published = true;
@@ -7197,8 +7144,21 @@ impl TierConfigMgr {
         names: Vec<String>,
         revision: [u8; 32],
     ) -> std::result::Result<(), TierConfigUpdateError> {
+        Self::remove_if_current_with_force(handle, api, names, revision, false).await
+    }
+
+    /// Force applies to a named tier only. The existing mutation still
+    /// requires proof that no persisted versions depend on it.
+    pub async fn remove_if_current_with_force(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<ECStore>,
+        names: Vec<String>,
+        revision: [u8; 32],
+        force: bool,
+    ) -> std::result::Result<(), TierConfigUpdateError> {
         let mutation = match names.as_slice() {
-            [name] => TierCandidateMutation::Remove(name.clone(), false),
+            [name] => TierCandidateMutation::Remove(name.clone(), force),
+            _ if force => return Err(TierConfigUpdateError::Mutation(ERR_TIER_INVALID_CONFIG.clone())),
             _ => TierCandidateMutation::RemoveSelected(names),
         };
         Self::update_candidate_if_current(handle, api, mutation, Some(revision)).await
@@ -7384,7 +7344,7 @@ impl TierConfigMgr {
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
-            let driver: WarmBackendImpl = Box::new(SharedWarmBackendProxy(lease.inner.driver.clone()));
+            let driver: WarmBackendImpl = shared_backend_proxy(lease.inner.driver.clone());
             let result = check_warm_backend(Some(&driver)).await.map_err(io::Error::other);
             drop(lease);
             result
@@ -7503,8 +7463,7 @@ impl TierConfigMgr {
         }
         runtime_guard.next_generation = generation;
         drop(runtime_guard);
-        self.driver_cache
-            .insert(tier_name.to_string(), Box::new(SharedWarmBackendProxy(driver)));
+        self.driver_cache.insert(tier_name.to_string(), shared_backend_proxy(driver));
         Ok(())
     }
 
@@ -7732,15 +7691,7 @@ impl TierConfigMgr {
 
     pub async fn save_tiering_config<S>(&self, api: Arc<S>) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         let data = encode_external_tiering_config_blob(self)?;
         let config_file = tier_config_path(TIER_CONFIG_FILE);
@@ -7755,15 +7706,7 @@ impl TierConfigMgr {
         version: Option<&str>,
     ) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_tiering_config_if_current_with_info(api, version, ObjectOptions::default())
             .await?;
@@ -7777,15 +7720,7 @@ impl TierConfigMgr {
         mut options: ObjectOptions,
     ) -> std::result::Result<ObjectInfo, std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         let data = encode_external_tiering_config_blob(self)?;
         let config_file = tier_config_path(TIER_CONFIG_FILE);
@@ -7807,15 +7742,7 @@ impl TierConfigMgr {
 
     pub async fn save_config<S>(&self, api: Arc<S>, file: &str, data: Bytes) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_config_with_opts(
             api,
@@ -7837,15 +7764,7 @@ impl TierConfigMgr {
         opts: &ObjectOptions,
     ) -> std::result::Result<(), std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         self.save_config_with_opts_info(api, file, data, opts).await?;
         Ok(())
@@ -7859,15 +7778,7 @@ impl TierConfigMgr {
         opts: &ObjectOptions,
     ) -> std::result::Result<ObjectInfo, std::io::Error>
     where
-        S: ObjectIO<
-                Error = Error,
-                RangeSpec = HTTPRangeSpec,
-                HeaderMap = HeaderMap,
-                ObjectOptions = ObjectOptions,
-                ObjectInfo = ObjectInfo,
-                GetObjectReader = GetObjectReader,
-                PutObjectReader = PutObjReader,
-            >,
+        S: EcstoreObjectIO,
     {
         debug!("save tier config:{}", file);
         let mut put_data = PutObjReader::from_vec(data.to_vec());
@@ -8345,22 +8256,7 @@ where
 
 pub async fn try_migrate_tiering_config<S>(api: Arc<S>)
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
+    S: EcstoreObjectIO + EcstoreObjectOperations,
 {
     async move {
         let target_path = tier_config_path(TIER_CONFIG_FILE);

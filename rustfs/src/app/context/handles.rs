@@ -187,6 +187,19 @@ impl NotifyInterface for NotifyHandle {
         Some(rustfs_notify::notification_system()?.get_active_targets().await)
     }
 
+    async fn online_targets(&self, allowed: &std::collections::HashSet<TargetID>) -> Option<Vec<TargetID>> {
+        let targets = rustfs_notify::notification_system()?.get_target_values().await;
+        let scoped = targets.into_iter().filter(|target| allowed.contains(&target.id())).collect();
+        let health = rustfs_targets::health_snapshots_for_targets(scoped).await;
+        Some(
+            health
+                .into_iter()
+                .filter(|target| target.enabled && target.state.status() == "online")
+                .map(|target| TargetID::new(target.account_id, target.target_type))
+                .collect(),
+        )
+    }
+
     async fn validate_event_specific_rules(
         &self,
         bucket_name: &str,

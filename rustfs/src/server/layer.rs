@@ -395,7 +395,7 @@ impl ListenerBoundaryLayer {
 
     fn permits<B>(&self, request: &HttpRequest<B>) -> bool {
         let path = request.uri().path();
-        let v5 = crate::admin::route_table::is_admin_v5_path(path);
+        let v5 = crate::admin::route_table::is_management_path(path);
         // An unconfigured installation keeps its original listener topology
         // and cannot accidentally advertise a new management endpoint.
         let Some(legacy) = self.legacy_on_s3 else {
@@ -508,7 +508,7 @@ where
     }
 
     fn call(&mut self, request: HttpRequest<ReqBody>) -> Self::Future {
-        let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let v5 = crate::admin::route_table::is_management_path(request.uri().path());
         let head = request.method() == Method::HEAD;
         let permitted = self.boundary.permits(&request);
         let oidc = crate::admin::handlers::oidc::is_v5_oidc_request(request.method(), request.uri().path());
@@ -2779,7 +2779,7 @@ pub(in crate::server) mod tests {
             (ui, "/rustfs/console/index.html", "console"),
         ] {
             let request = Request::builder().uri(path).body(()).unwrap();
-            let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+            let v5 = crate::admin::route_table::is_management_path(request.uri().path());
             assert_eq!(layer.metric_route(&request, layer.permits(&request), v5).label(), expected, "{path}");
         }
         let signed = Request::builder()
@@ -2798,6 +2798,10 @@ pub(in crate::server) mod tests {
         let management = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), false);
         let bundled = ListenerBoundaryLayer::new(ListenerRole::Management, Some(true), true);
         for (method, path, expected) in [
+            ("POST", "/rustfs/admin/buckets/photos/objectDownloads", [false, false, true, true]),
+            ("GET", "/rustfs/admin/media/objectDownloads/id", [false, false, true, true]),
+            ("PUT", "/rustfs/admin/media/objectUploads/id/parts/1", [false, false, true, true]),
+            ("GET", "/minio/admin/media/objectDownloads/id", [false; 4]),
             ("GET", "/rustfs/admin/v5/apiCapabilities", [false, false, true, true]),
             ("GET", "/rustfs/admin/v5/account?lambdaArn=x", [false, false, true, true]),
             ("GET", "/rustfs/admin/media/v5/upload", [false, false, true, true]),

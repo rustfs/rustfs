@@ -181,6 +181,32 @@ async fn catalog_migration_scope_response_json(response: AdminResponse) -> serde
 
 #[tokio::test]
 #[serial_test::serial]
+async fn catalog_restore_and_backfill_refuse_pending_enablement() {
+    use CatalogMigrationScopeOperation::{Backfill, Restore};
+    let fixture = CatalogMigrationScopeFixture::new().await;
+    let setup = fixture.request(TABLE_CATALOG_PREFIX, SCOPED_WAREHOUSE, Restore, b"");
+    let store = table_catalog_store_from_envelope(setup.envelope()).expect("fixture store");
+    let mut entry = table_bucket_entry_from_metadata_marker(SCOPED_WAREHOUSE);
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    let _writer = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(
+        &fixture.context.object_store(),
+        SCOPED_WAREHOUSE,
+    )
+    .await;
+    store.put_table_bucket(entry).await.expect("pending warehouse");
+    let before = fixture.inventory().await;
+    for (operation, expected) in [(Restore, StatusCode::CONFLICT), (Backfill, StatusCode::SERVICE_UNAVAILABLE)] {
+        let request = fixture.request(TABLE_CATALOG_PREFIX, SCOPED_WAREHOUSE, operation, b"");
+        let error = call_catalog_migration_scope_handler(request, TABLE_CATALOG_PREFIX, operation)
+            .await
+            .expect_err("pending catalog must not publish");
+        assert_eq!(error.status_code(), Some(expected));
+        assert_eq!(fixture.inventory().await, before);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn catalog_backfill_handler_enforces_warehouse_scope_before_marker_or_store_access() {
     let fixture = CatalogMigrationScopeFixture::new().await;
     for prefix in [TABLE_CATALOG_PREFIX, TABLE_CATALOG_COMPAT_PREFIX] {

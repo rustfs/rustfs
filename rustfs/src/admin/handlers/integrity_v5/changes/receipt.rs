@@ -5,10 +5,8 @@
 //! selected job before publishing it. A completed retry only reads that job.
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, write_operation_record};
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_object::WriteCommitGuard,
-};
+use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, read_bounded_operation_record, write_operation_record};
+use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_object::WriteCommitGuard};
 use rustfs_s3_types::s3_error;
 
 fn digest(value: &impl Serialize) -> S3Result<[u8; 32]> {
@@ -47,24 +45,13 @@ struct Record {
 }
 
 async fn read(store: &Arc<ECStore>, path: &str) -> S3Result<Option<(Record, String)>> {
-    let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-        store.clone(),
-        path,
-        &StorageObjectOptions::default(),
-        MAX_RECORD_BYTES,
-    )
+    read_bounded_operation_record(store, path, MAX_RECORD_BYTES, unavailable, |record: &Record| {
+        if record.version != 1 || record.job.is_nil() {
+            return Err(unavailable());
+        }
+        Ok(())
+    })
     .await
-    {
-        Ok(value) => value,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(_) => return Err(unavailable()),
-    };
-    let record: Record = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if record.version != 1 || record.job.is_nil() {
-        return Err(unavailable());
-    }
-    let revision = info.etag.filter(|value| !value.is_empty()).ok_or_else(unavailable)?;
-    Ok(Some((record, revision)))
 }
 
 pub(super) struct Claim<'a> {

@@ -1,14 +1,14 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Only the two POST bodies are byte streams. The admin handlers still own
-//! permission checks, concurrency limits and measurement of the received bytes.
+//! Streaming admin operations must precede the buffered control-plane route.
+//! Each handler owns authorization and bounded consumption of the live stream.
 
 use super::*;
 use rustfs_gateway_core::route::Predicate;
 
-macro_rules! speed_test {
-    ($operation:ident, $name:literal, $path:literal, $action:literal, $status:literal, $precedence:literal) => {
+macro_rules! streamed_admin {
+    ($operation:ident, $name:literal, $method:ident, $path:literal, $action:literal, $status:literal, $precedence:literal) => {
         #[derive(Debug)]
         pub(super) struct $operation;
 
@@ -17,12 +17,12 @@ macro_rules! speed_test {
                 precedence: $precedence,
                 rows: &[ClaimedRow {
                     template: $path,
-                    selector: &[Predicate::Method(Method::POST)],
+                    selector: &[Predicate::Method(Method::$method)],
                 }],
                 shadows: &[ShadowingDecl {
                     winner: Self::NAME,
                     shadowed: NAME,
-                    reason: "The speed test must receive a live stream ahead of the buffered control-plane route.",
+                    reason: "This operation must receive a live stream ahead of the buffered control-plane route.",
                     evidence: &[ROUTER],
                 }],
                 bucket_param: None,
@@ -85,19 +85,31 @@ macro_rules! speed_test {
     };
 }
 
-speed_test!(
+streamed_admin!(
     ClientSpeedTest,
     "rustfs:ClientSpeedTest",
+    POST,
     "/rustfs/admin/media/v5/speedTest",
     "admin:OBDInfo",
     200,
     65533
 );
-speed_test!(
+streamed_admin!(
     PeerSpeedTest,
     "rustfs:PeerSpeedTest",
+    POST,
     "/rustfs/admin/peer/v5/siteReplication/speedTest",
     "admin:SiteReplicationOperation",
     204,
     65534
+);
+
+streamed_admin!(
+    ObjectPart,
+    "rustfs:WriteObjectUploadPart",
+    PUT,
+    "/rustfs/admin/media/objectUploads/{upload}/parts/{part_number}",
+    "s3:PutObject",
+    200,
+    65532
 );

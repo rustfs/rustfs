@@ -53,6 +53,8 @@ struct Input {
     prefixes: Vec<String>,
     #[serde(default, deserialize_with = "present_value")]
     file_name: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    delivery: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +464,10 @@ impl Operation for CreateObjectZipDownloadV5Handler {
         let query: Query = parse_query(req.uri().query())?;
         let supplied = request_id(query.request_id.as_deref())?;
         let input: Input = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+        let private = crate::admin::route_table::is_object_api_path(req.uri().path());
+        if input.delivery.as_deref() != private.then_some("ADMIN_MEDIA") || (private && supplied.is_none()) {
+            return Err(s3_error!(InvalidArgument));
+        }
         let (request, versions) = input.selection()?;
         let bucket_incarnation = read_scoped_listing_snapshot(&store, &request.bucket, false)
             .await
@@ -486,6 +492,24 @@ impl Operation for CreateObjectZipDownloadV5Handler {
             return Err(s3_error!(AccessDenied));
         }
         record.selection = Some(Selection { versions, digest });
+        if private {
+            let id = supplied.ok_or_else(|| s3_error!(InvalidArgument))?;
+            let key = crate::admin::handlers::object_download::MediaKey::new(&req, &store, id).await?;
+            let selection = PrivateArchive {
+                request: record.request,
+                selection: record.selection.ok_or_else(|| s3_error!(InternalError))?,
+                incarnation: record.bucket_incarnation,
+            };
+            let expiry = key.reserve(&store, &selection, OBJECT_ZIP_DOWNLOAD_TOKEN_TTL).await?;
+            return owned_json_response(
+                StatusCode::OK,
+                &json!({
+                    "name":format!("objectZipDownloads/{id}"),
+                    "artifact":format!("/rustfs/admin/media/objectDownloads/zip-{id}"),
+                    "expireTime":format_expires_at(expiry)?,
+                }),
+            );
+        }
         let now = OffsetDateTime::now_utc();
         let issued = if supplied.is_some() {
             admit(&store, caller_digest(&req)?, &record, now).await?
@@ -507,6 +531,35 @@ impl Operation for CreateObjectZipDownloadV5Handler {
             }),
         )
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateArchive {
+    request: CreateObjectZipDownloadRequest,
+    selection: Selection,
+    incarnation: Uuid,
+}
+
+pub(in crate::admin::handlers) async fn read_private(
+    req: &AdminRequest,
+    store: &Arc<ECStore>,
+    id: Uuid,
+) -> S3Result<AdminResponse> {
+    let key = crate::admin::handlers::object_download::MediaKey::new(req, store, id).await?;
+    let selection: PrivateArchive = key.open(store).await?;
+    let req_info = authenticated_zip_download_req_info(req)?;
+    let record = ObjectZipDownloadToken {
+        id: id.to_string(),
+        principal: authenticated_zip_download_principal(req)?,
+        identity_generation: download_identity_generation(req, &req_info).await?,
+        req_info,
+        auth_context: authenticated_zip_download_auth_context(req),
+        request: selection.request,
+        bucket_incarnation: selection.incarnation,
+        selection: Some(selection.selection),
+    };
+    zip_response(record).await
 }
 
 #[cfg(test)]

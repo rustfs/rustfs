@@ -708,9 +708,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.56"
+version = "0.4.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "022ce9f20484ed9d4edb3cbaaac943594d0f7b655399bd3c263e2ee19f8012cf"
+checksum = "58e3bbe438e8211a5e23a8c2b89080a7cd774f0586bfd417683e303d70282afe"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -925,9 +925,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "aws-config"
-version = "1.15.0"
+version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9df454a9e18966698c6ec1900d4aba3aa43541c32f11ee88869f292b2b24218d"
+checksum = "9bb1bbd5254793fd437468368cdf0b105533aedd0c3d1f386eedae88334b07d3"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -1006,9 +1006,9 @@ dependencies = [
 
 [[package]]
 name = "aws-runtime"
-version = "1.12.0"
+version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "730a879a9973a41ab3800ac7a163740dd8be0d67b4406e063b33b166a3a2d203"
+checksum = "5632f48a852a825a0831abdd907a3867d855f67d76bd173b14b76b4c7b2890aa"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -1033,9 +1033,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-kms"
-version = "1.139.0"
+version = "1.140.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a853fe8316be61801bec744557ccbed7d5ccdf3b1480eef6f1b9dd5a7b3d74fd"
+checksum = "8c296bfa12cf09c8ceaa955368b9ff6448e519beede2aa0fad9c7be13705e00b"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1056,9 +1056,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-s3"
-version = "1.167.0"
+version = "1.168.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f43025e95c8fc2afb3fd4b7cdb5f4b3db6e74058c7392db025364b0611777160"
+checksum = "723beea2c77172634bc49ae1fd14c47cf06d3d2676b9dba6fb157a28f659cac7"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1144,9 +1144,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sso"
-version = "1.127.0"
+version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374d029e3b7c30663fe27968871bba5671d9ea84719c735101fe9b5b0a8249c7"
+checksum = "d2079e015d5bb2685d11547bcb699bf0bf90d126310a5432a06f0ff9a130b1d0"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1167,9 +1167,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ssooidc"
-version = "1.129.0"
+version = "1.130.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413c3a69840342e7aa5e04969b801c58a6604aa273231ecca59d9b995df8c622"
+checksum = "8a371ccb9b9db8a4a1adc79c0770d0533e61997a98754a320cbf183776de5be4"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1190,9 +1190,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.135.0"
+version = "1.136.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6aca9804537241bed34e22aad1c3ee3f8f5235c404ffd3ab21b3745c272b302"
+checksum = "2070460154ae6fb77e809a20bc6ec3ee7cc2b518bbc7f46022f1cec0fa80e5c7"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1216,9 +1216,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.2"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61efaa25dde309361451c100d785fc8c5b432db28438f445f4ebc895c879ea1d"
+checksum = "35a4207439a4bad1f4bcdb02797ae6f216dfb1176f8e7613a67ac9e3a4cc3786"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-eventstream",
@@ -1672,7 +1672,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.2.37",
+ "prettyplease 0.3.2",
  "proc-macro2",
  "quote",
  "regex",
@@ -2417,9 +2417,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.51"
+version = "0.4.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dde1fa129667fe35041b341a520283f2315fb3022d11fd5b36a38344f0e38d"
+checksum = "6ba363fec45cbd5944413bb1d1db2672c881e72b75a0a05961ed721a855bce97"
 dependencies = [
  "brotli 9.1.6",
  "bzip2",
@@ -4263,7 +4263,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_test"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -6073,6 +6073,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -8054,21 +8063,21 @@ dependencies = [
 
 [[package]]
 name = "oauth2"
-version = "5.1.0"
+version = "6.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05a0e31f877294b5b630067553a52688d8a937be3424887c49404b2fc3938cf6"
+checksum = "027a1e5860760f36c56f781b9c76fcd016dbde854511ded10a4656fd0240646c"
 dependencies = [
- "base64 0.22.1",
- "chrono",
- "getrandom 0.2.17",
+ "base64 0.23.1",
  "http",
- "rand 0.8.8",
+ "jiff 1.1.1",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
- "thiserror 1.0.69",
+ "sha2 0.11.3",
+ "thiserror 2.0.27",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -8377,23 +8386,22 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openidconnect"
-version = "4.1.1"
+version = "5.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0d5d0d1dcb0b07959991891afa299963e1642cd35dba72a4721da5a2401b8d7"
+checksum = "8108e17c133e0762a2dd7f5d270248fa93fec1e85ab284169d7c72fde084d919"
 dependencies = [
- "base64 0.22.1",
- "chrono",
+ "base64 0.23.1",
  "dyn-clone",
  "ed25519-dalek",
- "getrandom 0.4.4",
  "hmac 0.13.0",
  "http",
- "itertools 0.14.0",
- "log",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
  "oauth2",
  "p256",
  "p384",
  "rand 0.10.5",
+ "rfc3339-jiff",
  "rsa",
  "serde",
  "serde-value",
@@ -8402,9 +8410,9 @@ dependencies = [
  "serde_plain",
  "serde_with",
  "sha2 0.11.3",
- "subtle",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -10240,9 +10248,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.13.5"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+checksum = "0e0653e9e1f72c9407e6ce9b60f1b71b1a8a1d73ad6ba82a8060205ac785ebe6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -10275,7 +10283,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -10304,6 +10312,16 @@ name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
+
+[[package]]
+name = "rfc3339-jiff"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9af93fa8c4f95050f57eb9e702daa02e8c63ad0cba124baeef5946633a4954e"
+dependencies = [
+ "jiff 1.1.1",
+ "serde_core",
+]
 
 [[package]]
 name = "rfc6979"
@@ -10615,7 +10633,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10782,7 +10800,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tower",
- "tower-http 0.7.1",
+ "tower-http",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -10798,7 +10816,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-audit"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "futures",
@@ -10819,7 +10837,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-bucket-engine"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -10832,7 +10850,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-build-info"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "shadow-rs",
@@ -10840,7 +10858,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cgroup-resources"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustix",
  "sysinfo",
@@ -10849,7 +10867,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-checksums"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -10864,7 +10882,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-common"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "metrics 0.25.1",
@@ -10878,7 +10896,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-concurrency"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "insta",
  "rustfs-io-core",
@@ -10890,7 +10908,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-config"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "const-str",
  "serde",
@@ -10899,7 +10917,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-connect"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -10955,7 +10973,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-connect-symbol-catalog"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "hex-simd",
  "object 0.41.1",
@@ -10967,14 +10985,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-console-assets"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rust-embed",
 ]
 
 [[package]]
 name = "rustfs-credentials"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "hmac 0.13.0",
@@ -10988,7 +11006,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-crypto"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -11008,7 +11026,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cuobject"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "parking_lot 0.13.0",
@@ -11019,7 +11037,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-cuobject-sys"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -11028,7 +11046,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-data-usage"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "hotpath",
  "rmp-serde",
@@ -11065,7 +11083,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-ecstore"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -11103,6 +11121,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "md-5",
+ "memchr",
  "memmap2",
  "metrics 0.25.1",
  "metrics-util 0.21.0",
@@ -11206,7 +11225,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-extension-schema"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -11215,7 +11234,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-filemeta"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "base64-simd",
@@ -11246,7 +11265,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway"
 version = "0.77.2"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -11274,7 +11293,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-adapter"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "http",
@@ -11293,7 +11312,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "bytes",
  "futures-core",
@@ -11315,7 +11334,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "serde",
  "serde_json",
@@ -11325,7 +11344,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus-recorder"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "bytes",
  "http",
@@ -11340,7 +11359,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-dialect-rustfs-admin"
 version = "0.16.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -11354,7 +11373,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "aws-lc-rs",
  "hmac 0.13.0",
@@ -11374,7 +11393,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-macros"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11384,7 +11403,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -11396,7 +11415,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "bitflags 2.13.3",
  "bytes",
@@ -11407,7 +11426,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.51.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -11431,14 +11450,14 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478#eba42c6b2feec9b6d2f8c60f1cbc5e4a24a98478"
+source = "git+https://github.com/rustfs/gateway.git?rev=0ec06d213d6ce601bec34ca968627594a0d25cbd#0ec06d213d6ce601bec34ca968627594a0d25cbd"
 dependencies = [
  "quick-xml 0.43.0",
 ]
 
 [[package]]
 name = "rustfs-heal"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -11482,7 +11501,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-heal-contracts"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -11492,7 +11511,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-iam"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -11543,7 +11562,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-io-core"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "metrics 0.25.1",
@@ -11555,7 +11574,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-io-metrics"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "criterion",
  "metrics 0.25.1",
@@ -11620,7 +11639,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-keystone"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "futures",
@@ -11646,7 +11665,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kms"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -11697,7 +11716,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kvcache"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "crc-fast",
  "libc",
@@ -11710,14 +11729,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-license"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "rustfs-lifecycle"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "metrics 0.25.1",
@@ -11740,7 +11759,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-lock"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "compact_str",
@@ -11766,7 +11785,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-log-analyzer"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "flate2",
  "jiff 1.1.1",
@@ -11784,7 +11803,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-madmin"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "http",
  "hyper",
@@ -11822,7 +11841,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-nixl"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -11843,7 +11862,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-notify"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -11878,7 +11897,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-object-capacity"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "criterion",
  "futures",
@@ -11897,7 +11916,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-object-data-cache"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -11914,7 +11933,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-obs"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-deque",
@@ -11976,7 +11995,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-on-demand-migration"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -11993,7 +12012,6 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "hyper",
  "hyper-rustls",
  "hyper-util",
  "moka",
@@ -12017,7 +12035,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tower",
  "tracing",
  "url",
  "uuid",
@@ -12026,7 +12043,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-policy"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12042,6 +12059,7 @@ dependencies = [
  "rustfs-config",
  "rustfs-credentials",
  "rustfs-crypto",
+ "rustfs-utils",
  "serde",
  "serde_json",
  "strum",
@@ -12056,7 +12074,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-protocols"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -12127,7 +12145,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-protos"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "flatbuffers 26.12.11",
  "hyper",
@@ -12157,7 +12175,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-replication"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "byteorder",
  "bytes",
@@ -12174,7 +12192,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-rio"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -12222,7 +12240,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-rio-v2"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -12244,7 +12262,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3-client"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12259,6 +12277,7 @@ dependencies = [
  "hyper-util",
  "lazy_static",
  "md-5",
+ "proptest",
  "quick-xml 0.43.0",
  "rand 0.10.5",
  "rustfs-checksums",
@@ -12288,14 +12307,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3-ops"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustfs-s3-types",
 ]
 
 [[package]]
 name = "rustfs-s3-types"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -12314,7 +12333,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3express"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "base64-simd",
@@ -12340,7 +12359,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3select-api"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -12382,7 +12401,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3select-query"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12401,7 +12420,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3tables-protocol"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12424,7 +12443,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-s3vectors-protocol"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12451,7 +12470,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-scanner"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12508,7 +12527,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-scanner-metrics"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "jiff 1.1.1",
  "metrics 0.25.1",
@@ -12522,14 +12541,14 @@ dependencies = [
 
 [[package]]
 name = "rustfs-security-governance"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "rustfs-signer"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -12548,7 +12567,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-site-replication"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12589,7 +12608,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-sse"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -12618,7 +12637,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-storage-api"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "insta",
@@ -12632,7 +12651,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-table-catalog"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64-simd",
@@ -12679,7 +12698,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-table-iceberg"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "apache-avro",
  "async-trait",
@@ -12719,7 +12738,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-targets"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -12772,7 +12791,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-test-utils"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "rustfs-data-usage",
  "rustfs-ecstore",
@@ -12787,7 +12806,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-tls-runtime"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "metrics 0.25.1",
@@ -12825,7 +12844,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-trusted-proxies"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -12863,9 +12882,11 @@ dependencies = [
 
 [[package]]
 name = "rustfs-utils"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aws-lc-rs",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "base64-simd",
  "blake2 0.11.0",
  "brotli 9.1.6",
@@ -12879,6 +12900,7 @@ dependencies = [
  "highway",
  "hmac 0.13.0",
  "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "local-ip-address",
@@ -12897,6 +12919,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "transform-stream",
  "url",
@@ -12906,7 +12929,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-vector-lance"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -12947,7 +12970,7 @@ dependencies = [
 
 [[package]]
 name = "rustfs-zip"
-version = "1.1.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "async-compression",
  "futures",
@@ -14177,9 +14200,9 @@ checksum = "e51f1e89f093f99e7432c491c382b88a6860a5adbe6bf02574bf0a08efff1978"
 
 [[package]]
 name = "stop-words"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ed527ae13a020ac2404e32746ecee62d632aafe64f8e0df2bb3545ae96f6d1"
+checksum = "9e5ca50ab09748716297f36bb2ee6927affa600d59ea5b33ff9468c8399fcf00"
 dependencies = [
  "serde_json",
 ]
@@ -14952,24 +14975,6 @@ dependencies = [
 
 [[package]]
 name = "tower-http"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
-dependencies = [
- "bitflags 2.13.3",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "pin-project-lite",
- "tower",
- "tower-layer",
- "tower-service",
- "url",
-]
-
-[[package]]
-name = "tower-http"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
@@ -14986,9 +14991,11 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-util",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -16349,6 +16356,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
