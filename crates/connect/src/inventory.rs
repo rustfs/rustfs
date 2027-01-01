@@ -32,6 +32,8 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::config::HeartbeatConfig;
+#[cfg(target_os = "linux")]
+use super::process_uid;
 use super::telemetry::{TelemetryDelivery, TelemetryError, TelemetryTransport, is_exact_utc_seconds};
 
 const PROTOCOL_VERSION: &str = "v1";
@@ -1113,13 +1115,6 @@ fn file_identity(file: &fs::File) -> Result<(u64, u64), InventoryError> {
 #[cfg(target_os = "linux")]
 fn c_name(name: &str) -> Result<std::ffi::CString, InventoryError> {
     std::ffi::CString::new(name).map_err(|_| InventoryError::StatePath)
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[derive(Debug, thiserror::Error)]

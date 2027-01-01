@@ -1513,7 +1513,7 @@ async fn lock_delay_preserves_admission_quorum_and_reports_timeout() -> TestResu
 #[tokio::test]
 async fn sixteen_shard_multipart_metadata_requires_twelve_votes() -> TestResult {
     let (cluster, proxies, clients, bucket) = fixture(4, "EC:4", false).await?;
-    let storage = cluster_admin_ok(&cluster, http::Method::GET, "/rustfs/admin/v3/storageinfo", None).await?;
+    let storage = cluster_admin_ok(&cluster, http::Method::GET, "/rustfs/admin/v5/storage?view=DETAIL", None).await?;
     let storage: serde_json::Value = serde_json::from_str(&storage)?;
     let storage: rustfs_madmin::StorageInfo = serde_json::from_value(storage["info"].clone())?;
     assert_eq!(storage.disks.len(), 16);
@@ -3101,7 +3101,7 @@ async fn eight_node_eight_drive_multipart_load_leaves_no_residual_uploads() -> T
             )
         })
         .collect();
-    let storage = cluster_admin_ok(&cluster, http::Method::GET, "/rustfs/admin/v3/storageinfo", None).await?;
+    let storage = cluster_admin_ok(&cluster, http::Method::GET, "/rustfs/admin/v5/storage?view=DETAIL", None).await?;
     let storage: serde_json::Value = serde_json::from_str(&storage)?;
     let storage: rustfs_madmin::StorageInfo = serde_json::from_value(storage["info"].clone())?;
     assert_eq!(storage.disks.len(), 64);

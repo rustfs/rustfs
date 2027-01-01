@@ -63,6 +63,7 @@ pub(crate) fn make_admin_router(
 
 fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     handlers::admin_v5::register(r)?;
+    r.object_routes = Some(handlers::object_api::Routes::from_contract()?);
     health::register_health_route(r)?;
     sts::register_admin_auth_route(r)?;
     handlers::plugin_delegation::register_plugin_delegation_route(r)?;

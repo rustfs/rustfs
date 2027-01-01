@@ -80,6 +80,7 @@ pub struct InventoryRuntime {
     shutdown: CancellationToken,
     status: watch::Receiver<InventoryStatus>,
     task: Option<JoinHandle<()>>,
+    usage_task: Option<JoinHandle<()>>,
     _lock: Arc<std::fs::File>,
 }
 
@@ -88,9 +89,28 @@ impl InventoryRuntime {
         self.status.clone()
     }
 
+    /// Optional billing reports share cancellation, never inventory delivery or its retry queue.
+    pub fn start_support_usage<F, Fut>(&mut self, config: HeartbeatConfig, deployment: uuid::Uuid, sample: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<super::support_usage::UsageSnapshot>> + Send + 'static,
+    {
+        if self.usage_task.is_none() && config.transport_enabled() {
+            let shutdown = self.shutdown.clone();
+            self.usage_task = Some(tokio::spawn(async move {
+                let _ = shutdown
+                    .run_until_cancelled(super::support_usage::run(config, deployment, sample))
+                    .await;
+            }));
+        }
+    }
+
     pub fn shutdown(mut self) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(async move {
             self.shutdown.cancel();
+            if let Some(task) = self.usage_task.take() {
+                let _ = task.await;
+            }
             if let Some(task) = self.task.take() {
                 let _ = task.await;
             }
@@ -489,6 +509,7 @@ where
         shutdown,
         status: status_rx,
         task: Some(task),
+        usage_task: None,
         _lock: lock,
     }))
 }
@@ -693,6 +714,7 @@ mod tests {
             shutdown: inventory_shutdown,
             status: inventory_status,
             task: Some(inventory_task),
+            usage_task: None,
             _lock: inventory_lock,
         };
 
@@ -732,6 +754,7 @@ mod tests {
             shutdown: CancellationToken::new(),
             status,
             task: Some(task),
+            usage_task: None,
             _lock: lock,
         };
 

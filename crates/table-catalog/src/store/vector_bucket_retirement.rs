@@ -91,9 +91,45 @@ impl TableCatalogObjectPaths {
     }
 }
 
+// Only pre-mutation reads may produce this signal. A later write failure must
+// remain visible even if the bucket is retired before the worker returns.
+#[derive(Debug, thiserror::Error)]
+#[error("the maintenance bucket was retired")]
+struct RetiredMaintenanceBucket(BucketHandle);
+
+impl TableCatalogStoreError {
+    fn retired_maintenance_input(bucket: &BucketHandle) -> Self {
+        Self::Io {
+            classification: CatalogIoErrorKind::Conflict,
+            context: "read retired Vector maintenance input",
+            source: Box::new(RetiredMaintenanceBucket(bucket.clone())),
+        }
+    }
+
+    pub(crate) fn retired_maintenance_bucket(&self) -> Option<&BucketHandle> {
+        match self {
+            Self::Io { source, .. } => source.downcast_ref::<RetiredMaintenanceBucket>().map(|retired| &retired.0),
+            _ => None,
+        }
+    }
+}
+
+const RETIREMENT_ADMISSION_CONFLICT: &str = "Vector bucket Catalog retirement prevents ordinary admission";
+
 struct CatalogBucketRetirementAuthority {
     record: VectorBucketCatalogRetirementV1,
     reference: CatalogMetadataRef,
+}
+
+fn retirement_discovery_result(
+    error: TableCatalogStoreError,
+    retired: TableCatalogStoreResult<bool>,
+) -> TableCatalogStoreResult<()> {
+    // A missing system volume or a malformed authority cannot establish retirement.
+    match retired {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(error),
+    }
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
@@ -124,9 +160,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let authority = self.read_bucket_retirement_authority(bucket, &fence).await?;
             fence.ensure_held()?;
             if authority.is_some() {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Vector bucket Catalog retirement prevents ordinary admission".into(),
-                ));
+                return Err(error::conflict(RETIREMENT_ADMISSION_CONFLICT));
             }
             Ok(())
         })
@@ -134,11 +168,117 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 
     fn require_bucket_retirement_identity(&self, bucket: &BucketHandle) -> TableCatalogStoreResult<()> {
         if self.paths.scope != CatalogScope::Vector || self.vector_bucket.as_ref() != Some(bucket) {
-            return Err(TableCatalogStoreError::Conflict(
-                "Catalog retirement differs from the installed Vector bucket".into(),
-            ));
+            return Err(error::conflict("Catalog retirement differs from the installed Vector bucket"));
         }
         Ok(())
+    }
+
+    /// Complete one failed read against the captured bucket, even when the call
+    /// exhausted discovery or shutdown stopped admission while it was in flight.
+    pub(crate) async fn confirm_retired_vector_discovery(
+        backend: &B,
+        resource: &VectorMaintenanceResourceV1,
+        error: TableCatalogStoreError,
+    ) -> TableCatalogStoreResult<()> {
+        let Ok(bucket) = resource.bucket().to_handle() else {
+            return Err(error);
+        };
+        Self::confirm_retired_vector_bucket(backend, &bucket, error).await
+    }
+
+    /// Complete a failed cursor read for a bucket that may no longer have any resources.
+    pub async fn confirm_retired_vector_bucket(
+        backend: &B,
+        bucket: &BucketHandle,
+        error: TableCatalogStoreError,
+    ) -> TableCatalogStoreResult<()> {
+        use crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT;
+
+        if error.retired_maintenance_bucket() == Some(bucket) {
+            return Ok(());
+        }
+        match &error {
+            TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Conflict(_) => {}
+            TableCatalogStoreError::Io {
+                classification: CatalogIoErrorKind::Internal,
+                source,
+                ..
+            } if source
+                .downcast_ref::<StorageError>()
+                .is_some_and(|err| err.is_missing_incarnation_sidecar(bucket.storage_bucket_id().as_str())) => {}
+            TableCatalogStoreError::Unavailable(message)
+                if matches!(message.as_str(), DISCOVERED_JOB_DISAPPEARED | DISCOVERED_RESOURCE_DISAPPEARED) => {}
+            TableCatalogStoreError::LockUnavailable { source, .. } => {
+                let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
+                    return Err(error);
+                };
+                let lifecycle = rustfs_lock::ObjectKey::new(bucket.storage_bucket_id().as_str(), BUCKET_LIFECYCLE_LOCK_OBJECT);
+                if resource != &lifecycle.to_string() {
+                    return Err(error);
+                }
+            }
+            _ => return Err(error),
+        }
+        // Empty registrations can be rolled back and leave no Catalog authority.
+        // Only fall back on a clean miss, sharing the same deadline for both proofs.
+        let catalog = Self::for_vector_handle_unchecked(backend.clone(), TableCatalogObjectPaths::for_vector(), bucket.clone());
+        let Ok(retired) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            match catalog
+                .read_bucket_retirement_authority(bucket, &TableCatalogObjectMutationFence::default())
+                .await?
+            {
+                Some(_) => Ok(true),
+                None => backend.physical_bucket_retired(bucket).await,
+            }
+        })
+        .await
+        else {
+            return Err(error);
+        };
+        retirement_discovery_result(error, retired)
+    }
+
+    // Only use this at a read or lock acquisition boundary, before a mutation can commit.
+    pub(crate) async fn maintenance_input<T>(
+        backend: &B,
+        bucket: &BucketHandle,
+        result: TableCatalogStoreResult<T>,
+    ) -> TableCatalogStoreResult<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                Self::confirm_retired_vector_bucket(backend, bucket, error).await?;
+                Err(TableCatalogStoreError::retired_maintenance_input(bucket))
+            }
+        }
+    }
+
+    pub(in crate::store) async fn acquire_maintenance_lifecycle(
+        &self,
+        bucket: &BucketHandle,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        let guard = self.backend.acquire_bucket_lifecycle_read(bucket).await;
+        Self::maintenance_input(&self.backend, bucket, guard).await
+    }
+
+    pub(in crate::store) async fn admit_maintenance_mutation(
+        &self,
+        bucket: &BucketHandle,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        let lifecycle = self.acquire_maintenance_lifecycle(bucket).await?;
+        self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
+        Ok(lifecycle)
+    }
+
+    /// Convert only the conflict produced by a verified authority. Direct
+    /// catalog callers still receive the original admission conflict.
+    pub(crate) fn scheduled_input_error(&self, error: TableCatalogStoreError) -> TableCatalogStoreError {
+        if matches!(&error, TableCatalogStoreError::Conflict(message) if message == RETIREMENT_ADMISSION_CONFLICT)
+            && let Some(bucket) = &self.vector_bucket
+        {
+            return TableCatalogStoreError::retired_maintenance_input(bucket);
+        }
+        error
     }
 
     fn read_bucket_retirement_authority<'a>(
@@ -160,9 +300,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             };
             let record = decode_vector_maintenance_record::<VectorBucketCatalogRetirementV1>(&object.data)?;
             if record.bucket.to_handle()? != *bucket {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Catalog retirement authority belongs to another bucket identity".into(),
-                ));
+                return Err(error::conflict("Catalog retirement authority belongs to another bucket identity"));
             }
             let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key)?, &object)?;
             fence.ensure_held()?;
@@ -191,9 +329,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             exact.verify_read(&object)?;
             let observed = CatalogMetadataRef::from_read(exact.object_key().clone(), &object)?;
             if CatalogMetadataRefRecordV1::from(&observed) != *reference {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Catalog retirement record native identity changed".into(),
-                ));
+                return Err(error::conflict("Catalog retirement record native identity changed"));
             }
             let record = decode_vector_maintenance_record::<T>(&object.data)?;
             fence.ensure_held()?;
@@ -223,15 +359,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     fence.ensure_held()?;
                     return CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path.to_owned())?, current);
                 }
-                let expected = expected.ok_or_else(|| {
-                    TableCatalogStoreError::Conflict("immutable Catalog retirement record already differs".into())
-                })?;
+                let expected = expected.ok_or_else(|| error::conflict("immutable Catalog retirement record already differs"))?;
                 if expected.object_key().as_str() != path {
                     return Err(maintenance_error("Catalog progress precondition belongs to another path"));
                 }
                 expected.verify_read(current)?;
             } else if expected.is_some() {
-                return Err(TableCatalogStoreError::Conflict("Catalog retirement progress disappeared".into()));
+                return Err(error::conflict("Catalog retirement progress disappeared"));
             }
             let condition = match expected {
                 None => TableCatalogPutPrecondition::IfAbsent,
@@ -281,7 +415,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             self.require_bucket_retirement_identity(bucket)?;
             fence.ensure_held()?;
             if self.read_bucket_retirement_authority(bucket, fence).await?.is_some() {
-                return Err(TableCatalogStoreError::Conflict("Catalog retirement authority already exists".into()));
+                return Err(error::conflict("Catalog retirement authority already exists"));
             }
             let root = self.paths.vector_bucket_retirement_root(bucket)?;
             let authority_path = self.paths.vector_bucket_retirement_authority_path(bucket)?;
@@ -310,9 +444,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         ));
                     }
                     if candidate.key == authority_path {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "Catalog retirement authority appeared during uncommitted cleanup".into(),
-                        ));
+                        return Err(error::conflict("Catalog retirement authority appeared during uncommitted cleanup"));
                     }
                     if !self.paths.is_uncommitted_retirement_page_subpath(&root, &candidate.key) {
                         return Err(maintenance_error("unrecognized record under Catalog retirement prefix"));

@@ -131,6 +131,23 @@ pub async fn open_file(path: impl AsRef<Path>, mode: FileMode) -> io::Result<Fil
     .await
 }
 
+/// Open a read-only snapshot descriptor for prefix replay. This is the same
+/// read-only native open as open_file with a dedicated test hook so the
+/// bounded snapshot-capture fallback can be exercised without slowing the
+/// initial shard reader setup.
+pub async fn open_snapshot_file(path: impl AsRef<Path>) -> io::Result<File> {
+    let path = path.as_ref().to_path_buf();
+    native_io(move || {
+        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        super::os::prepared_publication_test_hooks::run(
+            super::os::prepared_publication_test_hooks::Stage::SnapshotReadOpen,
+            &path,
+        );
+        std::fs::OpenOptions::new().read(true).open(&path).map(File::from_std)
+    })
+    .await
+}
+
 pub async fn access(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref().to_path_buf();
     native_io(move || std::fs::metadata(path).map(|_| ())).await

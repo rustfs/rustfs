@@ -16,7 +16,7 @@ use super::harness::{
     DistCluster, DistLayout, TestResult, assert_inventory, assert_object_bytes, get_object_bytes, payload_for, put_object,
     s3_probe_client, s3_probe_error_code, sha256_hex, unique_bucket, wait_until,
 };
-use crate::chaos::{VersionShardCensus, census_object_version_on_disk, start_root_heal_when_control_ready};
+use crate::chaos::{VersionShardCensus, census_object_version_on_disk, start_heal_job};
 use crate::common::{init_logging, local_http_client};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
@@ -486,8 +486,16 @@ async fn three_node_four_drive_ec8_4_root_heal_rebuilds_replaced_drive_after_res
         .id();
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-    let heal_url = format!("{}/rustfs/admin/v3/heal/{bucket}?forceStart=true", dist.cluster.nodes[0].admin_url());
-    start_root_heal_when_control_ready(&heal_url, heal_body, &dist.cluster.access_key, &dist.cluster.secret_key).await?;
+    start_heal_job(
+        &dist.cluster.nodes[0].admin_url(),
+        Some(&bucket),
+        None,
+        heal_body,
+        true,
+        &dist.cluster.access_key,
+        &dist.cluster.secret_key,
+    )
+    .await?;
 
     wait_until(
         Duration::from_secs(120),

@@ -100,6 +100,14 @@ impl PageScope {
         )
     }
 
+    /// Session-bound records can be redeemed on another node in this deployment.
+    pub(super) fn for_media(req: &AdminRequest, owner: &[u8; 32], id: uuid::Uuid, purpose: &'static str) -> S3Result<Self> {
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let root = app.action_credentials().get().ok_or_else(unavailable)?;
+        let secret = Zeroizing::new(root.secret_key.into_bytes());
+        Self::for_identity(&secret, app.object_store().id, &("admin-media", purpose, owner, id))
+    }
+
     fn for_identity(secret: &[u8], deployment: Uuid, scope: &impl Serialize) -> S3Result<Self> {
         if secret.is_empty() || deployment.is_nil() {
             return Err(unavailable());

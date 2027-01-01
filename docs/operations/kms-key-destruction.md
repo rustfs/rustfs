@@ -42,10 +42,10 @@ After destruction, any read of an object encrypted under the key fails with `400
 
 ## Step 1: schedule deletion
 
-`DELETE /rustfs/admin/v3/kms/keys/delete` with a JSON body naming `key_id` moves an `Enabled` or `Disabled` key to `PendingDeletion` and records a deadline.
+Check references with `rc admin kms key status local "$KEY_ID" --impact`. To schedule deletion with a 30-day window, use `rc admin kms key delete local "$KEY_ID" --pending-window-days 30`. Check the alias, key and window before confirming. The key moves from `Enabled` or `Disabled` to `PendingDeletion`.
 
-- `pending_window_in_days` sets the waiting window. It must be between 7 and 30 days and defaults to 30; anything outside that range is refused with `400`.
-- The response carries `deletion_date`, the deadline after which the key becomes eligible for destruction, and `impact`, the configuration references found at that moment.
+- `--pending-window-days` accepts 7 through 30 days. The current `rc` client sends 7 days if you omit this option.
+- Record the deadline in `deleteTime` and review the configuration references in `impact`.
 - Scheduling a key that configuration still references is allowed. It destroys nothing, and the references are checked again before anything is destroyed. Treat a non-empty `impact` as a list of things to clear before the deadline.
 - Scheduling a key that is already `PendingDeletion` is refused with `400`; cancel first to change the deadline.
 
@@ -53,7 +53,7 @@ Use the window to confirm nothing still depends on the key: watch for reads that
 
 ## Step 2: cancel, or let the window elapse
 
-`POST /rustfs/admin/v3/kms/keys/cancel-deletion` returns a `PendingDeletion` key to `Enabled` and clears the deadline. It works at any point before the key is destroyed, and fails once destruction has begun.
+Before destruction starts, `rc admin kms key cancel-deletion local "$KEY_ID"` returns the scheduled key to `Enabled` and clears the deadline. Cancellation fails once destruction has begun.
 
 If the deadline passes without a cancellation, the background sweep destroys the key. The sweep runs on every node about once a minute, needs no operator action, and is safe to run concurrently and to repeat after a restart. For each expired key it re-checks the configuration references and the key's state at that moment:
 
@@ -63,15 +63,15 @@ If the deadline passes without a cancellation, the background sweep destroys the
 
 ## Expedited destruction
 
-When waiting for the deadline is not acceptable — an erasure deadline, a confirmed compromise — a key that is already `PendingDeletion` can be destroyed on request, without waiting for its deadline. The same `DELETE` route takes `force_immediate: true`.
+Expedited destruction is irreversible and applies only to a key already in `PendingDeletion`. Review the impact and authorization first. Check `rc admin kms key delete --help` for the additional confirmation required by `--immediate`.
 
 Expedited destruction is refused unless every one of these holds:
 
 | Condition | Refusal |
 | --- | --- |
 | The server runs with `RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION=true` | `400` |
-| The request is a JSON body; the query-string form is not accepted | `400` |
-| `confirm_key_id` repeats `key_id` exactly | `400` |
+| The request uses the current key revision | Stop on a revision mismatch and recheck the key |
+| `--confirm-key-id` exactly matches the key identifier | A mismatch prevents confirmation |
 | The key is already `PendingDeletion` | `400`; schedule the deletion first |
 | No bucket default encryption configuration names the key, and it is not the KMS service default key | `409 Conflict` |
 | The backend can physically delete keys | `501` |

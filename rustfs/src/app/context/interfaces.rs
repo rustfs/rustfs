@@ -88,6 +88,10 @@ pub trait NotifyInterface: Send + Sync {
         None
     }
 
+    async fn online_targets(&self, _allowed: &std::collections::HashSet<TargetID>) -> Option<Vec<TargetID>> {
+        None
+    }
+
     async fn validate_event_specific_rules(
         &self,
         bucket_name: &str,

@@ -18,6 +18,7 @@ use crate::diagnostics::get::{
 use crate::disk::error::Error;
 use crate::erasure::codec::shard_buf::ShardBuf;
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
+use bytes::Bytes;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -148,6 +149,31 @@ impl StripeReadState {
         self.shards.get(index).and_then(Option::as_deref)
     }
 
+    /// Return zero-copy views covering exactly `output_len` emitted data
+    /// bytes, in `emit_data_shards_into` order. Returns `None` when any data
+    /// shard is absent or lacks a shared `Bytes` backing.
+    pub(crate) fn data_shard_views(&self, data_shards: usize, output_len: usize) -> Option<Vec<Bytes>> {
+        let mut remaining = output_len;
+        if remaining == 0 {
+            return Some(Vec::new());
+        }
+        let mut views = Vec::with_capacity(data_shards);
+        for index in 0..data_shards {
+            if remaining == 0 {
+                break;
+            }
+            let shard = self.shards.get(index)?.as_ref()?;
+            let bytes = shard.shared_bytes()?;
+            let take = bytes.len().min(remaining);
+            if take == 0 {
+                continue;
+            }
+            views.push(bytes.slice(..take));
+            remaining -= take;
+        }
+        (remaining == 0).then_some(views)
+    }
+
     #[cfg(test)]
     pub(crate) fn error(&self, index: usize) -> Option<&Error> {
         self.errors.get(index).and_then(Option::as_ref)
@@ -268,6 +294,33 @@ mod tests {
         assert!(state.data_shards_complete(2));
         assert_eq!(state.data_bytes(0), Some(&[1][..]));
         assert_eq!(state.data_bytes(1), Some(&[2][..]));
+    }
+
+    #[test]
+    fn stripe_data_shard_views_share_bytes_frames_without_copy() {
+        let first = Bytes::from_static(b"abc");
+        let second = Bytes::from_static(b"defgh");
+        let mut state = StripeReadState::with_slot_count(3, 2);
+        let mut first_buf = ShardBuf::with_heap_capacity(first.len());
+        first_buf.append_verified(first.clone());
+        let mut second_buf = ShardBuf::with_heap_capacity(second.len());
+        second_buf.append_verified(second.clone());
+        state.shards_mut()[0] = Some(first_buf);
+        state.shards_mut()[1] = Some(second_buf);
+
+        let views = state.data_shard_views(2, 6).expect("shared shard views");
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].as_ptr(), first.as_ptr());
+        assert_eq!(views[1].as_ptr(), second.as_ptr());
+        assert_eq!(views[0].as_ref(), b"abc");
+        assert_eq!(views[1].as_ref(), b"def");
+        assert!(state.data_shard_views(2, 9).is_none(), "short shard data must fall back to a copy");
+
+        state.shards_mut()[0] = Some(ShardBuf::from(vec![1, 2, 3]));
+        assert!(
+            state.data_shard_views(2, 6).is_none(),
+            "heap-vector shards cannot be shared without copying"
+        );
     }
 
     #[test]

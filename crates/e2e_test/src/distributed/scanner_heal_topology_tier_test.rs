@@ -137,15 +137,36 @@ async fn transition_version(
         .send()
         .await?;
     let version = put.version_id().ok_or("versioned PUT omitted its version")?.to_string();
-    cluster_admin_ok(
+    let request_id = uuid::Uuid::new_v4();
+    let response = cluster_admin_ok(
         &run.dist.cluster,
         Method::POST,
-        &format!("/rustfs/admin/v3/ilm/transition/run?bucket={bucket}&prefix={KEY}&tier={TIER}&dryRun=false"),
-        None,
+        &format!("/rustfs/admin/v5/transitionJobs?requestId={request_id}"),
+        Some(json!({"bucket":bucket,"prefix":KEY,"tier":TIER,"dryRun":false,"mode":"ASYNC"}).to_string()),
     )
     .await?;
+    let job: Value = serde_json::from_str(&response)?;
+    let id = job["name"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("transitionJobs/"))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .ok_or("missing transition job")?;
     let deadline = Instant::now() + TRANSITION_TIMEOUT;
     loop {
+        let result =
+            cluster_admin_ok(&run.dist.cluster, Method::GET, &format!("/rustfs/admin/v5/transitionJobs/{id}"), None).await?;
+        let receipt: Value = serde_json::from_str(&result)?;
+        if receipt["name"] != job["name"] || receipt["bucket"] != bucket {
+            return Err("unrelated transition job".into());
+        }
+        match receipt["progress"]["state"].as_str() {
+            Some("SUCCEEDED") => {}
+            Some("RUNNING") if Instant::now() < deadline => {
+                sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            _ => return Err(format!("transition job did not complete: {receipt}").into()),
+        }
         let current = owners(run, bucket, remote_bucket)?;
         let shards: Vec<_> = current
             .iter()
@@ -284,16 +305,19 @@ async fn tier_delete_during_movement(decommission: bool) -> TestResult {
     )
     .await?;
     let tier = json!({
-        "type": "rustfs",
-        "rustfs": {
-            "name": TIER, "endpoint": target.endpoint(), "accessKey": FAKE_ACCESS_KEY,
-            "secretKey": FAKE_SECRET_KEY, "bucket": remote_bucket, "prefix": "",
-            "region": "us-east-1", "storageClass": ""
-        }
+        "source":{"provider":"rustfs","endpoint":target.endpoint(),"bucket":remote_bucket,"region":"us-east-1"},
+        "credentials":{"accessKey":FAKE_ACCESS_KEY,"secretKey":FAKE_SECRET_KEY},
     });
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match cluster_admin_ok(&run.dist.cluster, Method::PUT, "/rustfs/admin/v3/tier", Some(tier.to_string())).await {
+        match cluster_admin_ok(
+            &run.dist.cluster,
+            Method::POST,
+            &format!("/rustfs/admin/v5/tiers?tierId={TIER}"),
+            Some(tier.to_string()),
+        )
+        .await
+        {
             Ok(_) => break,
             Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(250)).await,
             Err(error) => return Err(error),

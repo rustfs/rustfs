@@ -46,54 +46,12 @@ impl GcpMetadataFetcher {
     async fn get_metadata(&self, path: &str) -> Result<String, AppError> {
         let url = format!("{}/computeMetadata/v1/{}", self.metadata_endpoint, path);
 
-        debug!(
-            event = "trusted_proxies.cloud_metadata",
-            component = "trusted_proxies",
-            subsystem = "gcp_metadata",
+        read_metadata!(
+            self.client.get(&url).header("Metadata-Flavor", "Google"),
+            path = path,
             provider = "gcp",
-            operation = "metadata_request",
-            path = %path,
-            "trusted proxy cloud metadata request started"
-        );
-
-        match self.client.get(&url).header("Metadata-Flavor", "Google").send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    let text = response
-                        .text()
-                        .await
-                        .map_err(|e| AppError::cloud(format!("Failed to read GCP metadata response: {}", e)))?;
-                    Ok(text)
-                } else {
-                    debug!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "gcp_metadata",
-                        provider = "gcp",
-                        operation = "metadata_request",
-                        path = %path,
-                        result = "http_error",
-                        status = %response.status(),
-                        "trusted proxy cloud metadata request failed"
-                    );
-                    Err(AppError::cloud(format!("GCP metadata API returned status: {}", response.status())))
-                }
-            }
-            Err(e) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "metadata_request",
-                    path = %path,
-                    result = "request_failed",
-                    error = %e,
-                    "trusted proxy cloud metadata request failed"
-                );
-                Err(AppError::cloud(format!("GCP metadata request failed: {}", e)))
-            }
-        }
+            label = "GCP",
+        )
     }
 
     /// Converts a dotted-decimal subnet mask to a CIDR prefix length.
@@ -247,14 +205,8 @@ impl CloudMetadataFetcher for GcpMetadataFetcher {
         }
     }
 
-    async fn fetch_public_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
-        self.fetch_gcp_ip_ranges().await
-    }
-}
-
-impl GcpMetadataFetcher {
     /// Fetches GCP public IP ranges from the official Google source.
-    async fn fetch_gcp_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
+    async fn fetch_public_ip_ranges(&self) -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
         let url = "https://www.gstatic.com/ipranges/cloud.json";
 
         #[derive(Debug, Deserialize)]
@@ -267,78 +219,30 @@ impl GcpMetadataFetcher {
             ipv4_prefix: Option<String>,
         }
 
-        debug!(
-            event = "trusted_proxies.cloud_metadata",
-            component = "trusted_proxies",
-            subsystem = "gcp_metadata",
+        download_public_ranges!(
+            self.client,
+            url,
             provider = "gcp",
-            operation = "public_ip_ranges",
-            source = %url,
-            "trusted proxy cloud metadata request started"
-        );
+            label = "GCP",
+            http_error = Self::default_gcp_ip_ranges(),
+            request_error = Self::default_gcp_ip_ranges(),
+            |ip_ranges: GcpIpRanges| {
+                let mut networks = Vec::new();
 
-        match self.client.get(url).timeout(Duration::from_secs(10)).send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    let ip_ranges: GcpIpRanges = response
-                        .json()
-                        .await
-                        .map_err(|e| AppError::cloud(format!("Failed to parse GCP IP ranges JSON: {}", e)))?;
-
-                    let mut networks = Vec::new();
-
-                    for prefix in ip_ranges.prefixes {
-                        if let Some(ipv4_prefix) = prefix.ipv4_prefix
-                            && let Ok(network) = ipnetwork::IpNetwork::from_str(&ipv4_prefix)
-                        {
-                            networks.push(network);
-                        }
+                for prefix in ip_ranges.prefixes {
+                    if let Some(ipv4_prefix) = prefix.ipv4_prefix
+                        && let Ok(network) = ipnetwork::IpNetwork::from_str(&ipv4_prefix)
+                    {
+                        networks.push(network);
                     }
-
-                    info!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "gcp_metadata",
-                        provider = "gcp",
-                        operation = "public_ip_ranges",
-                        source = "api",
-                        result = "loaded",
-                        range_count = networks.len(),
-                        "trusted proxy cloud metadata loaded"
-                    );
-                    Ok(networks)
-                } else {
-                    debug!(
-                        event = "trusted_proxies.cloud_metadata",
-                        component = "trusted_proxies",
-                        subsystem = "gcp_metadata",
-                        provider = "gcp",
-                        operation = "public_ip_ranges",
-                        source = %url,
-                        result = "http_error",
-                        status = %response.status(),
-                        "trusted proxy cloud metadata request failed"
-                    );
-                    Self::default_gcp_ip_ranges()
                 }
-            }
-            Err(e) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "public_ip_ranges",
-                    source = %url,
-                    result = "request_failed",
-                    error = %e,
-                    "trusted proxy cloud metadata request failed"
-                );
-                Self::default_gcp_ip_ranges()
-            }
-        }
+                networks
+            },
+        )
     }
+}
 
+impl GcpMetadataFetcher {
     /// Returns a set of default GCP public IP ranges as a fallback.
     fn default_gcp_ip_ranges() -> Result<Vec<ipnetwork::IpNetwork>, AppError> {
         let ranges = vec![
@@ -392,25 +296,7 @@ impl GcpMetadataFetcher {
             "2c0f:fb50::/32",
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "public_ip_ranges",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default GCP ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "gcp", operation = "public_ip_ranges", label = "GCP")
     }
 
     /// Returns a set of default GCP VPC ranges as a fallback.
@@ -422,24 +308,6 @@ impl GcpMetadataFetcher {
             "100.64.0.0/10",  // GCP reserved range
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "network_cidrs",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default GCP network ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "gcp", operation = "network_cidrs", label = "GCP network")
     }
 }

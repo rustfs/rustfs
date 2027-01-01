@@ -195,7 +195,7 @@ progressing.
 
 For bucket replication resync status, `Failed` with `Error: Bucket resync scan incomplete` means the source scan or its workers did not finish. A fatal dispatch error stops and joins local workers, including tasks waiting for a target response. The target may have accepted a request before its worker stopped. RustFS drains results it has received before saving the failure. The reported counts cover the progress available at that point. Resolve the underlying problem and start a new resync to revisit versions that may have been missed. A completed scan with failed versions retains its first available per-version error. Older records and failures before scanning may have no error detail.
 
-One node of a site runs a resync. A cancel is accepted by any node, and the running node stops within about 5 seconds. If the running node goes away, another node starts the scan again once the run has been silent for twice `RUSTFS_REPL_RESYNC_POLL_MAX_MS`, which is 2 minutes by default. If the saved resync state of one bucket cannot be read at startup, only that bucket's run is not resumed, and the error log names the bucket.
+One node of a site runs a resync. A cancel is accepted by any node, and the running node stops within about 5 seconds. If the running node goes away, another node starts the scan again once the run has been silent for twice `RUSTFS_REPL_RESYNC_POLL_MAX_MS`, which is 2 minutes by default. If the saved resync state of a bucket cannot be read at startup, the node keeps trying to read it, and the other buckets do not wait for it. Only if that state is damaged is the bucket's run not resumed, and the log names the bucket.
 
 ## Changing a site's address
 

@@ -93,8 +93,7 @@ pub(crate) fn manifest_metadata_value_eq(left: &apache_avro::types::Value, right
 
 fn manifest_data_file_metadata(value: &apache_avro::types::Value) -> TableCatalogStoreResult<ManifestDataFileMetadata> {
     use apache_avro::types::Value;
-    let fields = avro_record_value_fields(value)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("manifest data_file must be a record".to_string()))?;
+    let fields = avro_record_value_fields(value).ok_or_else(|| invalid("manifest data_file must be a record"))?;
     let mut metadata = BTreeMap::new();
     for (name, mut value) in fields {
         // Content is compared separately with the v1 default. Deprecated fields are not carried into v2 manifests.
@@ -172,19 +171,18 @@ pub fn manifest_list_references_from_manifest_list_avro(data: &[u8]) -> TableCat
 
 pub fn decode_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<DecodedManifestList> {
     if data.len() > TABLE_MANIFEST_AVRO_MAX_SIZE {
-        return Err(TableCatalogStoreError::Invalid(format!(
+        return Err(invalid(format!(
             "manifest list exceeds the maximum size of {TABLE_MANIFEST_AVRO_MAX_SIZE} bytes"
         )));
     }
     let decoded_size = validate_avro_container(data)?;
-    let reader = apache_avro::Reader::new(data)
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read manifest list Avro: {err}")))?;
+    let reader = apache_avro::Reader::new(data).map_err(|err| invalid(format!("failed to read manifest list Avro: {err}")))?;
     validate_manifest_writer_schema(reader.writer_schema())?;
     let format_version =
         avro_record_format_version(reader.writer_schema(), &["sequence_number", "min_sequence_number"], "manifest list")?;
     if format_version == 2 {
         let apache_avro::Schema::Record(record) = reader.writer_schema() else {
-            return Err(TableCatalogStoreError::Invalid("manifest list Avro schema must be a record".to_string()));
+            return Err(invalid("manifest list Avro schema must be a record"));
         };
         for field in [
             "added_files_count",
@@ -195,24 +193,21 @@ pub fn decode_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<Decoded
             "deleted_rows_count",
         ] {
             if !record.lookup.contains_key(field) {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "Iceberg v2 manifest list Avro schema is missing {field}"
-                )));
+                return Err(invalid(format!("Iceberg v2 manifest list Avro schema is missing {field}")));
             }
         }
     }
     let mut manifest_paths = Vec::new();
     for value in reader {
         if manifest_paths.len() >= TABLE_MANIFEST_AVRO_MAX_RECORDS {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "manifest list exceeds the maximum record count of {TABLE_MANIFEST_AVRO_MAX_RECORDS}"
             )));
         }
-        let value =
-            value.map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read manifest list record: {err}")))?;
+        let value = value.map_err(|err| invalid(format!("failed to read manifest list record: {err}")))?;
         let manifest_path = avro_record_field(&value, "manifest_path")
             .and_then(avro_string_value)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("manifest list entry missing manifest_path".to_string()))?;
+            .ok_or_else(|| invalid("manifest list entry missing manifest_path"))?;
         let _ = avro_nullable_non_negative_i32(&value, "added_files_count", "manifest list")?;
         let _ = avro_nullable_non_negative_i32(&value, "existing_files_count", "manifest list")?;
         let _ = avro_nullable_non_negative_i32(&value, "deleted_files_count", "manifest list")?;
@@ -263,13 +258,12 @@ pub fn data_file_references_from_manifest_avro(data: &[u8]) -> TableCatalogStore
 
 pub fn decode_manifest_avro(data: &[u8]) -> TableCatalogStoreResult<DecodedManifest> {
     if data.len() > TABLE_MANIFEST_AVRO_MAX_SIZE {
-        return Err(TableCatalogStoreError::Invalid(format!(
+        return Err(invalid(format!(
             "manifest exceeds the maximum size of {TABLE_MANIFEST_AVRO_MAX_SIZE} bytes"
         )));
     }
     let decoded_size = validate_avro_container(data)?;
-    let reader = apache_avro::Reader::new(data)
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read manifest Avro: {err}")))?;
+    let reader = apache_avro::Reader::new(data).map_err(|err| invalid(format!("failed to read manifest Avro: {err}")))?;
     validate_manifest_writer_schema(reader.writer_schema())?;
     let format_version =
         avro_record_format_version(reader.writer_schema(), &["sequence_number", "file_sequence_number"], "manifest")?;
@@ -281,27 +275,23 @@ pub fn decode_manifest_avro(data: &[u8]) -> TableCatalogStoreResult<DecodedManif
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .filter(|value| *value >= 0)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("manifest partition-spec-id metadata is invalid".to_string()))
+                .ok_or_else(|| invalid("manifest partition-spec-id metadata is invalid"))
         })
         .transpose()?;
     let mut files = Vec::new();
     for value in reader {
         if files.len() >= TABLE_MANIFEST_AVRO_MAX_RECORDS {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "manifest exceeds the maximum record count of {TABLE_MANIFEST_AVRO_MAX_RECORDS}"
             )));
         }
-        let value = value.map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read manifest record: {err}")))?;
-        let data_file = avro_record_field(&value, "data_file")
-            .ok_or_else(|| TableCatalogStoreError::Invalid("manifest entry missing data_file".to_string()))?;
+        let value = value.map_err(|err| invalid(format!("failed to read manifest record: {err}")))?;
+        let data_file = avro_record_field(&value, "data_file").ok_or_else(|| invalid("manifest entry missing data_file"))?;
         let file_path = avro_record_field(data_file, "file_path")
             .and_then(avro_string_value)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("manifest data file missing file_path".to_string()))?;
+            .ok_or_else(|| invalid("manifest data file missing file_path"))?;
         let content_id = match avro_record_field(data_file, "content") {
-            Some(content) => Some(
-                avro_i32_value(content)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("manifest data file content must be an int".to_string()))?,
-            ),
+            Some(content) => Some(avro_i32_value(content).ok_or_else(|| invalid("manifest data file content must be an int"))?),
             None => None,
         };
         let content_value = content_id.unwrap_or(0);
@@ -310,14 +300,12 @@ pub fn decode_manifest_avro(data: &[u8]) -> TableCatalogStoreResult<DecodedManif
             1 => (ManifestDataFileContent::PositionDelete, TableMetadataMaintenanceObjectKind::DeleteFile),
             2 => (ManifestDataFileContent::EqualityDelete, TableMetadataMaintenanceObjectKind::DeleteFile),
             _ => {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "manifest data file has unsupported content value {content_value}"
-                )));
+                return Err(invalid(format!("manifest data file has unsupported content value {content_value}")));
             }
         };
         let partition = avro_record_field(data_file, "partition")
             .and_then(avro_record_value_fields)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("manifest data file partition must be a record".to_string()))?;
+            .ok_or_else(|| invalid("manifest data file partition must be a record"))?;
         files.push(ManifestDataFileReference {
             location: file_path.to_string(),
             format_version,
@@ -377,29 +365,23 @@ fn validate_manifest_writer_schema(schema: &apache_avro::Schema) -> TableCatalog
     ) -> TableCatalogStoreResult<usize> {
         use apache_avro::Schema;
         if nesting > AVRO_MANIFEST_MAX_SCHEMA_DEPTH {
-            return Err(TableCatalogStoreError::Invalid(
-                "manifest Avro schema exceeds the maximum nesting depth".to_string(),
-            ));
+            return Err(invalid("manifest Avro schema exceeds the maximum nesting depth"));
         }
         if let Schema::Ref { name } = schema {
-            let target = names.get(name).ok_or_else(|| {
-                TableCatalogStoreError::Invalid("manifest Avro schema has an unresolved type reference".to_string())
-            })?;
+            let target = names
+                .get(name)
+                .ok_or_else(|| invalid("manifest Avro schema has an unresolved type reference"))?;
             return depth(target, names, active, heights, nesting);
         }
         if let Some(name) = schema.name() {
             if let Some(height) = heights.get(name) {
                 if nesting + height - 1 > AVRO_MANIFEST_MAX_SCHEMA_DEPTH {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "manifest Avro schema exceeds the maximum nesting depth".to_string(),
-                    ));
+                    return Err(invalid("manifest Avro schema exceeds the maximum nesting depth"));
                 }
                 return Ok(*height);
             }
             if !active.insert(name.clone()) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "manifest Avro schema contains a recursive type".to_string(),
-                ));
+                return Err(invalid("manifest Avro schema contains a recursive type"));
             }
         }
         let mut height = 1;
@@ -429,15 +411,14 @@ fn validate_manifest_writer_schema(schema: &apache_avro::Schema) -> TableCatalog
         Ok(height)
     }
 
-    let resolved = ResolvedSchema::try_from(schema)
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid manifest Avro schema: {err}")))?;
+    let resolved = ResolvedSchema::try_from(schema).map_err(|err| invalid(format!("invalid manifest Avro schema: {err}")))?;
     depth(schema, resolved.get_names(), &mut HashSet::new(), &mut HashMap::new(), 1)?;
     Ok(())
 }
 
 fn validate_avro_container(data: &[u8]) -> TableCatalogStoreResult<usize> {
     if !data.starts_with(b"Obj\x01") {
-        return Err(TableCatalogStoreError::Invalid("Avro container has invalid header magic".to_string()));
+        return Err(invalid("Avro container has invalid header magic"));
     }
     let mut offset = 4;
     let mut entry_count = 0usize;
@@ -451,24 +432,22 @@ fn validate_avro_container(data: &[u8]) -> TableCatalogStoreResult<usize> {
             let block_count = block_count
                 .checked_neg()
                 .and_then(|count| usize::try_from(count).ok())
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header block count is invalid".to_string()))?;
+                .ok_or_else(|| invalid("Avro header block count is invalid"))?;
             let block_size = read_avro_long(data, &mut offset)?;
-            let block_size = usize::try_from(block_size)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro header block size is invalid".to_string()))?;
+            let block_size = usize::try_from(block_size).map_err(|_| invalid("Avro header block size is invalid"))?;
             let expected_end = offset
                 .checked_add(block_size)
                 .filter(|end| *end <= data.len())
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header block exceeds the object size".to_string()))?;
+                .ok_or_else(|| invalid("Avro header block exceeds the object size"))?;
             (block_count, Some(expected_end))
         } else {
-            let block_count = usize::try_from(block_count)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro header block count is invalid".to_string()))?;
+            let block_count = usize::try_from(block_count).map_err(|_| invalid("Avro header block count is invalid"))?;
             (block_count, None)
         };
         entry_count = entry_count
             .checked_add(block_count)
             .filter(|count| *count <= TABLE_MANIFEST_AVRO_MAX_HEADER_ENTRIES)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header has too many metadata entries".to_string()))?;
+            .ok_or_else(|| invalid("Avro header has too many metadata entries"))?;
         for _ in 0..block_count {
             let key = read_avro_bytes(data, &mut offset)?;
             let value = read_avro_bytes(data, &mut offset)?;
@@ -477,18 +456,16 @@ fn validate_avro_container(data: &[u8]) -> TableCatalogStoreResult<usize> {
             }
         }
         if expected_end.is_some_and(|expected_end| offset != expected_end) {
-            return Err(TableCatalogStoreError::Invalid(
-                "Avro header block size does not match its contents".to_string(),
-            ));
+            return Err(invalid("Avro header block size does not match its contents"));
         }
     }
     let marker_end = offset
         .checked_add(16)
         .filter(|end| *end <= data.len())
-        .ok_or_else(|| TableCatalogStoreError::Invalid("Avro container is missing its sync marker".to_string()))?;
+        .ok_or_else(|| invalid("Avro container is missing its sync marker"))?;
     let sync_marker: [u8; 16] = data[offset..marker_end]
         .try_into()
-        .map_err(|_| TableCatalogStoreError::Invalid("Avro container has an invalid sync marker".to_string()))?;
+        .map_err(|_| invalid("Avro container has an invalid sync marker"))?;
     offset = marker_end;
     let codec = match codec.unwrap_or(b"null") {
         b"null" => AvroContainerCodec::Null,
@@ -510,39 +487,38 @@ fn validate_avro_container(data: &[u8]) -> TableCatalogStoreResult<usize> {
         let block_count = usize::try_from(block_count)
             .ok()
             .filter(|count| *count > 0)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro data block count is invalid".to_string()))?;
+            .ok_or_else(|| invalid("Avro data block count is invalid"))?;
         record_count = record_count
             .checked_add(block_count)
             .filter(|count| *count <= TABLE_MANIFEST_AVRO_MAX_RECORDS)
             .ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!(
+                invalid(format!(
                     "Avro container exceeds the maximum record count of {TABLE_MANIFEST_AVRO_MAX_RECORDS}"
                 ))
             })?;
         let block_size = read_avro_long(data, &mut offset)?;
-        let block_size = usize::try_from(block_size)
-            .map_err(|_| TableCatalogStoreError::Invalid("Avro data block size is invalid".to_string()))?;
+        let block_size = usize::try_from(block_size).map_err(|_| invalid("Avro data block size is invalid"))?;
         let block_end = offset
             .checked_add(block_size)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro data block exceeds the object size".to_string()))?;
+            .ok_or_else(|| invalid("Avro data block exceeds the object size"))?;
         let block_marker_end = block_end
             .checked_add(16)
             .filter(|marker_end| *marker_end <= data.len())
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro data block exceeds the object size".to_string()))?;
+            .ok_or_else(|| invalid("Avro data block exceeds the object size"))?;
         let remaining_decoded_size = TABLE_MANIFEST_AVRO_MAX_DECODED_SIZE
             .checked_sub(decoded_size)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro decoded data exceeds the commit limit".to_string()))?;
+            .ok_or_else(|| invalid("Avro decoded data exceeds the commit limit"))?;
         let block_decoded_size = avro_block_decoded_size(codec, &data[offset..block_end], remaining_decoded_size)?;
         decoded_size = decoded_size
             .checked_add(block_decoded_size)
             .filter(|size| *size <= TABLE_MANIFEST_AVRO_MAX_DECODED_SIZE)
             .ok_or_else(|| {
-                TableCatalogStoreError::Invalid(format!(
+                invalid(format!(
                     "Avro decoded data exceeds the maximum size of {TABLE_MANIFEST_AVRO_MAX_DECODED_SIZE} bytes"
                 ))
             })?;
         if data[block_end..block_marker_end] != sync_marker {
-            return Err(TableCatalogStoreError::Invalid("Avro data block has an invalid sync marker".to_string()));
+            return Err(invalid("Avro data block has an invalid sync marker"));
         }
         offset = block_marker_end;
     }
@@ -555,42 +531,38 @@ fn avro_block_decoded_size(codec: AvroContainerCodec, block: &[u8], remaining_si
         AvroContainerCodec::Deflate => {
             let limit = remaining_size
                 .checked_add(1)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Avro decoded data size limit overflowed".to_string()))?;
-            let limit = u64::try_from(limit)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro decoded data size limit is invalid".to_string()))?;
+                .ok_or_else(|| invalid("Avro decoded data size limit overflowed"))?;
+            let limit = u64::try_from(limit).map_err(|_| invalid("Avro decoded data size limit is invalid"))?;
             let decoder = flate2::read::DeflateDecoder::new(block);
             let decoded_size = std::io::copy(&mut decoder.take(limit), &mut std::io::sink())
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to decompress Avro deflate block: {err}")))?;
-            usize::try_from(decoded_size)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro decoded data size is invalid".to_string()))
+                .map_err(|err| invalid(format!("failed to decompress Avro deflate block: {err}")))?;
+            usize::try_from(decoded_size).map_err(|_| invalid("Avro decoded data size is invalid"))
         }
         AvroContainerCodec::Snappy => {
             let data_end = block
                 .len()
                 .checked_sub(4)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Avro snappy block is missing its checksum".to_string()))?;
+                .ok_or_else(|| invalid("Avro snappy block is missing its checksum"))?;
             let decoded_size = snap::raw::decompress_len(&block[..data_end])
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to inspect Avro snappy block: {err}")))?;
+                .map_err(|err| invalid(format!("failed to inspect Avro snappy block: {err}")))?;
             if decoded_size > remaining_size {
-                return Err(TableCatalogStoreError::Invalid("Avro decoded data exceeds the commit limit".to_string()));
+                return Err(invalid("Avro decoded data exceeds the commit limit"));
             }
             Ok(decoded_size)
         }
         AvroContainerCodec::Zstandard => {
             let limit = remaining_size
                 .checked_add(1)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Avro decoded data size limit overflowed".to_string()))?;
-            let limit = u64::try_from(limit)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro decoded data size limit is invalid".to_string()))?;
+                .ok_or_else(|| invalid("Avro decoded data size limit overflowed"))?;
+            let limit = u64::try_from(limit).map_err(|_| invalid("Avro decoded data size limit is invalid"))?;
             let mut decoder = zstd::stream::read::Decoder::new(block)
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to decompress Avro zstandard block: {err}")))?;
+                .map_err(|err| invalid(format!("failed to decompress Avro zstandard block: {err}")))?;
             decoder
                 .window_log_max(AVRO_ZSTANDARD_MAX_WINDOW_LOG)
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to bound Avro zstandard window: {err}")))?;
+                .map_err(|err| invalid(format!("failed to bound Avro zstandard window: {err}")))?;
             let decoded_size = std::io::copy(&mut decoder.take(limit), &mut std::io::sink())
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to decompress Avro zstandard block: {err}")))?;
-            usize::try_from(decoded_size)
-                .map_err(|_| TableCatalogStoreError::Invalid("Avro decoded data size is invalid".to_string()))
+                .map_err(|err| invalid(format!("failed to decompress Avro zstandard block: {err}")))?;
+            usize::try_from(decoded_size).map_err(|_| invalid("Avro decoded data size is invalid"))
         }
     }
 }
@@ -598,34 +570,30 @@ fn avro_block_decoded_size(codec: AvroContainerCodec, block: &[u8], remaining_si
 fn read_avro_long(data: &[u8], offset: &mut usize) -> TableCatalogStoreResult<i64> {
     let mut raw = 0u64;
     for shift in (0..=63).step_by(7) {
-        let byte = *data
-            .get(*offset)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header is truncated".to_string()))?;
+        let byte = *data.get(*offset).ok_or_else(|| invalid("Avro header is truncated"))?;
         *offset = offset
             .checked_add(1)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header offset overflowed".to_string()))?;
+            .ok_or_else(|| invalid("Avro header offset overflowed"))?;
         if shift == 63 && byte & 0xfe != 0 {
-            return Err(TableCatalogStoreError::Invalid("Avro long is out of range".to_string()));
+            return Err(invalid("Avro long is out of range"));
         }
         raw |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
-            let magnitude =
-                i64::try_from(raw >> 1).map_err(|_| TableCatalogStoreError::Invalid("Avro long is out of range".to_string()))?;
+            let magnitude = i64::try_from(raw >> 1).map_err(|_| invalid("Avro long is out of range"))?;
             let sign = if raw & 1 == 0 { 0 } else { -1 };
             return Ok(magnitude ^ sign);
         }
     }
-    Err(TableCatalogStoreError::Invalid("Avro long is out of range".to_string()))
+    Err(invalid("Avro long is out of range"))
 }
 
 fn read_avro_bytes<'a>(data: &'a [u8], offset: &mut usize) -> TableCatalogStoreResult<&'a [u8]> {
     let length = read_avro_long(data, offset)?;
-    let length = usize::try_from(length)
-        .map_err(|_| TableCatalogStoreError::Invalid("Avro header byte string length is invalid".to_string()))?;
+    let length = usize::try_from(length).map_err(|_| invalid("Avro header byte string length is invalid"))?;
     let end = offset
         .checked_add(length)
         .filter(|end| *end <= data.len())
-        .ok_or_else(|| TableCatalogStoreError::Invalid("Avro header byte string is truncated".to_string()))?;
+        .ok_or_else(|| invalid("Avro header byte string is truncated"))?;
     let value = &data[*offset..end];
     *offset = end;
     Ok(value)
@@ -643,15 +611,13 @@ pub(crate) fn avro_record_field<'a>(value: &'a apache_avro::types::Value, name: 
 
 fn avro_record_format_version(schema: &apache_avro::Schema, v2_fields: &[&str], label: &str) -> TableCatalogStoreResult<u16> {
     let apache_avro::Schema::Record(record) = schema else {
-        return Err(TableCatalogStoreError::Invalid(format!("{label} Avro schema must be a record")));
+        return Err(invalid(format!("{label} Avro schema must be a record")));
     };
     let present = v2_fields.iter().filter(|field| record.lookup.contains_key(**field)).count();
     match present {
         0 => Ok(1),
         count if count == v2_fields.len() => Ok(2),
-        _ => Err(TableCatalogStoreError::Invalid(format!(
-            "{label} Avro schema contains an incomplete set of Iceberg v2 fields"
-        ))),
+        _ => Err(invalid(format!("{label} Avro schema contains an incomplete set of Iceberg v2 fields"))),
     }
 }
 
@@ -680,8 +646,8 @@ fn avro_nullable_non_negative_i32(
         apache_avro::types::Value::Null => Ok(None),
         apache_avro::types::Value::Int(value) => u64::try_from(*value)
             .map(Some)
-            .map_err(|_| TableCatalogStoreError::Invalid(format!("{label} field {field} must be a non-negative int"))),
-        _ => Err(TableCatalogStoreError::Invalid(format!("{label} field {field} must be a nullable int"))),
+            .map_err(|_| invalid(format!("{label} field {field} must be a non-negative int"))),
+        _ => Err(invalid(format!("{label} field {field} must be a nullable int"))),
     }
 }
 
@@ -697,8 +663,8 @@ fn avro_nullable_non_negative_i64(
         apache_avro::types::Value::Null => Ok(None),
         apache_avro::types::Value::Long(value) => u64::try_from(*value)
             .map(Some)
-            .map_err(|_| TableCatalogStoreError::Invalid(format!("{label} field {field} must be a non-negative long"))),
-        _ => Err(TableCatalogStoreError::Invalid(format!("{label} field {field} must be a nullable long"))),
+            .map_err(|_| invalid(format!("{label} field {field} must be a non-negative long"))),
+        _ => Err(invalid(format!("{label} field {field} must be a nullable long"))),
     }
 }
 

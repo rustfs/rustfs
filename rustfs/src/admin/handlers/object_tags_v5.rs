@@ -40,13 +40,20 @@ pub(super) struct ModifyObjectTagsV5Handler;
 static PROCESS: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
 
 pub(super) async fn edits_enabled(req: &AdminRequest, store: &ECStore) -> bool {
+    if crate::admin::route_table::is_object_api_path(req.uri().path()) {
+        return super::admin_v5::object_writes_available(req, store, "ModifyObjectTags").await;
+    }
     single_node_deployment(store) && deployment_methods(req, store).await.contains(&"ModifyObjectTags")
 }
 
 pub(super) fn tag_etag(bucket: &str, key: &str, revision: [u8; 32]) -> String {
+    scoped_etag(*PROCESS, bucket, key, revision)
+}
+
+pub(super) fn scoped_etag(scope: Uuid, bucket: &str, key: &str, revision: [u8; 32]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"rustfs.admin.v5.object-tags\0");
-    hash.update(PROCESS.as_bytes());
+    hash.update(scope.as_bytes());
     hash.update(revision);
     hash.update(bucket.as_bytes());
     hash.update([0]);
@@ -73,6 +80,8 @@ impl Entry {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Change {
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
     object: String,
     #[serde(default, deserialize_with = "present_version")]
     version_id: Option<String>,
@@ -154,6 +163,10 @@ impl Operation for ModifyObjectTagsV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let change: Change = read_json_body(&mut req).await?;
+        let management = crate::admin::route_table::is_object_api_path(req.uri().path());
+        if !management && change.revision.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
         let target = change.validate(bucket)?;
         let key = target.object.as_str();
         let version = target.version_id.as_deref();
@@ -194,6 +207,16 @@ impl Operation for ModifyObjectTagsV5Handler {
             return Err(s3_error!(ServiceUnavailable));
         }
         bind_tag_conditions(req.envelope_mut(), bucket, key, selector, &info)?;
+        let body_revision = management
+            .then(|| super::inspection_v5::revision(incarnation, key, &info))
+            .transpose()?;
+        if change
+            .revision
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != body_revision.as_ref())
+        {
+            return Err(s3_error!(PreconditionFailed));
+        }
         let revision = info.tag_revision(incarnation).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let receipt = Request::new(
             &req,
@@ -229,7 +252,8 @@ impl Operation for ModifyObjectTagsV5Handler {
         if let Some(value) = prior {
             return owned_json_response(StatusCode::OK, &value);
         }
-        if tag_etag(bucket, key, revision) != change.etag {
+        let scope = if management { store.id } else { *PROCESS };
+        if scoped_etag(scope, bucket, key, revision) != change.etag {
             return Err(etag_mismatch());
         }
         opts.expected_tag_revision = Some(revision);
@@ -272,7 +296,10 @@ impl Operation for ModifyObjectTagsV5Handler {
             }
         })?
         .ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let mut result = json!({"object":key, "etag":tag_etag(bucket, key, next), "tags":tags});
+        let mut result = json!({"object":key, "etag":scoped_etag(scope,bucket, key, next), "tags":tags});
+        if let Some(rev) = body_revision {
+            result["revision"] = json!(rev);
+        }
         if let Some(id) = actual_version.or(target.version_id) {
             result["versionId"] = json!(id);
         }

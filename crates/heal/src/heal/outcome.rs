@@ -16,6 +16,7 @@
 //! successful storage call supplies no authoritative repair receipt.
 
 use rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL;
+use rustfs_madmin::heal_commands::ReadQuorumFailureScope;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use uuid::Uuid;
@@ -114,6 +115,8 @@ pub struct HealTaskOutcome {
     pub objects: VecDeque<HealObjectOutcome>,
     pub objects_truncated: bool,
     #[serde(skip)]
+    pub(super) read_quorum_failure_scope: ReadQuorumFailureScope,
+    #[serde(skip)]
     retained_object_bytes: usize,
     #[serde(skip)]
     untraversable: bool,
@@ -168,6 +171,7 @@ impl<'de> Deserialize<'de> for HealTaskOutcome {
             counters: snapshot.counters,
             objects: snapshot.objects,
             objects_truncated: snapshot.objects_truncated,
+            read_quorum_failure_scope: ReadQuorumFailureScope::Unknown,
             retained_object_bytes,
             untraversable: snapshot.execution == HealExecutionOutcome::Aborted(HealAbortReason::Untraversable),
         })
@@ -296,6 +300,7 @@ impl HealTaskOutcome {
     }
 
     pub(crate) fn start(&mut self) {
+        self.read_quorum_failure_scope = ReadQuorumFailureScope::Unknown;
         if self.execution != HealExecutionOutcome::Aborted(HealAbortReason::Cancelled) {
             self.execution = HealExecutionOutcome::Running;
         }

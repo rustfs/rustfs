@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{LocalMutationTarget, NodeService};
+use super::{LocalMutationTarget, NodeService, parse_bucket_incarnation};
 use crate::storage::storage_api::rpc_consumer::node_service::contract::bucket::{
     BucketOptions, DeleteBucketOptions, MakeBucketOptions,
 };
@@ -24,7 +24,6 @@ use futures::future::BoxFuture;
 use rustfs_protos::proto_gen::node_service::*;
 use tonic::{Request, Response, Status};
 use tracing::debug;
-use uuid::Uuid;
 
 impl NodeService {
     pub(super) fn handle_delete_bucket_metadata<'a>(
@@ -87,10 +86,25 @@ impl NodeService {
                 }));
             };
 
-            match reload_bucket_metadata(store, &bucket).await {
+            match reload_bucket_metadata(store.clone(), &bucket).await {
                 Ok(()) => {
                     if scanner_maintenance_change {
                         rustfs_scanner::record_scanner_maintenance_change(&bucket);
+                    }
+                    // A table bucket's enablement activates its catalog only after every node
+                    // has finished the ordinary-bucket writes it admitted before the marker.
+                    if let Err(err) = crate::storage::authorization::drain_ordinary_bucket_writers_after_reload(
+                        &store,
+                        &bucket,
+                        crate::storage::storage_api::get_lock_acquire_timeout(),
+                    )
+                    .await
+                    {
+                        return Ok(Response::new(LoadBucketMetadataResponse {
+                            error_code: None,
+                            success: false,
+                            error_info: Some(err.to_string()),
+                        }));
                     }
                     Ok(Response::new(LoadBucketMetadataResponse {
                         error_code: None,
@@ -286,10 +300,7 @@ impl NodeService {
                     .heal_bucket_with_fence(&request.bucket, &options, &fenced_pools)
                     .await
             } else {
-                let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                    .ok()
-                    .filter(|id| !id.is_nil())
-                    .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+                let expected = parse_bucket_incarnation(&request.bucket_incarnation_id)?;
                 let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                     return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
                 };

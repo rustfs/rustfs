@@ -694,176 +694,108 @@ impl From<DiskError> for rustfs_protos::proto_gen::node_service::Error {
     }
 }
 
-impl From<serde_json::Error> for DiskError {
-    fn from(e: serde_json::Error) -> Self {
-        DiskError::other(e)
-    }
-}
+// Payloads need explicit reconstruction. All unit variants have a one-to-one
+// mapping regardless of declaration order.
+const IO_ERROR_CODE: u32 = 0x24;
+const REMOTE_CLIENT_UNAVAILABLE_CODE: u32 = 0x2B;
 
-impl From<rmp_serde::encode::Error> for DiskError {
-    fn from(e: rmp_serde::encode::Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp_serde::decode::Error> for DiskError {
-    fn from(e: rmp_serde::decode::Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::encode::ValueWriteError> for DiskError {
-    fn from(e: rmp::encode::ValueWriteError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::decode::ValueReadError> for DiskError {
-    fn from(e: rmp::decode::ValueReadError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<std::string::FromUtf8Error> for DiskError {
-    fn from(e: std::string::FromUtf8Error) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<rmp::decode::NumValueReadError> for DiskError {
-    fn from(e: rmp::decode::NumValueReadError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl From<tokio::task::JoinError> for DiskError {
-    fn from(e: tokio::task::JoinError) -> Self {
-        DiskError::other(e)
-    }
-}
-
-impl Clone for DiskError {
-    fn clone(&self) -> Self {
-        match self {
-            DiskError::Io(io_error) if self.is_conditional_file_not_committed() => DiskError::Io(
-                DiskError::conditional_file_not_committed(io::Error::new(io_error.kind(), io_error.to_string())),
-            ),
-            DiskError::Io(io_error) => {
-                if let Some(error) = Self::clone_rpc_status_io_error(io_error) {
-                    return DiskError::Io(error);
+macro_rules! disk_error_codes {
+    ($($variant:ident => $code:literal,)+) => {
+        impl Clone for DiskError {
+            fn clone(&self) -> Self {
+                match self {
+                    $(Self::$variant => Self::$variant,)+
+                    Self::Io(error) if self.is_conditional_file_not_committed() => Self::Io(
+                        Self::conditional_file_not_committed(io::Error::new(error.kind(), error.to_string())),
+                    ),
+                    Self::Io(error) => Self::Io(Self::clone_io_error(error)),
+                    Self::RemoteClientUnavailable(detail) => Self::RemoteClientUnavailable(detail.clone()),
                 }
-                DiskError::Io(
-                    Self::clone_dangling_delete_grace(io_error)
-                        .or_else(|| Self::clone_retired_marker_deferred(io_error))
-                        .or_else(|| Self::clone_storage_error_source(io_error))
-                        .or_else(|| rustfs_rio::clone_internode_http_io_error(io_error))
-                        .and_then(std::io::Error::into_inner)
-                        // The helper derives a kind from the source; Clone must retain the original outer kind.
-                        .map(|source| std::io::Error::new(io_error.kind(), source))
-                        .unwrap_or_else(|| std::io::Error::new(io_error.kind(), io_error.to_string())),
-                )
             }
-            DiskError::MaxVersionsExceeded => DiskError::MaxVersionsExceeded,
-            DiskError::Unexpected => DiskError::Unexpected,
-            DiskError::CorruptedFormat => DiskError::CorruptedFormat,
-            DiskError::CorruptedBackend => DiskError::CorruptedBackend,
-            DiskError::UnformattedDisk => DiskError::UnformattedDisk,
-            DiskError::InconsistentDisk => DiskError::InconsistentDisk,
-            DiskError::UnsupportedDisk => DiskError::UnsupportedDisk,
-            DiskError::DiskFull => DiskError::DiskFull,
-            DiskError::DiskNotDir => DiskError::DiskNotDir,
-            DiskError::DiskNotFound => DiskError::DiskNotFound,
-            DiskError::DiskOngoingReq => DiskError::DiskOngoingReq,
-            DiskError::DriveIsRoot => DiskError::DriveIsRoot,
-            DiskError::FaultyRemoteDisk => DiskError::FaultyRemoteDisk,
-            DiskError::FaultyDisk => DiskError::FaultyDisk,
-            DiskError::DiskAccessDenied => DiskError::DiskAccessDenied,
-            DiskError::FileNotFound => DiskError::FileNotFound,
-            DiskError::FileVersionNotFound => DiskError::FileVersionNotFound,
-            DiskError::TooManyOpenFiles => DiskError::TooManyOpenFiles,
-            DiskError::FileNameTooLong => DiskError::FileNameTooLong,
-            DiskError::VolumeExists => DiskError::VolumeExists,
-            DiskError::IsNotRegular => DiskError::IsNotRegular,
-            DiskError::PathNotFound => DiskError::PathNotFound,
-            DiskError::VolumeNotFound => DiskError::VolumeNotFound,
-            DiskError::VolumeNotEmpty => DiskError::VolumeNotEmpty,
-            DiskError::VolumeAccessDenied => DiskError::VolumeAccessDenied,
-            DiskError::FileAccessDenied => DiskError::FileAccessDenied,
-            DiskError::FileCorrupt => DiskError::FileCorrupt,
-            DiskError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
-            DiskError::BitrotHashAlgoInvalid => DiskError::BitrotHashAlgoInvalid,
-            DiskError::CrossDeviceLink => DiskError::CrossDeviceLink,
-            DiskError::LessData => DiskError::LessData,
-            DiskError::MoreData => DiskError::MoreData,
-            DiskError::OutdatedXLMeta => DiskError::OutdatedXLMeta,
-            DiskError::PartMissingOrCorrupt => DiskError::PartMissingOrCorrupt,
-            DiskError::NoHealRequired => DiskError::NoHealRequired,
-            DiskError::MethodNotAllowed => DiskError::MethodNotAllowed,
-            DiskError::ConditionalDeleteConflict => DiskError::ConditionalDeleteConflict,
-            DiskError::GuardedDeleteUnsupported => DiskError::GuardedDeleteUnsupported,
-            DiskError::DeleteRecoveryWorkLimit => DiskError::DeleteRecoveryWorkLimit,
-            DiskError::ErasureWriteQuorum => DiskError::ErasureWriteQuorum,
-            DiskError::ErasureReadQuorum => DiskError::ErasureReadQuorum,
-            DiskError::ShortWrite => DiskError::ShortWrite,
-            DiskError::SourceStalled => DiskError::SourceStalled,
-            DiskError::Timeout => DiskError::Timeout,
-            DiskError::InvalidPath => DiskError::InvalidPath,
-            DiskError::RemoteClientUnavailable(detail) => DiskError::RemoteClientUnavailable(detail.clone()),
         }
-    }
+
+        impl DiskError {
+            pub fn to_u32(&self) -> u32 {
+                match self {
+                    $(Self::$variant => $code,)+
+                    Self::Io(_) => IO_ERROR_CODE,
+                    Self::RemoteClientUnavailable(_) => REMOTE_CLIENT_UNAVAILABLE_CODE,
+                }
+            }
+
+            pub fn from_u32(error: u32) -> Option<Self> {
+                match error {
+                    $($code => Some(Self::$variant),)+
+                    IO_ERROR_CODE => Some(Self::Io(io::Error::other(String::new()))),
+                    REMOTE_CLIENT_UNAVAILABLE_CODE => Some(Self::RemoteClientUnavailable(String::new())),
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+disk_error_codes! {
+    MaxVersionsExceeded => 0x01,
+    Unexpected => 0x02,
+    CorruptedFormat => 0x03,
+    CorruptedBackend => 0x04,
+    UnformattedDisk => 0x05,
+    InconsistentDisk => 0x06,
+    UnsupportedDisk => 0x07,
+    DiskFull => 0x08,
+    DiskNotDir => 0x09,
+    DiskNotFound => 0x0A,
+    DiskOngoingReq => 0x0B,
+    DriveIsRoot => 0x0C,
+    FaultyRemoteDisk => 0x0D,
+    FaultyDisk => 0x0E,
+    DiskAccessDenied => 0x0F,
+    FileNotFound => 0x10,
+    FileVersionNotFound => 0x11,
+    TooManyOpenFiles => 0x12,
+    FileNameTooLong => 0x13,
+    VolumeExists => 0x14,
+    IsNotRegular => 0x15,
+    PathNotFound => 0x16,
+    VolumeNotFound => 0x17,
+    VolumeNotEmpty => 0x18,
+    VolumeAccessDenied => 0x19,
+    FileAccessDenied => 0x1A,
+    FileCorrupt => 0x1B,
+    BitrotHashAlgoInvalid => 0x1C,
+    CrossDeviceLink => 0x1D,
+    LessData => 0x1E,
+    MoreData => 0x1F,
+    OutdatedXLMeta => 0x20,
+    PartMissingOrCorrupt => 0x21,
+    NoHealRequired => 0x22,
+    MethodNotAllowed => 0x23,
+    ErasureWriteQuorum => 0x25,
+    ErasureReadQuorum => 0x26,
+    ShortWrite => 0x27,
+    SourceStalled => 0x28,
+    Timeout => 0x29,
+    InvalidPath => 0x2A,
+    ConditionalDeleteConflict => 0x2C,
+    GuardedDeleteUnsupported => 0x2D,
+    DeleteRecoveryWorkLimit => 0x2E,
+    MetadataGenerationSplit => 0x2F,
 }
 
 impl DiskError {
-    pub fn to_u32(&self) -> u32 {
-        match self {
-            DiskError::MaxVersionsExceeded => 0x01,
-            DiskError::Unexpected => 0x02,
-            DiskError::CorruptedFormat => 0x03,
-            DiskError::CorruptedBackend => 0x04,
-            DiskError::UnformattedDisk => 0x05,
-            DiskError::InconsistentDisk => 0x06,
-            DiskError::UnsupportedDisk => 0x07,
-            DiskError::DiskFull => 0x08,
-            DiskError::DiskNotDir => 0x09,
-            DiskError::DiskNotFound => 0x0A,
-            DiskError::DiskOngoingReq => 0x0B,
-            DiskError::DriveIsRoot => 0x0C,
-            DiskError::FaultyRemoteDisk => 0x0D,
-            DiskError::FaultyDisk => 0x0E,
-            DiskError::DiskAccessDenied => 0x0F,
-            DiskError::FileNotFound => 0x10,
-            DiskError::FileVersionNotFound => 0x11,
-            DiskError::TooManyOpenFiles => 0x12,
-            DiskError::FileNameTooLong => 0x13,
-            DiskError::VolumeExists => 0x14,
-            DiskError::IsNotRegular => 0x15,
-            DiskError::PathNotFound => 0x16,
-            DiskError::VolumeNotFound => 0x17,
-            DiskError::VolumeNotEmpty => 0x18,
-            DiskError::VolumeAccessDenied => 0x19,
-            DiskError::FileAccessDenied => 0x1A,
-            DiskError::FileCorrupt => 0x1B,
-            DiskError::BitrotHashAlgoInvalid => 0x1C,
-            DiskError::CrossDeviceLink => 0x1D,
-            DiskError::LessData => 0x1E,
-            DiskError::MoreData => 0x1F,
-            DiskError::OutdatedXLMeta => 0x20,
-            DiskError::PartMissingOrCorrupt => 0x21,
-            DiskError::NoHealRequired => 0x22,
-            DiskError::MethodNotAllowed => 0x23,
-            DiskError::Io(_) => 0x24,
-            DiskError::ErasureWriteQuorum => 0x25,
-            DiskError::ErasureReadQuorum => 0x26,
-            DiskError::ShortWrite => 0x27,
-            DiskError::SourceStalled => 0x28,
-            DiskError::Timeout => 0x29,
-            DiskError::InvalidPath => 0x2A,
-            DiskError::RemoteClientUnavailable(_) => 0x2B,
-            DiskError::ConditionalDeleteConflict => 0x2C,
-            DiskError::GuardedDeleteUnsupported => 0x2D,
-            DiskError::DeleteRecoveryWorkLimit => 0x2E,
-            DiskError::MetadataGenerationSplit => 0x2F,
+    fn clone_io_error(error: &io::Error) -> io::Error {
+        if let Some(status) = Self::clone_rpc_status_io_error(error) {
+            return status;
         }
+        Self::clone_dangling_delete_grace(error)
+            .or_else(|| Self::clone_retired_marker_deferred(error))
+            .or_else(|| Self::clone_storage_error_source(error))
+            .or_else(|| rustfs_rio::clone_internode_http_io_error(error))
+            .and_then(io::Error::into_inner)
+            // The helper derives a kind from the source. Clone must retain the original outer kind.
+            .map(|source| io::Error::new(error.kind(), source))
+            .unwrap_or_else(|| io::Error::new(error.kind(), error.to_string()))
     }
 
     /// Encode a disk reply for a peer. The metadata split identifier is local
@@ -873,59 +805,6 @@ impl DiskError {
         match self {
             Self::MetadataGenerationSplit => Self::FileCorrupt.to_u32(),
             _ => self.to_u32(),
-        }
-    }
-
-    pub fn from_u32(error: u32) -> Option<Self> {
-        match error {
-            0x01 => Some(DiskError::MaxVersionsExceeded),
-            0x02 => Some(DiskError::Unexpected),
-            0x03 => Some(DiskError::CorruptedFormat),
-            0x04 => Some(DiskError::CorruptedBackend),
-            0x05 => Some(DiskError::UnformattedDisk),
-            0x06 => Some(DiskError::InconsistentDisk),
-            0x07 => Some(DiskError::UnsupportedDisk),
-            0x08 => Some(DiskError::DiskFull),
-            0x09 => Some(DiskError::DiskNotDir),
-            0x0A => Some(DiskError::DiskNotFound),
-            0x0B => Some(DiskError::DiskOngoingReq),
-            0x0C => Some(DiskError::DriveIsRoot),
-            0x0D => Some(DiskError::FaultyRemoteDisk),
-            0x0E => Some(DiskError::FaultyDisk),
-            0x0F => Some(DiskError::DiskAccessDenied),
-            0x10 => Some(DiskError::FileNotFound),
-            0x11 => Some(DiskError::FileVersionNotFound),
-            0x12 => Some(DiskError::TooManyOpenFiles),
-            0x13 => Some(DiskError::FileNameTooLong),
-            0x14 => Some(DiskError::VolumeExists),
-            0x15 => Some(DiskError::IsNotRegular),
-            0x16 => Some(DiskError::PathNotFound),
-            0x17 => Some(DiskError::VolumeNotFound),
-            0x18 => Some(DiskError::VolumeNotEmpty),
-            0x19 => Some(DiskError::VolumeAccessDenied),
-            0x1A => Some(DiskError::FileAccessDenied),
-            0x1B => Some(DiskError::FileCorrupt),
-            0x1C => Some(DiskError::BitrotHashAlgoInvalid),
-            0x1D => Some(DiskError::CrossDeviceLink),
-            0x1E => Some(DiskError::LessData),
-            0x1F => Some(DiskError::MoreData),
-            0x20 => Some(DiskError::OutdatedXLMeta),
-            0x21 => Some(DiskError::PartMissingOrCorrupt),
-            0x22 => Some(DiskError::NoHealRequired),
-            0x23 => Some(DiskError::MethodNotAllowed),
-            0x24 => Some(DiskError::Io(std::io::Error::other(String::new()))),
-            0x25 => Some(DiskError::ErasureWriteQuorum),
-            0x26 => Some(DiskError::ErasureReadQuorum),
-            0x27 => Some(DiskError::ShortWrite),
-            0x28 => Some(DiskError::SourceStalled),
-            0x29 => Some(DiskError::Timeout),
-            0x2A => Some(DiskError::InvalidPath),
-            0x2B => Some(DiskError::RemoteClientUnavailable(String::new())),
-            0x2C => Some(DiskError::ConditionalDeleteConflict),
-            0x2D => Some(DiskError::GuardedDeleteUnsupported),
-            0x2E => Some(DiskError::DeleteRecoveryWorkLimit),
-            0x2F => Some(DiskError::MetadataGenerationSplit),
-            _ => None,
         }
     }
 }

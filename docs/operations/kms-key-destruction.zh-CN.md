@@ -42,10 +42,10 @@
 
 ## 第一步：计划删除
 
-`DELETE /rustfs/admin/v3/kms/keys/delete` 携带指名 `key_id` 的 JSON 请求体，把 `Enabled` 或 `Disabled` 的密钥置为 `PendingDeletion`，并记录截止时间。
+先用 `rc admin kms key status local "$KEY_ID" --impact` 核对引用，再用 `rc admin kms key delete local "$KEY_ID" --pending-window-days 30` 计划删除。确认前核对别名、密钥和等待期。密钥从 `Enabled` 或 `Disabled` 转为 `PendingDeletion`。
 
-- `pending_window_in_days` 设定等待期，必须在 7 到 30 天之间，默认 30 天；超出范围以 `400` 拒绝。
-- 响应携带 `deletion_date`（此时间之后密钥才有资格被销毁）和 `impact`（当时发现的配置引用）。
+- `--pending-window-days` 允许 7 到 30 天。当前 `rc` 省略该参数时使用 7 天。
+- 检查 `deleteTime` 和 `impact`，记录截止时间及仍引用该密钥的配置。
 - 允许对仍被配置引用的密钥计划删除。这不销毁任何东西，而且在真正销毁之前会重新检查引用。请把非空的 `impact` 当作截止时间之前需要清理的事项清单。
 - 对已处于 `PendingDeletion` 的密钥再次计划删除会以 `400` 拒绝；要修改截止时间请先取消。
 
@@ -53,7 +53,7 @@
 
 ## 第二步：取消，或等待期届满
 
-`POST /rustfs/admin/v3/kms/keys/cancel-deletion` 把 `PendingDeletion` 的密钥恢复为 `Enabled` 并清除截止时间。在密钥被销毁之前的任何时刻都有效；销毁一旦开始即失败。
+销毁开始前，可用 `rc admin kms key cancel-deletion local "$KEY_ID"` 将待删除的密钥恢复为 `Enabled` 并清除截止时间。销毁开始后无法取消。
 
 如果截止时间已过而没有取消，后台清扫会销毁密钥。清扫在每个节点上大约每分钟运行一次，无需运维介入，可以并发运行，也可以在重启后重复运行。对每把到期的密钥，它都会重新检查当时的配置引用和密钥状态：
 
@@ -63,15 +63,15 @@
 
 ## 加急销毁
 
-当等不到截止时间时——擦除期限将至、泄露已确认——可以按请求销毁一把已处于 `PendingDeletion` 的密钥，无需等待其截止时间。同一个 `DELETE` 路由接受 `force_immediate: true`。
+加急销毁只适用于处于 `PendingDeletion` 的密钥。先复核引用和审批记录，再通过 `rc admin kms key delete --help` 核对 `--immediate` 的条件。加急销毁不可撤销。
 
 除非以下条件全部满足，否则加急销毁会被拒绝：
 
 | 条件 | 不满足时 |
 | --- | --- |
 | 服务端以 `RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION=true` 运行 | `400` |
-| 请求使用 JSON 请求体；不接受查询字符串形式 | `400` |
-| `confirm_key_id` 与 `key_id` 完全一致 | `400` |
+| 请求使用当前密钥版本，过期后需重新核对 | 冲突时停止操作 |
+| `--confirm-key-id` 与目标密钥标识完全一致 | 确认不匹配时拒绝 |
 | 密钥已处于 `PendingDeletion` | `400`；请先计划删除 |
 | 没有任何桶的默认加密配置指名该密钥，且它不是 KMS 服务默认密钥 | `409 Conflict` |
 | 后端支持物理删除密钥 | `501` |

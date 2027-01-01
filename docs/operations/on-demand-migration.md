@@ -59,59 +59,30 @@ The order on a GET miss is fixed: local read → replication read-proxy → on-d
 
 ## Enabling a source
 
-Admin requests are SigV4-signed like any S3 request; the examples use [`awscurl`](https://github.com/okigan/awscurl) with the deployment's admin credentials. The routes and their authorization are pinned in `docs/architecture/admin-route-action-snapshot.md`.
+Configure a management endpoint on the destination alias before starting. Use `rc admin bucket migration set --help` to review source options. Supply the source secret through the hidden prompt or `RC_ODM_SECRET_KEY`, keeping it out of command history. Restrict the source credential to the reads described below.
 
-| Route | Action | Notes |
+| Command | Action | Behavior |
 |---|---|---|
-| `PUT /rustfs/admin/v3/on-demand-migration/{bucket}` | `admin:SetBucketOnDemandMigration` | Requires the module switch and the server license; validates, probes the source, then saves |
-| `PUT /rustfs/admin/v3/on-demand-migration/{bucket}?dry-run=true` | `admin:SetBucketOnDemandMigration` | Same validation and probe, saves nothing (`updated_at` is `null`) |
-| `GET /rustfs/admin/v3/on-demand-migration/{bucket}` | `admin:GetBucketOnDemandMigration` | Returns the redacted config; `NoSuchConfiguration` (404) when unset |
-| `GET /rustfs/admin/v3/on-demand-migration/{bucket}/status` | `admin:GetBucketOnDemandMigration` | Switch state plus this node's runtime snapshot |
-| `DELETE /rustfs/admin/v3/on-demand-migration/{bucket}` | `admin:SetBucketOnDemandMigration` | Idempotent, answers 204; already-pulled objects stay in place |
+| `rc admin bucket migration set` | `admin:SetBucketOnDemandMigration` | Validate the source and save the configuration. The module switch and license must permit it. |
+| `rc admin bucket migration set --dry-run` | `admin:SetBucketOnDemandMigration` | Run validation and probe the source without committing a change. |
+| `rc admin bucket migration get` | `admin:GetBucketOnDemandMigration` | Read the saved settings with credentials redacted. |
+| `rc admin bucket migration status` | `admin:GetBucketOnDemandMigration` | Read the switch and runtime state of the responding node. |
+| `rc admin bucket migration rm` | `admin:SetBucketOnDemandMigration` | Remove the source mapping. Already copied objects remain in the destination. |
 
-Validate first, with `dry-run`, so a bad endpoint or a wrong key never reaches bucket metadata:
-
-```bash
-cat > /tmp/odm.json <<'JSON'
-{
-  "source": {
-    "provider": "minio",
-    "endpoint": "https://source.example.com:9000",
-    "region": "us-east-1",
-    "bucket": "legacy-photos",
-    "credentials": { "access_key": "AKIA…", "secret_key": "REDACTED" }
-  },
-  "filter": { "source_prefix": "photos/" },
-  "policy": { "inline_max_bytes": 16777216, "max_concurrent_pulls": 8 }
-}
-JSON
-
-awscurl --service s3 --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" --secret_key "$RUSTFS_SECRET_KEY" \
-  --request PUT --header 'Content-Type: application/json' \
-  --data "$(cat /tmp/odm.json)" \
-  "http://<host>:9000/rustfs/admin/v3/on-demand-migration/photos?dry-run=true"
-```
-
-The response echoes the **redacted** config (`secret_key` and `session_token` become `REDACTED`) and a probe summary: `reachable` (the source answered `HeadBucket`), `listable` (a one-key `ListObjectsV2` succeeded) and `sample_key` (the first key that listing returned, absent for an empty source). Repeat the call without `?dry-run=true` to save it; the handler then fans a metadata reload out to the peers so the whole cluster picks the source up without waiting for the refresh loop.
+The example uses destination `local/photos` and an S3-compatible source. Set `SOURCE_ACCESS_KEY` to the restricted source identity and replace the example endpoint, region and bucket. Review the dry run before saving.
 
 ```bash
-# Read the saved configuration back
-awscurl --service s3 --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" --secret_key "$RUSTFS_SECRET_KEY" \
-  "http://<host>:9000/rustfs/admin/v3/on-demand-migration/photos"
-
-# Per-node runtime status (breaker, counters, queue, last source error)
-awscurl --service s3 --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" --secret_key "$RUSTFS_SECRET_KEY" \
-  "http://<host>:9000/rustfs/admin/v3/on-demand-migration/photos/status"
-
-# Stop consulting the source; pulled objects stay
-awscurl --service s3 --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" --secret_key "$RUSTFS_SECRET_KEY" \
-  --request DELETE \
-  "http://<host>:9000/rustfs/admin/v3/on-demand-migration/photos"
+rc admin bucket migration set local/photos --provider minio --endpoint https://source.example.com:9000 --region us-east-1 --source-bucket legacy-photos --source-prefix photos/ --access-key "$SOURCE_ACCESS_KEY" --dry-run
 ```
+
+After verification, repeat the command without `--dry-run`. Check the saved source and the current node’s runtime state.
+
+```bash
+rc admin bucket migration get local/photos
+rc admin bucket migration status local/photos
+```
+
+To retire the mapping after validating the destination, use `rc admin bucket migration rm local/photos`.
 
 Setting `"enabled": false` in the config has the same read-path effect as deleting it (the runtime tears the bucket state down) while keeping the source, credentials and policy on record for a later re-enable.
 
