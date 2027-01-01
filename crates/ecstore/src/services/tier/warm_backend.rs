@@ -1470,52 +1470,37 @@ pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBack
 pub(crate) async fn new_transition_candidate_reconciler(
     tier: &TierConfig,
 ) -> Result<Option<Box<dyn TransitionCandidateReconciler + Send + Sync + 'static>>, AdminError> {
+    fn reconciler_error(err: std::io::Error) -> AdminError {
+        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
+        admin_err.message = err.to_string();
+        admin_err
+    }
+
     async move {
         let reconciler: Box<dyn TransitionCandidateReconciler + Send + Sync + 'static> = match tier.tier_type {
             TierType::Azure if tier.is_native_azure() => Box::new(
-                WarmBackendAzureBlob::new(tier.azure.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?).map_err(
-                    |err| {
-                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                        admin_err.message = err.to_string();
-                        admin_err
-                    },
-                )?,
+                WarmBackendAzureBlob::new(tier.azure.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?)
+                    .map_err(reconciler_error)?,
             ),
             TierType::S3 => Box::new(
                 WarmBackendS3::new(tier.s3.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
                     .await
-                    .map_err(|err| {
-                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                        admin_err.message = err.to_string();
-                        admin_err
-                    })?,
+                    .map_err(reconciler_error)?,
             ),
             TierType::MinIO => Box::new(
                 WarmBackendMinIO::new(tier.minio.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
                     .await
-                    .map_err(|err| {
-                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                        admin_err.message = err.to_string();
-                        admin_err
-                    })?,
+                    .map_err(reconciler_error)?,
             ),
             TierType::RustFS => Box::new(
                 WarmBackendRustFS::new(tier.rustfs.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
                     .await
-                    .map_err(|err| {
-                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                        admin_err.message = err.to_string();
-                        admin_err
-                    })?,
+                    .map_err(reconciler_error)?,
             ),
             TierType::R2 => Box::new(
                 WarmBackendR2::new(tier.r2.as_ref().ok_or_else(|| ERR_TIER_INVALID_CONFIG.clone())?, &tier.name)
                     .await
-                    .map_err(|err| {
-                        let mut admin_err = ERR_TIER_INVALID_CONFIG.clone();
-                        admin_err.message = err.to_string();
-                        admin_err
-                    })?,
+                    .map_err(reconciler_error)?,
             ),
             _ => return Ok(None),
         };
