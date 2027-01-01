@@ -3119,27 +3119,10 @@ mod tests {
             .await?;
         assert_eq!(held.content_length(), Some(4));
 
-        target.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tagging_reads_leave_an_unrequested_version_out_only_when_enabled() -> Result<(), BoxError> {
-        let target = FakeS3Target::start().await?;
-        target.create_bucket("target-bucket");
-        let client = client(&target);
-        let put = client
-            .put_object()
-            .bucket("target-bucket")
-            .key("key")
-            .body(ByteStream::from_static(b"body"))
-            .send()
-            .await?;
+        // The other switch for reads: a tagging answer leaves out a version that the request does not name.
         let version = put.version_id().expect("PUT must return a version");
         let tagging = || client.get_object_tagging().bucket("target-bucket").key("key");
-
         assert_eq!(tagging().send().await?.version_id(), Some(version));
-
         target.omit_unrequested_tagging_version(true);
         assert_eq!(tagging().send().await?.version_id(), None);
         assert_eq!(tagging().version_id(version).send().await?.version_id(), Some(version));
