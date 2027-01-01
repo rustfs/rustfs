@@ -388,10 +388,18 @@ fn validate_delete_recovery_inspection(
     Ok(())
 }
 
-fn snapshot_lease_token_from_response(response: SnapshotLeaseResponse) -> Result<SnapshotLeaseToken> {
-    if !response.success {
-        return Err(response.error.unwrap_or_default().into());
+// Preserve success precedence and the fallback for missing errors on legacy replies.
+// Format-control writes require a consistent acknowledgement.
+fn legacy_disk_reply_status(success: bool, error: Option<NodeRpcError>) -> Result<()> {
+    if success {
+        Ok(())
+    } else {
+        Err(error.unwrap_or_default().into())
     }
+}
+
+fn snapshot_lease_token_from_response(response: SnapshotLeaseResponse) -> Result<SnapshotLeaseToken> {
+    legacy_disk_reply_status(response.success, response.error)?;
     if response.protocol_version != SNAPSHOT_LEASE_PROTOCOL_VERSION {
         return Err(Error::other("remote snapshot lease protocol is incompatible"));
     }
@@ -2742,9 +2750,7 @@ impl RemoteDisk {
 
                 let response = client.rename_file(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 if durable && !response.durability_applied {
                     return Err(DiskError::MethodNotAllowed);
@@ -5591,11 +5597,7 @@ impl RemoteDisk {
                 }
                 .into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -5804,9 +5806,7 @@ impl DiskAPI for RemoteDisk {
                 });
                 crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &canonical).map_err(Error::other)?;
                 let response = client.disk_info(request).await?.into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
                 if response.disk_info.len() > MULTIPART_INDEX_RPC_MAX_BYTES {
                     return Err(DiskError::FileCorrupt);
                 }
@@ -5957,11 +5957,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.make_volume(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -5985,11 +5981,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.make_volumes(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6009,9 +6001,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.list_volumes(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 let infos = decode_volume_infos(response.volume_infos)?;
 
@@ -6038,9 +6028,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.stat_volume(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 let volume_info = serde_json::from_str::<VolumeInfo>(&response.volume_info)?;
 
@@ -6069,11 +6057,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.delete_volume(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6176,13 +6160,7 @@ impl DiskAPI for RemoteDisk {
                 }
                 .into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                // let raw_file_info = serde_json::from_str::<RawFileInfo>(&response.raw_file_info)?;
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6276,11 +6254,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.delete_paths(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6357,10 +6331,7 @@ impl DiskAPI for RemoteDisk {
                     client.release_snapshot_lease(request).await?
                 }
                 .into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6412,11 +6383,7 @@ impl DiskAPI for RemoteDisk {
                     }
                 };
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6490,11 +6457,7 @@ impl DiskAPI for RemoteDisk {
                     }
                 };
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_max_timeout_duration(),
         )
@@ -6668,9 +6631,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.read_xl(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 let raw_file_info =
                     decode_msgpack_or_json::<RawFileInfo>(&response.raw_file_info_bin, &response.raw_file_info, "RawFileInfo")?;
@@ -6750,9 +6711,7 @@ impl DiskAPI for RemoteDisk {
                         }
                     })?
                     .into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
                 rustfs_protos::decode_pool_meta_native_recovery_payload(&response.payload).map_err(Error::other)
             },
             get_max_timeout_duration(),
@@ -6822,9 +6781,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.list_dir(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 Ok(response.volumes)
             },
@@ -7098,11 +7055,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.rename_part(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_drive_metadata_timeout(),
         )
@@ -7136,10 +7089,7 @@ impl DiskAPI for RemoteDisk {
                 attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.prepare_part_transaction(request).await?.into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_drive_metadata_timeout(),
         )
@@ -7443,10 +7393,7 @@ impl DiskAPI for RemoteDisk {
                 attach_mutation_body_digest(&mut request, canonical_body, OP)?;
 
                 let response = client.settle_part_transaction(request).await?.into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
-                Ok(())
+                legacy_disk_reply_status(response.success, response.error)
             },
             get_drive_metadata_timeout(),
         )
@@ -7478,9 +7425,7 @@ impl DiskAPI for RemoteDisk {
                 });
 
                 let response = client.read_parts(request).await?.into_inner();
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 let read_parts_resp = rmp_serde::from_slice::<Vec<ObjectPartInfo>>(&response.object_part_infos)?;
 
@@ -7508,9 +7453,7 @@ impl DiskAPI for RemoteDisk {
 
                 let response = client.check_parts(request).await?.into_inner();
 
-                if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
-                }
+                legacy_disk_reply_status(response.success, response.error)?;
 
                 let check_parts_resp = serde_json::from_str::<CheckPartsResp>(&response.check_parts_resp)?;
 
