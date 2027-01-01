@@ -7676,8 +7676,11 @@ fn apply_older_group_member_change<'a>(
         };
         let superseded = |entity: String| iam_deletion_mark(marks, &[entity]).is_some_and(|mark| mark > incoming);
         let mut verdict = IamItemVerdict::SkipStale;
-        // The time of the item is that of the whole group and says nothing about the status.
-        if let Some(changed_at) = item.status_changed_at.and_then(group_time)
+        // The time of the item is that of the whole group and says nothing about the status. An older version names no other
+        // one. It counts for a group that was disabled there, or that would stay open here.
+        let disables = item.member_added_at.is_none() && !update.is_remove && matches!(update.status, GroupStatus::Disabled);
+        let status_changed_at = item.status_changed_at.and_then(group_time).or(disables.then_some(incoming));
+        if let Some(changed_at) = status_changed_at
             && iam_marks_cover(marks, changed_at)
             && iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]).is_none_or(|mark| changed_at > mark)
             // Without a mark a node of an older version may have set the status here since. Then the group must not be opened.

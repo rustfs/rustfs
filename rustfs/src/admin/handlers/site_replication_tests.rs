@@ -892,6 +892,44 @@ async fn durable_iam_state_group_changes_after_the_deletion_of_a_user_from_a_fas
     clear_seeded_state().await;
 }
 
+/// The deletion of a user from a site whose clock is ahead gave the group a later time than a site of an older version has when
+/// it disables the group. That site does not say when it set the status, and does not send the change again.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_group_disabled_by_an_older_version_does_not_stay_open() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc();
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let request = || Some(user_req("older-version-secret-123", rustfs_madmin::AccountStatus::Enabled));
+    let (user, member, group) = ("sr-older-version-user", "sr-older-version-member", "sr-older-version-group");
+    for item in [
+        sr_user_item(user, request(), at(60)),
+        sr_user_item(member, request(), at(0)),
+        sr_group_item(group, &[user, member], false, at(0)),
+        sr_user_item(user, None, at(61)),
+    ] {
+        apply_iam_item(item).await.expect("record");
+    }
+    let status = |status, minutes| sr_group_item_with_status(group, &[], false, status, at(minutes));
+    let mut enabled = status(GroupStatus::Enabled, 10);
+    stamp_group_change(&mut enabled);
+
+    for (change, expected, reason) in [
+        (status(GroupStatus::Disabled, 5), "disabled", "disabled by the older version"),
+        (status(GroupStatus::Enabled, 6), "disabled", "its enable names no time"),
+        (enabled, "enabled", "enabled after that"),
+        (status(GroupStatus::Disabled, 8), "enabled", "disabled before that"),
+    ] {
+        apply_iam_item(change).await.expect("status");
+        let info = iam.get_group_info(group).await.expect("group");
+        assert_eq!(info.status, expected, "{reason}");
+        assert_eq!((info.members, info.update_at), (vec![member.to_string()], Some(at(61))), "{reason}");
+    }
+    clear_seeded_state().await;
+}
+
 /// Two sites change one record at the same time, and each receives the change of the other one. The removal wins on both.
 #[tokio::test]
 #[serial]
