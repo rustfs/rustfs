@@ -70,9 +70,15 @@ pub(crate) mod capacity {
 }
 
 pub(crate) mod data_usage {
+    #[cfg(test)]
     use std::sync::Arc;
 
-    pub(crate) use crate::storage::storage_api::ecstore_data_usage::quota_object_size;
+    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{
+        BucketUsagePendingReason, BucketUsageStatus, load_admin_data_usage_with_memory_overlay,
+        load_bucket_usage_certification_from_backend_cached, quota_object_size, record_bucket_delete_marker_memory,
+        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
+        record_bucket_object_write_unknown_previous_memory,
+    };
 
     #[cfg(test)]
     pub(crate) fn apply_bucket_usage_memory_overlay<'a>(
@@ -80,31 +86,6 @@ pub(crate) mod data_usage {
     ) -> super::BoxFuture<'a, ()> {
         Box::pin(async move {
             crate::storage::storage_api::ecstore_data_usage::apply_bucket_usage_memory_overlay(data_usage_info).await;
-        })
-    }
-
-    pub(crate) fn load_admin_data_usage_with_memory_overlay(
-        store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
-        })
-    }
-
-    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{BucketUsagePendingReason, BucketUsageStatus};
-
-    pub(crate) fn load_bucket_usage_certification_from_backend_cached<'a>(
-        store: Arc<crate::storage::storage_api::ECStore>,
-        bucket: &'a str,
-        incarnation: uuid::Uuid,
-    ) -> super::BoxFuture<'a, Result<BucketUsageStatus, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_bucket_usage_certification_from_backend_cached(
-                store,
-                bucket,
-                incarnation,
-            )
-            .await
         })
     }
 
@@ -124,72 +105,6 @@ pub(crate) mod data_usage {
     #[cfg(test)]
     pub(crate) fn get_bucket_usage_memory<'a>(bucket: &'a str) -> super::BoxFuture<'a, Option<u64>> {
         Box::pin(async move { crate::storage::storage_api::ecstore_data_usage::get_bucket_usage_memory(bucket).await })
-    }
-
-    pub(crate) fn record_bucket_object_delete_memory<'a>(
-        bucket: &'a str,
-        deleted_size: u64,
-        removed_current_object: bool,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_delete_memory(
-                bucket,
-                deleted_size,
-                removed_current_object,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_delete_marker_memory<'a>(bucket: &'a str) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_delete_marker_memory(bucket).await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_version_write_memory<'a>(
-        bucket: &'a str,
-        previous_current_size: Option<u64>,
-        new_size: u64,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_version_write_memory(
-                bucket,
-                previous_current_size,
-                new_size,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_write_memory<'a>(
-        bucket: &'a str,
-        previous_current_size: Option<u64>,
-        new_size: u64,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_write_memory(
-                bucket,
-                previous_current_size,
-                new_size,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_write_unknown_previous_memory<'a>(
-        bucket: &'a str,
-        new_size: u64,
-        creates_new_version: bool,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_write_unknown_previous_memory(
-                bucket,
-                new_size,
-                creates_new_version,
-            )
-            .await;
-        })
     }
 }
 
@@ -824,20 +739,20 @@ pub(crate) mod bucket {
     pub(crate) mod metadata_sys {
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
             BucketSettingsSnapshot, get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
+            update_s3_tagging_config,
         };
-        pub(crate) use crate::storage::storage_api::update_versioned_bucket_replication;
+        pub(crate) use crate::storage::storage_api::{
+            delete_bucket_metadata_config as delete, update_bucket_metadata_config as update, update_versioned_bucket_replication,
+        };
         #[cfg(test)]
         use std::sync::Arc;
 
-        use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
-        use rustfs_gateway_types::persistence::{
-            PersistedBucketEncryptionConfiguration, PersistedLifecycleConfiguration, PersistedNotificationConfiguration,
-            PersistedObjectLockConfiguration, PersistedPublicAccessBlockConfiguration,
+        pub(crate) use crate::storage::storage_api::bucket_metadata_reads::{
+            get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_cors_config, get_lifecycle_config,
+            get_notification_config, get_object_lock_config, get_public_access_block_config, get_replication_config,
+            get_s3_tagging_config as get_tagging_config, get_sse_config,
         };
-        use rustfs_policy::policy::BucketPolicy;
         use time::OffsetDateTime;
-
-        use super::target::BucketTargets;
 
         pub(crate) type BucketMetadataSys = crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketMetadataSys;
         pub(crate) type ObjectLockConfigState = crate::storage::storage_api::ecstore_bucket::metadata_sys::ObjectLockConfigState;
@@ -852,160 +767,21 @@ pub(crate) mod bucket {
             })
         }
 
-        pub(crate) fn delete<'a>(
-            bucket: &'a str,
-            config_file: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move { crate::storage::storage_api::delete_bucket_metadata_config(bucket, config_file).await })
-        }
-
         pub(crate) fn delete_if_incarnation<'a>(
             bucket: &'a str,
             config_file: &'a str,
             expected_incarnation_id: uuid::Uuid,
         ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::delete_bucket_metadata_config_if_incarnation(
-                    bucket,
-                    config_file,
-                    Some(expected_incarnation_id),
-                )
-                .await
-            })
-        }
-
-        pub(crate) fn get_bucket_policy<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(BucketPolicy, OffsetDateTime), crate::storage::storage_api::StorageError>>
-        {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_policy(bucket).await })
-        }
-
-        pub(crate) fn get_bucket_policy_raw<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(String, OffsetDateTime), crate::storage::storage_api::StorageError>> {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_policy_raw(bucket).await },
+            crate::storage::storage_api::delete_bucket_metadata_config_if_incarnation(
+                bucket,
+                config_file,
+                Some(expected_incarnation_id),
             )
-        }
-
-        pub(crate) fn get_bucket_targets_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<BucketTargets, crate::storage::storage_api::StorageError>> {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_targets_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_cors_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedCorsConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_cors_config(bucket).await })
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
             HourlyLifecycleConfiguration, get_expiration_lifecycle_configs, get_global_bucket_metadata_sys,
         };
-
-        pub(crate) fn get_lifecycle_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedLifecycleConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_lifecycle_config(bucket).await })
-        }
-
-        pub(crate) fn get_notification_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<Option<PersistedNotificationConfiguration>, crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_notification_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_object_lock_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedObjectLockConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_object_lock_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_public_access_block_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedPublicAccessBlockConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move {
-                crate::storage::storage_api::ecstore_bucket::metadata_sys::get_public_access_block_config(bucket).await
-            })
-        }
-
-        pub(crate) fn get_replication_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<
-                (rustfs_gateway_types::persistence::PersistedReplicationConfiguration, OffsetDateTime),
-                crate::storage::storage_api::StorageError,
-            >,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_replication_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_sse_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedBucketEncryptionConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_sse_config(bucket).await })
-        }
-
-        pub(crate) fn get_tagging_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(PersistedTagging, OffsetDateTime), crate::storage::storage_api::StorageError>>
-        {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_s3_tagging_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn update_s3_tagging_config<'a>(
-            bucket: &'a str,
-            tagging: Option<PersistedTagging>,
-            expected_incarnation_id: Option<uuid::Uuid>,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::ecstore_bucket::metadata_sys::update_s3_tagging_config(
-                    bucket,
-                    tagging,
-                    expected_incarnation_id,
-                )
-                .await
-            })
-        }
-
-        pub(crate) fn update<'a>(
-            bucket: &'a str,
-            config_file: &'a str,
-            data: Vec<u8>,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move { crate::storage::storage_api::update_bucket_metadata_config(bucket, config_file, data).await })
-        }
 
         pub(crate) fn update_if_incarnation<'a>(
             bucket: &'a str,
@@ -1013,15 +789,12 @@ pub(crate) mod bucket {
             data: Vec<u8>,
             expected_incarnation_id: uuid::Uuid,
         ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::update_bucket_metadata_config_if_incarnation(
-                    bucket,
-                    config_file,
-                    data,
-                    Some(expected_incarnation_id),
-                )
-                .await
-            })
+            crate::storage::storage_api::update_bucket_metadata_config_if_incarnation(
+                bucket,
+                config_file,
+                data,
+                Some(expected_incarnation_id),
+            )
         }
     }
 

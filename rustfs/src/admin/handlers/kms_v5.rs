@@ -36,7 +36,7 @@ mod write;
 pub(super) use configure::KmsConfigurationV5Handler;
 pub(super) use keys::{GetKmsKeyV5Handler, ListKmsKeysV5Handler};
 pub(super) use lifecycle::KeyLifecycleV5Handler;
-pub(super) use metadata::{KmsMetadataV5Handler, conditional_writes_available};
+pub(super) use metadata::{KmsMetadataV5Handler, conditional_writes_available, transit_deletion_available};
 pub(super) use one_shot::{OneShotKmsV5Handler, retain_one_shot_methods};
 pub(super) use rekey::{RekeyKmsV5Handler, historical_rekey, rekey_available};
 pub(super) use rotate::{RotateKmsKeyV5Handler, get_rotation, rotation_available};

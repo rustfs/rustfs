@@ -128,6 +128,7 @@ fn decommission(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Opti
         digest(&("rustfs.admin.v5.decommission-record", &name, &progress))?
     };
     // These observations are not part of the cancellation precondition.
+    progress["unresolvedEntryCount"] = json!(info.unresolved_entries.len().to_string());
     progress["objectsDecommissioned"] = json!(info.items_decommissioned.to_string());
     progress["objectsDecommissionedFailed"] = json!(info.items_decommission_failed.to_string());
     progress["bytesDecommissionedFailed"] = json!(info.bytes_failed.to_string());
@@ -370,7 +371,7 @@ mod tests {
             json!({
                 "state":"RUNNING", "completed":"0", "updateTime":"2026-10-01T00:00:00.123456789Z",
                 "startTime":"2026-10-01T00:00:00.123456789Z", "objectsDecommissioned":"0",
-                "objectsDecommissionedFailed":"0", "bytesDecommissionedFailed":"0"
+                "objectsDecommissionedFailed":"0", "bytesDecommissionedFailed":"0", "unresolvedEntryCount":"0"
             })
         );
         assert_ne!(record.value["name"], decommission(id, "pools/b", &row).unwrap().unwrap().value["name"]);

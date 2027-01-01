@@ -20,14 +20,13 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_kms_runtime_service_manager, current_or_init_kms_runtime_service_manager};
 use crate::admin::storage_api::s3;
-use crate::admin::utils::extract_query_params;
+use crate::admin::utils::{extract_query_params, owned_json_response};
 use crate::app::RequestEnvelope;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::kms_deletion_gate::current_key_impact;
 use crate::server::ADMIN_PREFIX;
 use futures::future::BoxFuture;
-use http::header::CONTENT_TYPE;
-use hyper::{HeaderMap, Method, StatusCode};
+use hyper::{Method, StatusCode};
 use matchit::Params;
 use percent_encoding::percent_decode_str;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -36,7 +35,7 @@ use rustfs_kms::audit::error_class;
 use rustfs_kms::backends::KeyListAccess;
 use rustfs_kms::{KeyImpactReport, KmsAuditOperation, KmsError, types::*};
 use rustfs_policy::policy::action::{Action, KmsAction};
-use rustfs_s3_types::{Body, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
@@ -247,8 +246,14 @@ pub(super) fn scoped_key_id(body: &[u8], uri: &hyper::Uri) -> Option<String> {
     serde_json::from_slice::<KeyIdProbe>(body).ok().map(|probe| probe.key_id)
 }
 
-fn kms_service_manager_from_context() -> Option<std::sync::Arc<rustfs_kms::KmsServiceManager>> {
-    current_kms_runtime_service_manager()
+async fn running_key_manager(
+    service: Option<&rustfs_kms::KmsServiceManager>,
+) -> Result<std::sync::Arc<rustfs_kms::KmsManager>, &'static str> {
+    service
+        .ok_or("kms service manager is not initialized")?
+        .get_manager()
+        .await
+        .ok_or("kms service is not running")
 }
 
 fn kms_encryption_service_from_context() -> BoxFuture<'static, Option<std::sync::Arc<rustfs_kms::ObjectEncryptionService>>> {
@@ -309,36 +314,19 @@ fn kms_delete_key_actions() -> Vec<Action> {
 }
 
 pub fn register_kms_key_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys").as_str(),
-        AdminOperation(&CreateKmsKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/delete").as_str(),
-        AdminOperation(&DeleteKmsKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/cancel-deletion").as_str(),
-        AdminOperation(&CancelKmsKeyDeletionHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys").as_str(),
-        AdminOperation(&ListKmsKeysHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/keys/{key_id}").as_str(),
-        AdminOperation(&DescribeKmsKeyHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/kms/keys", AdminOperation(&CreateKmsKeyHandler {})),
+        (Method::DELETE, "/v3/kms/keys/delete", AdminOperation(&DeleteKmsKeyHandler {})),
+        (
+            Method::POST,
+            "/v3/kms/keys/cancel-deletion",
+            AdminOperation(&CancelKmsKeyDeletionHandler {}),
+        ),
+        (Method::GET, "/v3/kms/keys", AdminOperation(&ListKmsKeysHandler {})),
+        (Method::GET, "/v3/kms/keys/{key_id}", AdminOperation(&DescribeKmsKeyHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 
@@ -402,13 +390,7 @@ impl Operation for CreateKeyHandler {
                     key_metadata: response.key_metadata,
                 };
 
-                let data = serde_json::to_vec(&api_response)
-                    .map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &api_response)
             }
             Err(e) => {
                 error!(
@@ -473,13 +455,7 @@ impl Operation for DescribeKeyHandler {
                     key_metadata: response.key_metadata,
                 };
 
-                let data = serde_json::to_vec(&api_response)
-                    .map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &api_response)
             }
             Err(e) => {
                 error!(
@@ -576,13 +552,7 @@ impl Operation for ListKeysHandler {
                     unreadable_key_ids: response.unreadable_key_ids,
                 };
 
-                let data = serde_json::to_vec(&api_response)
-                    .map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &api_response)
             }
             Err(e) => {
                 error!(
@@ -670,13 +640,7 @@ impl Operation for GenerateDataKeyHandler {
                     ciphertext_blob: base64_simd::STANDARD.encode_to_string(&response.ciphertext_blob),
                 };
 
-                let data = serde_json::to_vec(&api_response)
-                    .map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &api_response)
             }
             Err(e) => {
                 error!(
@@ -731,32 +695,18 @@ impl Operation for CreateKmsKeyHandler {
             serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?
         };
 
-        let Some(service_manager) = kms_service_manager_from_context() else {
-            let response = CreateKmsKeyResponse {
-                success: false,
-                message: "kms service manager is not initialized".to_string(),
-                key_id: "".to_string(),
-                key_metadata: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
-        };
-
-        let Some(manager) = service_manager.get_manager().await else {
-            let response = CreateKmsKeyResponse {
-                success: false,
-                message: "kms service is not running".to_string(),
-                key_id: "".to_string(),
-                key_metadata: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
+        let service_manager = current_kms_runtime_service_manager();
+        let manager = match running_key_manager(service_manager.as_deref()).await {
+            Ok(manager) => manager,
+            Err(message) => {
+                let response = CreateKmsKeyResponse {
+                    success: false,
+                    message: message.to_string(),
+                    key_id: "".to_string(),
+                    key_metadata: None,
+                };
+                return owned_json_response(StatusCode::SERVICE_UNAVAILABLE, &response);
+            }
         };
 
         // Extract key name from tags if provided
@@ -790,13 +740,7 @@ impl Operation for CreateKmsKeyHandler {
                     key_metadata: Some(kms_response.key_metadata),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!(
@@ -816,13 +760,7 @@ impl Operation for CreateKmsKeyHandler {
                     key_metadata: None,
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(status, Body::from(data), headers))
+                owned_json_response(status, &response)
             }
         }
     }
@@ -1010,45 +948,26 @@ impl Operation for DeleteKmsKeyHandler {
             match delete_request_from_query(req.uri()) {
                 Ok(request) => request,
                 Err(response) => {
-                    let data = serde_json::to_vec(&response)
-                        .map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-                    let mut headers = HeaderMap::new();
-                    headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-                    return Ok(AdminResponse::with_headers(StatusCode::BAD_REQUEST, Body::from(data), headers));
+                    return owned_json_response(StatusCode::BAD_REQUEST, &response);
                 }
             }
         } else {
             serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?
         };
 
-        let Some(service_manager) = kms_service_manager_from_context() else {
-            let response = DeleteKmsKeyResponse {
-                success: false,
-                message: "kms service manager is not initialized".to_string(),
-                key_id: request.key_id,
-                deletion_date: None,
-                impact: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
-        };
-
-        let Some(manager) = service_manager.get_manager().await else {
-            let response = DeleteKmsKeyResponse {
-                success: false,
-                message: "kms service is not running".to_string(),
-                key_id: request.key_id,
-                deletion_date: None,
-                impact: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
+        let service_manager = current_kms_runtime_service_manager();
+        let manager = match running_key_manager(service_manager.as_deref()).await {
+            Ok(manager) => manager,
+            Err(message) => {
+                let response = DeleteKmsKeyResponse {
+                    success: false,
+                    message: message.to_string(),
+                    key_id: request.key_id,
+                    deletion_date: None,
+                    impact: None,
+                };
+                return owned_json_response(StatusCode::SERVICE_UNAVAILABLE, &response);
+            }
         };
 
         let kms_request = DeleteKeyRequest {
@@ -1084,13 +1003,7 @@ impl Operation for DeleteKmsKeyHandler {
                     impact: Some(impact),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!(
@@ -1112,13 +1025,7 @@ impl Operation for DeleteKmsKeyHandler {
                     impact: Some(impact),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(status, Body::from(data), headers))
+                owned_json_response(status, &response)
             }
         }
     }
@@ -1183,43 +1090,25 @@ impl Operation for CancelKmsKeyDeletionHandler {
                     key_id: "".to_string(),
                     key_metadata: None,
                 };
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-                return Ok(AdminResponse::with_headers(StatusCode::BAD_REQUEST, Body::from(data), headers));
+                return owned_json_response(StatusCode::BAD_REQUEST, &response);
             };
             CancelKmsKeyDeletionRequest { key_id: key_id.clone() }
         } else {
             serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?
         };
 
-        let Some(service_manager) = kms_service_manager_from_context() else {
-            let response = CancelKmsKeyDeletionResponse {
-                success: false,
-                message: "kms service manager is not initialized".to_string(),
-                key_id: request.key_id,
-                key_metadata: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
-        };
-
-        let Some(manager) = service_manager.get_manager().await else {
-            let response = CancelKmsKeyDeletionResponse {
-                success: false,
-                message: "kms service is not running".to_string(),
-                key_id: request.key_id,
-                key_metadata: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
+        let service_manager = current_kms_runtime_service_manager();
+        let manager = match running_key_manager(service_manager.as_deref()).await {
+            Ok(manager) => manager,
+            Err(message) => {
+                let response = CancelKmsKeyDeletionResponse {
+                    success: false,
+                    message: message.to_string(),
+                    key_id: request.key_id,
+                    key_metadata: None,
+                };
+                return owned_json_response(StatusCode::SERVICE_UNAVAILABLE, &response);
+            }
         };
 
         let kms_request = CancelKeyDeletionRequest {
@@ -1244,13 +1133,7 @@ impl Operation for CancelKmsKeyDeletionHandler {
                     key_metadata: Some(kms_response.key_metadata),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!(
@@ -1270,13 +1153,7 @@ impl Operation for CancelKmsKeyDeletionHandler {
                     key_metadata: None,
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::INTERNAL_SERVER_ERROR, Body::from(data), headers))
+                owned_json_response(StatusCode::INTERNAL_SERVER_ERROR, &response)
             }
         }
     }
@@ -1333,44 +1210,24 @@ impl Operation for ListKmsKeysHandler {
                     next_marker: None,
                     unreadable_key_ids: Vec::new(),
                 };
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-                return Ok(AdminResponse::with_headers(StatusCode::BAD_REQUEST, Body::from(data), headers));
+                return owned_json_response(StatusCode::BAD_REQUEST, &response);
             }
         };
 
-        let Some(service_manager) = kms_service_manager_from_context() else {
-            let response = ListKmsKeysResponse {
-                success: false,
-                message: "kms service manager is not initialized".to_string(),
-                keys: vec![],
-                truncated: false,
-                next_marker: None,
-                unreadable_key_ids: Vec::new(),
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
-        };
-
-        let Some(manager) = service_manager.get_manager().await else {
-            let response = ListKmsKeysResponse {
-                success: false,
-                message: "kms service is not running".to_string(),
-                keys: vec![],
-                truncated: false,
-                next_marker: None,
-                unreadable_key_ids: Vec::new(),
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
+        let service_manager = current_kms_runtime_service_manager();
+        let manager = match running_key_manager(service_manager.as_deref()).await {
+            Ok(manager) => manager,
+            Err(message) => {
+                let response = ListKmsKeysResponse {
+                    success: false,
+                    message: message.to_string(),
+                    keys: vec![],
+                    truncated: false,
+                    next_marker: None,
+                    unreadable_key_ids: Vec::new(),
+                };
+                return owned_json_response(StatusCode::SERVICE_UNAVAILABLE, &response);
+            }
         };
 
         let kms_request = ListKeysRequest {
@@ -1408,13 +1265,7 @@ impl Operation for ListKmsKeysHandler {
                     unreadable_key_ids: kms_response.unreadable_key_ids,
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!(
@@ -1435,13 +1286,7 @@ impl Operation for ListKmsKeysHandler {
                     unreadable_key_ids: Vec::new(),
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::INTERNAL_SERVER_ERROR, Body::from(data), headers))
+                owned_json_response(StatusCode::INTERNAL_SERVER_ERROR, &response)
             }
         }
     }
@@ -1552,11 +1397,7 @@ impl Operation for DescribeKmsKeyHandler {
                 key_metadata: None,
                 impact: None,
             };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::BAD_REQUEST, Body::from(data), headers));
+            return owned_json_response(StatusCode::BAD_REQUEST, &response);
         };
 
         // Validated before the key is looked up, so a malformed opt-in fails as
@@ -1570,40 +1411,22 @@ impl Operation for DescribeKmsKeyHandler {
                     key_metadata: None,
                     impact: None,
                 };
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-                return Ok(AdminResponse::with_headers(StatusCode::BAD_REQUEST, Body::from(data), headers));
+                return owned_json_response(StatusCode::BAD_REQUEST, &response);
             }
         };
 
-        let Some(service_manager) = kms_service_manager_from_context() else {
-            let response = DescribeKmsKeyResponse {
-                success: false,
-                message: "kms service manager is not initialized".to_string(),
-                key_metadata: None,
-                impact: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
-        };
-
-        let Some(manager) = service_manager.get_manager().await else {
-            let response = DescribeKmsKeyResponse {
-                success: false,
-                message: "kms service is not running".to_string(),
-                key_metadata: None,
-                impact: None,
-            };
-            let data =
-                serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-            let mut headers = HeaderMap::new();
-            headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-            return Ok(AdminResponse::with_headers(StatusCode::SERVICE_UNAVAILABLE, Body::from(data), headers));
+        let service_manager = current_kms_runtime_service_manager();
+        let manager = match running_key_manager(service_manager.as_deref()).await {
+            Ok(manager) => manager,
+            Err(message) => {
+                let response = DescribeKmsKeyResponse {
+                    success: false,
+                    message: message.to_string(),
+                    key_metadata: None,
+                    impact: None,
+                };
+                return owned_json_response(StatusCode::SERVICE_UNAVAILABLE, &response);
+            }
         };
 
         let kms_request = DescribeKeyRequest {
@@ -1633,13 +1456,7 @@ impl Operation for DescribeKmsKeyHandler {
                     impact,
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), headers))
+                owned_json_response(StatusCode::OK, &response)
             }
             Err(e) => {
                 error!(
@@ -1672,13 +1489,7 @@ impl Operation for DescribeKmsKeyHandler {
                     impact: None,
                 };
 
-                let data =
-                    serde_json::to_vec(&response).map_err(|e| s3_error!(InternalError, "failed to serialize response: {}", e))?;
-
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, "application/json".parse().expect("operation should succeed"));
-
-                Ok(AdminResponse::with_headers(status, Body::from(data), headers))
+                owned_json_response(status, &response)
             }
         }
     }

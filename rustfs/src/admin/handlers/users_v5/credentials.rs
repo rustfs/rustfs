@@ -9,11 +9,12 @@ use crate::admin::handlers::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, emit as emit_audit,
 };
 use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag};
-use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
+use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
 use crate::admin::handlers::groups_v5::batch;
 use crate::admin::handlers::iam_directory_v5::IamWrite;
 use crate::admin::handlers::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id};
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
+use crate::admin::handlers::mutation_v5::present_request_id;
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::service::caller_identity::CallerIdentity;
@@ -232,7 +233,7 @@ impl Operation for UserCredentialV5Handler {
         if !is_secret_key_valid(&secret) {
             return Err(s3_error!(InvalidArgument));
         }
-        let guards = IamWrite::acquire(
+        let mut guards = IamWrite::acquire(
             &req,
             &store,
             if condition.is_some() {
@@ -335,13 +336,14 @@ impl Operation for UserCredentialV5Handler {
         }
         tokio::spawn(async move {
             let selected = access.unwrap_or_default();
-            let edit = if guards.site().is_some() {
+            let edit = if guards.publication_lock().is_some() {
                 iam.prepare_user_creation(&id, secret).await
             } else {
                 iam.prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
                     .await
             }
             .map_err(write_error)?;
+            guards.prepare_replication(None).await?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,

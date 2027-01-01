@@ -73,9 +73,8 @@ fn deletable_iam_entry(object: &str) -> bool {
     let Some(path) = object.strip_prefix("config/iam/") else { return false };
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("users"), Some(name), Some("identity.json"), None) | (Some("policies"), Some(name), Some("policy.json"), None) => {
-            !name.is_empty()
-        }
+        (Some("users" | "sts"), Some(name), Some("identity.json"), None)
+        | (Some("policies"), Some(name), Some("policy.json"), None) => !name.is_empty(),
         (Some("policydb"), Some("users"), Some(file), None) => file.strip_suffix(".json").is_some_and(|name| !name.is_empty()),
         _ => false,
     }
@@ -99,6 +98,54 @@ struct ErasureSetPassCounters<'a> {
     successful_objects: &'a mut u64,
     failed_objects: &'a mut u64,
     skipped_objects: &'a mut u64,
+}
+
+struct ReplacementPass<'a> {
+    set_disk_id: &'a str,
+    target_endpoints: &'a [String],
+    resume_manager: &'a ResumeManager,
+    checkpoint_manager: &'a CheckpointManager,
+    counters: ErasureSetPassCounters<'a>,
+}
+
+enum ReplacementMetadata<'a> {
+    Pool,
+    SystemConfig { object: &'a str, version_id: Option<&'a str> },
+}
+
+impl ErasureSetPassCounters<'_> {
+    // Keep the checkpoint and the visible progress on the same snapshot,
+    // including an indeterminate ledger or any saturated counters.
+    fn checkpoint_record(
+        &self,
+        progress: &mut HealProgress,
+        object: String,
+        outcome: CheckpointObjectOutcome,
+        bytes_processed: u64,
+        telemetry_unknown: bool,
+    ) -> CheckpointObjectOutcomeRecord {
+        progress.update_object_progress(
+            *self.processed_objects,
+            *self.successful_objects,
+            *self.failed_objects,
+            *self.skipped_objects,
+            bytes_processed,
+        );
+        if telemetry_unknown {
+            progress.mark_unknown();
+        }
+        CheckpointObjectOutcomeRecord {
+            object,
+            outcome,
+            successful: progress.objects_healed,
+            failed: progress.objects_failed,
+            skipped: progress.skipped_objects,
+            bytes: progress.bytes_processed,
+            skipped_new_versions: progress.skipped_new_versions,
+            skipped_ilm_expired: progress.skipped_ilm_expired,
+            counter_unknown: progress.counter_unknown,
+        }
+    }
 }
 
 impl PageConcurrencyGuard {
@@ -890,7 +937,10 @@ impl ErasureSetHealer {
                 )
                 .await;
 
-            if matches!(bucket_result, Err(Error::TaskCancelled | Error::TaskTimeout)) {
+            if matches!(
+                bucket_result,
+                Err(Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })
+            ) {
                 return bucket_result.map(|_| ());
             }
 
@@ -1011,31 +1061,27 @@ impl ErasureSetHealer {
                             .await?;
                     }
                 }
+
+                if targets.is_empty() {
+                    return Err(Error::TaskExecutionFailed {
+                        message: "Replacement pool metadata heal requires target endpoints".to_string(),
+                    });
+                }
+                let mut pass = ReplacementPass {
+                    set_disk_id,
+                    target_endpoints: targets,
+                    resume_manager,
+                    checkpoint_manager,
+                    counters: ErasureSetPassCounters {
+                        processed_objects: &mut processed_objects,
+                        successful_objects: &mut successful_objects,
+                        failed_objects: &mut failed_objects,
+                        skipped_objects: &mut skipped_objects,
+                    },
+                };
+                self.heal_replacement_pool_metadata(&mut pass).await?;
+                self.heal_replacement_system_config(&mut pass).await?;
             }
-            self.heal_replacement_pool_metadata(
-                set_disk_id,
-                &mut ErasureSetPassCounters {
-                    processed_objects: &mut processed_objects,
-                    successful_objects: &mut successful_objects,
-                    failed_objects: &mut failed_objects,
-                    skipped_objects: &mut skipped_objects,
-                },
-                resume_manager,
-                checkpoint_manager,
-            )
-            .await?;
-            self.heal_replacement_system_config(
-                set_disk_id,
-                &mut ErasureSetPassCounters {
-                    processed_objects: &mut processed_objects,
-                    successful_objects: &mut successful_objects,
-                    failed_objects: &mut failed_objects,
-                    skipped_objects: &mut skipped_objects,
-                },
-                resume_manager,
-                checkpoint_manager,
-            )
-            .await?;
         }
 
         if !unresolved_delete_recovery && resume_manager.get_state().await.delete_recovery_rescan_pending {
@@ -1190,28 +1236,8 @@ impl ErasureSetHealer {
         Ok(())
     }
 
-    async fn heal_replacement_pool_metadata(
-        &self,
-        set_disk_id: &str,
-        counters: &mut ErasureSetPassCounters<'_>,
-        resume_manager: &ResumeManager,
-        checkpoint_manager: &CheckpointManager,
-    ) -> Result<()> {
-        let target_endpoints = if self.pool_metadata_target_endpoints.is_empty() {
-            self.target_endpoints.as_ref()
-        } else {
-            self.pool_metadata_target_endpoints.as_ref()
-        };
-        let target_scoped_recreate = !self.heal_opts.dry_run && self.heal_opts.recreate && !target_endpoints.is_empty();
-        if self.replacement_task_id.is_none() && !target_scoped_recreate {
-            return Ok(());
-        }
-        if target_endpoints.is_empty() {
-            return Err(Error::TaskExecutionFailed {
-                message: "Replacement pool metadata heal requires target endpoints".to_string(),
-            });
-        }
-
+    async fn heal_replacement_pool_metadata(&self, pass: &mut ReplacementPass<'_>) -> Result<()> {
+        let target_endpoints = pass.target_endpoints;
         // pool.bin is stored in one hashed set per pool. Requiring it on any
         // other replacement set would retry a healthy absence forever.
         if !self.storage.replacement_pool_metadata_required(&self.heal_opts)? {
@@ -1220,12 +1246,12 @@ impl ErasureSetHealer {
 
         let object_key = format!("{RUSTFS_META_BUCKET}/{POOL_META_NAME}");
         let checkpoint_key = compose_key(&object_key, None);
-        if checkpoint_manager.is_object_settled(&checkpoint_key).await {
+        if pass.checkpoint_manager.is_object_settled(&checkpoint_key).await {
             return Ok(());
         }
 
         self.verify_replacement_identity_fence("pool metadata").await?;
-        resume_manager
+        pass.resume_manager
             .set_current_item(Some(RUSTFS_META_BUCKET.to_string()), Some(POOL_META_NAME.to_string()))
             .await?;
 
@@ -1293,152 +1319,8 @@ impl ErasureSetHealer {
         };
 
         let (object_size, result) = result;
-        let mut bytes_processed = self.progress.read().await.bytes_processed;
-        let mut telemetry_unknown = false;
-        let checkpoint_outcome = match result {
-            Ok(()) => {
-                telemetry_unknown |= !increment_counter(counters.successful_objects);
-                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
-                debug!(
-                    target: "rustfs::heal::erasure_healer",
-                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
-                    set_disk_id,
-                    bucket = RUSTFS_META_BUCKET,
-                    object = POOL_META_NAME,
-                    state = "healed",
-                    "Replacement pool metadata healed"
-                );
-                CheckpointObjectOutcome::Processed
-            }
-            Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
-                let message = err.to_string();
-                telemetry_unknown |= !increment_counter(counters.skipped_objects);
-                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
-                warn!(
-                    target: "rustfs::heal::erasure_healer",
-                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
-                    set_disk_id,
-                    bucket = RUSTFS_META_BUCKET,
-                    object = POOL_META_NAME,
-                    state = "transient_skip",
-                    error = %message,
-                    "Replacement pool metadata heal skipped due to transient error"
-                );
-                match err {
-                    Error::DanglingDeleteDeferred { retry_not_before } => {
-                        CheckpointObjectOutcome::DeferredDanglingDelete { retry_not_before }
-                    }
-                    _ => CheckpointObjectOutcome::Skipped,
-                }
-            }
-            Err(err) => {
-                telemetry_unknown |= !increment_counter(counters.failed_objects);
-                telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
-                warn!(
-                    target: "rustfs::heal::erasure_healer",
-                    event = EVENT_HEAL_ERASURE_OBJECT_STATE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
-                    set_disk_id,
-                    bucket = RUSTFS_META_BUCKET,
-                    object = POOL_META_NAME,
-                    state = "failed",
-                    error = %err,
-                    "Replacement pool metadata heal failed"
-                );
-                CheckpointObjectOutcome::Failed
-            }
-        };
-
-        telemetry_unknown |= !increment_counter(counters.processed_objects);
-        let (outcome_record, counter_unknown, skipped_new_versions, skipped_ilm_expired) = {
-            let mut progress = self.progress.write().await;
-            progress.set_current_object(Some(object_key.clone()));
-            progress.update_object_progress(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
-                bytes_processed,
-            );
-            if telemetry_unknown {
-                progress.mark_unknown();
-            }
-            (
-                CheckpointObjectOutcomeRecord {
-                    object: checkpoint_key,
-                    outcome: checkpoint_outcome,
-                    successful: progress.objects_healed,
-                    failed: progress.objects_failed,
-                    skipped: progress.skipped_objects,
-                    bytes: progress.bytes_processed,
-                    skipped_new_versions: progress.skipped_new_versions,
-                    skipped_ilm_expired: progress.skipped_ilm_expired,
-                    counter_unknown: progress.counter_unknown,
-                },
-                progress.counter_unknown,
-                progress.skipped_new_versions,
-                progress.skipped_ilm_expired,
-            )
-        };
-        let canonical = self.admin_task.as_ref().map(|_| {
-            use super::outcome::{
-                HealDeferredReason, HealFailureClass, HealObjectDisposition, HealObjectIdentity, HealObjectKind,
-                HealObjectOutcome,
-            };
-            let disposition = match checkpoint_outcome {
-                CheckpointObjectOutcome::Processed => HealObjectDisposition::Unknown,
-                CheckpointObjectOutcome::Skipped => HealObjectDisposition::Deferred {
-                    reason: HealDeferredReason::TransientExistenceCheck,
-                    retry_not_before: None,
-                },
-                CheckpointObjectOutcome::DeferredDanglingDelete { retry_not_before } => HealObjectDisposition::Deferred {
-                    reason: HealDeferredReason::DanglingDeleteGrace,
-                    retry_not_before: UNIX_EPOCH.checked_add(Duration::from_secs(retry_not_before)),
-                },
-                CheckpointObjectOutcome::Failed => HealObjectDisposition::Failed(HealFailureClass::Permanent),
-            };
-            (
-                HealObjectOutcome {
-                    deep_check_observed: false,
-                    quorum_selected_data_dir: None,
-                    identity: HealObjectIdentity {
-                        kind: HealObjectKind::Metadata,
-                        bucket: RUSTFS_META_BUCKET.to_string(),
-                        object: POOL_META_NAME.to_string(),
-                        version_id: None,
-                        bucket_incarnation_id: None,
-                        pool_index: self.heal_opts.pool,
-                        set_index: self.heal_opts.set,
-                    },
-                    disposition,
-                    detail: Some("Pool metadata repair has no canonical object receipt".to_string()),
-                },
-                u32::from(!matches!(checkpoint_outcome, CheckpointObjectOutcome::Processed)),
-            )
-        });
-        self.record_checkpoint_outcome(checkpoint_manager, outcome_record, canonical)
-            .await?;
-        resume_manager
-            .update_progress_with_bytes(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
-                bytes_processed,
-            )
-            .await?;
-        resume_manager
-            .set_skipped_version_counts(skipped_new_versions, skipped_ilm_expired)
-            .await?;
-        if counter_unknown {
-            resume_manager.mark_counter_unknown().await?;
-        }
-        Ok(())
+        self.record_replacement_outcome(pass, ReplacementMetadata::Pool, object_key, checkpoint_key, object_size, result)
+            .await
     }
 
     /// Rebuild the cluster configuration under `.rustfs.sys/config/` on the
@@ -1453,28 +1335,7 @@ impl ErasureSetHealer {
     /// the set that owns it. A listing those drives cannot prove complete is
     /// a skip: the replacement stays incomplete and retries rather than
     /// verifying without its configuration.
-    async fn heal_replacement_system_config(
-        &self,
-        set_disk_id: &str,
-        counters: &mut ErasureSetPassCounters<'_>,
-        resume_manager: &ResumeManager,
-        checkpoint_manager: &CheckpointManager,
-    ) -> Result<()> {
-        let target_endpoints = if self.pool_metadata_target_endpoints.is_empty() {
-            self.target_endpoints.as_ref()
-        } else {
-            self.pool_metadata_target_endpoints.as_ref()
-        };
-        let target_scoped_recreate = !self.heal_opts.dry_run && self.heal_opts.recreate && !target_endpoints.is_empty();
-        if self.replacement_task_id.is_none() && !target_scoped_recreate {
-            return Ok(());
-        }
-        if target_endpoints.is_empty() {
-            return Err(Error::TaskExecutionFailed {
-                message: "Replacement system configuration heal requires target endpoints".to_string(),
-            });
-        }
-
+    async fn heal_replacement_system_config(&self, pass: &mut ReplacementPass<'_>) -> Result<()> {
         let mut token: Option<String> = None;
         loop {
             if self.cancel_token.is_cancelled() {
@@ -1483,36 +1344,24 @@ impl ErasureSetHealer {
             let page = self
                 .storage
                 .list_versions_for_replacement_heal_page(
-                    set_disk_id,
+                    pass.set_disk_id,
                     RUSTFS_META_BUCKET,
                     SYSTEM_CONFIG_PREFIX,
                     token.as_deref(),
-                    target_endpoints,
+                    pass.target_endpoints,
                 )
                 .await;
             let (items, next, truncated) = match page {
                 Ok(page) => page,
                 Err(err @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(err),
-                Err(err) => {
-                    return self
-                        .skip_incomplete_system_config_listing(set_disk_id, &err, counters, resume_manager)
-                        .await;
-                }
+                Err(err) => return self.skip_incomplete_system_config_listing(pass, &err).await,
             };
             for item in items {
                 if self.cancel_token.is_cancelled() {
                     return Err(Error::TaskCancelled);
                 }
-                self.heal_replacement_system_config_object(
-                    set_disk_id,
-                    &item.name,
-                    item.version_id.as_deref(),
-                    target_endpoints,
-                    counters,
-                    resume_manager,
-                    checkpoint_manager,
-                )
-                .await?;
+                self.heal_replacement_system_config_object(pass, &item.name, item.version_id.as_deref())
+                    .await?;
             }
             token = next_heal_listing_token(RUSTFS_META_BUCKET, SYSTEM_CONFIG_PREFIX, next, truncated)?;
             if token.is_none() {
@@ -1524,13 +1373,8 @@ impl ErasureSetHealer {
     /// Count a system configuration listing the source drives could not prove
     /// complete as one skipped item, so the pass ends incomplete and the
     /// replacement retries instead of verifying.
-    async fn skip_incomplete_system_config_listing(
-        &self,
-        set_disk_id: &str,
-        err: &Error,
-        counters: &mut ErasureSetPassCounters<'_>,
-        resume_manager: &ResumeManager,
-    ) -> Result<()> {
+    async fn skip_incomplete_system_config_listing(&self, pass: &mut ReplacementPass<'_>, err: &Error) -> Result<()> {
+        let set_disk_id = pass.set_disk_id;
         warn!(
             target: "rustfs::heal::erasure_healer",
             event = EVENT_HEAL_ERASURE_BUCKET_STATE,
@@ -1543,15 +1387,15 @@ impl ErasureSetHealer {
             error = %err,
             "Replacement system configuration listing incomplete"
         );
-        let telemetry_unknown = !increment_counter(counters.skipped_objects);
+        let telemetry_unknown = !increment_counter(pass.counters.skipped_objects);
         let bytes_processed = {
             let mut progress = self.progress.write().await;
             let bytes_processed = progress.bytes_processed;
             progress.update_object_progress(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
+                *pass.counters.processed_objects,
+                *pass.counters.successful_objects,
+                *pass.counters.failed_objects,
+                *pass.counters.skipped_objects,
                 bytes_processed,
             );
             if telemetry_unknown {
@@ -1559,40 +1403,37 @@ impl ErasureSetHealer {
             }
             bytes_processed
         };
-        resume_manager
+        pass.resume_manager
             .update_progress_with_bytes(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
+                *pass.counters.processed_objects,
+                *pass.counters.successful_objects,
+                *pass.counters.failed_objects,
+                *pass.counters.skipped_objects,
                 bytes_processed,
             )
             .await?;
         if telemetry_unknown {
-            resume_manager.mark_counter_unknown().await?;
+            pass.resume_manager.mark_counter_unknown().await?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn heal_replacement_system_config_object(
         &self,
-        set_disk_id: &str,
+        pass: &mut ReplacementPass<'_>,
         object: &str,
         version_id: Option<&str>,
-        target_endpoints: &[String],
-        counters: &mut ErasureSetPassCounters<'_>,
-        resume_manager: &ResumeManager,
-        checkpoint_manager: &CheckpointManager,
     ) -> Result<()> {
+        let set_disk_id = pass.set_disk_id;
+        let target_endpoints = pass.target_endpoints;
         let object_key = format!("{RUSTFS_META_BUCKET}/{object}");
         let checkpoint_key = compose_key(&object_key, version_id);
-        if checkpoint_manager.is_object_settled(&checkpoint_key).await {
+        if pass.checkpoint_manager.is_object_settled(&checkpoint_key).await {
             return Ok(());
         }
 
         self.verify_replacement_identity_fence("system configuration").await?;
-        resume_manager
+        pass.resume_manager
             .set_current_item(Some(RUSTFS_META_BUCKET.to_string()), Some(object.to_string()))
             .await?;
 
@@ -1672,40 +1513,75 @@ impl ErasureSetHealer {
             }
         };
 
+        self.record_replacement_outcome(
+            pass,
+            ReplacementMetadata::SystemConfig { object, version_id },
+            object_key,
+            checkpoint_key,
+            object_size,
+            result,
+        )
+        .await
+    }
+
+    async fn record_replacement_outcome(
+        &self,
+        pass: &mut ReplacementPass<'_>,
+        metadata: ReplacementMetadata<'_>,
+        object_key: String,
+        checkpoint_key: String,
+        object_size: u64,
+        result: Result<()>,
+    ) -> Result<()> {
+        let set_disk_id = pass.set_disk_id;
+        let (object, version_id, label, detail) = match metadata {
+            ReplacementMetadata::Pool => (
+                POOL_META_NAME,
+                None,
+                "pool metadata",
+                "Pool metadata repair has no canonical object receipt",
+            ),
+            ReplacementMetadata::SystemConfig { object, version_id } => (
+                object,
+                version_id,
+                "system configuration",
+                "System configuration repair has no canonical object receipt",
+            ),
+        };
         let mut bytes_processed = self.progress.read().await.bytes_processed;
         let mut telemetry_unknown = false;
         let checkpoint_outcome = match result {
             Ok(()) => {
-                telemetry_unknown |= !increment_counter(counters.successful_objects);
+                telemetry_unknown |= !increment_counter(pass.counters.successful_objects);
                 telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                 debug!(
                     target: "rustfs::heal::erasure_healer",
                     event = EVENT_HEAL_ERASURE_OBJECT_STATE,
                     component = LOG_COMPONENT_HEAL,
                     subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    state = "healed",
                     set_disk_id,
                     bucket = RUSTFS_META_BUCKET,
                     object,
-                    state = "healed",
-                    "Replacement system configuration healed"
+                    "Replacement {label} healed"
                 );
                 CheckpointObjectOutcome::Processed
             }
             Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
                 let message = err.to_string();
-                telemetry_unknown |= !increment_counter(counters.skipped_objects);
+                telemetry_unknown |= !increment_counter(pass.counters.skipped_objects);
                 telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                 warn!(
                     target: "rustfs::heal::erasure_healer",
                     event = EVENT_HEAL_ERASURE_OBJECT_STATE,
                     component = LOG_COMPONENT_HEAL,
                     subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    state = "transient_skip",
                     set_disk_id,
                     bucket = RUSTFS_META_BUCKET,
                     object,
-                    state = "transient_skip",
                     error = %message,
-                    "Replacement system configuration heal skipped due to transient error"
+                    "Replacement {label} heal skipped due to transient error"
                 );
                 match err {
                     Error::DanglingDeleteDeferred { retry_not_before } => {
@@ -1715,55 +1591,38 @@ impl ErasureSetHealer {
                 }
             }
             Err(err) => {
-                telemetry_unknown |= !increment_counter(counters.failed_objects);
+                telemetry_unknown |= !increment_counter(pass.counters.failed_objects);
                 telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                 warn!(
                     target: "rustfs::heal::erasure_healer",
                     event = EVENT_HEAL_ERASURE_OBJECT_STATE,
                     component = LOG_COMPONENT_HEAL,
                     subsystem = LOG_SUBSYSTEM_ERASURE_HEALER,
+                    state = "failed",
                     set_disk_id,
                     bucket = RUSTFS_META_BUCKET,
                     object,
-                    state = "failed",
                     error = %err,
-                    "Replacement system configuration heal failed"
+                    "Replacement {label} heal failed"
                 );
                 CheckpointObjectOutcome::Failed
             }
         };
 
-        telemetry_unknown |= !increment_counter(counters.processed_objects);
-        let (outcome_record, counter_unknown, skipped_new_versions, skipped_ilm_expired) = {
+        telemetry_unknown |= !increment_counter(pass.counters.processed_objects);
+        let outcome_record = {
             let mut progress = self.progress.write().await;
-            progress.set_current_object(Some(object_key.clone()));
-            progress.update_object_progress(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
-                bytes_processed,
-            );
-            if telemetry_unknown {
-                progress.mark_unknown();
-            }
-            (
-                CheckpointObjectOutcomeRecord {
-                    object: checkpoint_key,
-                    outcome: checkpoint_outcome,
-                    successful: progress.objects_healed,
-                    failed: progress.objects_failed,
-                    skipped: progress.skipped_objects,
-                    bytes: progress.bytes_processed,
-                    skipped_new_versions: progress.skipped_new_versions,
-                    skipped_ilm_expired: progress.skipped_ilm_expired,
-                    counter_unknown: progress.counter_unknown,
-                },
-                progress.counter_unknown,
-                progress.skipped_new_versions,
-                progress.skipped_ilm_expired,
-            )
+            progress.set_current_object(Some(object_key));
+            pass.counters
+                .checkpoint_record(&mut progress, checkpoint_key, checkpoint_outcome, bytes_processed, telemetry_unknown)
         };
+        let CheckpointObjectOutcomeRecord {
+            bytes: bytes_processed,
+            skipped_new_versions,
+            skipped_ilm_expired,
+            counter_unknown,
+            ..
+        } = outcome_record;
         let canonical = self.admin_task.as_ref().map(|_| {
             use super::outcome::{
                 HealDeferredReason, HealFailureClass, HealObjectDisposition, HealObjectIdentity, HealObjectKind,
@@ -1795,27 +1654,27 @@ impl ErasureSetHealer {
                         set_index: self.heal_opts.set,
                     },
                     disposition,
-                    detail: Some("System configuration repair has no canonical object receipt".to_string()),
+                    detail: Some(detail.to_string()),
                 },
                 u32::from(!matches!(checkpoint_outcome, CheckpointObjectOutcome::Processed)),
             )
         });
-        self.record_checkpoint_outcome(checkpoint_manager, outcome_record, canonical)
+        self.record_checkpoint_outcome(pass.checkpoint_manager, outcome_record, canonical)
             .await?;
-        resume_manager
+        pass.resume_manager
             .update_progress_with_bytes(
-                *counters.processed_objects,
-                *counters.successful_objects,
-                *counters.failed_objects,
-                *counters.skipped_objects,
+                *pass.counters.processed_objects,
+                *pass.counters.successful_objects,
+                *pass.counters.failed_objects,
+                *pass.counters.skipped_objects,
                 bytes_processed,
             )
             .await?;
-        resume_manager
+        pass.resume_manager
             .set_skipped_version_counts(skipped_new_versions, skipped_ilm_expired)
             .await?;
         if counter_unknown {
-            resume_manager.mark_counter_unknown().await?;
+            pass.resume_manager.mark_counter_unknown().await?;
         }
         Ok(())
     }
@@ -1932,6 +1791,12 @@ impl ErasureSetHealer {
         // The end-of-pass summary reports the full failed/skipped counts.
         let mut transient_skip_samples_logged = 0_u64;
         let mut failure_samples_logged = 0_u64;
+        let counters = ErasureSetPassCounters {
+            processed_objects,
+            successful_objects,
+            failed_objects,
+            skipped_objects,
+        };
         let mut bytes_processed = self.progress.read().await.bytes_processed;
 
         // backlog#920: select the per-erasure-set DISK-WALK union enumerator when
@@ -1944,6 +1809,10 @@ impl ErasureSetHealer {
             || self.admin_task.is_some();
         let lifecycle_expiry_context = self.storage.load_heal_lifecycle_expiry_context(bucket).await?;
         let include_lifecycle_object_info = lifecycle_expiry_context.is_some();
+        let emit_corrupt_entries = self.replacement_task_id.is_none()
+            && self.heal_opts.remove
+            && !self.heal_opts.dry_run
+            && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal);
 
         loop {
             page_rate.wait_before_page(&self.cancel_token).await?;
@@ -1960,6 +1829,7 @@ impl ErasureSetHealer {
                         "",
                         continuation_token.as_deref(),
                         include_lifecycle_object_info,
+                        emit_corrupt_entries,
                     )
                     .await?
             } else {
@@ -1988,38 +1858,22 @@ impl ErasureSetHealer {
                 }
 
                 if should_skip_new_version(item.mod_time_unix_nanos, started_at_secs) {
-                    let counter_ok = increment_counter(processed_objects);
+                    let counter_ok = increment_counter(counters.processed_objects);
                     completed_in_page = completed_in_page.saturating_add(1);
                     counter!("rustfs_heal_skipped_new_versions_total").increment(1);
-                    let (outcome_record, counter_unknown) = {
+                    let outcome_record = {
                         let mut progress = self.progress.write().await;
                         progress.record_skipped_new_version();
                         progress.set_current_object(Some(format!("skipped_new: {bucket}/{}", item.name)));
-                        progress.update_object_progress(
-                            *processed_objects,
-                            *successful_objects,
-                            *failed_objects,
-                            *skipped_objects,
+                        counters.checkpoint_record(
+                            &mut progress,
+                            key,
+                            CheckpointObjectOutcome::Processed,
                             bytes_processed,
-                        );
-                        if !counter_ok {
-                            progress.mark_unknown();
-                        }
-                        (
-                            CheckpointObjectOutcomeRecord {
-                                object: key,
-                                outcome: CheckpointObjectOutcome::Processed,
-                                successful: progress.objects_healed,
-                                failed: progress.objects_failed,
-                                skipped: progress.skipped_objects,
-                                bytes: progress.bytes_processed,
-                                skipped_new_versions: progress.skipped_new_versions,
-                                skipped_ilm_expired: progress.skipped_ilm_expired,
-                                counter_unknown: progress.counter_unknown,
-                            },
-                            progress.counter_unknown,
+                            !counter_ok,
                         )
                     };
+                    let counter_unknown = outcome_record.counter_unknown;
                     self.record_checkpoint_outcome(
                         checkpoint_manager,
                         outcome_record,
@@ -2062,38 +1916,22 @@ impl ErasureSetHealer {
                         )
                         .await?
                 {
-                    let counter_ok = increment_counter(processed_objects);
+                    let counter_ok = increment_counter(counters.processed_objects);
                     completed_in_page = completed_in_page.saturating_add(1);
                     counter!("rustfs_heal_skipped_ilm_expired_total").increment(1);
-                    let (outcome_record, counter_unknown) = {
+                    let outcome_record = {
                         let mut progress = self.progress.write().await;
                         progress.record_skipped_ilm_expired();
                         progress.set_current_object(Some(format!("skipped_ilm: {bucket}/{}", item.name)));
-                        progress.update_object_progress(
-                            *processed_objects,
-                            *successful_objects,
-                            *failed_objects,
-                            *skipped_objects,
+                        counters.checkpoint_record(
+                            &mut progress,
+                            key,
+                            CheckpointObjectOutcome::Processed,
                             bytes_processed,
-                        );
-                        if !counter_ok {
-                            progress.mark_unknown();
-                        }
-                        (
-                            CheckpointObjectOutcomeRecord {
-                                object: key,
-                                outcome: CheckpointObjectOutcome::Processed,
-                                successful: progress.objects_healed,
-                                failed: progress.objects_failed,
-                                skipped: progress.skipped_objects,
-                                bytes: progress.bytes_processed,
-                                skipped_new_versions: progress.skipped_new_versions,
-                                skipped_ilm_expired: progress.skipped_ilm_expired,
-                                counter_unknown: progress.counter_unknown,
-                            },
-                            progress.counter_unknown,
+                            !counter_ok,
                         )
                     };
+                    let counter_unknown = outcome_record.counter_unknown;
                     self.record_checkpoint_outcome(
                         checkpoint_manager,
                         outcome_record,
@@ -2357,7 +2195,7 @@ impl ErasureSetHealer {
                 let mut telemetry_unknown = false;
                 let checkpoint_outcome = match result {
                     Ok(true) => {
-                        telemetry_unknown |= !increment_counter(successful_objects);
+                        telemetry_unknown |= !increment_counter(counters.successful_objects);
                         telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                         debug!(
                             target: "rustfs::heal::erasure_healer",
@@ -2374,7 +2212,7 @@ impl ErasureSetHealer {
                         CheckpointObjectOutcome::Processed
                     }
                     Ok(false) => {
-                        telemetry_unknown |= !increment_counter(successful_objects);
+                        telemetry_unknown |= !increment_counter(counters.successful_objects);
                         telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                         debug!(
                             target: "rustfs::heal::erasure_healer",
@@ -2390,10 +2228,12 @@ impl ErasureSetHealer {
                         );
                         CheckpointObjectOutcome::Processed
                     }
-                    Err(err @ Error::TaskCancelled) | Err(err @ Error::TaskTimeout) => return Err(err),
+                    Err(err @ (Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })) => {
+                        return Err(err);
+                    }
                     Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
                         let message = err.to_string();
-                        telemetry_unknown |= !increment_counter(skipped_objects);
+                        telemetry_unknown |= !increment_counter(counters.skipped_objects);
                         telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                         demote_to_debug_when!(!take_failure_log_sample(&mut transient_skip_samples_logged), warn, target: "rustfs::heal::erasure_healer", {
                             event = EVENT_HEAL_ERASURE_OBJECT_STATE,
@@ -2415,7 +2255,7 @@ impl ErasureSetHealer {
                         }
                     }
                     Err(err) => {
-                        telemetry_unknown |= !increment_counter(failed_objects);
+                        telemetry_unknown |= !increment_counter(counters.failed_objects);
                         telemetry_unknown |= !add_bytes(&mut bytes_processed, object_size);
                         demote_to_debug_when!(!take_failure_log_sample(&mut failure_samples_logged), warn, target: "rustfs::heal::erasure_healer", {
                             event = EVENT_HEAL_ERASURE_OBJECT_STATE,
@@ -2433,36 +2273,14 @@ impl ErasureSetHealer {
                     }
                 };
 
-                telemetry_unknown |= !increment_counter(processed_objects);
+                telemetry_unknown |= !increment_counter(counters.processed_objects);
                 completed_in_page += 1;
-                let (outcome_record, counter_unknown) = {
+                let outcome_record = {
                     let mut progress = self.progress.write().await;
                     progress.set_current_object(Some(format!("{bucket}/{object}")));
-                    progress.update_object_progress(
-                        *processed_objects,
-                        *successful_objects,
-                        *failed_objects,
-                        *skipped_objects,
-                        bytes_processed,
-                    );
-                    if telemetry_unknown {
-                        progress.mark_unknown();
-                    }
-                    (
-                        CheckpointObjectOutcomeRecord {
-                            object: key,
-                            outcome: checkpoint_outcome,
-                            successful: progress.objects_healed,
-                            failed: progress.objects_failed,
-                            skipped: progress.skipped_objects,
-                            bytes: progress.bytes_processed,
-                            skipped_new_versions: progress.skipped_new_versions,
-                            skipped_ilm_expired: progress.skipped_ilm_expired,
-                            counter_unknown: progress.counter_unknown,
-                        },
-                        progress.counter_unknown,
-                    )
+                    counters.checkpoint_record(&mut progress, key, checkpoint_outcome, bytes_processed, telemetry_unknown)
                 };
+                let counter_unknown = outcome_record.counter_unknown;
                 self.record_checkpoint_outcome(checkpoint_manager, outcome_record, canonical)
                     .await?;
                 if counter_unknown {
@@ -3295,7 +3113,12 @@ mod resume_loop_tests {
                     _ => {}
                 }
             }
-            Ok(crate::heal::storage::HealStorageObjectResult { item, error, receipt })
+            Ok(crate::heal::storage::HealStorageObjectResult {
+                item,
+                error,
+                receipt,
+                corrupt_index_discarded: false,
+            })
         }
 
         async fn object_exists(&self, _b: &str, _o: &str) -> Result<bool> {
@@ -3469,6 +3292,7 @@ mod resume_loop_tests {
             prefix: &str,
             token: Option<&str>,
             include: bool,
+            _emit_corrupt_entries: bool,
         ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
             self.list_objects_for_heal_page(bucket, prefix, token, include).await
         }
@@ -3487,7 +3311,7 @@ mod resume_loop_tests {
             if self.fail_replacement_listing.load(Ordering::SeqCst) {
                 return Err(Error::other("injected source listing below read quorum"));
             }
-            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false)
+            self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, token, false, false)
                 .await
         }
         async fn get_disk_for_resume(&self, _id: &str) -> Result<DiskStore> {
@@ -4434,8 +4258,10 @@ mod resume_loop_tests {
             "config/iam/users/alice/identity.json",
             "config/iam/policydb/users/alice.json",
             "config/iam/policies/read/policy.json",
+            "config/iam/sts/temporary/identity.json",
         ];
-        let (env, mut healer, task_id) = system_config_replacement(&[stale[0], stale[1], stale[2], IAM_FORMAT]).await;
+        let keys = [stale.as_slice(), &[IAM_FORMAT]].concat();
+        let (env, mut healer, task_id) = system_config_replacement(&keys).await;
         healer.heal_opts.remove = true;
         env.storage.iam_remnant.store(true, Ordering::SeqCst);
         for key in stale {
@@ -4485,6 +4311,11 @@ mod resume_loop_tests {
         for (key, evidence, error) in [
             (identity, false, EcstoreError::ErasureReadQuorum),
             (identity, true, EcstoreError::DiskNotFound),
+            ("config/iam/sts/temporary/identity.json", false, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temporary/identity.json", true, EcstoreError::DiskNotFound),
+            ("config/iam/sts//identity.json", true, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temp/nested/identity.json", true, EcstoreError::ErasureReadQuorum),
+            ("config/iam/sts/temporary/config.json", true, EcstoreError::ErasureReadQuorum),
             (IAM_FORMAT, true, EcstoreError::ErasureReadQuorum),
             (SERVER_CONFIG, true, EcstoreError::ErasureReadQuorum),
         ] {

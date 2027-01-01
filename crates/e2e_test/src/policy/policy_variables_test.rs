@@ -16,7 +16,7 @@
 
 use crate::common::{
     AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via,
-    awscurl_delete, awscurl_put, build_test_s3_config, build_test_sts_client, init_logging,
+    build_test_s3_config, build_test_sts_client, init_logging, remove_iam_fixture,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -59,7 +59,12 @@ async fn create_and_attach_policy(
 }
 
 /// Helper function to clean up test resources
-async fn cleanup_user_and_policy(env: &RustFSTestEnvironment, username: &str, policy_name: &str) {
+async fn cleanup_user_and_policy(
+    env: &RustFSTestEnvironment,
+    username: &str,
+    policy_name: &str,
+    issued_session: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Create admin client for cleanup
     let admin_client = env.create_s3_client();
 
@@ -99,14 +104,7 @@ async fn cleanup_user_and_policy(env: &RustFSTestEnvironment, username: &str, po
         let _ = admin_client.delete_bucket().bucket(bucket_name).send().await;
     }
 
-    // Remove user
-    let admin_url = env.management_url().expect("missing management listener");
-    let remove_user_url = format!("{admin_url}/rustfs/admin/v3/remove-user?accessKey={username}");
-    let _ = awscurl_delete(&remove_user_url, &env.access_key, &env.secret_key).await;
-
-    // Remove policy
-    let remove_policy_url = format!("{admin_url}/rustfs/admin/v3/remove-canned-policy?name={policy_name}");
-    let _ = awscurl_delete(&remove_policy_url, &env.access_key, &env.secret_key).await;
+    remove_iam_fixture(env, username, Some(policy_name), issued_session).await
 }
 
 /// Test AWS policy variables with single-value scenarios
@@ -130,19 +128,9 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     let policy_name = "test-single-value-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, false).await };
 
-    let create_user_body = serde_json::json!({
-        "secretKey": test_password,
-        "status": "enabled"
-    })
-    .to_string();
-
-    let admin_url = env.management_url()?;
-    let create_user_url = format!("{admin_url}/rustfs/admin/v3/add-user?accessKey={test_user}");
-    awscurl_put(&create_user_url, &create_user_body, &env.access_key, &env.secret_key).await?;
+    create_user(env, test_user, test_password).await?;
 
     // Create policy with single-value AWS variables
     let policy_document = serde_json::json!({
@@ -169,18 +157,8 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
                 "Resource": [format!("arn:aws:s3:::{}-*/*", "${aws:username}")]
             }
         ]
-    })
-    .to_string();
-
-    let add_policy_url = format!("{admin_url}/rustfs/admin/v3/add-canned-policy?name={policy_name}");
-    awscurl_put(&add_policy_url, &policy_document, &env.access_key, &env.secret_key).await?;
-
-    // Attach policy to user
-    let attach_policy_url = format!(
-        "{}/rustfs/admin/v3/set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=false",
-        admin_url, policy_name, test_user
-    );
-    awscurl_put(&attach_policy_url, "", &env.access_key, &env.secret_key).await?;
+    });
+    create_and_attach_policy(env, policy_name, test_user, policy_document).await?;
 
     // Create S3 client for test user
     let test_client = env.create_s3_client_with_credentials(test_user, test_password);
@@ -189,7 +167,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     info!("Test 1: User listing buckets");
     let list_result = test_client.list_buckets().send().await;
     if let Err(e) = list_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list buckets: {e}").into());
     }
 
@@ -198,7 +176,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     let bucket_name = format!("{test_user}-test-bucket");
     let create_result = test_client.create_bucket().bucket(&bucket_name).send().await;
     if let Err(e) = create_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create bucket matching username pattern: {e}").into());
     }
 
@@ -206,7 +184,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     info!("Test 3: User listing objects in their bucket");
     let list_objects_result = test_client.list_objects_v2().bucket(&bucket_name).send().await;
     if let Err(e) = list_objects_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list objects in their own bucket: {e}").into());
     }
 
@@ -220,7 +198,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
         .send()
         .await;
     if let Err(e) = put_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to put object in their own bucket: {e}").into());
     }
 
@@ -233,7 +211,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
         .send()
         .await;
     if let Err(e) = get_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to get object from their own bucket: {e}").into());
     }
 
@@ -250,7 +228,7 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables single-value test completed successfully");
     Ok(())
@@ -277,9 +255,7 @@ async fn test_aws_policy_variables_multi_value_impl_with_env(
     let policy_name = "test-multi-value-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, false).await };
 
     // Create user
     create_user(env, test_user, test_password).await?;
@@ -324,7 +300,7 @@ async fn test_aws_policy_variables_multi_value_impl_with_env(
     let bucket1_name = format!("{test_user}-bucket1");
     let create_result1 = test_client.create_bucket().bucket(&bucket1_name).send().await;
     if let Err(e) = create_result1 {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create first bucket matching multi-value pattern: {e}").into());
     }
 
@@ -332,7 +308,7 @@ async fn test_aws_policy_variables_multi_value_impl_with_env(
     let bucket2_name = format!("{test_user}-bucket2");
     let create_result2 = test_client.create_bucket().bucket(&bucket2_name).send().await;
     if let Err(e) = create_result2 {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create second bucket matching multi-value pattern: {e}").into());
     }
 
@@ -340,7 +316,7 @@ async fn test_aws_policy_variables_multi_value_impl_with_env(
     let bucket3_name = format!("{test_user}-bucket3");
     let create_result3 = test_client.create_bucket().bucket(&bucket3_name).send().await;
     if let Err(e) = create_result3 {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create third bucket matching multi-value pattern: {e}").into());
     }
 
@@ -359,19 +335,19 @@ async fn test_aws_policy_variables_multi_value_impl_with_env(
     info!("Test 5: User listing objects in allowed buckets");
     let list_objects_result1 = test_client.list_objects_v2().bucket(&bucket1_name).send().await;
     if let Err(e) = list_objects_result1 {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list objects in first allowed bucket: {e}").into());
     }
 
     let list_objects_result2 = test_client.list_objects_v2().bucket(&bucket2_name).send().await;
     if let Err(e) = list_objects_result2 {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list objects in second allowed bucket: {e}").into());
     }
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables multi-value test completed successfully");
     Ok(())
@@ -398,9 +374,7 @@ async fn test_aws_policy_variables_concatenation_impl_with_env(
     let policy_name = "test-concatenation-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, false).await };
 
     // Create user
     create_user(env, test_user, test_password).await?;
@@ -437,7 +411,7 @@ async fn test_aws_policy_variables_concatenation_impl_with_env(
     let bucket_name = format!("prefix-{test_user}-suffix");
     let create_result = test_client.create_bucket().bucket(&bucket_name).send().await;
     if let Err(e) = create_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create bucket matching concatenated pattern: {e}").into());
     }
 
@@ -445,13 +419,13 @@ async fn test_aws_policy_variables_concatenation_impl_with_env(
     info!("Test: User listing objects in concatenated pattern bucket");
     let list_objects_result = test_client.list_objects_v2().bucket(&bucket_name).send().await;
     if let Err(e) = list_objects_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list objects in concatenated pattern bucket: {e}").into());
     }
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables concatenation test completed successfully");
     Ok(())
@@ -490,9 +464,7 @@ async fn test_aws_policy_variables_nested_impl_with_env(
     let policy_name = "test-nested-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, false).await };
 
     // Create user
     create_user(env, test_user, test_password).await?;
@@ -535,7 +507,7 @@ async fn test_aws_policy_variables_nested_impl_with_env(
 
     // Verify bucket creation succeeds (nested variable resolved correctly)
     if let Err(e) = create_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create bucket with nested variable: {e}").into());
     }
 
@@ -550,7 +522,7 @@ async fn test_aws_policy_variables_nested_impl_with_env(
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables nested test completed successfully");
     Ok(())
@@ -565,9 +537,7 @@ async fn test_aws_policy_variables_sts_impl_with_env(
     let policy_name = "test-sts-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, true).await };
 
     create_user(env, test_user, test_password).await?;
 
@@ -627,7 +597,7 @@ async fn test_aws_policy_variables_sts_impl_with_env(
     let bucket_name = format!("{test_user}-sts-bucket");
     let create_result = test_client.create_bucket().bucket(&bucket_name).send().await;
     if let Err(e) = create_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create STS bucket: {e}").into());
     }
 
@@ -641,7 +611,7 @@ async fn test_aws_policy_variables_sts_impl_with_env(
         .send()
         .await;
     if let Err(e) = put_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to put object in STS bucket: {e}").into());
     }
 
@@ -654,7 +624,7 @@ async fn test_aws_policy_variables_sts_impl_with_env(
         .send()
         .await;
     if let Err(e) = get_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to get object from STS bucket: {e}").into());
     }
 
@@ -662,13 +632,13 @@ async fn test_aws_policy_variables_sts_impl_with_env(
     info!("Test: User listing objects in STS bucket");
     let list_result = test_client.list_objects_v2().bucket(&bucket_name).send().await;
     if let Err(e) = list_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to list objects in STS bucket: {e}").into());
     }
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables STS test completed successfully");
     Ok(())
@@ -695,9 +665,7 @@ async fn test_aws_policy_variables_deny_impl_with_env(
     let policy_name = "test-deny-policy";
 
     // Create cleanup function
-    let cleanup = || async {
-        cleanup_user_and_policy(env, test_user, policy_name).await;
-    };
+    let cleanup = || async { cleanup_user_and_policy(env, test_user, policy_name, false).await };
 
     // Create user
     create_user(env, test_user, test_password).await?;
@@ -737,7 +705,7 @@ async fn test_aws_policy_variables_deny_impl_with_env(
     let bucket_name = format!("{test_user}-test-bucket");
     let create_result = test_client.create_bucket().bucket(&bucket_name).send().await;
     if let Err(e) = create_result {
-        cleanup().await;
+        let _ = cleanup().await;
         return Err(format!("User should be able to create bucket matching username pattern: {e}").into());
     }
 
@@ -754,7 +722,7 @@ async fn test_aws_policy_variables_deny_impl_with_env(
 
     // Cleanup
     info!("Cleaning up test resources");
-    cleanup().await;
+    cleanup().await?;
 
     info!("AWS policy variables deny test completed successfully");
     Ok(())

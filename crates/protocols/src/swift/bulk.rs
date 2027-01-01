@@ -82,11 +82,9 @@ use rustfs_s3_types::Body;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, error};
 
 const LOG_COMPONENT_PROTOCOLS: &str = "protocols";
@@ -158,75 +156,7 @@ impl Default for BulkExtractLimits {
 
 /// Wrapper around an archive decompressor that aborts as soon as total
 /// decompressed output exceeds `max_bytes`.
-struct LimitedDecompressReader<R> {
-    inner: R,
-    max_bytes: u64,
-    bytes_read: u64,
-    exceeded: Arc<AtomicBool>,
-}
-
-impl<R> LimitedDecompressReader<R> {
-    fn new(inner: R, max_bytes: u64, exceeded: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
-            max_bytes,
-            bytes_read: 0,
-            exceeded,
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for LimitedDecompressReader<R> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        if self.exceeded.load(Ordering::Acquire) {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("decompressed archive exceeds maximum of {} bytes", self.max_bytes),
-            )));
-        }
-
-        let remaining = self.max_bytes.saturating_sub(self.bytes_read);
-        if remaining == 0 {
-            // Probe at most 1 byte into a local buffer so the caller's ReadBuf is
-            // never modified when returning Poll::Ready(Err(_)).
-            let mut probe = [0u8; 1];
-            let mut probe_buf = ReadBuf::new(&mut probe);
-            return match Pin::new(&mut self.inner).poll_read(cx, &mut probe_buf) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Ready(Ok(())) => {
-                    if probe_buf.filled().is_empty() {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        self.exceeded.store(true, Ordering::Release);
-                        Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("decompressed archive exceeds maximum of {} bytes", self.max_bytes),
-                        )))
-                    }
-                }
-            };
-        }
-
-        let cap = remaining.min(buf.remaining() as u64) as usize;
-        if cap == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        let slice = buf.initialize_unfilled_to(cap);
-        let mut sub = ReadBuf::new(slice);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(())) => {
-                let read = sub.filled().len();
-                buf.advance(read);
-                self.bytes_read = self.bytes_read.saturating_add(read as u64);
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-}
+type LimitedDecompressReader<R> = object::BoundedReader<R, true>;
 
 /// Result of a single delete operation
 #[derive(Debug, Clone, Serialize, Deserialize)]

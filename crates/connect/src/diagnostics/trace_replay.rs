@@ -30,6 +30,7 @@ use super::trace_record::{
     TelemetryArtifactRequest, TelemetryDiagnosticResult, TelemetryProducerError, TelemetrySpan, TelemetryTool,
     acquire_telemetry_lease, ensure_result_size,
 };
+use crate::encoding::hex_lower;
 
 pub struct LocallyReviewedTraceArtifact<'a> {
     bytes: &'a [u8],
@@ -115,13 +116,4 @@ fn map_consent_error(error: TelemetryProducerError) -> TraceReplayError {
         TelemetryProducerError::ConsentExpired => TraceReplayError::ConsentExpired,
         _ => TraceReplayError::InvalidArtifact,
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut output, byte| {
-        let _ = write!(output, "{byte:02x}");
-        output
-    })
 }

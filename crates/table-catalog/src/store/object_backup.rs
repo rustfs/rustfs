@@ -195,7 +195,7 @@ pub fn catalog_backup_verification_totals(backup: &ObjectCatalogBackup) -> Table
     let add_size = |total: u64, size: u64| {
         total
             .checked_add(size)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("catalog backup byte total overflows u64".to_string()))
+            .ok_or_else(|| error::invalid("catalog backup byte total overflows u64"))
     };
     let (count, bytes) = if let Some(references) = &backup.references {
         (
@@ -220,9 +220,7 @@ pub fn append_backup_object(
     object: ObjectCatalogBackupObject,
 ) -> TableCatalogStoreResult<()> {
     if objects.len() == OBJECT_CATALOG_BACKUP_MAX_OBJECTS {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup object count exceeds its limit".to_string(),
-        ));
+        return Err(error::invalid("catalog backup object count exceeds its limit"));
     }
     let size = serde_json::to_vec(&object)
         .map_err(|error| TableCatalogStoreError::Internal(format!("failed to measure catalog backup payload: {error}")))?
@@ -231,7 +229,7 @@ pub fn append_backup_object(
         .checked_add(size)
         .and_then(|total| total.checked_add(1))
         .filter(|total| *total <= OBJECT_CATALOG_BACKUP_MAX_SIZE)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("catalog backup payload exceeds its encoded byte budget".to_string()))?;
+        .ok_or_else(|| error::invalid("catalog backup payload exceeds its encoded byte budget"))?;
     *encoded_bytes = total;
     objects.push(object);
     Ok(())
@@ -255,9 +253,7 @@ where
 {
     pub fn decode_object_catalog_backup(&self, table_bucket: &str, data: &[u8]) -> TableCatalogStoreResult<ObjectCatalogBackup> {
         if data.len() > OBJECT_CATALOG_BACKUP_MAX_SIZE {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup exceeds the encoded size limit".to_string(),
-            ));
+            return Err(error::invalid("catalog backup exceeds the encoded size limit"));
         }
         let backup: ObjectCatalogBackup = serde_json::from_slice(data).map_err(|error| {
             TableCatalogStoreError::Invalid(format!("invalid catalog backup at line {} column {}", error.line(), error.column()))
@@ -266,9 +262,7 @@ where
             || backup.table_bucket != table_bucket
             || (backup.version == OBJECT_CATALOG_BACKUP_VERSION) != backup.references.is_none()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup identity or version does not match its request".to_string(),
-            ));
+            return Err(error::invalid("catalog backup identity or version does not match its request"));
         }
         self.validate_object_catalog_backup_objects(table_bucket, &backup.objects)?;
         let expected_identity = if let Some(references) = &backup.references {
@@ -278,18 +272,12 @@ where
                     .binary_search_by(|reference| reference.object.cmp(&object.object))
                     .ok()
                     .map(|index| &references[index])
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid(
-                            "catalog backup current metadata is missing from its inventory".to_string(),
-                        )
-                    })?;
+                    .ok_or_else(|| error::invalid("catalog backup current metadata is missing from its inventory"))?;
                 if reference.kind != ObjectCatalogBackupReferenceKind::TableMetadata
                     || reference.size_bytes != object.size_bytes
                     || reference.sha256.as_deref() != Some(object.sha256.as_str())
                 {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup embedded metadata does not match its inventory".to_string(),
-                    ));
+                    return Err(error::invalid("catalog backup embedded metadata does not match its inventory"));
                 }
             }
             catalog_backup_inventory_identity(table_bucket, &backup.source_catalog_etag, &backup.objects, references)?
@@ -299,9 +287,7 @@ where
         // Reject malformed declared sizes before raw import can persist a candidate.
         catalog_backup_verification_totals(&backup)?;
         if catalog_backup_fingerprint(&backup.objects)? != backup.source_catalog_etag || expected_identity != backup.backup_id {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup content does not match its identity".to_string(),
-            ));
+            return Err(error::invalid("catalog backup content does not match its identity"));
         }
         Ok(backup)
     }
@@ -321,9 +307,7 @@ where
                 .windows(2)
                 .any(|pair| (&pair[0].bucket, &pair[0].object) >= (&pair[1].bucket, &pair[1].object))
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup objects must be sorted, unique, and nonempty".to_string(),
-            ));
+            return Err(error::invalid("catalog backup objects must be sorted, unique, and nonempty"));
         }
         let prefix = self.paths.table_bucket_root_prefix(table_bucket);
         let bucket_path = self.paths.table_bucket_entry_path(table_bucket);
@@ -337,13 +321,11 @@ where
                 || u64::try_from(object.data.len()).ok() != Some(object.size_bytes)
                 || backup_sha256(&object.data) != object.sha256
             {
-                return Err(TableCatalogStoreError::Invalid("catalog backup object verification failed".to_string()));
+                return Err(error::invalid("catalog backup object verification failed"));
             }
             if object.bucket != self.catalog_bucket() {
                 if object.bucket != table_bucket {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup object belongs to another bucket".to_string(),
-                    ));
+                    return Err(error::invalid("catalog backup object belongs to another bucket"));
                 }
                 continue;
             }
@@ -352,13 +334,11 @@ where
                 .strip_prefix(&prefix)
                 .filter(|_| !self.is_catalog_directory_sidecar(table_bucket, &object.object))
             else {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup object is outside its catalog prefix".to_string(),
-                ));
+                return Err(error::invalid("catalog backup object is outside its catalog prefix"));
             };
             if object.object == bucket_path {
-                let entry: TableBucketEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid table bucket in catalog backup".to_string()))?;
+                let entry: TableBucketEntry =
+                    serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid table bucket in catalog backup"))?;
                 validate_table_bucket_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.state != TableCatalogEntryState::Active || entry.active_rename_id.is_some() {
                     return Err(TableCatalogStoreError::Conflict(
@@ -367,12 +347,12 @@ where
                 }
                 has_bucket = true;
             } else if object.object.ends_with(NAMESPACE_ENTRY_FILE) {
-                let entry: NamespaceEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid namespace in catalog backup".to_string()))?;
+                let entry: NamespaceEntry =
+                    serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid namespace in catalog backup"))?;
                 validate_namespace_entry_object(&self.paths, &object.object, &entry)?;
             } else if object.object.ends_with(TABLE_ENTRY_FILE) {
-                let entry: TableEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid table in catalog backup".to_string()))?;
+                let entry: TableEntry =
+                    serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid table in catalog backup"))?;
                 validate_table_entry_object(&self.paths, &object.object, &entry)?;
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                     return Err(TableCatalogStoreError::Conflict(
@@ -380,15 +360,13 @@ where
                     ));
                 }
                 if entry.state == TableCatalogEntryState::Active {
-                    let path =
-                        table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                            TableCatalogStoreError::Invalid("invalid table metadata location in catalog backup".to_string())
-                        })?;
+                    let path = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                        .ok_or_else(|| error::invalid("invalid table metadata location in catalog backup"))?;
                     metadata_paths.insert(path);
                 }
             } else if object.object.ends_with(VIEW_ENTRY_FILE) {
-                let entry: ViewEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid view in catalog backup".to_string()))?;
+                let entry: ViewEntry =
+                    serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid view in catalog backup"))?;
                 validate_view_entry_object(&self.paths, &object.object, &entry)?;
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                     return Err(TableCatalogStoreError::Conflict(
@@ -400,15 +378,11 @@ where
             }
         }
         if !has_bucket {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup is missing its table bucket entry".to_string(),
-            ));
+            return Err(error::invalid("catalog backup is missing its table bucket entry"));
         }
         for object in objects.iter().filter(|object| object.bucket != self.catalog_bucket()) {
             if !metadata_paths.contains(&object.object) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup payload is not current table metadata".to_string(),
-                ));
+                return Err(error::invalid("catalog backup payload is not current table metadata"));
             }
         }
         Ok(())
@@ -440,29 +414,27 @@ where
                 Ok(())
             }
             Some((WAREHOUSE_INDEX_ROOT, WAREHOUSE_INDEX_STATE_FILE)) => {
-                let state: TableWarehouseIndexStateEntry = serde_json::from_slice(&object.data).map_err(|_| {
-                    TableCatalogStoreError::Invalid("invalid warehouse index state in catalog backup".to_string())
-                })?;
+                let state: TableWarehouseIndexStateEntry = serde_json::from_slice(&object.data)
+                    .map_err(|_| error::invalid("invalid warehouse index state in catalog backup"))?;
                 table_warehouse_index_state_ready(&state, table_bucket)?;
                 Ok(())
             }
             Some((WAREHOUSE_INDEX_ROOT, _)) => {
                 let index: TableWarehouseIndexEntry = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid warehouse index in catalog backup".to_string()))?;
+                    .map_err(|_| error::invalid("invalid warehouse index in catalog backup"))?;
                 validate_table_warehouse_index_entry_object(&self.paths, &object.object, &index)
             }
             Some((TABLE_RENAME_ROOT, _)) => {
                 let intent: TableRenameIntent = serde_json::from_slice(&object.data)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid rename intent in catalog backup".to_string()))?;
+                    .map_err(|_| error::invalid("invalid rename intent in catalog backup"))?;
                 validate_table_rename_intent_object(&self.paths, &object.object, &intent)
             }
             Some((NAMESPACE_ROOT, path)) if path.ends_with(EXTERNAL_CATALOG_BRIDGE_FILE) => {
-                let bridge: ExternalCatalogBridgeEntry = serde_json::from_slice(&object.data).map_err(|_| {
-                    TableCatalogStoreError::Invalid("invalid external catalog bridge in catalog backup".to_string())
-                })?;
+                let bridge: ExternalCatalogBridgeEntry = serde_json::from_slice(&object.data)
+                    .map_err(|_| error::invalid("invalid external catalog bridge in catalog backup"))?;
                 validate_external_catalog_bridge_entry_object(&self.paths, &object.object, &bridge)
             }
-            _ => Err(TableCatalogStoreError::Invalid("unrecognized catalog backup object".to_string())),
+            _ => Err(error::invalid("unrecognized catalog backup object")),
         }
     }
 
@@ -472,9 +444,7 @@ where
         data: &[u8],
     ) -> TableCatalogStoreResult<ObjectCatalogRestoreState> {
         if data.len() > OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog restore state exceeds the encoded size limit".to_string(),
-            ));
+            return Err(error::invalid("catalog restore state exceeds the encoded size limit"));
         }
         let state: ObjectCatalogRestoreState = serde_json::from_slice(data).map_err(|error| {
             TableCatalogStoreError::Invalid(format!(
@@ -494,9 +464,7 @@ where
             || state.backup_etag.as_deref().is_some_and(str::is_empty)
             || state.completed_intent_etag.is_some() != state.backup_etag.is_some()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog restore state identity or version is invalid".to_string(),
-            ));
+            return Err(error::invalid("catalog restore state identity or version is invalid"));
         }
         Ok(state)
     }
@@ -515,8 +483,8 @@ where
             else {
                 return Ok(None);
             };
-            let intent: ObjectCatalogRestoreIntent = serde_json::from_slice(&stored.data)
-                .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog restore intent".to_string()))?;
+            let intent: ObjectCatalogRestoreIntent =
+                serde_json::from_slice(&stored.data).map_err(|_| error::invalid("invalid catalog restore intent"))?;
             if !matches!(intent.version, 1 | OBJECT_CATALOG_RESTORE_STATE_VERSION)
                 || intent.table_bucket != table_bucket
                 || intent.restore_id != restore_id
@@ -533,7 +501,7 @@ where
                         intent.allow_replace,
                     )?
             {
-                return Err(TableCatalogStoreError::Invalid("catalog restore intent identity is invalid".to_string()));
+                return Err(error::invalid("catalog restore intent identity is invalid"));
             }
             let etag = stored
                 .etag
@@ -626,9 +594,7 @@ where
             let encoded = serde_json::to_vec(state)
                 .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore state: {error}")))?;
             if encoded.len() > OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog restore state exceeds the encoded size limit".to_string(),
-                ));
+                return Err(error::invalid("catalog restore state exceeds the encoded size limit"));
             }
             self.write_restore_record(&path, encoded, precondition, fence).await
         })
@@ -647,9 +613,7 @@ where
             let encoded = serde_json::to_vec(intent)
                 .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore intent: {error}")))?;
             if encoded.len() > OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog restore intent exceeds the encoded size limit".to_string(),
-                ));
+                return Err(error::invalid("catalog restore intent exceeds the encoded size limit"));
             }
             self.write_restore_record(&path, encoded, precondition, fence).await
         })
@@ -799,6 +763,34 @@ where
         }
     }
 
+    /// Reject a backup transfer into a catalog in transition. A new target may
+    /// stage artifacts before it has a catalog. Read only the bucket entry so
+    /// the owner of an interrupted restore can still resume its own epoch.
+    /// Callers must repeat this check under the backup fence before mutation.
+    /// Only restore may repair opaque target bytes, subject to its existing
+    /// allow-replace policy and conditional writes.
+    pub async fn ensure_backup_target_ready(&self, table_bucket: &str, restoring: bool) -> TableCatalogStoreResult<()> {
+        self.require_table_scope()?;
+        let object = self.paths.table_bucket_entry_path(table_bucket);
+        let Some(target) = self
+            .backend
+            .read_object_limited(self.catalog_bucket(), &object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
+            .await?
+        else {
+            return Ok(());
+        };
+        let entry = match serde_json::from_slice::<TableBucketEntry>(&target.data) {
+            Ok(entry) => entry,
+            Err(_) if restoring => return Ok(()),
+            Err(_) => return Err(error::invalid("invalid backup target bucket entry")),
+        };
+        validate_table_bucket_entry_object(&self.paths, &object, &entry)?;
+        if entry.state != TableCatalogEntryState::Active {
+            return Err(TableCatalogStoreError::Conflict(format!("table bucket {table_bucket} is not active")));
+        }
+        Ok(())
+    }
+
     pub fn acquire_object_backup_fence<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -850,7 +842,7 @@ where
                     .data
                     .len()
                     .try_into()
-                    .map_err(|_| TableCatalogStoreError::Invalid("catalog backup object size exceeds u64".to_string()))?,
+                    .map_err(|_| error::invalid("catalog backup object size exceeds u64"))?,
                 etag: value.etag,
                 sha256: backup_sha256(&value.data),
                 data: value.data,
@@ -897,7 +889,7 @@ where
                         .any(|object| object.bucket == self.catalog_bucket() && object.object == delete.object)
             })
         {
-            return Err(TableCatalogStoreError::Invalid("catalog restore intent plan is invalid".to_string()));
+            return Err(error::invalid("catalog restore intent plan is invalid"));
         }
         Ok(())
     }
@@ -917,9 +909,7 @@ where
             for write in &state.writes {
                 let object = backup_objects
                     .get(&(write.bucket.clone(), write.object.clone()))
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("catalog restore state references an unknown object".to_string())
-                    })?;
+                    .ok_or_else(|| error::invalid("catalog restore state references an unknown object"))?;
                 let precondition = match self
                     .backend
                     .read_object_limited(&write.bucket, &write.object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)

@@ -25,7 +25,6 @@ pub struct HealDriveInfo {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Infos {
-    #[serde(rename = "drives")]
     pub drives: Vec<HealDriveInfo>,
 }
 
@@ -111,8 +110,20 @@ impl DeleteRecoveryStatus {
     }
 }
 
+/// Local scheduling evidence only. A missing observation keeps set-level backoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadQuorumFailureScope {
+    #[default]
+    Unknown,
+    Object,
+    ErasureSet,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HealResultItem {
+    #[serde(skip)]
+    pub read_quorum_failure_scope: ReadQuorumFailureScope,
     /// Only the coordinator's authenticated full scan may set this. Transported
     /// or old-peer results default to unproven and cannot advance heal receipts.
     #[serde(skip)]
@@ -143,11 +154,8 @@ pub struct HealResultItem {
     pub result_index: usize,
     #[serde(rename = "type")]
     pub heal_item_type: HealItemType,
-    #[serde(rename = "bucket")]
     pub bucket: String,
-    #[serde(rename = "object")]
     pub object: String,
-    #[serde(rename = "versionId")]
     pub version_id: String,
     /// Exact version selected by the storage owner, including the nil UUID.
     /// Wire-decoded and legacy results cannot supply this in-process proof.
@@ -157,23 +165,15 @@ pub struct HealResultItem {
     /// This is an in-process observation, not a lock or final-identity proof.
     #[serde(skip)]
     pub quorum_selected_data_dir: Option<[u8; 16]>,
-    #[serde(rename = "detail")]
     pub detail: String,
-    #[serde(default, rename = "deleteRecovery", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_recovery: Option<DeleteRecoveryStatus>,
-    #[serde(rename = "parityBlocks")]
     pub parity_blocks: usize,
-    #[serde(rename = "dataBlocks")]
     pub data_blocks: usize,
-    #[serde(rename = "diskCount")]
     pub disk_count: usize,
-    #[serde(rename = "setCount")]
     pub set_count: usize,
-    #[serde(rename = "before")]
     pub before: Infos,
-    #[serde(rename = "after")]
     pub after: Infos,
-    #[serde(rename = "objectSize")]
     pub object_size: usize,
 }
 
@@ -208,6 +208,18 @@ impl HealResultItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_quorum_failure_scope_stays_local() {
+        let item = HealResultItem {
+            read_quorum_failure_scope: ReadQuorumFailureScope::Object,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(item).expect("serialize local result");
+        assert_eq!(json, serde_json::to_value(HealResultItem::default()).expect("default wire result"));
+        let decoded: HealResultItem = serde_json::from_value(json).expect("decode without scheduling hint");
+        assert_eq!(decoded.read_quorum_failure_scope, ReadQuorumFailureScope::Unknown);
+    }
 
     #[test]
     fn delete_recovery_status_preserves_partial_results_and_legacy_shape() {

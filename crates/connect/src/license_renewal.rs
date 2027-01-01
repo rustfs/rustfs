@@ -26,6 +26,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::config::HeartbeatConfig;
+use super::encoding::{hex_lower, is_lower_hex_sha256};
 use super::license::{
     LICENSE_SCHEMA, LicenseArtifactError, LicenseClaims, LicenseReport, LicenseVerificationContext, apply_license_artifact,
     inspect_installed_license, verify_license_artifact,
@@ -230,7 +231,7 @@ fn decode_status(body: &[u8], request: &LicenseRenewalRequest) -> Result<License
         }
         RenewalStatus::Ready => {
             response.replacement_license_uid.is_some()
-                && response.artifact_sha256.as_deref().is_some_and(is_sha256)
+                && response.artifact_sha256.as_deref().is_some_and(is_lower_hex_sha256)
                 && !response.manual_approval_required
         }
     };
@@ -265,12 +266,12 @@ fn decode_artifact(
         || replacement != Some(expected_replacement)
         || digest != Some(expected_digest)
         || response.expire_time != expected_expire_time
-        || !is_sha256(expected_digest)
+        || !is_lower_hex_sha256(expected_digest)
     {
         return Err(LicenseRenewalError::Response);
     }
     let canonical = serde_json::to_vec(&response.artifact).map_err(|_| LicenseRenewalError::Response)?;
-    let actual_digest = hex_simd::encode_to_string(Sha256::digest(&canonical), hex_simd::AsciiCase::Lower);
+    let actual_digest = hex_lower(&Sha256::digest(&canonical));
     if !constant_time_eq(actual_digest.as_bytes(), expected_digest.as_bytes()) {
         return Err(LicenseRenewalError::DigestMismatch);
     }
@@ -300,7 +301,7 @@ fn validate_common(
         || version != DELIVERY_VERSION
         || !is_exact_utc_seconds(expire_time)
         || replacement_license_uid.is_some_and(|uid| !is_uuid_v7(uid))
-        || artifact_sha256.is_some_and(|digest| !is_sha256(digest))
+        || artifact_sha256.is_some_and(|digest| !is_lower_hex_sha256(digest))
     {
         return Err(LicenseRenewalError::Response);
     }
@@ -365,13 +366,6 @@ fn is_service_code(value: &str) -> bool {
     matches!(bytes.next(), Some(b'A'..=b'Z'))
         && value.len() <= 64
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

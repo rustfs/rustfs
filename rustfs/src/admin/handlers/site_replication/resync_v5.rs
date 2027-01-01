@@ -16,11 +16,9 @@ use super::{
     validate_site_replication_admin_request, with_config_object_write_lock,
 };
 use crate::admin::handlers::{
-    admin_v5::{
-        deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, single_node_deployment,
-        valid_etag,
-    },
+    admin_v5::{deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, valid_etag},
     bucket_settings_v5::present_value,
+    mutation_v5::RequestIdQuery as CreateQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, parse_query},
     site_resync_v5::{check_context, first_page, resource_id},
@@ -44,12 +42,6 @@ use receipt::{Key, Record};
 
 pub(crate) struct CreateSiteResyncV5Handler;
 pub(crate) struct CancelSiteResyncV5Handler;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -322,15 +314,26 @@ impl Plan {
 
 async fn execute(req: AdminRequest, store: Arc<ECStore>, key: Key, command: Command, guard: WriteCommitGuard) -> S3Result<Value> {
     let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
+    super::removal::with_removal_admission(
+        store.clone(),
+        move || async move { execute_locked(req, store, key, command, guard).await },
+    )
+    .await
+}
+
+async fn execute_locked(
+    req: AdminRequest,
+    store: Arc<ECStore>,
+    key: Key,
+    command: Command,
+    guard: WriteCommitGuard,
+) -> S3Result<Value> {
     key.authorize(&req, &store).await?;
     let fingerprint = digest(&command)?;
     if let Some(record) = key.read(&store).await? {
         return record.replay(&req, &store, fingerprint).await;
     }
-    if !single_node_deployment(&store)
-        || current_replication_pool_handle().is_none()
-        || !deployment_methods(&req, &store).await.contains(&command.method())
-    {
+    if current_replication_pool_handle().is_none() || !deployment_methods(&req, &store).await.contains(&command.method()) {
         return Err(unavailable());
     }
     let local = current_deployment_id()

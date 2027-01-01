@@ -58,16 +58,11 @@ pub enum SignV2Error {
     HostAddr(#[from] HostAddrError),
 }
 
-#[derive(Debug)]
-struct SignV2Failure<B> {
-    request: request::Request<B>,
-    error: SignV2Error,
-}
-
-type SignV2Outcome<B> = std::result::Result<request::Request<B>, Box<SignV2Failure<B>>>;
-
-fn sign_v2_fail<B>(request: request::Request<B>, error: SignV2Error) -> SignV2Outcome<B> {
-    Err(Box::new(SignV2Failure { request, error }))
+fn parse_header(name: &str, value: &str) -> Result<HeaderValue, SignV2Error> {
+    http::HeaderValue::from_str(value).map_err(|err| SignV2Error::HeaderValueParse {
+        name: name.to_string(),
+        reason: err.to_string(),
+    })
 }
 
 fn encode_url2path<B>(req: &request::Request<B>, _virtual_host: bool) -> String {
@@ -75,14 +70,14 @@ fn encode_url2path<B>(req: &request::Request<B>, _virtual_host: bool) -> String 
 }
 
 fn pre_sign_v2_inner<B>(
-    mut req: request::Request<B>,
+    req: &mut request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     expires: i64,
     virtual_host: bool,
-) -> SignV2Outcome<B> {
+) -> Result<(), SignV2Error> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
-        return Ok(req);
+        return Ok(());
     }
 
     let d = OffsetDateTime::now_utc();
@@ -91,34 +86,17 @@ fn pre_sign_v2_inner<B>(
     let headers = req.headers_mut();
     let expires_str = headers.get("Expires");
     if expires_str.is_none() {
-        let expires_value = match format!("{epoch_expires:010}").parse::<HeaderValue>() {
-            Ok(v) => v,
-            Err(err) => {
-                return sign_v2_fail(
-                    req,
-                    SignV2Error::HeaderValueParse {
-                        name: "Expires".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
+        let expires_value = parse_header("Expires", &format!("{epoch_expires:010}"))?;
         headers.insert("Expires", expires_value);
     }
 
-    let string_to_sign = match try_pre_string_to_sign_v2(&req, virtual_host) {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, err),
-    };
+    let string_to_sign = try_pre_string_to_sign_v2(req, virtual_host)?;
     let signature = base64_simd::STANDARD.encode_to_string(hmac_sha1(secret_access_key, string_to_sign));
 
     let query_source = req.uri().query().unwrap_or("");
     let result = serde_urlencoded::from_str::<HashMap<String, String>>(query_source);
     let mut query = result.unwrap_or_default();
-    let host_addr = match try_get_host_addr(&req) {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, SignV2Error::HostAddr(err)),
-    };
+    let host_addr = try_get_host_addr(req)?;
     if host_addr.contains(".storage.googleapis.com") {
         query.insert("GoogleAccessId".to_string(), access_key_id.to_string());
     } else {
@@ -127,49 +105,39 @@ fn pre_sign_v2_inner<B>(
 
     query.insert("Expires".to_string(), format!("{epoch_expires:010}"));
 
-    let uri = req.uri().clone();
     let mut parts = req.uri().clone().into_parts();
-    let query_str = match serde_urlencoded::to_string(&query) {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, SignV2Error::QueryEncode { reason: err.to_string() }),
-    };
-    parts.path_and_query = Some(match format!("{}?{}&Signature={}", uri.path(), query_str, signature).parse() {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, SignV2Error::InvalidUri { reason: err.to_string() }),
-    });
-
-    *req.uri_mut() = match Uri::from_parts(parts) {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, SignV2Error::InvalidUriParts { reason: err.to_string() }),
-    };
-
-    Ok(req)
+    let query_str = serde_urlencoded::to_string(&query).map_err(|err| SignV2Error::QueryEncode { reason: err.to_string() })?;
+    parts.path_and_query = Some(
+        format!("{}?{}&Signature={}", req.uri().path(), query_str, signature)
+            .parse::<http::uri::PathAndQuery>()
+            .map_err(|err| SignV2Error::InvalidUri { reason: err.to_string() })?,
+    );
+    *req.uri_mut() = Uri::from_parts(parts).map_err(|err| SignV2Error::InvalidUriParts { reason: err.to_string() })?;
+    Ok(())
 }
 
 pub fn try_pre_sign_v2<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     expires: i64,
     virtual_host: bool,
 ) -> Result<request::Request<B>, SignV2Error> {
-    pre_sign_v2_inner(req, access_key_id, secret_access_key, expires, virtual_host).map_err(|f| f.error)
+    pre_sign_v2_inner(&mut req, access_key_id, secret_access_key, expires, virtual_host)?;
+    Ok(req)
 }
 
 pub fn pre_sign_v2<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     expires: i64,
     virtual_host: bool,
 ) -> request::Request<B> {
-    match pre_sign_v2_inner(req, access_key_id, secret_access_key, expires, virtual_host) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to presign v2 request");
-            failure.request
-        }
+    if let Err(error) = pre_sign_v2_inner(&mut req, access_key_id, secret_access_key, expires, virtual_host) {
+        warn!(error = %error, "failed to presign v2 request");
     }
+    req
 }
 
 fn _post_pre_sign_signature_v2(policy_base64: &str, secret_access_key: &str) -> String {
@@ -177,14 +145,14 @@ fn _post_pre_sign_signature_v2(policy_base64: &str, secret_access_key: &str) -> 
 }
 
 fn sign_v2_inner<B>(
-    mut req: request::Request<B>,
+    req: &mut request::Request<B>,
     _content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     virtual_host: bool,
-) -> SignV2Outcome<B> {
+) -> Result<(), SignV2Error> {
     if access_key_id.is_empty() || secret_access_key.is_empty() {
-        return Ok(req);
+        return Ok(());
     }
 
     let d = OffsetDateTime::now_utc();
@@ -193,29 +161,14 @@ fn sign_v2_inner<B>(
         let headers = req.headers_mut();
         let need_default_date = headers.get("Date").and_then(|v| v.to_str().ok()).is_none_or(|v| v.is_empty());
         if need_default_date {
-            let date_str = match d.format(&format_description::well_known::Rfc2822) {
-                Ok(v) => v,
-                Err(err) => return sign_v2_fail(req, SignV2Error::TimeFormat { reason: err.to_string() }),
-            };
-            let date_value = match date_str.parse::<HeaderValue>() {
-                Ok(v) => v,
-                Err(err) => {
-                    return sign_v2_fail(
-                        req,
-                        SignV2Error::HeaderValueParse {
-                            name: "Date".to_string(),
-                            reason: err.to_string(),
-                        },
-                    );
-                }
-            };
+            let date_str = d
+                .format(&format_description::well_known::Rfc2822)
+                .map_err(|err| SignV2Error::TimeFormat { reason: err.to_string() })?;
+            let date_value = parse_header("Date", &date_str)?;
             headers.insert("Date", date_value);
         }
     }
-    let string_to_sign = match try_string_to_sign_v2(&req, virtual_host) {
-        Ok(v) => v,
-        Err(err) => return sign_v2_fail(req, err),
-    };
+    let string_to_sign = try_string_to_sign_v2(req, virtual_host)?;
     let headers = req.headers_mut();
 
     let auth_header = format!("{SIGN_V2_ALGORITHM} {access_key_id}:");
@@ -225,47 +178,34 @@ fn sign_v2_inner<B>(
         base64_simd::STANDARD.encode_to_string(hmac_sha1(secret_access_key, string_to_sign))
     );
 
-    let auth_value = match auth_header.parse::<HeaderValue>() {
-        Ok(v) => v,
-        Err(err) => {
-            return sign_v2_fail(
-                req,
-                SignV2Error::HeaderValueParse {
-                    name: "Authorization".to_string(),
-                    reason: err.to_string(),
-                },
-            );
-        }
-    };
+    let auth_value = parse_header("Authorization", &auth_header)?;
     headers.insert("Authorization", auth_value);
 
-    Ok(req)
+    Ok(())
 }
 
 pub fn try_sign_v2<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     virtual_host: bool,
 ) -> Result<request::Request<B>, SignV2Error> {
-    sign_v2_inner(req, content_len, access_key_id, secret_access_key, virtual_host).map_err(|f| f.error)
+    sign_v2_inner(&mut req, content_len, access_key_id, secret_access_key, virtual_host)?;
+    Ok(req)
 }
 
 pub fn sign_v2<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     content_len: i64,
     access_key_id: &str,
     secret_access_key: &str,
     virtual_host: bool,
 ) -> request::Request<B> {
-    match sign_v2_inner(req, content_len, access_key_id, secret_access_key, virtual_host) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to sign v2 request");
-            failure.request
-        }
+    if let Err(error) = sign_v2_inner(&mut req, content_len, access_key_id, secret_access_key, virtual_host) {
+        warn!(error = %error, "failed to sign v2 request");
     }
+    req
 }
 
 fn try_pre_string_to_sign_v2<B>(req: &request::Request<B>, virtual_host: bool) -> Result<String, SignV2Error> {

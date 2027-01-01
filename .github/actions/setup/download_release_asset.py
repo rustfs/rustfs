@@ -26,6 +26,10 @@ def download(repository, tag, name, output, expected_sha256=None):
     release = json.loads(result.stdout)
     if not isinstance(release, dict) or release.get("tag_name") != tag:
         raise ValueError("release metadata does not match the requested tag")
+    if repository.lower() == "rustfs/console" and (
+        expected_sha256 is None or release.get("draft") is not False or release.get("prerelease") is not False
+    ):
+        raise ValueError("Console requires a pinned digest and a published stable release")
     assets = release.get("assets")
     if not isinstance(assets, list) or any(not isinstance(asset, dict) for asset in assets):
         raise ValueError("invalid release asset inventory")

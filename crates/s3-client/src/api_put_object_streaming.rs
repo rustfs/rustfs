@@ -152,7 +152,21 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let upload_id = self.new_upload_id(bucket_name, object_name, &opts).await?;
         opts.user_metadata.remove("X-Amz-Checksum-Algorithm");
 
-        let mut custom_header = opts.header().clone();
+        // CreateMultipartUpload already carried the object metadata and storage class.
+        // UploadPart accepts request controls and part-specific integrity headers.
+        let mut custom_header = HeaderMap::new();
+        for (name, value) in &opts.custom_header {
+            if matches!(
+                name.as_str(),
+                "x-amz-request-payer"
+                    | "x-amz-expected-bucket-owner"
+                    | "x-amz-server-side-encryption-customer-algorithm"
+                    | "x-amz-server-side-encryption-customer-key"
+                    | "x-amz-server-side-encryption-customer-key-md5"
+            ) {
+                custom_header.insert(name, value.clone());
+            }
+        }
 
         let mut total_uploaded_size: i64 = 0;
 

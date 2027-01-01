@@ -63,6 +63,7 @@ async fn make_vector_table_entry(
             effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
             tags: BTreeMap::new(),
         }),
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &metadata_ref, &descriptor).unwrap()),
     }
 }

@@ -379,22 +379,17 @@ pub struct Usage {
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ErasureSetInfo {
     pub id: i32,
-    #[serde(rename = "rawUsage")]
     pub raw_usage: u64,
-    #[serde(rename = "rawCapacity")]
     pub raw_capacity: u64,
     pub usage: u64,
-    #[serde(rename = "objectsCount")]
     pub objects_count: u64,
-    #[serde(rename = "versionsCount")]
     pub versions_count: u64,
-    #[serde(rename = "deleteMarkersCount")]
     pub delete_markers_count: u64,
-    #[serde(rename = "usageError", default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_error: Option<String>,
-    #[serde(rename = "healDisks")]
     pub heal_disks: i32,
 }
 
@@ -414,12 +409,10 @@ pub struct FSBackend {
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ErasureBackend {
-    #[serde(rename = "backendType")]
     pub backend_type: BackendType,
-    #[serde(rename = "onlineDisks")]
     pub online_disks: usize,
-    #[serde(rename = "offlineDisks")]
     pub offline_disks: usize,
     /// Drives whose owning member could not be probed this cycle and is not
     /// confirmed offline. Kept as a separate bucket so
@@ -427,13 +420,12 @@ pub struct ErasureBackend {
     /// member is unreachable, instead of the fourth drive silently vanishing
     /// from the totals (rustfs/backlog#1049). `#[serde(default)]` keeps older
     /// payloads that predate this field deserializable.
-    #[serde(rename = "unknownDisks", default)]
+    #[serde(default)]
     pub unknown_disks: usize,
     #[serde(rename = "standardSCParity")]
     pub standard_sc_parity: Option<usize>,
     #[serde(rename = "rrSCParity")]
     pub rr_sc_parity: Option<usize>,
-    #[serde(rename = "totalSets")]
     pub total_sets: Vec<usize>,
     #[serde(rename = "totalDrivesPerSet")]
     pub drives_per_set: Vec<usize>,

@@ -52,13 +52,13 @@ pub fn try_admit_compaction() -> TableCatalogStoreResult<Arc<OwnedSemaphorePermi
 }
 
 fn budget_error() -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid("table compaction exceeds the server memory or expanded-value budget".to_owned())
+    invalid("table compaction exceeds the server memory or expanded-value budget")
 }
 
 /// Stored-input ceiling failure for one rewrite group, naming the limit the
 /// operator must stay under with `max-rewrite-bytes-per-job`.
 pub fn compaction_stored_input_ceiling_error(group_id: &str) -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(format!(
+    invalid(format!(
         "compaction rewrite group {group_id} stored inputs exceed the {TABLE_COMPACTION_MAX_STORED_BYTES} byte server ceiling; lower max-rewrite-bytes-per-job to at most that value and replan"
     ))
 }
@@ -66,7 +66,7 @@ pub fn compaction_stored_input_ceiling_error(group_id: &str) -> TableCatalogStor
 /// The same ceiling, reached while reading a group's inputs (defence in depth
 /// behind the planner cap and the commit pre-check).
 fn compaction_stored_inputs_ceiling_error() -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(format!(
+    invalid(format!(
         "compaction stored inputs exceed the {TABLE_COMPACTION_MAX_STORED_BYTES} byte server ceiling; lower max-rewrite-bytes-per-job to at most that value and replan"
     ))
 }
@@ -101,7 +101,7 @@ const THRIFT_COMPACT_STRUCT: u8 = 12;
 fn parquet_admission_error(error: rustfs_s3select_api::parquet_budget::ParquetBudgetError) -> TableCatalogStoreError {
     match error {
         rustfs_s3select_api::parquet_budget::ParquetBudgetError::Exceeded => budget_error(),
-        error => TableCatalogStoreError::Invalid(format!("compaction {error}")),
+        error => invalid(format!("compaction {error}")),
     }
 }
 
@@ -123,7 +123,7 @@ fn validate_column_chunk_page_headers(
 ) -> TableCatalogStoreResult<usize> {
     rustfs_s3select_api::parquet_budget::validate_column_chunk_page_headers(data, column, declared, limit).map_err(|error| {
         match parquet_admission_error(error) {
-            TableCatalogStoreError::Invalid(message) => TableCatalogStoreError::Invalid(format!("{location}: {message}")),
+            TableCatalogStoreError::Invalid(message) => invalid(format!("{location}: {message}")),
             error => error,
         }
     })
@@ -336,11 +336,11 @@ impl InputBudget {
             .filter(|total| *total <= TABLE_COMPACTION_MAX_STORED_BYTES)
             .ok_or_else(compaction_stored_inputs_ceiling_error)?;
         validate_footer_metadata(data, self.limit).map_err(|err| match err {
-            TableCatalogStoreError::Invalid(message) => TableCatalogStoreError::Invalid(format!("{location}: {message}")),
+            TableCatalogStoreError::Invalid(message) => invalid(format!("{location}: {message}")),
             other => other,
         })?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-            .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read compaction parquet {location}: {err}")))?;
+            .map_err(|err| invalid(format!("failed to read compaction parquet {location}: {err}")))?;
         let metadata = builder.metadata().file_metadata();
         let schema = identity.validate(builder.schema(), metadata.schema_descr(), location)?;
         for group in builder.metadata().row_groups() {
@@ -370,7 +370,7 @@ fn parquet_reader(
     let options = ArrowReaderOptions::new().with_schema(schema);
     ParquetRecordBatchReaderBuilder::try_new_with_options(data, options)
         .and_then(|builder| builder.with_batch_size(COMPACTION_BATCH_ROWS).build())
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to build compaction reader {location}: {err}")))
+        .map_err(|err| invalid(format!("failed to build compaction reader {location}: {err}")))
 }
 
 fn compact_parquet(
@@ -394,9 +394,7 @@ fn compact_parquet(
     let mut row_counts = BTreeMap::new();
     let data_schema = table_projection.map(compaction_data_schema).transpose()?;
     if data_schema.is_none() && !delete_files.is_empty() {
-        return Err(TableCatalogStoreError::Invalid(
-            "missing Iceberg schema for delete-aware compaction".to_owned(),
-        ));
+        return Err(invalid("missing Iceberg schema for delete-aware compaction"));
     }
     for CompactionDataInput {
         location,
@@ -425,14 +423,14 @@ fn compact_parquet(
         };
         match &schema {
             Some(expected) if expected.as_ref() != output_schema.as_ref() => {
-                return Err(TableCatalogStoreError::Invalid("compaction input parquet schemas must match".to_owned()));
+                return Err(invalid("compaction input parquet schemas must match"));
             }
             None => schema = Some(output_schema),
             _ => {}
         }
         if data_schema.is_some() {
             if manifest_rows != Some(rows) {
-                return Err(TableCatalogStoreError::Invalid(format!(
+                return Err(invalid(format!(
                     "data file {location} has a different record count in its manifest and Parquet footer"
                 )));
             }
@@ -441,8 +439,7 @@ fn compact_parquet(
         }
         files.push((location, data, projection));
     }
-    let schema = schema
-        .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires at least one parquet input file".to_owned()))?;
+    let schema = schema.ok_or_else(|| invalid("compaction requires at least one parquet input file"))?;
     let read_schema = view_schema(&schema)?;
     let deletes = DeleteIndex::read(delete_files, data_schema.as_ref(), &read_schema, &row_counts, &mut budget)?;
     let group_limit = group_limit.min(COMPACTION_MAX_COLUMN_CHUNKS / leaf_columns.max(1));
@@ -470,7 +467,7 @@ fn compact_parquet(
         read_schema.clone(),
         options,
     )
-    .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to build compaction writer: {err}")))?;
+    .map_err(|err| invalid(format!("failed to build compaction writer: {err}")))?;
     let mut record_count = 0_u64;
     for (location, data, projection) in files {
         let input_schema = projection.as_ref().map_or(&read_schema, |(schema, _)| schema);
@@ -478,8 +475,7 @@ fn compact_parquet(
         let file_deletes = deletes.for_file(&location);
         let mut row_position = 0_u64;
         for batch in reader {
-            let batch = batch
-                .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to decode compaction batch {location}: {err}")))?;
+            let batch = batch.map_err(|err| invalid(format!("failed to decode compaction batch {location}: {err}")))?;
             budget.charge(batch.get_array_memory_size())?;
             let batch = if let Some((_, columns)) = &projection {
                 project_batch(&batch, read_schema.clone(), columns, &mut budget)?
@@ -516,31 +512,29 @@ fn compact_parquet(
                     .checked_add(expanded)
                     .is_none_or(|size| size > write_limit)
                 {
-                    writer.flush().map_err(|err| {
-                        TableCatalogStoreError::Invalid(format!("failed to flush bounded compaction output: {err}"))
-                    })?;
+                    writer
+                        .flush()
+                        .map_err(|err| invalid(format!("failed to flush bounded compaction output: {err}")))?;
                 }
                 if writer.flushed_row_groups().len() >= group_limit {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "compaction output row-group metadata exceeds the server limit".to_owned(),
-                    ));
+                    return Err(invalid("compaction output row-group metadata exceeds the server limit"));
                 }
-                writer.write(&batch.slice(start, end - start)).map_err(|err| {
-                    TableCatalogStoreError::Invalid(format!("failed to write bounded compaction output: {err}"))
-                })?;
+                writer
+                    .write(&batch.slice(start, end - start))
+                    .map_err(|err| invalid(format!("failed to write bounded compaction output: {err}")))?;
                 record_count = record_count.checked_add((end - start) as u64).ok_or_else(budget_error)?;
                 start = end;
             }
         }
         if row_counts.get(&location).is_some_and(|declared| *declared != row_position) {
-            return Err(TableCatalogStoreError::Invalid(format!(
+            return Err(invalid(format!(
                 "compaction decoded row count differs from the Parquet footer in {location}"
             )));
         }
     }
     let output = writer
         .into_inner()
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to finalize bounded compaction output: {err}")))?;
+        .map_err(|err| invalid(format!("failed to finalize bounded compaction output: {err}")))?;
     Ok(CompactedParquetFile {
         data: output.bytes,
         record_count,
@@ -718,6 +712,29 @@ pub trait IcebergTableCompactionExt {
         config: TableCompactionPlanningConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
     where
+        P: TableCatalogObjectBackend,
+    {
+        self.commit_table_compaction_with_publication_and_retention_gate(
+            (object_backend, publication),
+            table_bucket,
+            namespace,
+            table,
+            config,
+            table_catalog_metadata_log_retention_fleet_confirmed(),
+        )
+    }
+
+    /// Commits compaction with an explicit fleet capability for retention writes and cleanup.
+    fn commit_table_compaction_with_publication_and_retention_gate<'a, P>(
+        &'a self,
+        backend_and_publication: (&'a P, &'a (dyn TableCommitPublication + Sync)),
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableCompactionPlanningConfig,
+        metadata_log_retention_fleet_confirmed: bool,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
+    where
         P: TableCatalogObjectBackend;
 }
 
@@ -736,14 +753,14 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 .await
         })
     }
-    fn commit_table_compaction_with_publication<'a, P>(
+    fn commit_table_compaction_with_publication_and_retention_gate<'a, P>(
         &'a self,
-        object_backend: &'a P,
-        publication: &'a (dyn TableCommitPublication + Sync),
+        (object_backend, publication): (&'a P, &'a (dyn TableCommitPublication + Sync)),
         table_bucket: &'a str,
         namespace: &'a str,
         table: &'a str,
         config: TableCompactionPlanningConfig,
+        metadata_log_retention_fleet_confirmed: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
     where
         P: TableCatalogObjectBackend,
@@ -765,9 +782,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 )));
             };
             if !is_valid_table_metadata_location_for_entry(&entry, &entry.metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "current metadata location must be inside the table metadata directory".to_string(),
-                ));
+                return Err(invalid("current metadata location must be inside the table metadata directory"));
             }
 
             let Some(current_metadata) =
@@ -782,7 +797,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 prepare_table_compaction(object_backend, table_bucket, &namespace, &table, &entry, &current_metadata, config)
                     .await?;
             if report.status != TableCompactionPlanningStatus::RewriteCandidates {
-                return Err(TableCatalogStoreError::Invalid("compaction has no safe rewrite candidates".to_string()));
+                return Err(invalid("compaction has no safe rewrite candidates"));
             }
             let ordinary_files;
             let current_data_files = match &delete_inventory {
@@ -847,7 +862,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                     .and_then(|input| {
                         compaction_data_file_rewrite_prefix_for_entry(&entry, Some(&warehouse_object_prefix), input)
                     })
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("compaction rewrite group has no input files".to_string()))?;
+                    .ok_or_else(|| invalid("compaction rewrite group has no input files"))?;
                 let output_file = format!("{output_prefix}/compaction-{compaction_id}-{}.parquet", rewrite_group.group_id);
                 let output_file_path = table_object_s3_location(table_bucket, &output_file);
                 let (partition_spec_id, partition) =
@@ -855,14 +870,12 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 let sort_order_id = compaction_rewrite_group_sort_order(&current_data_files_by_key, rewrite_group)?;
                 let mut input_files = Vec::with_capacity(rewrite_group.input_file_locations.len());
                 for input_file in &rewrite_group.input_file_locations {
-                    let file = current_data_files_by_key.get(input_file.as_str()).ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("compaction input is absent from the base snapshot".to_owned())
-                    })?;
+                    let file = current_data_files_by_key
+                        .get(input_file.as_str())
+                        .ok_or_else(|| invalid("compaction input is absent from the base snapshot"))?;
                     let bytes = read_compaction_input(object_backend, table_bucket, input_file, &mut remaining).await?;
                     if delete_schema.is_some() && u64::try_from(bytes.len()) != Ok(file.file_size_bytes) {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "compaction data file size differs from its manifest".to_owned(),
-                        ));
+                        return Err(invalid("compaction data file size differs from its manifest"));
                     }
                     input_files.push(CompactionDataInput {
                         location: file.file_path.clone(),
@@ -876,9 +889,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                         let file = planned.file;
                         let data = read_compaction_input(object_backend, table_bucket, &file.object_key, &mut remaining).await?;
                         if u64::try_from(data.len()) != Ok(file.file_size_bytes) {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "compaction delete file size differs from its manifest".to_owned(),
-                            ));
+                            return Err(invalid("compaction delete file size differs from its manifest"));
                         }
                         inputs.push(CompactionDeleteInput {
                             file_path: file.file_path.clone(),
@@ -941,7 +952,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
             let encoded = if let Some(inventory) = delete_inventory {
                 manifest_list_location = table_object_s3_location(table_bucket, &new_manifest_list);
                 let previous_key = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("invalid previous metadata location".to_owned()))?;
+                    .ok_or_else(|| invalid("invalid previous metadata location"))?;
                 previous_metadata_location = table_object_s3_location(table_bucket, &previous_key);
                 let bucket = table_bucket.to_owned();
                 let manifest_id = compaction_id.clone();
@@ -988,15 +999,16 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                     TableCatalogPutPrecondition::IfAbsent,
                 )
                 .await?;
-            let new_metadata_data = compaction_metadata_json(
+            let committed_metadata = compaction_metadata_value(
                 &current_metadata,
                 &entry,
-                snapshot_id,
-                sequence_number,
+                (snapshot_id, sequence_number),
                 &manifest_list_location,
                 &previous_metadata_location,
                 now,
+                metadata_log_retention_fleet_confirmed,
             )?;
+            let new_metadata_data = encode_compaction_metadata(&committed_metadata)?;
             object_backend
                 .put_object(table_bucket, &new_metadata, new_metadata_data, TableCatalogPutPrecondition::IfAbsent)
                 .await?;
@@ -1004,6 +1016,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
             let commit_result = self
                 .commit_table_with_publication(
                     TableCommitRequest {
+                        request_fingerprint: None,
                         table_bucket: table_bucket.to_string(),
                         namespace: namespace.public_name(),
                         table: table.as_str().to_string(),
@@ -1015,10 +1028,28 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                         new_metadata_location: new_metadata.clone(),
                         requirements: Vec::new(),
                         writer: Some("rustfs-maintenance".to_string()),
-                    },
+                    }
+                    .with_maintenance_fingerprint(metadata_log_retention_fleet_confirmed)?,
                     publication,
                 )
                 .await?;
+
+            if metadata_log_retention_fleet_confirmed && commit_result.table.metadata_location == new_metadata {
+                let dropped = metadata_files_dropped_after_commit(
+                    &commit_result.table,
+                    &current_metadata,
+                    &previous_metadata_location,
+                    &committed_metadata,
+                    &new_metadata,
+                );
+                if self
+                    .cleanup_dropped_metadata_after_commit(&commit_result.table, dropped, &PreauthorizedMetadataCleanupAuthorizer)
+                    .await
+                    .is_err()
+                {
+                    super::post_commit_cleanup::warn_metadata_cleanup(table_bucket, None, "batch_failed");
+                }
+            }
 
             report.status = TableCompactionPlanningStatus::Committed;
             report.committed_metadata_location = Some(commit_result.table.metadata_location);

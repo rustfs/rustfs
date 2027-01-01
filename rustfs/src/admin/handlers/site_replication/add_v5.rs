@@ -13,7 +13,7 @@ use super::{
     update_site_replication_state, validate_site_replication_admin_request, with_site_replication_state_transaction,
 };
 use crate::admin::handlers::{
-    admin_v5::{deployment_methods, etag_mismatch, read_json_body, single_node_deployment},
+    admin_v5::{deployment_methods, etag_mismatch, read_json_body},
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
     site_resync_v5::check_context,
     upload_v5::{canonical_id, request_id_reused},
@@ -247,6 +247,13 @@ impl Admission {
     }
 }
 
+pub(super) fn has_running_addition(state: &SiteReplicationState) -> bool {
+    state
+        .additions
+        .values()
+        .any(|receipt| receipt.completed_at.is_none() && receipt.process == *PROCESS)
+}
+
 fn render(receipt: &SiteAdditionReceipt, read: bool) -> S3Result<Value> {
     let done = receipt.completed_at.is_some();
     let phase = if receipt.succeeded {
@@ -325,7 +332,7 @@ async fn submit(req: Arc<AdminRequest>, store: Arc<ECStore>, mut request: input:
     if let Some(op) = replay().await? {
         return Ok(op);
     }
-    if !single_node_deployment(&store) || !deployment_methods(&req, &store).await.contains(&"AddReplicationSites") {
+    if !deployment_methods(&req, &store).await.contains(&"AddReplicationSites") {
         return Err(unavailable());
     }
     let lifecycle = SiteReplicationLifecycleGuard::acquire().await?;

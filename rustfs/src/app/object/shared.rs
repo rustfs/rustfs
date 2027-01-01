@@ -17,7 +17,9 @@
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
-use crate::app::storage_api::object_usecase::bucket::replication::{ProxyTargetClient, get_read_proxy_targets};
+use crate::app::storage_api::object_usecase::bucket::replication::{
+    ProxyTargetClient, ReplicateDecision, get_read_proxy_targets,
+};
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
 use rustfs_gateway_types::ChecksumAlgorithm;
 use rustfs_s3_client::constants::{X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
@@ -339,6 +341,12 @@ pub(super) fn with_unsatisfied_range_size(mut error: S3Error, size: Option<i64>)
         error.set_headers(headers);
     }
     error
+}
+
+/// A positive suffix of an empty representation returns the full empty object.
+/// Keep zero suffixes and ordinary byte ranges on the unsatisfiable path.
+pub(super) fn is_positive_suffix(range: Option<&HTTPRangeSpec>) -> bool {
+    range.is_some_and(|spec| spec.is_suffix_length && spec.start > 0)
 }
 
 /// Converts a native range to storage's signed range representation.
@@ -940,6 +948,13 @@ fn format_http_date(timestamp: &OffsetDateTime) -> S3Result<String> {
         Err(time::error::Format::InvalidComponent("year"))
     };
     formatted.map_err(|error| ApiError::from(StorageError::other(format!("Invalid HTTP-date timestamp: time: {error}"))).into())
+}
+
+/// Persist the admission before commit so the scanner can recover a missed enqueue.
+pub(in crate::app) fn insert_pending_replication(metadata: &mut HashMap<String, String>, decision: &ReplicateDecision) {
+    insert_str(metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
+    insert_str(metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
+    insert_str(metadata, SUFFIX_REPLICATION_STATUS, decision.pending_status().unwrap_or_default());
 }
 
 pub(super) fn insert_expires_metadata(metadata: &mut HashMap<String, String>, expires: Option<&OffsetDateTime>) -> S3Result<()> {

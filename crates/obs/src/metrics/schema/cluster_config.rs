@@ -15,17 +15,15 @@
 use crate::{MetricName, subsystems};
 
 metric_descriptors! {
-    subsystems::CLUSTER_CONFIG;
+    subsystems::CLUSTER_CONFIG, &[];
 
     CONFIG_RRS_PARITY_MD = new_gauge_md(
         MetricName::ConfigRRSParity,
         "Reduced redundancy storage class parity",
-        &[],
     );
 
     CONFIG_STANDARD_PARITY_MD = new_gauge_md(
         MetricName::ConfigStandardParity,
         "Standard storage class parity",
-        &[],
     );
 }

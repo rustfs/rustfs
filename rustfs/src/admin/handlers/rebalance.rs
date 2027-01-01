@@ -443,6 +443,43 @@ pub struct RebalanceAdminStatus {
     pub stop_propagation: RebalanceStopPropagationStatus,
 }
 
+// Completed runs retain historical pool indexes. Never join them to
+// today's drives; the only capacity bound to those indexes is the initial one.
+pub(super) fn rebalance_detail(meta: &RebalanceMeta) -> RebalanceAdminStatus {
+    let stats = meta
+        .pool_stats
+        .iter()
+        .map(|stat| DiskStat {
+            total_space: stat.init_capacity,
+            available_space: stat.init_free_space,
+        })
+        .collect::<Vec<_>>();
+    let mut status = build_rebalance_admin_status(OffsetDateTime::now_utc(), &stats, meta);
+    for pool in &mut status.pools {
+        if let Some(progress) = &mut pool.progress {
+            progress.object.clear();
+            progress.bucket.clear();
+        }
+        if pool.last_error.as_deref().is_some_and(|message| !message.is_empty()) {
+            pool.last_error = Some("Pool rebalance failed".into());
+        }
+        let warnings = &mut pool.cleanup_warnings;
+        if !warnings.entries.is_empty()
+            || warnings.last_message.is_some()
+            || warnings.last_object.is_some()
+            || warnings.last_bucket.is_some()
+            || warnings.last_at.is_some()
+        {
+            warnings.last_message = Some("Cleanup warnings recorded".into());
+        }
+        warnings.last_at = None;
+        warnings.last_bucket = None;
+        warnings.last_object = None;
+        warnings.entries.clear();
+    }
+    status
+}
+
 fn calculate_rebalance_progress(
     now: OffsetDateTime,
     start_time: Option<OffsetDateTime>,

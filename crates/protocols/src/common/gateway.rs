@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::error;
 
-use super::session::{SessionContext, is_temporary_credential};
+use super::session::{Protocol, SessionContext, is_temporary_credential};
 
 /// Authorization errors
 #[derive(Debug, Error)]
@@ -138,180 +138,47 @@ impl S3Action {
     }
 }
 
-/// Check if operation is supported for the given protocol
-pub fn is_operation_supported(protocol: super::session::Protocol, action: &S3Action) -> bool {
-    match protocol {
-        super::session::Protocol::Ftps => match action {
-            // Bucket operations
-            S3Action::CreateBucket => true,
-            S3Action::DeleteBucket => true,
+/// Check whether the protocol supports this S3 action.
+///
+/// Use [`authorize_operation`] to check both protocol support and the caller's IAM permissions.
+pub fn is_operation_supported(protocol: Protocol, action: &S3Action) -> bool {
+    match action {
+        // SFTP exposes top-level buckets as directories. Swift exposes them as containers.
+        S3Action::CreateBucket
+        | S3Action::DeleteBucket
+        | S3Action::ListBucket
+        | S3Action::ListBuckets
+        | S3Action::HeadBucket
+        // PutObject support does not imply append support. The FTPS driver rejects nonzero offsets.
+        | S3Action::GetObject
+        | S3Action::PutObject
+        | S3Action::DeleteObject
+        | S3Action::HeadObject => true,
 
-            // Object operations
-            S3Action::GetObject => true,    // RETR command
-            S3Action::PutObject => true,    // STOR and APPE commands both map to PutObject
-            S3Action::DeleteObject => true, // DELE command
-            S3Action::HeadObject => true,   // SIZE command
-
-            // Multipart operations
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-
-            // Other operations
-            S3Action::CopyObject => true,  // RNFR/RNTO maps to copy + delete
-            S3Action::ListBucket => true,  // LIST command
-            S3Action::ListBuckets => true, // LIST at root level
-            S3Action::HeadBucket => true,  // Can check if directory exists
+        // FTPS and SFTP rename by copying and deleting. Swift exposes COPY directly.
+        S3Action::CopyObject => match protocol {
+            Protocol::Ftps | Protocol::Swift | Protocol::Sftp => true,
+            Protocol::WebDav => false,
         },
-        super::session::Protocol::Swift => match action {
-            // Swift supports most S3 operations via translation
-            S3Action::CreateBucket => true, // PUT container
-            S3Action::DeleteBucket => true, // DELETE container
-            S3Action::GetObject => true,    // GET object
-            S3Action::PutObject => true,    // PUT object
-            S3Action::DeleteObject => true, // DELETE object
-            S3Action::HeadObject => true,   // HEAD object
-            S3Action::CopyObject => true,   // COPY method
-            S3Action::ListBucket => true,   // GET container
-            S3Action::ListBuckets => true,  // GET account
-            S3Action::HeadBucket => true,   // HEAD container
 
-            // Multipart not directly supported by Swift API (uses different approach)
-            S3Action::CreateMultipartUpload => false,
-            S3Action::UploadPart => false,
-            S3Action::CompleteMultipartUpload => false,
-            S3Action::AbortMultipartUpload => false,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations not supported by Swift API (uses different model)
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
+        // Swift uses its own large-object model.
+        S3Action::CreateMultipartUpload
+        | S3Action::UploadPart
+        | S3Action::CompleteMultipartUpload
+        | S3Action::AbortMultipartUpload => match protocol {
+            Protocol::Ftps | Protocol::WebDav | Protocol::Sftp => true,
+            Protocol::Swift => false,
         },
-        super::session::Protocol::WebDav => match action {
-            // Bucket operations
-            S3Action::CreateBucket => true, // MKCOL at root level
-            S3Action::DeleteBucket => true, // DELETE at root level
-            S3Action::ListBucket => true,   // PROPFIND
-            S3Action::ListBuckets => true,  // PROPFIND at root
-            S3Action::HeadBucket => true,   // PROPFIND/HEAD
 
-            // Object operations
-            S3Action::GetObject => true,    // GET
-            S3Action::PutObject => true,    // PUT
-            S3Action::DeleteObject => true, // DELETE
-            S3Action::HeadObject => true,   // HEAD/PROPFIND
-            S3Action::CopyObject => false,  // COPY (not implemented yet)
-
-            // Multipart operations: streamed large PUT path used by the driver.
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations (not supported in WebDAV)
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-        },
-        super::session::Protocol::Sftp => match action {
-            // Bucket operations: SFTP exposes top-level buckets as directories.
-            S3Action::CreateBucket => true, // MKDIR at the root
-            S3Action::DeleteBucket => true, // RMDIR at the root
-            S3Action::ListBucket => true,   // OPENDIR/READDIR within a bucket
-            S3Action::ListBuckets => true,  // OPENDIR/READDIR at the root
-            S3Action::HeadBucket => true,   // STAT/LSTAT of a bucket entry
-
-            // Object operations
-            S3Action::GetObject => true,    // OPEN/READ
-            S3Action::PutObject => true,    // OPEN(WRITE)/WRITE/CLOSE
-            S3Action::DeleteObject => true, // REMOVE
-            S3Action::HeadObject => true,   // STAT/LSTAT/FSTAT
-            S3Action::CopyObject => true,   // RENAME maps to copy + delete
-
-            // Multipart operations: streamed PUT path used by the write driver.
-            S3Action::CreateMultipartUpload => true,
-            S3Action::UploadPart => true,
-            S3Action::CompleteMultipartUpload => true,
-            S3Action::AbortMultipartUpload => true,
-            S3Action::ListMultipartUploads => false,
-            S3Action::ListParts => false,
-
-            // ACL operations: SFTP has no equivalent surface.
-            S3Action::GetBucketAcl => false,
-            S3Action::PutBucketAcl => false,
-            S3Action::GetObjectAcl => false,
-            S3Action::PutObjectAcl => false,
-        },
+        // Streaming uploads do not expose multipart listings through the gateway.
+        S3Action::ListMultipartUploads
+        | S3Action::ListParts
+        // Swift has its own ACL model. None of the drivers exposes S3 ACL operations.
+        | S3Action::GetBucketAcl
+        | S3Action::PutBucketAcl
+        | S3Action::GetObjectAcl
+        | S3Action::PutObjectAcl => false,
     }
-}
-
-/// Check if a principal is allowed to perform an S3 action.
-/// Returns Ok(true) when the policy allows the action, Ok(false) when
-/// the policy denies it, and Err(AuthorizationError::IamUnavailable)
-/// when the IAM layer is unreachable (rustfs_iam::get fails). The
-/// IamUnavailable case is distinct from a Deny so protocol drivers
-/// can return a transient-failure status with a warn log instead of
-/// the permanent permission-denied status that a Deny produces.
-pub async fn is_authorized(
-    session_context: &SessionContext,
-    action: &S3Action,
-    bucket: &str,
-    object: Option<&str>,
-) -> Result<bool, AuthorizationError> {
-    let iam_sys = match rustfs_iam::get() {
-        Ok(sys) => sys,
-        Err(e) => {
-            error!(
-                event = "protocol_gateway_authz_state",
-                component = "protocols",
-                subsystem = "gateway",
-                result = "iam_unavailable",
-                action = action.as_str(),
-                bucket = %bucket,
-                object = %object.unwrap_or_default(),
-                error = %e,
-                "protocol gateway authz state changed"
-            );
-            return Err(AuthorizationError::IamUnavailable);
-        }
-    };
-
-    let claims = policy_claims_for_session(session_context);
-
-    let policy_action: rustfs_policy::policy::action::Action = action.clone().into();
-
-    // Check if user is the owner (admin)
-    let is_owner = rustfs_iam::is_root_access_key(session_context.principal.access_key());
-    let conditions = policy_conditions_for_session(session_context, is_owner);
-
-    let args = rustfs_policy::policy::Args {
-        account: session_context.principal.access_key(),
-        groups: &session_context.principal.user_identity.credentials.groups,
-        action: policy_action,
-        bucket,
-        conditions: &conditions,
-        is_owner,
-        object: object.unwrap_or(""),
-        claims: &claims,
-        deny_only: false,
-    };
-
-    Ok(iam_sys.is_allowed(&args).await)
 }
 
 /// Build IAM policy condition values from the authenticated protocol session context.
@@ -391,6 +258,60 @@ fn policy_claims_for_session(session_context: &SessionContext) -> HashMap<String
         serde_json::Value::String(session_context.principal.access_key().to_string()),
     );
     claims
+}
+
+/// Check if a principal is allowed to perform an S3 action.
+/// Returns Ok(true) when the policy allows the action, Ok(false) when
+/// the policy denies it, and Err(AuthorizationError::IamUnavailable)
+/// when the IAM layer is unreachable (rustfs_iam::get fails). The
+/// IamUnavailable case is distinct from a Deny so protocol drivers
+/// can return a transient-failure status with a warn log instead of
+/// the permanent permission-denied status that a Deny produces.
+pub async fn is_authorized(
+    session_context: &SessionContext,
+    action: &S3Action,
+    bucket: &str,
+    object: Option<&str>,
+) -> Result<bool, AuthorizationError> {
+    let iam_sys = match rustfs_iam::get() {
+        Ok(sys) => sys,
+        Err(e) => {
+            error!(
+                event = "protocol_gateway_authz_state",
+                component = "protocols",
+                subsystem = "gateway",
+                result = "iam_unavailable",
+                action = action.as_str(),
+                bucket = %bucket,
+                object = %object.unwrap_or_default(),
+                error = %e,
+                "protocol gateway authz state changed"
+            );
+            return Err(AuthorizationError::IamUnavailable);
+        }
+    };
+
+    let claims = policy_claims_for_session(session_context);
+
+    let policy_action: rustfs_policy::policy::action::Action = action.clone().into();
+
+    // Check if user is the owner (admin)
+    let is_owner = rustfs_iam::is_root_access_key(session_context.principal.access_key());
+    let conditions = policy_conditions_for_session(session_context, is_owner);
+
+    let args = rustfs_policy::policy::Args {
+        account: session_context.principal.access_key(),
+        groups: &session_context.principal.user_identity.credentials.groups,
+        action: policy_action,
+        bucket,
+        conditions: &conditions,
+        is_owner,
+        object: object.unwrap_or(""),
+        claims: &claims,
+        deny_only: false,
+    };
+
+    Ok(iam_sys.is_allowed(&args).await)
 }
 
 /// Authorize an operation and return an error if not authorized.

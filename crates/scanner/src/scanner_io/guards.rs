@@ -685,16 +685,6 @@ pub(super) fn record_disk_bucket_scans_queued(count: usize, pool: &str, set: &st
     global_metrics().record_scanner_disk_bucket_scan_state(pool, set, None, Some(count), None);
 }
 
-pub(super) fn decrement_disk_bucket_scans_queued(counter: &AtomicUsize, pool: &str, set: &str) {
-    let queued_count = decrement_atomic_usize(counter);
-    record_disk_bucket_scans_queued(queued_count, pool, set);
-}
-
-pub(super) fn increment_disk_bucket_scans_queued(counter: &AtomicUsize, pool: &str, set: &str) {
-    let queued_count = increment_atomic_usize(counter);
-    record_disk_bucket_scans_queued(queued_count, pool, set);
-}
-
 pub(super) fn reset_set_scan_gauges() {
     record_set_scan_concurrency_limit(0);
     record_set_scans_queued(0);

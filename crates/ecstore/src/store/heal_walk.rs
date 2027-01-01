@@ -38,6 +38,7 @@ impl ECStore {
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> futures::future::BoxFuture<'a, Result<HealWalkVersionsPage>> {
         let span = tracing::debug_span!(
             "heal_walk_versions_page",
@@ -49,6 +50,7 @@ impl ECStore {
             batch_objects,
             version_budget,
             include_lifecycle_object_info,
+            emit_corrupt_entries,
         );
         Box::pin(
             async move {
@@ -60,6 +62,7 @@ impl ECStore {
                         batch_objects,
                         version_budget,
                         include_lifecycle_object_info,
+                        emit_corrupt_entries,
                     )
                     .await
                     .map_err(Error::from)

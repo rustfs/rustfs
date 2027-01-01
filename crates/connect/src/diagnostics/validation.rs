@@ -14,6 +14,41 @@
 
 use uuid::{Uuid, Variant, Version};
 
+pub(super) use crate::encoding::is_lower_hex as lower_hex;
+
+pub(super) const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
+const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
+
+pub(super) fn valid_artifact_window(produced: i64, expires: i64, now: i64) -> bool {
+    produced <= now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
+        && expires > now
+        && expires
+            .checked_sub(produced)
+            .is_some_and(|seconds| (1..=MAX_VALIDITY_SECONDS).contains(&seconds))
+}
+
+// Keep the producer's error type and report consent failures before artifact expiry.
+macro_rules! validate_artifact_consent {
+    ($request:ident, $now:ident, $error:ident) => {{
+        let consent = &$request.consent;
+        if !consent.confirmed || consent.policy_revision == 0 {
+            Err($error::ConsentRequired)
+        } else if consent.expires_at_unix <= $now || $request.expires_at_unix > consent.expires_at_unix {
+            Err($error::ConsentExpired)
+        } else if !$crate::diagnostics::validation::valid_artifact_window(
+            $request.produced_at_unix,
+            $request.expires_at_unix,
+            $now,
+        ) {
+            Err($error::Expired)
+        } else {
+            Ok(())
+        }
+    }};
+}
+
+pub(super) use validate_artifact_consent;
+
 pub(super) fn uuid7(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|uuid| {
         uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
@@ -36,13 +71,6 @@ pub(super) fn resource_names_match(organization_name: &str, cluster_name: &str, 
     }
     let device_prefix = format!("{cluster_name}/clusterDevices/");
     device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-pub(super) fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub(super) fn version(value: &str) -> bool {

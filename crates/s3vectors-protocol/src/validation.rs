@@ -15,7 +15,7 @@
 use super::ProtocolError;
 use super::dto::*;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 /// Maximum number of searchable metadata keys on a single index.
@@ -147,6 +147,36 @@ fn validate_vector_key(value: &str, path: &str) -> Result<(), ProtocolError> {
     validate_length(value.chars().count(), 1, 1024, path)
 }
 
+fn validate_tags(tags: &BTreeMap<String, String>, path: &str, region: &str) -> Result<(), ProtocolError> {
+    let path = child_path(path, "tags");
+    validate_length(tags.len(), 0, 50, &path)?;
+    for (key, value) in tags {
+        validate_string("TagKey", key, &path, region)?;
+        validate_string("TagValue", value, &path, region)?;
+    }
+    Ok(())
+}
+
+fn validate_vector_keys(keys: &[String], max: usize, path: &str, region: &str) -> Result<(), ProtocolError> {
+    let path = child_path(path, "keys");
+    validate_length(keys.len(), 1, max, &path)?;
+    for (index, key) in keys.iter().enumerate() {
+        validate_string("VectorKey", key, &format!("{path}[{index}]"), region)?;
+    }
+    Ok(())
+}
+
+// Keep field and selector checks separate to preserve each operation's first validation error.
+fn validate_bucket_fields(name: Option<&str>, arn: Option<&str>, path: &str, region: &str) -> Result<(), ProtocolError> {
+    if let Some(value) = name {
+        validate_string("VectorBucketName", value, &child_path(path, "vectorBucketName"), region)?;
+    }
+    if let Some(value) = arn {
+        validate_string("VectorBucketArn", value, &child_path(path, "vectorBucketArn"), region)?;
+    }
+    Ok(())
+}
+
 fn validate_bucket_selector(name: Option<&str>, arn: Option<&str>) -> Result<(), ProtocolError> {
     if name.is_some() != arn.is_some() {
         return Ok(());
@@ -212,63 +242,37 @@ fn validate_encryption(configuration: &EncryptionConfiguration) -> Result<(), Pr
 }
 impl Validate for CreateIndexInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        {
-            let value = &self.index_name;
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        {
-            let value = &self.dimension;
-            let field_path = child_path(path, "dimension");
-            validate_range(i64::from(*value), 1, 4096, &field_path)?;
-        }
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_string("IndexName", &self.index_name, &child_path(path, "indexName"), region)?;
+        validate_range(i64::from(self.dimension), 1, 4096, &child_path(path, "dimension"))?;
         if let Some(value) = &self.metadata_configuration {
-            let field_path = child_path(path, "metadataConfiguration");
-            value.validate(&field_path, region)?;
+            value.validate(&child_path(path, "metadataConfiguration"), region)?;
         }
         if let Some(value) = &self.encryption_configuration {
-            let field_path = child_path(path, "encryptionConfiguration");
-            value.validate(&field_path, region)?;
+            value.validate(&child_path(path, "encryptionConfiguration"), region)?;
         }
-        if let Some(value) = &self.tags {
-            let field_path = child_path(path, "tags");
-            validate_length(value.len(), 0, 50, &field_path)?;
-            for (key, value) in value {
-                validate_string("TagKey", key, &field_path, region)?;
-                validate_string("TagValue", value, &field_path, region)?;
-            }
+        if let Some(tags) = &self.tags {
+            validate_tags(tags, path, region)?;
         }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for CreateVectorBucketInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        {
-            let value = &self.vector_bucket_name;
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
+        validate_string(
+            "VectorBucketName",
+            &self.vector_bucket_name,
+            &child_path(path, "vectorBucketName"),
+            region,
+        )?;
         if let Some(value) = &self.encryption_configuration {
-            let field_path = child_path(path, "encryptionConfiguration");
-            value.validate(&field_path, region)?;
+            value.validate(&child_path(path, "encryptionConfiguration"), region)?;
         }
-        if let Some(value) = &self.tags {
-            let field_path = child_path(path, "tags");
-            validate_length(value.len(), 0, 50, &field_path)?;
-            for (key, value) in value {
-                validate_string("TagKey", key, &field_path, region)?;
-                validate_string("TagValue", value, &field_path, region)?;
-            }
+        if let Some(tags) = &self.tags {
+            validate_tags(tags, path, region)?;
         }
         Ok(())
     }
@@ -276,123 +280,77 @@ impl Validate for CreateVectorBucketInput {
 
 impl Validate for DeleteIndexInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_index_selector(bucket, name, arn)
     }
 }
 
 impl Validate for DeleteVectorBucketInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for DeleteVectorBucketPolicyInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for DeleteVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        {
-            let value = &self.keys;
-            let field_path = child_path(path, "keys");
-            validate_length(value.len(), 1, 500, &field_path)?;
-            for (index, item) in value.iter().enumerate() {
-                let item_path = format!("{field_path}[{index}]");
-                validate_string("VectorKey", item, &item_path, region)?;
-            }
-        }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_vector_keys(&self.keys, 500, path, region)?;
+        validate_index_selector(bucket, name, arn)
     }
 }
 
 impl Validate for EncryptionConfiguration {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
         if let Some(value) = &self.kms_key_arn {
-            let field_path = child_path(path, "kmsKeyArn");
-            validate_string("KmsKeyArn", value, &field_path, region)?;
+            validate_string("KmsKeyArn", value, &child_path(path, "kmsKeyArn"), region)?;
         }
-        validate_encryption(self)?;
-        Ok(())
+        validate_encryption(self)
     }
 }
 
 impl Validate for GetIndexInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_index_selector(bucket, name, arn)
     }
 }
 
 impl Validate for GetVectorBucketInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for GetVectorBucketPolicyInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
@@ -426,78 +384,49 @@ impl GetVectorsInput {
 
 impl Validate for GetVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        {
-            let value = &self.keys;
-            let field_path = child_path(path, "keys");
-            validate_length(value.len(), 1, 100, &field_path)?;
-            for (index, item) in value.iter().enumerate() {
-                let item_path = format!("{field_path}[{index}]");
-                validate_string("VectorKey", item, &item_path, region)?;
-            }
-        }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_vector_keys(&self.keys, 100, path, region)?;
+        validate_index_selector(bucket, name, arn)
     }
 }
 
 impl Validate for ListIndexesInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
         if let Some(value) = &self.max_results {
-            let field_path = child_path(path, "maxResults");
-            validate_range(i64::from(*value), 1, 500, &field_path)?;
+            validate_range(i64::from(*value), 1, 500, &child_path(path, "maxResults"))?;
         }
         if let Some(value) = &self.next_token {
-            let field_path = child_path(path, "nextToken");
-            validate_string("ListIndexesNextToken", value, &field_path, region)?;
+            validate_string("ListIndexesNextToken", value, &child_path(path, "nextToken"), region)?;
         }
         if let Some(value) = &self.prefix {
-            let field_path = child_path(path, "prefix");
-            validate_string("ListIndexesPrefix", value, &field_path, region)?;
+            validate_string("ListIndexesPrefix", value, &child_path(path, "prefix"), region)?;
         }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for ListTagsForResourceInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        {
-            let value = &self.resource_arn;
-            let field_path = child_path(path, "resourceArn");
-            validate_string("ResourceARN", value, &field_path, region)?;
-        }
-        Ok(())
+        validate_string("ResourceARN", &self.resource_arn, &child_path(path, "resourceArn"), region)
     }
 }
 
 impl Validate for ListVectorBucketsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
         if let Some(value) = &self.max_results {
-            let field_path = child_path(path, "maxResults");
-            validate_range(i64::from(*value), 1, 500, &field_path)?;
+            validate_range(i64::from(*value), 1, 500, &child_path(path, "maxResults"))?;
         }
         if let Some(value) = &self.next_token {
-            let field_path = child_path(path, "nextToken");
-            validate_string("ListVectorBucketsNextToken", value, &field_path, region)?;
+            validate_string("ListVectorBucketsNextToken", value, &child_path(path, "nextToken"), region)?;
         }
         if let Some(value) = &self.prefix {
-            let field_path = child_path(path, "prefix");
-            validate_string("ListVectorBucketsPrefix", value, &field_path, region)?;
+            validate_string("ListVectorBucketsPrefix", value, &child_path(path, "prefix"), region)?;
         }
         Ok(())
     }
@@ -505,32 +434,24 @@ impl Validate for ListVectorBucketsInput {
 
 impl Validate for ListVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
         if let Some(value) = &self.max_results {
-            let field_path = child_path(path, "maxResults");
-            validate_range(i64::from(*value), 1, 1000, &field_path)?;
+            validate_range(i64::from(*value), 1, 1000, &child_path(path, "maxResults"))?;
         }
         if let Some(value) = &self.next_token {
-            let field_path = child_path(path, "nextToken");
-            validate_string("ListVectorsNextToken", value, &field_path, region)?;
+            validate_string("ListVectorsNextToken", value, &child_path(path, "nextToken"), region)?;
         }
         if let Some(value) = &self.segment_count {
-            let field_path = child_path(path, "segmentCount");
-            validate_range(i64::from(*value), 1, 16, &field_path)?;
+            validate_range(i64::from(*value), 1, 16, &child_path(path, "segmentCount"))?;
         }
         if let Some(value) = &self.segment_index {
-            let field_path = child_path(path, "segmentIndex");
-            validate_range(i64::from(*value), 0, 15, &field_path)?;
+            validate_range(i64::from(*value), 0, 15, &child_path(path, "segmentIndex"))?;
         }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        validate_segments(self.segment_count, self.segment_index)?;
-        Ok(())
+        validate_index_selector(bucket, name, arn)?;
+        validate_segments(self.segment_count, self.segment_index)
     }
 }
 
@@ -590,68 +511,37 @@ fn validate_text_configurations(
 
 impl Validate for PutInputVector {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        {
-            let value = &self.key;
-            let field_path = child_path(path, "key");
-            validate_string("VectorKey", value, &field_path, region)?;
-        }
-        {
-            let value = &self.data;
-            let field_path = child_path(path, "data");
-            value.validate(&field_path, region)?;
-        }
-        Ok(())
+        validate_string("VectorKey", &self.key, &child_path(path, "key"), region)?;
+        self.data.validate(&child_path(path, "data"), region)
     }
 }
 
 impl Validate for PutVectorBucketDefaultIndexModeInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        {
-            let value = &self.default_index_mode;
-            let field_path = child_path(path, "defaultIndexMode");
-            validate_mode(*value, &field_path)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_mode(self.default_index_mode, &child_path(path, "defaultIndexMode"))?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for PutVectorBucketPolicyInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.vector_bucket_arn {
-            let field_path = child_path(path, "vectorBucketArn");
-            validate_string("VectorBucketArn", value, &field_path, region)?;
-        }
-        {
-            let field_path = child_path(path, "policy");
-            validate_length(self.policy.len(), 1, 20 * 1024, &field_path)?;
-        }
-        validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let arn = self.vector_bucket_arn.as_deref();
+        validate_bucket_fields(bucket, arn, path, region)?;
+        validate_length(self.policy.len(), 1, 20 * 1024, &child_path(path, "policy"))?;
+        validate_bucket_selector(bucket, arn)
     }
 }
 
 impl Validate for PutVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
         {
             let value = &self.vectors;
             let field_path = child_path(path, "vectors");
@@ -661,8 +551,7 @@ impl Validate for PutVectorsInput {
                 item.validate(&item_path, region)?;
             }
         }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        validate_index_selector(bucket, name, arn)
     }
 }
 
@@ -690,18 +579,11 @@ impl QueryVectorsInput {
     }
 
     fn validate_query(&self, path: &str, region: &str, source_key: Option<&str>) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        {
-            let value = &self.top_k;
-            let field_path = child_path(path, "topK");
-            validate_range(i64::from(*value), 1, 10000, &field_path)?;
-        }
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_range(i64::from(self.top_k), 1, 10000, &child_path(path, "topK"))?;
         if let Some(key) = source_key {
             validate_vector_key(key, "key")?;
         } else if self.query_vector.is_none() && self.query_texts.is_none() {
@@ -720,49 +602,28 @@ impl QueryVectorsInput {
             }
         }
         if let Some(value) = &self.query_vector {
-            let field_path = child_path(path, "queryVector");
-            value.validate(&field_path, region)?;
+            value.validate(&child_path(path, "queryVector"), region)?;
         }
         if let Some(value) = &self.query_mode {
-            let field_path = child_path(path, "queryMode");
-            validate_mode(*value, &field_path)?;
+            validate_mode(*value, &child_path(path, "queryMode"))?;
         }
         if let Some(value) = &self.next_token {
-            let field_path = child_path(path, "nextToken");
-            validate_string("QueryVectorsNextToken", value, &field_path, region)?;
+            validate_string("QueryVectorsNextToken", value, &child_path(path, "nextToken"), region)?;
         }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        validate_index_selector(bucket, name, arn)
     }
 }
 
 impl Validate for TagResourceInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        {
-            let value = &self.resource_arn;
-            let field_path = child_path(path, "resourceArn");
-            validate_string("ResourceARN", value, &field_path, region)?;
-        }
-        {
-            let value = &self.tags;
-            let field_path = child_path(path, "tags");
-            validate_length(value.len(), 0, 50, &field_path)?;
-            for (key, value) in value {
-                validate_string("TagKey", key, &field_path, region)?;
-                validate_string("TagValue", value, &field_path, region)?;
-            }
-        }
-        Ok(())
+        validate_string("ResourceARN", &self.resource_arn, &child_path(path, "resourceArn"), region)?;
+        validate_tags(&self.tags, path, region)
     }
 }
 
 impl Validate for UntagResourceInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        {
-            let value = &self.resource_arn;
-            let field_path = child_path(path, "resourceArn");
-            validate_string("ResourceARN", value, &field_path, region)?;
-        }
+        validate_string("ResourceARN", &self.resource_arn, &child_path(path, "resourceArn"), region)?;
         {
             let value = &self.tag_keys;
             let field_path = child_path(path, "tagKeys");
@@ -777,20 +638,12 @@ impl Validate for UntagResourceInput {
 
 impl Validate for UpdateIndexModeInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        validate_index_fields(
-            self.vector_bucket_name.as_deref(),
-            self.index_name.as_deref(),
-            self.index_arn.as_deref(),
-            path,
-            region,
-        )?;
-        {
-            let value = &self.index_mode;
-            let field_path = child_path(path, "indexMode");
-            validate_mode(*value, &field_path)?;
-        }
-        validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
-        Ok(())
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_mode(self.index_mode, &child_path(path, "indexMode"))?;
+        validate_index_selector(bucket, name, arn)
     }
 }
 

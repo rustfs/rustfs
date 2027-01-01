@@ -3,9 +3,10 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, list_operation_ids, write_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, operation_receipt_paths, read_bounded_operation_record,
+    write_operation_record,
 };
-use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use crate::storage::storage_api::contract::object::HTTPPreconditions;
 use rustfs_s3_types::s3_error;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,17 +17,11 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/test-site-network/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "test-site-network");
 
 impl Key {
     pub(super) fn new(deployment: Uuid, owner: [u8; 32], id: Uuid) -> Self {
         Self { deployment, owner, id }
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) async fn check_owner(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
@@ -40,23 +35,13 @@ impl Key {
         if store.id.is_nil() || store.id != self.deployment {
             return Err(unavailable());
         }
-        let (raw, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |record: &Record| {
+            if record.version != 1 || record.key != self || !record.valid_outcome() {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(value) => value,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let record: Record = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-        if record.version != 1 || record.key != self || !record.valid_outcome() {
-            return Err(unavailable());
-        }
-        Ok(Some((record, info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?)))
     }
 }
 
@@ -220,14 +205,4 @@ pub(in crate::admin::handlers) async fn visible(
     }
     key.check_owner(req, store).await?;
     receipt.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }

@@ -15,6 +15,7 @@ use crate::admin::handlers::admin_v5::{
 use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::groups_v5::{batch, standalone_write};
 use crate::admin::handlers::iam_directory_v5::authorize;
+use crate::admin::handlers::mutation_v5::RequestIdQuery;
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::handlers::upload_v5::{canonical_id, metadata::ArchiveUploads, request_id, request_id_reused};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -40,12 +41,6 @@ pub(in crate::admin::handlers) struct CreateIamImportV5Handler;
 
 const PREFIX: &str = "create-iam-import-";
 const LIMIT: usize = 4096;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -223,7 +218,7 @@ impl Operation for CreateIamImportV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let uploads = ArchiveUploads::authenticate_iam(&mut req).await?;
         let store = uploads.store().clone();
-        let query: Query = parse_query(req.uri().query())?;
+        let query: RequestIdQuery = parse_query(req.uri().query())?;
         let input: Import = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         let upload = input.upload_id()?;
         let key = Key {

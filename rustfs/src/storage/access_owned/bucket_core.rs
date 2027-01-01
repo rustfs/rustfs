@@ -41,16 +41,7 @@ use rustfs_utils::http::force_delete_header;
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; otherwise the first refusal of
 /// the three decisions.
-pub(crate) fn authorize_create_bucket<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-    location_constraint: Option<String>,
-    object_lock_enabled: bool,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_create_bucket_erased(req.as_dyn_mut(), bucket, location_constraint, object_lock_enabled)
-}
-
-fn authorize_create_bucket_erased<'a>(
+pub(crate) fn authorize_create_bucket<'a>(
     req: &'a mut dyn AuthorizationRequest,
     bucket: &'a str,
     location_constraint: Option<String>,
@@ -104,14 +95,7 @@ const MINIO_FORCE_DELETE: &str = "x-minio-force-delete";
 /// `InternalError` when the access phase installed no `ReqInfo`; the refusals of
 /// [`requested_bucket_force_delete`], `InvalidRequest` only after `s3:DeleteBucket` allowed the
 /// caller; otherwise the first refusal of the two decisions.
-pub(crate) fn authorize_delete_bucket<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    bucket: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_delete_bucket_erased(req.as_dyn_mut(), bucket)
-}
-
-fn authorize_delete_bucket_erased<'a>(req: &'a mut dyn AuthorizationRequest, bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
+pub(crate) fn authorize_delete_bucket<'a>(req: &'a mut dyn AuthorizationRequest, bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         check_minio_force_delete(req.headers())?;
         req.req_info_mut().ok_or_else(missing_req_info_error)?.bucket = Some(bucket.to_owned());

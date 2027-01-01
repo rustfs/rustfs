@@ -330,25 +330,69 @@ fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTra
     .boxed()
 }
 
+/// A Ctrl-C requests cancellation but the task still owns the final
+/// outcome. Allow it to clean up or report a completed publication.
+async fn await_connect_completion<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+    cancel: &CancellationToken,
+) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(Error::other)?;
+            cancel.cancel();
+            future.await.map_err(Error::other)
+        }
+        result = future.as_mut() => result.map_err(Error::other),
+    }
+}
+
+async fn run_connect_worker<T, E>(
+    cancel: &CancellationToken,
+    run: impl FnOnce(&CancellationToken) -> std::result::Result<T, E> + Send + 'static,
+) -> Result<T>
+where
+    T: Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let worker_cancel = cancel.clone();
+    let worker = tokio::task::spawn_blocking(move || run(&worker_cancel));
+    await_connect_completion(worker, cancel).await?.map_err(Error::other)
+}
+
+fn load_connect_identity(state_dir: &std::path::Path, operation: &str) -> Result<crate::connect::DeviceIdentity> {
+    crate::connect::IdentityStore::new(state_dir.join("identity"))
+        .load()
+        .map_err(Error::other)?
+        .ok_or_else(|| Error::other(format!("connect {operation} requires an enrolled device identity")))
+}
+
+fn connect_nonce() -> Result<[u8; 32]> {
+    use rand::{TryRng as _, rngs::SysRng};
+
+    let mut nonce = [0_u8; 32];
+    SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+    Ok(nonce)
+}
+
+fn print_connect_receipt(artifact_uid: &str, size: u64, sha256: &str) {
+    println!("artifact={artifact_uid} bytes={size} sha256={sha256}");
+}
+
 fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'static, Result<()>> {
     async move {
-        use crate::connect::IdentityStore;
         use crate::connect::diagnostics::{
             InspectArtifactConsent, InspectProvenance, InspectRequest, InspectRule, InspectRun, export_inspect_summary,
             save_signed_inspect_export,
         };
-        use rand::{TryRng as _, rngs::SysRng};
 
-        let identity = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect inspect requires an enrolled device identity"))?;
-        let produced_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(Error::other)
-            .and_then(|duration| i64::try_from(duration.as_secs()).map_err(Error::other))?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let identity = load_connect_identity(&options.state_dir, "inspect")?;
+        let produced_at_unix = unix_now()?;
+        let nonce = connect_nonce()?;
         let request = InspectRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -386,18 +430,8 @@ fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'stat
             ),
         };
         let cancel = CancellationToken::new();
-        let worker_cancel = cancel.clone();
         let worker_request = request.clone();
-        let mut worker = tokio::task::spawn_blocking(move || export_inspect_summary(&worker_request, &identity, &worker_cancel));
-        let run = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                worker.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut worker => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let run = run_connect_worker(&cancel, move |cancel| export_inspect_summary(&worker_request, &identity, cancel)).await?;
         match run {
             InspectRun::Terminal(result) => {
                 println!("result={}", serde_json::to_string(&result).map_err(Error::other)?);
@@ -405,22 +439,9 @@ fn execute_connect_inspect(options: ConnectInspectObjectOpts) -> BoxFuture<'stat
             }
             InspectRun::Signed(export) => {
                 let output = options.output;
-                let writer_cancel = cancel.clone();
-                let mut writer =
-                    tokio::task::spawn_blocking(move || save_signed_inspect_export(&output, &export, &writer_cancel));
-                let receipt = tokio::select! {
-                    biased;
-                    signal = tokio::signal::ctrl_c() => {
-                        signal.map_err(Error::other)?;
-                        cancel.cancel();
-                        writer.await.map_err(Error::other)?.map_err(Error::other)?
-                    }
-                    result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-                };
-                println!(
-                    "artifact={} bytes={} sha256={}",
-                    receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-                );
+                let receipt =
+                    run_connect_worker(&cancel, move |cancel| save_signed_inspect_export(&output, &export, cancel)).await?;
+                print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
                 println!("upload=not-performed");
                 Ok(())
             }
@@ -465,22 +486,12 @@ fn execute_connect_environment_inventory(options: ConnectEnvironmentInventoryOpt
             println!("{}", serde_json::to_string(&inventory).map_err(Error::other)?);
             return Ok(());
         };
-        use crate::connect::{
-            EnvironmentExportRequest, IdentityStore, save_signed_environment_export, sign_environment_inventory,
-        };
-        use rand::{TryRng as _, rngs::SysRng};
+        use crate::connect::{EnvironmentExportRequest, save_signed_environment_export, sign_environment_inventory};
         let required =
             |value: Option<String>, name: &str| value.ok_or_else(|| Error::other(format!("--{name} is required with --output")));
-        let key = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect environment export requires an enrolled device identity"))?;
-        let produced_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(Error::other)
-            .and_then(|d| i64::try_from(d.as_secs()).map_err(Error::other))?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let key = load_connect_identity(&options.state_dir, "environment export")?;
+        let produced_at_unix = unix_now()?;
+        let nonce = connect_nonce()?;
         let request = EnvironmentExportRequest {
             confirmed: options.acknowledge_l1,
             organization_name: required(options.organization, "organization")?,
@@ -511,10 +522,7 @@ fn execute_connect_environment_inventory(options: ConnectEnvironmentInventoryOpt
             .map_err(Error::other)?
             .map_err(Error::other)?;
         println!("tool=inventory.environment outcome=SUCCEEDED reason=COMPLETE");
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -524,21 +532,13 @@ fn execute_connect_environment_inventory(options: ConnectEnvironmentInventoryOpt
 fn execute_connect_logs(options: ConnectLogsOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            CaptureMode, IdentityStore, LocalLogConsent, LogCaptureRequest, LogProvenance, export_logs, save_signed_log_export,
+            CaptureMode, LocalLogConsent, LogCaptureRequest, LogProvenance, export_logs, save_signed_log_export,
         };
-        use rand::{TryRng as _, rngs::SysRng};
 
-        let key = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect logs requires an enrolled device identity"))?;
+        let key = load_connect_identity(&options.state_dir, "logs")?;
         let executable_sha256 = hash_current_executable()?;
-        let produced_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(Error::other)
-            .and_then(|duration| i64::try_from(duration.as_secs()).map_err(Error::other))?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let produced_at_unix = unix_now()?;
+        let nonce = connect_nonce()?;
         let request = LogCaptureRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -584,23 +584,10 @@ fn execute_connect_logs(options: ConnectLogsOpts) -> BoxFuture<'static, Result<(
             }
         };
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_log_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_log_export(&output, &export, cancel)).await?;
 
         println!("tool=logs.capture outcome=SUCCEEDED reason=COMPLETE");
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -735,15 +722,9 @@ fn telemetry_context(
     crate::connect::TelemetryArtifactRequest,
     crate::connect::LocalTelemetryConsent,
 )> {
-    use crate::connect::{
-        IdentityStore, LocalTelemetryConsent, TelemetryArtifactConsent, TelemetryArtifactRequest, TelemetryProvenance,
-    };
-    use rand::{TryRng as _, rngs::SysRng};
+    use crate::connect::{LocalTelemetryConsent, TelemetryArtifactConsent, TelemetryArtifactRequest, TelemetryProvenance};
 
-    let key = IdentityStore::new(options.state_dir.join("identity"))
-        .load()
-        .map_err(Error::other)?
-        .ok_or_else(|| Error::other("connect telemetry requires an enrolled device identity"))?;
+    let key = load_connect_identity(&options.state_dir, "telemetry")?;
     let executable_sha256 = hash_current_executable()?;
     let produced_at_unix = unix_now()?;
     let remaining = options
@@ -758,8 +739,7 @@ fn telemetry_context(
             .ok_or_else(|| Error::other("local telemetry consent is expired"))?,
     )
     .map_err(Error::other)?;
-    let mut nonce = [0_u8; 32];
-    SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+    let nonce = connect_nonce()?;
     let request = TelemetryArtifactRequest {
         organization_name: options.organization.clone(),
         cluster_name: options.cluster.clone(),
@@ -839,8 +819,8 @@ fn unix_now() -> Result<i64> {
 fn execute_connect_top(command: ConnectTopCommands) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            IdentityStore, LocalTopConsent, MAX_TOP_DURATION, MAX_TOP_EXPORT_VALIDITY, TOP_CLASSIFICATION, TopCaptureLimits,
-            TopCaptureRequest, TopCaptureScope, capture_top_net,
+            LocalTopConsent, MAX_TOP_DURATION, MAX_TOP_EXPORT_VALIDITY, TOP_CLASSIFICATION, TopCaptureLimits, TopCaptureRequest,
+            TopCaptureScope, capture_top_net,
         };
 
         let (tool_id, options) = match command {
@@ -899,38 +879,24 @@ fn execute_connect_top(command: ConnectTopCommands) -> BoxFuture<'static, Result
                 }
                 result = &mut capture => result.map_err(Error::other)?,
             };
-            let writer_cancel = cancel.clone();
-            let mut writer = tokio::task::spawn_blocking(move || {
+            let receipt = run_connect_worker(&cancel, move |cancel| {
                 crate::connect::diagnostics::save_top_archive(
                     &options.output,
                     &export.artifact_uid,
                     &export.archive_bytes,
                     &export.archive_sha256,
-                    &writer_cancel,
+                    cancel,
                 )
-            });
-            let receipt = tokio::select! {
-                biased;
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(Error::other)?; cancel.cancel();
-                    writer.await.map_err(Error::other)?.map_err(Error::other)?
-                }
-                result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-            };
-            println!(
-                "artifact={} bytes={} sha256={}",
-                receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-            );
+            })
+            .await?;
+            print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
             println!("upload=not-performed");
             return Ok(());
         }
         if options.offline_key_id.is_some() {
             return Err(Error::other("--offline-key-id is only supported for top api, disk, locks or rpc"));
         }
-        let identity = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect top requires an enrolled device identity"))?;
+        let identity = load_connect_identity(&options.state_dir, "top")?;
         let request = TopCaptureRequest {
             scope: TopCaptureScope {
                 organization_name: options.organization,
@@ -957,30 +923,13 @@ fn execute_connect_top(command: ConnectTopCommands) -> BoxFuture<'static, Result
         let cancel = CancellationToken::new();
         match tool_id {
             "top.net" => {
-                let result = await_top_capture(capture_top_net(&request, &cancel), &cancel).await?;
+                let result = await_connect_completion(capture_top_net(&request, &cancel), &cancel).await?;
                 finish_top_capture(&request, result, &identity, options.output, &cancel).await
             }
             _ => unreachable!("closed top command"),
         }
     }
     .boxed()
-}
-
-async fn await_top_capture<T, F>(future: F, cancel: &CancellationToken) -> Result<crate::connect::TopResult<T>>
-where
-    T: serde::Serialize,
-    F: std::future::Future<Output = std::result::Result<crate::connect::TopResult<T>, crate::connect::TopCaptureError>>,
-{
-    tokio::pin!(future);
-    tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => {
-            signal.map_err(Error::other)?;
-            cancel.cancel();
-            future.await.map_err(Error::other)
-        }
-        result = future.as_mut() => result.map_err(Error::other),
-    }
 }
 
 fn finish_top_capture<'a, T: serde::Serialize + Send + 'a>(
@@ -1004,21 +953,8 @@ fn finish_top_capture<'a, T: serde::Serialize + Send + 'a>(
         }
 
         let export = sign_top_export(request, &result, identity, cancel).map_err(Error::other)?;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_top_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        let receipt = run_connect_worker(cancel, move |cancel| save_signed_top_export(&output, &export, cancel)).await?;
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -1028,11 +964,10 @@ fn finish_top_capture<'a, T: serde::Serialize + Send + 'a>(
 fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            ClientOperation, ClientOutcome, ClientPerformanceRequest, ClientProvenance, HttpClientProbe, IdentityStore,
-            LocalClientConsent, measure_client, read_protected_client_credential, save_signed_client_export, sign_client_export,
+            ClientOperation, ClientOutcome, ClientPerformanceRequest, ClientProvenance, HttpClientProbe, LocalClientConsent,
+            measure_client, read_protected_client_credential, save_signed_client_export, sign_client_export,
             validate_client_limits,
         };
-        use rand::{TryRng as _, rngs::SysRng};
         use zeroize::Zeroizing;
 
         let duration = Duration::from_millis(options.duration_millis);
@@ -1040,10 +975,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
         let key = if let Some(offline_key_id) = options.offline_key_id.as_deref() {
             crate::connect::load_selected_offline_key(&options.state_dir, offline_key_id).map_err(Error::other)?
         } else {
-            IdentityStore::new(options.state_dir.join("identity"))
-                .load()
-                .map_err(Error::other)?
-                .ok_or_else(|| Error::other("connect client performance requires an enrolled device identity"))?
+            load_connect_identity(&options.state_dir, "client performance")?
         };
         let access_key = read_protected_client_credential(&options.access_key_file).map_err(Error::other)?;
         let secret_key = read_protected_client_credential(&options.secret_key_file).map_err(Error::other)?;
@@ -1054,20 +986,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
             .transpose()
             .map_err(Error::other)?
             .unwrap_or_else(|| Zeroizing::new(String::new()));
-        let root_ca = if let Some(path) = options.ca_file.as_deref() {
-            const MAX_ROOT_CA_BYTES: u64 = 1_048_576;
-            let mut bytes = Vec::with_capacity(16 * 1024);
-            std::fs::File::open(path)?
-                .take(MAX_ROOT_CA_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            let max_bytes = usize::try_from(MAX_ROOT_CA_BYTES).map_err(Error::other)?;
-            if bytes.len() > max_bytes {
-                return Err(Error::other("connect client root CA exceeds the 1048576-byte limit"));
-            }
-            Some(bytes)
-        } else {
-            None
-        };
+        let root_ca = read_optional_root_ca(options.ca_file.as_deref(), "client")?;
         let probe = HttpClientProbe::new(
             &options.admin_endpoint,
             root_ca.as_deref(),
@@ -1080,8 +999,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
         .map_err(Error::other)?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let nonce = connect_nonce()?;
         let request = ClientPerformanceRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -1116,15 +1034,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
         let cancel = CancellationToken::new();
         let measurement = measure_client(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.client outcome={} reason={}",
@@ -1143,21 +1053,8 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
 
         let export = sign_client_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_client_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_client_export(&output, &export, cancel)).await?;
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -1167,11 +1064,10 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
 fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            IdentityStore, LocalObjectConsent, ObjectOperation, ObjectOutcome, ObjectPerformanceRequest, ObjectProvenance,
-            S3ObjectProbe, measure_object, read_protected_object_credential, save_signed_object_export, sign_object_export,
+            LocalObjectConsent, ObjectOperation, ObjectOutcome, ObjectPerformanceRequest, ObjectProvenance, S3ObjectProbe,
+            measure_object, read_protected_object_credential, save_signed_object_export, sign_object_export,
             validate_object_limits,
         };
-        use rand::{TryRng as _, rngs::SysRng};
         use zeroize::Zeroizing;
 
         let duration = Duration::from_millis(options.duration_millis);
@@ -1180,10 +1076,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
             ConnectObjectPerformanceOperation::Put => ObjectOperation::PutObject,
         };
         validate_object_limits(duration, operation, options.traffic_bytes).map_err(Error::other)?;
-        let key = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect object performance requires an enrolled device identity"))?;
+        let key = load_connect_identity(&options.state_dir, "object performance")?;
         let access_key = read_protected_object_credential(&options.access_key_file).map_err(Error::other)?;
         let secret_key = read_protected_object_credential(&options.secret_key_file).map_err(Error::other)?;
         let session_token = options
@@ -1193,20 +1086,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
             .transpose()
             .map_err(Error::other)?
             .unwrap_or_else(|| Zeroizing::new(String::new()));
-        let root_ca = if let Some(path) = options.ca_file.as_deref() {
-            const MAX_ROOT_CA_BYTES: u64 = 1_048_576;
-            let mut bytes = Vec::with_capacity(16 * 1024);
-            std::fs::File::open(path)?
-                .take(MAX_ROOT_CA_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            let max_bytes = usize::try_from(MAX_ROOT_CA_BYTES).map_err(Error::other)?;
-            if bytes.len() > max_bytes {
-                return Err(Error::other("connect object root CA exceeds the 1048576-byte limit"));
-            }
-            Some(bytes)
-        } else {
-            None
-        };
+        let root_ca = read_optional_root_ca(options.ca_file.as_deref(), "object")?;
         let probe = S3ObjectProbe::new(
             &options.endpoint,
             root_ca.as_deref(),
@@ -1219,8 +1099,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
         .map_err(Error::other)?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let nonce = connect_nonce()?;
         let request = ObjectPerformanceRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -1252,15 +1131,7 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
         let cancel = CancellationToken::new();
         let measurement = measure_object(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.object outcome={} reason={}",
@@ -1278,21 +1149,8 @@ fn execute_connect_object_performance(options: ConnectObjectPerformanceOpts) -> 
 
         let export = sign_object_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_object_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_object_export(&output, &export, cancel)).await?;
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -1304,21 +1162,17 @@ fn execute_connect_site_replication_performance(
 ) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            IdentityStore, LocalSiteReplicationConsent, S3SiteReplicationProbe, SiteReplicationCredentials,
-            SiteReplicationEndpoint, SiteReplicationOutcome, SiteReplicationPerformanceRequest, SiteReplicationProvenance,
-            measure_site_replication, read_protected_site_replication_credential, save_signed_site_replication_export,
-            sign_site_replication_export, validate_site_replication_limits,
+            LocalSiteReplicationConsent, S3SiteReplicationProbe, SiteReplicationCredentials, SiteReplicationEndpoint,
+            SiteReplicationOutcome, SiteReplicationPerformanceRequest, SiteReplicationProvenance, measure_site_replication,
+            read_protected_site_replication_credential, save_signed_site_replication_export, sign_site_replication_export,
+            validate_site_replication_limits,
         };
-        use rand::{TryRng as _, rngs::SysRng};
         use zeroize::Zeroizing;
 
         let duration = Duration::from_millis(options.duration_millis);
         let late_arrival_cleanup = Duration::from_millis(options.late_arrival_cleanup_millis);
         validate_site_replication_limits(duration, options.traffic_bytes, late_arrival_cleanup).map_err(Error::other)?;
-        let key = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect site-replication performance requires an enrolled device identity"))?;
+        let key = load_connect_identity(&options.state_dir, "site-replication performance")?;
         let source_access_key =
             read_protected_site_replication_credential(&options.source_access_key_file).map_err(Error::other)?;
         let source_secret_key =
@@ -1341,8 +1195,8 @@ fn execute_connect_site_replication_performance(
             .transpose()
             .map_err(Error::other)?
             .unwrap_or_else(|| Zeroizing::new(String::new()));
-        let source_ca = read_optional_root_ca(options.source_ca_file.as_deref(), "source")?;
-        let destination_ca = read_optional_root_ca(options.destination_ca_file.as_deref(), "destination")?;
+        let source_ca = read_optional_root_ca(options.source_ca_file.as_deref(), "site-replication source")?;
+        let destination_ca = read_optional_root_ca(options.destination_ca_file.as_deref(), "site-replication destination")?;
         let source = SiteReplicationEndpoint::new(
             options.source_alias.clone(),
             options.source_deployment_id.clone(),
@@ -1369,14 +1223,13 @@ fn execute_connect_site_replication_performance(
             duration,
         )
         .map_err(Error::other)?;
-        let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "source management")?;
+        let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "site-replication source management")?;
         let probe = S3SiteReplicationProbe::new(source, destination)
             .with_source_admin_endpoint(&options.source_admin_endpoint, ca.as_deref(), duration)
             .map_err(Error::other)?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let nonce = connect_nonce()?;
         let request = SiteReplicationPerformanceRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -1413,15 +1266,7 @@ fn execute_connect_site_replication_performance(
         let cancel = CancellationToken::new();
         let measurement = measure_site_replication(&request, &probe, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.siteReplication outcome={} reason={}",
@@ -1441,10 +1286,7 @@ fn execute_connect_site_replication_performance(
             .await
             .map_err(Error::other)?
             .map_err(Error::other)?;
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         if measurement.result.outcome() != SiteReplicationOutcome::Succeeded {
             return Err(Error::other(format!(
@@ -1468,9 +1310,7 @@ fn read_optional_root_ca(path: Option<&std::path::Path>, label: &str) -> Result<
         .read_to_end(&mut bytes)?;
     let max_bytes = usize::try_from(MAX_ROOT_CA_BYTES).map_err(Error::other)?;
     if bytes.len() > max_bytes {
-        return Err(Error::other(format!(
-            "connect site-replication {label} root CA exceeds the 1048576-byte limit"
-        )));
+        return Err(Error::other(format!("connect {label} root CA exceeds the 1048576-byte limit")));
     }
     Ok(Some(bytes))
 }
@@ -1490,21 +1330,16 @@ fn read_relay_root_ca(path: &std::path::Path) -> Result<Vec<u8>> {
 fn execute_connect_drive_performance(options: ConnectDrivePerformanceOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            DriveOutcome, DrivePerformanceRequest, DriveProvenance, IdentityStore, LocalDriveConsent, measure_drive,
-            save_signed_drive_export, sign_drive_export, validate_drive_limits,
+            DriveOutcome, DrivePerformanceRequest, DriveProvenance, LocalDriveConsent, measure_drive, save_signed_drive_export,
+            sign_drive_export, validate_drive_limits,
         };
-        use rand::{TryRng as _, rngs::SysRng};
 
         let duration = Duration::from_millis(options.duration_millis);
         validate_drive_limits(duration, options.scratch_bytes, options.block_bytes).map_err(Error::other)?;
-        let key = IdentityStore::new(options.state_dir.join("identity"))
-            .load()
-            .map_err(Error::other)?
-            .ok_or_else(|| Error::other("connect drive performance requires an enrolled device identity"))?;
+        let key = load_connect_identity(&options.state_dir, "drive performance")?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
-        let mut nonce = [0_u8; 32];
-        SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+        let nonce = connect_nonce()?;
         let request = DrivePerformanceRequest {
             organization_name: options.organization,
             cluster_name: options.cluster,
@@ -1537,15 +1372,7 @@ fn execute_connect_drive_performance(options: ConnectDrivePerformanceOpts) -> Bo
         let cancel = CancellationToken::new();
         let measurement = measure_drive(&request, &cancel);
         tokio::pin!(measurement);
-        let measurement = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                measurement.await.map_err(Error::other)?
-            }
-            result = measurement.as_mut() => result.map_err(Error::other)?,
-        };
+        let measurement = await_connect_completion(measurement, &cancel).await?;
         let target_json = serde_json::to_string(&measurement.target).map_err(Error::other)?;
         println!(
             "tool=performance.drive outcome={} reason={}",
@@ -1563,21 +1390,8 @@ fn execute_connect_drive_performance(options: ConnectDrivePerformanceOpts) -> Bo
 
         let export = sign_drive_export(&request, &measurement, &key, &cancel).map_err(Error::other)?;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_drive_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_drive_export(&output, &export, cancel)).await?;
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -1616,30 +1430,18 @@ fn execute_connect_network_performance(options: ConnectNetworkPerformanceOpts) -
             }
             result = &mut capture => result.map_err(Error::other)?,
         };
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || {
+        let receipt = run_connect_worker(&cancel, move |cancel| {
             crate::connect::diagnostics::save_top_archive(
                 &options.output,
                 &archive.artifact_uid,
                 &archive.archive_bytes,
                 &archive.archive_sha256,
-                &writer_cancel,
+                cancel,
             )
-        });
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        })
+        .await?;
         println!("tool=performance.network");
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -1707,10 +1509,9 @@ fn execute_connect_health(options: ConnectHealthOpts) -> BoxFuture<'static, Resu
 fn execute_connect_profile(options: ConnectProfileOpts) -> BoxFuture<'static, Result<()>> {
     async move {
         use crate::connect::{
-            IdentityStore, LocalProfileConsent, ProfileCaptureRequest, ProfileProvenance, ThreadProfileScope, export_cpu_profile,
+            LocalProfileConsent, ProfileCaptureRequest, ProfileProvenance, ThreadProfileScope, export_cpu_profile,
             export_memory_profile, export_thread_profile, save_signed_profile_export,
         };
-        use rand::{TryRng as _, rngs::SysRng};
 
         let service_profile = (options.tool == ConnectProfileTool::Threads && options.thread_scope.is_some())
             || (options.tool != ConnectProfileTool::Threads && options.offline_key_id.is_some());
@@ -1764,17 +1565,10 @@ fn execute_connect_profile(options: ConnectProfileOpts) -> BoxFuture<'static, Re
                 result = &mut capture => result.map_err(Error::other)?,
             }
         } else {
-            let key = IdentityStore::new(options.state_dir.join("identity"))
-                .load()
-                .map_err(Error::other)?
-                .ok_or_else(|| Error::other("connect profile requires an enrolled device identity"))?;
+            let key = load_connect_identity(&options.state_dir, "profile")?;
             let executable_sha256 = hash_current_executable()?;
-            let produced_at_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(Error::other)
-                .and_then(|duration| i64::try_from(duration.as_secs()).map_err(Error::other))?;
-            let mut nonce = [0_u8; 32];
-            SysRng.try_fill_bytes(&mut nonce).map_err(Error::other)?;
+            let produced_at_unix = unix_now()?;
+            let nonce = connect_nonce()?;
             let request = ProfileCaptureRequest {
                 organization_name: options.organization,
                 cluster_name: options.cluster,
@@ -1845,23 +1639,10 @@ fn execute_connect_profile(options: ConnectProfileOpts) -> BoxFuture<'static, Re
         let outcome = export.outcome;
         let reason_code = export.reason_code;
         let output = options.output;
-        let writer_cancel = cancel.clone();
-        let mut writer = tokio::task::spawn_blocking(move || save_signed_profile_export(&output, &export, &writer_cancel));
-        let receipt = tokio::select! {
-            biased;
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(Error::other)?;
-                cancel.cancel();
-                writer.await.map_err(Error::other)?.map_err(Error::other)?
-            }
-            result = &mut writer => result.map_err(Error::other)?.map_err(Error::other)?,
-        };
+        let receipt = run_connect_worker(&cancel, move |cancel| save_signed_profile_export(&output, &export, cancel)).await?;
 
         println!("tool={} outcome={} reason={}", tool.id(), outcome.as_str(), reason_code.as_str());
-        println!(
-            "artifact={} bytes={} sha256={}",
-            receipt.artifact_uid, receipt.archive_size_bytes, receipt.archive_sha256
-        );
+        print_connect_receipt(&receipt.artifact_uid, receipt.archive_size_bytes, &receipt.archive_sha256);
         println!("upload=not-performed");
         Ok(())
     }
@@ -2359,6 +2140,8 @@ fn run_server<'a>(
     .boxed()
 }
 
+#[cfg(all(test, unix))]
+mod admin_v5_engines;
 #[cfg(all(test, unix))]
 mod catalog_worker;
 

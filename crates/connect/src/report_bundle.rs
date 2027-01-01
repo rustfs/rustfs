@@ -27,6 +27,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::{Uuid, Variant, Version};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+use super::encoding::hex_lower;
 use super::identity::DeviceIdentity;
 use super::identity_store::IdentityStore;
 use super::offline::redaction::{REDACTION_VERSION, RULESET_HASH};
@@ -313,10 +314,6 @@ fn manifest_entry<'a>(path: &'static str, bytes: &[u8], classification: &'a str)
         sha256: hex_lower(&Sha256::digest(bytes)),
         classification,
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }
 
 #[derive(Deserialize)]

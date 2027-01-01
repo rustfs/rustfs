@@ -46,6 +46,10 @@ pub enum TableCatalogEntryState {
     Renaming,
     Deleting,
     Deleted,
+    /// A table bucket whose marker may be published while writes admitted as ordinary-bucket
+    /// writes are still in flight. Only table-bucket entries use it, and older readers reject
+    /// the unknown state, so the catalog stays unusable until enablement completes.
+    Enabling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +224,20 @@ pub fn synthetic_namespace_entry(table_bucket: &str, namespace: &Namespace) -> N
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePurgeObject {
+    pub etag: String,
+    pub body_revision: uuid::Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePurgeInventory {
+    pub bucket_incarnation: uuid::Uuid,
+    pub objects: BTreeMap<String, TablePurgeObject>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableEntry {
@@ -246,6 +264,9 @@ pub struct TableEntry {
     pub properties: BTreeMap<String, String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Frozen object identities only while an explicit Iceberg purge is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge: Option<TablePurgeInventory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +348,8 @@ pub struct CommitLogEntry {
     pub writer: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1460,7 +1483,7 @@ impl CatalogObjectKey {
             || value.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '%'))
             || value.split('/').any(|part| matches!(part, "" | "." | ".."))
         {
-            return Err(TableCatalogStoreError::Invalid("invalid catalog object key".to_string()));
+            return Err(error::invalid("invalid catalog object key"));
         }
         Ok(Self(value))
     }
@@ -1494,7 +1517,7 @@ impl CatalogRequestDigest {
 impl CatalogBodyRevision {
     pub fn try_new(value: Uuid) -> TableCatalogStoreResult<Self> {
         if value.is_nil() {
-            return Err(TableCatalogStoreError::Invalid("catalog body revision must be non-nil".to_string()));
+            return Err(error::invalid("catalog body revision must be non-nil"));
         }
         Ok(Self(value))
     }
@@ -1527,12 +1550,10 @@ pub struct CatalogResourceIdentity {
 impl CatalogResourceIdentity {
     pub fn try_new(bucket: BucketHandle, table_id: ManagedTableId, format: CatalogFormat) -> TableCatalogStoreResult<Self> {
         if bucket.kind() != BucketKind::Vector || format != CatalogFormat::Lance {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog vector format does not match bucket kind".to_string(),
-            ));
+            return Err(error::invalid("catalog vector format does not match bucket kind"));
         }
         if Uuid::parse_str(table_id.as_str()).ok().filter(|id| !id.is_nil()).is_none() {
-            return Err(TableCatalogStoreError::Invalid("vector table id must be a non-nil UUID".to_string()));
+            return Err(error::invalid("vector table id must be a non-nil UUID"));
         }
         Ok(Self {
             bucket: CatalogBucketIdentity::Vector(bucket),
@@ -1603,7 +1624,7 @@ impl CatalogMetadataRef {
                 .as_ref()
                 .is_some_and(|value| value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control))
         {
-            return Err(TableCatalogStoreError::Invalid("invalid exact object reference length or ETag".into()));
+            return Err(error::invalid("invalid exact object reference length or ETag"));
         }
         Ok(Self {
             object_key,
@@ -1616,8 +1637,7 @@ impl CatalogMetadataRef {
     pub fn from_read(object_key: CatalogObjectKey, object: &TableCatalogObject) -> TableCatalogStoreResult<Self> {
         Ok(Self {
             object_key,
-            content_length: u64::try_from(object.data.len())
-                .map_err(|_| TableCatalogStoreError::Invalid("catalog metadata length overflow".to_string()))?,
+            content_length: u64::try_from(object.data.len()).map_err(|_| error::invalid("catalog metadata length overflow"))?,
             content_sha256: CatalogContentSha256(Sha256::digest(&object.data).into()),
             body_revision: object.body_revision.map(CatalogBodyRevision::try_new).transpose()?,
             etag: object.etag.clone(),
@@ -1677,9 +1697,7 @@ impl CatalogFormatDescriptor {
             ));
         }
         if payload.is_empty() || payload.len() > 1024 * 1024 || metadata.content_length == 0 {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog format descriptor requires bounded payload and nonempty metadata".to_string(),
-            ));
+            return Err(error::invalid("catalog format descriptor requires bounded payload and nonempty metadata"));
         }
         Ok(Self {
             encoding_version,
@@ -1724,9 +1742,7 @@ impl CatalogExpectedHead {
             (Some(metadata), Some(descriptor))
                 if descriptor.metadata() == metadata && metadata.object_key.as_str() == entry.metadata_location => {}
             _ => {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog expected metadata and descriptor do not match entry".to_string(),
-                ));
+                return Err(error::invalid("catalog expected metadata and descriptor do not match entry"));
             }
         }
         Ok(Self {
@@ -1762,7 +1778,7 @@ impl CatalogEntryUpdates {
             .is_some_and(|value| value.is_empty() || value.chars().any(char::is_control))
             || format_version == Some(0)
         {
-            return Err(TableCatalogStoreError::Invalid("invalid prepared catalog entry updates".to_string()));
+            return Err(error::invalid("invalid prepared catalog entry updates"));
         }
         Ok(Self {
             warehouse_location,
@@ -1798,6 +1814,7 @@ pub struct PreparedCatalogCommit {
     format_descriptor: CatalogFormatDescriptor,
     commit_id: CatalogCommitId,
     request_digest: CatalogRequestDigest,
+    request_fingerprint: Option<String>,
     operation: String,
     idempotency_key: Option<String>,
     writer: Option<String>,
@@ -1821,9 +1838,7 @@ impl PreparedCatalogCommit {
                 .format_version
                 .is_some_and(|version| version != format_descriptor.format_version())
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "prepared catalog descriptor does not match candidate".to_string(),
-            ));
+            return Err(error::invalid("prepared catalog descriptor does not match candidate"));
         }
         if parts.resource_identity.format() == CatalogFormat::Lance {
             let prefix = parts.resource_identity.dataset_prefix();
@@ -1835,9 +1850,7 @@ impl PreparedCatalogCommit {
                         format!("s3://{}/{}", parts.resource_identity.storage_bucket_id(), prefix.trim_end_matches('/')).as_str(),
                     )
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "prepared vector metadata is outside its dataset scope".to_string(),
-                ));
+                return Err(error::invalid("prepared vector metadata is outside its dataset scope"));
             }
         }
         if parts.resource_identity.format() == CatalogFormat::Iceberg {
@@ -1852,6 +1865,7 @@ impl PreparedCatalogCommit {
             format_descriptor,
             commit_id: parts.commit_id,
             request_digest: CatalogRequestDigest([0; 32]),
+            request_fingerprint: None,
             operation: parts.operation,
             idempotency_key: parts.idempotency_key,
             writer: parts.writer,
@@ -1863,14 +1877,31 @@ impl PreparedCatalogCommit {
         prepared.request_digest = catalog_prepared_request_digest(&prepared)?;
         Ok(prepared)
     }
+    /// Binds an Iceberg commit to the canonical digest of its original request.
+    ///
+    /// # Errors
+    /// Rejects malformed SHA-256 checksums and fingerprints on other formats.
+    pub fn with_request_fingerprint(mut self, fingerprint: Option<String>) -> TableCatalogStoreResult<Self> {
+        if fingerprint.as_deref().is_some_and(|value| {
+            self.resource_identity.format() != CatalogFormat::Iceberg || !rustfs_utils::crypto::is_sha256_checksum(value)
+        }) {
+            return Err(TableCatalogStoreError::Invalid("invalid Iceberg request fingerprint".into()));
+        }
+        self.request_fingerprint = fingerprint;
+        self.request_digest = catalog_prepared_request_digest(&self)?;
+        Ok(self)
+    }
+
+    pub fn request_fingerprint(&self) -> Option<&str> {
+        self.request_fingerprint.as_deref()
+    }
+
     pub fn with_retirement_validation(mut self, validation: CatalogRetirementValidation) -> TableCatalogStoreResult<Self> {
         if self.resource_identity != validation.resource
             || self.candidate_metadata != validation.metadata
             || self.retirement_validation.is_some()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "retirement validation differs from prepared candidate".into(),
-            ));
+            return Err(error::invalid("retirement validation differs from prepared candidate"));
         }
         self.retirement_validation = Some(validation);
         Ok(self)
@@ -1957,15 +1988,10 @@ pub(crate) fn decode_catalog_digest(value: &str) -> TableCatalogStoreResult<[u8;
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog digest must be lowercase SHA-256 hex".to_string(),
-        ));
+        return Err(error::invalid("catalog digest must be lowercase SHA-256 hex"));
     }
-    let bytes = hex_simd::decode_to_vec(value.as_bytes())
-        .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog digest".to_string()))?;
-    bytes
-        .try_into()
-        .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog digest length".to_string()))
+    let bytes = hex_simd::decode_to_vec(value.as_bytes()).map_err(|_| error::invalid("invalid catalog digest"))?;
+    bytes.try_into().map_err(|_| error::invalid("invalid catalog digest length"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1998,11 +2024,9 @@ impl TryFrom<&CatalogFormatDescriptorRecordV1> for CatalogFormatDescriptor {
         };
         let payload = base64_simd::STANDARD
             .decode_to_vec(value.payload_base64.as_bytes())
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog descriptor base64".to_string()))?;
+            .map_err(|_| error::invalid("invalid catalog descriptor base64"))?;
         if base64_simd::STANDARD.encode_to_string(&payload) != value.payload_base64 {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog descriptor base64 must use canonical padding".to_string(),
-            ));
+            return Err(error::invalid("catalog descriptor base64 must use canonical padding"));
         }
         Self::try_new(
             value.encoding_version,
@@ -2027,7 +2051,7 @@ pub struct VectorBucketBindingV1 {
 impl VectorBucketBindingV1 {
     pub fn from_handle(bucket: &BucketHandle) -> TableCatalogStoreResult<Self> {
         if bucket.kind() != BucketKind::Vector {
-            return Err(TableCatalogStoreError::Invalid("vector binding requires a vector bucket".to_string()));
+            return Err(error::invalid("vector binding requires a vector bucket"));
         }
         Ok(Self {
             version: 1,
@@ -2077,14 +2101,14 @@ impl VectorHeadBindingV1 {
             || descriptor.metadata() != metadata
             || !metadata.object_key.as_str().starts_with(&resource.dataset_prefix())
         {
-            return Err(TableCatalogStoreError::Invalid("invalid vector head content binding".to_string()));
+            return Err(error::invalid("invalid vector head content binding"));
         }
         Ok(Self {
             version: 1,
             bucket: VectorBucketBindingV1::from_handle(
                 resource
                     .vector_bucket()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("vector binding requires vector identity".to_string()))?,
+                    .ok_or_else(|| error::invalid("vector binding requires vector identity"))?,
             )?,
             table_id: resource.table_id.as_str().to_string(),
             metadata: metadata.into(),
@@ -2130,7 +2154,7 @@ impl VectorCommitBindingV1 {
                 prepared
                     .resource_identity
                     .vector_bucket()
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("vector commit requires vector identity".to_string()))?,
+                    .ok_or_else(|| error::invalid("vector commit requires vector identity"))?,
             )?,
             table_id: prepared.resource_identity.table_id.as_str().to_string(),
             expected_generation: prepared.expected_head.generation.get(),
@@ -2159,16 +2183,12 @@ impl CatalogHead {
             (2, None) => {}
             (3 | 4, Some(definition)) => definition.validate()?,
             (2..=4, _) => {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector entry definition does not match its version".into(),
-                ));
+                return Err(error::invalid("Vector entry definition does not match its version"));
             }
             _ => return Err(TableCatalogStoreError::Unsupported("unsupported Vector entry version".into())),
         }
         if (entry.version == 4) != entry.vector_maintenance_binding.is_some() {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector maintenance binding does not match entry version".into(),
-            ));
+            return Err(error::invalid("Vector maintenance binding does not match entry version"));
         }
         if let Some(binding) = &entry.vector_maintenance_binding {
             binding.validate()?;
@@ -2189,9 +2209,7 @@ impl CatalogHead {
             || entry.warehouse_location
                 != format!("s3://{}/{}", entry.table_bucket, resource_identity.dataset_prefix().trim_end_matches('/'))
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "vector catalog entry contradicts head binding".to_string(),
-            ));
+            return Err(error::invalid("vector catalog entry contradicts head binding"));
         }
         let _namespace = Namespace::parse(&entry.namespace).map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?;
         let _name = CatalogName::parse(&entry.table).map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?;
@@ -2248,7 +2266,7 @@ impl CatalogCommittedVersion {
         commit_id: Option<CatalogCommitId>,
     ) -> TableCatalogStoreResult<Self> {
         if format_descriptor.metadata() != &metadata {
-            return Err(TableCatalogStoreError::Invalid("catalog history descriptor mismatch".to_string()));
+            return Err(error::invalid("catalog history descriptor mismatch"));
         }
         Ok(Self {
             metadata,
@@ -2300,9 +2318,7 @@ impl VectorCommitBindingV1 {
             (2, None) => {}
             (3 | 4, Some(mutation)) if mutation.entry_version() == entry.version => mutation.validate()?,
             _ => {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector commit mutation does not match its version".into(),
-                ));
+                return Err(error::invalid("Vector commit mutation does not match its version"));
             }
         }
         if self.table_id != table_id
@@ -2311,9 +2327,7 @@ impl VectorCommitBindingV1 {
             || entry.new_metadata_location != candidate.object_key().as_str()
             || !entry.requirements.is_empty()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector commit record contradicts its binding".to_string(),
-            ));
+            return Err(error::invalid("Vector commit record contradicts its binding"));
         }
         match (&self.expected_metadata, &self.expected_descriptor) {
             (Some(metadata), Some(descriptor)) => {
@@ -2329,11 +2343,11 @@ impl VectorCommitBindingV1 {
                     )?;
                 }
                 if entry.previous_metadata_location != metadata.object_key().as_str() {
-                    return Err(TableCatalogStoreError::Invalid("Vector commit previous metadata mismatch".to_string()));
+                    return Err(error::invalid("Vector commit previous metadata mismatch"));
                 }
             }
             (None, None) if entry.version == 2 && entry.previous_metadata_location.is_empty() => {}
-            _ => return Err(TableCatalogStoreError::Invalid("Vector commit expected descriptor mismatch".to_string())),
+            _ => return Err(error::invalid("Vector commit expected descriptor mismatch")),
         }
         Ok(())
     }
@@ -2345,9 +2359,7 @@ pub struct CatalogJsonArray(Vec<serde_json::Value>);
 impl CatalogJsonArray {
     pub fn from_canonical_bytes(bytes: &[u8]) -> TableCatalogStoreResult<Self> {
         if bytes.len() > 1024 * 1024 {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog compatibility JSON exceeds its size limit".to_string(),
-            ));
+            return Err(error::invalid("catalog compatibility JSON exceeds its size limit"));
         }
         let values: Vec<serde_json::Value> = serde_json::from_slice(bytes)
             .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid catalog compatibility JSON array: {err}")))?;
@@ -2355,7 +2367,7 @@ impl CatalogJsonArray {
             TableCatalogStoreError::Invalid(format!("failed to encode catalog compatibility JSON array: {err}"))
         })?;
         if encoded != bytes {
-            return Err(TableCatalogStoreError::Invalid("catalog compatibility JSON is not canonical".to_string()));
+            return Err(error::invalid("catalog compatibility JSON is not canonical"));
         }
         Ok(Self(values))
     }
@@ -2418,14 +2430,39 @@ impl VectorEffectiveEncryptionV1 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct VectorIndexDefinitionV1 {
-    pub version: u16,
-    pub effective_encryption: VectorEffectiveEncryptionV1,
-    #[serde(deserialize_with = "deserialize_vector_tags")]
-    pub tags: BTreeMap<String, String>,
+// V1 records must be objects. Deriving Deserialize on the public struct
+// would also allow positional sequences. Keep the wire decoders next to
+// their fields and route every record through the map-only visitor.
+macro_rules! vector_index_record {
+    ($name:ident { $($(#[serde(deserialize_with = $decoder:literal)])? $field:ident: $ty:ty,)+ }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct $name {
+            $(pub $field: $ty,)+
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    $($(#[serde(deserialize_with = $decoder)])? $field: $ty,)+
+                }
+
+                let fields: Fields = deserialize_vector_record(deserializer)?;
+                Ok(Self {
+                    $($field: fields.$field,)+
+                })
+            }
+        }
+    };
 }
+
+vector_index_record! { VectorIndexDefinitionV1 {
+    version: u16,
+    effective_encryption: VectorEffectiveEncryptionV1,
+    #[serde(deserialize_with = "deserialize_vector_tags")]
+    tags: BTreeMap<String, String>,
+} }
 
 impl VectorIndexDefinitionV1 {
     pub fn validate(&self) -> TableCatalogStoreResult<()> {
@@ -2480,7 +2517,7 @@ pub fn validate_vector_tags(tags: &BTreeMap<String, String>) -> TableCatalogStor
                 || !CHARACTERS.is_match(value)
         })
     {
-        return Err(TableCatalogStoreError::Invalid("invalid Vector Index tags".into()));
+        return Err(error::invalid("invalid Vector Index tags"));
     }
     Ok(())
 }
@@ -2528,7 +2565,7 @@ impl VectorResourceMutationBindingV1 {
                 VectorResourceMutationKind::Enroll | VectorResourceMutationKind::Retire => false,
             };
         if !valid {
-            return Err(TableCatalogStoreError::Invalid("invalid Vector resource mutation transition".into()));
+            return Err(error::invalid("invalid Vector resource mutation transition"));
         }
         Ok(())
     }
@@ -2544,9 +2581,7 @@ impl VectorResourceMutationBindingV1 {
         if self.kind != VectorResourceMutationKind::Dataset
             && (expected != candidate || expected_descriptor != candidate_descriptor)
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector resource mutation changed Dataset metadata".into(),
-            ));
+            return Err(error::invalid("Vector resource mutation changed Dataset metadata"));
         }
         Ok(())
     }
@@ -2629,25 +2664,6 @@ impl<'de> Deserialize<'de> for VectorEffectiveEncryptionV1 {
             }
         }
         deserializer.deserialize_map(EncryptionVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for VectorIndexDefinitionV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            effective_encryption: VectorEffectiveEncryptionV1,
-            #[serde(deserialize_with = "deserialize_vector_tags")]
-            tags: BTreeMap<String, String>,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            effective_encryption: fields.effective_encryption,
-            tags: fields.tags,
-        })
     }
 }
 
@@ -2750,6 +2766,8 @@ impl<'de> Deserialize<'de> for TableEntry {
             vector_index_definition: Option<VectorIndexDefinitionV1>,
             #[serde(default, deserialize_with = "deserialize_present_maintenance_binding")]
             vector_maintenance_binding: Option<VectorMaintenanceBindingV1>,
+            #[serde(default)]
+            purge: Option<TablePurgeInventory>,
         }
         impl Fields {
             fn finish<E: serde::de::Error>(self, object: bool) -> Result<TableEntry, E> {
@@ -2767,6 +2785,7 @@ impl<'de> Deserialize<'de> for TableEntry {
                     return Err(E::custom("Vector maintenance binding does not match entry version"));
                 }
                 Ok(TableEntry {
+                    purge: self.purge,
                     vector_head_binding: self.vector_head_binding.map(|binding| binding.into_binding()),
                     vector_index_definition: self.vector_index_definition,
                     vector_maintenance_binding: self.vector_maintenance_binding,
@@ -2849,6 +2868,8 @@ impl<'de> Deserialize<'de> for CommitLogEntry {
             updated_at: Option<String>,
             #[serde(default)]
             vector_resource_mutation: Option<VectorResourceMutationBinding>,
+            #[serde(default)]
+            request_fingerprint: Option<String>,
         }
         impl Fields {
             fn finish<E: serde::de::Error>(self, object: bool) -> Result<CommitLogEntry, E> {
@@ -2862,7 +2883,15 @@ impl<'de> Deserialize<'de> for CommitLogEntry {
                 {
                     return Err(E::custom("Vector v3 commit requires object records and a string status"));
                 }
+                if self.request_fingerprint.as_deref().is_some_and(|value| {
+                    self.version != TABLE_CATALOG_ENTRY_VERSION
+                        || self.vector_commit_binding.is_some()
+                        || !rustfs_utils::crypto::is_sha256_checksum(value)
+                }) {
+                    return Err(E::custom("invalid Iceberg request fingerprint"));
+                }
                 Ok(CommitLogEntry {
+                    request_fingerprint: self.request_fingerprint,
                     vector_commit_binding: self.vector_commit_binding.map(|binding| binding.into_binding()),
                     vector_resource_mutation: self.vector_resource_mutation,
                     version: self.version,
@@ -3046,14 +3075,16 @@ impl PreparedCatalogCommit {
 
     fn with_vector_mutation_binding(mut self, mutation: VectorResourceMutationBinding) -> TableCatalogStoreResult<Self> {
         if self.resource_identity.format() != CatalogFormat::Lance || self.vector_resource_mutation.is_some() {
-            return Err(TableCatalogStoreError::Invalid("invalid prepared Vector resource mutation".into()));
+            return Err(error::invalid("invalid prepared Vector resource mutation"));
         }
-        let expected_metadata = self.expected_head.metadata().ok_or_else(|| {
-            TableCatalogStoreError::Invalid("Vector resource mutation requires an existing exact metadata reference".into())
-        })?;
-        let expected_descriptor = self.expected_head.format_descriptor().ok_or_else(|| {
-            TableCatalogStoreError::Invalid("Vector resource mutation requires an existing exact descriptor".into())
-        })?;
+        let expected_metadata = self
+            .expected_head
+            .metadata()
+            .ok_or_else(|| error::invalid("Vector resource mutation requires an existing exact metadata reference"))?;
+        let expected_descriptor = self
+            .expected_head
+            .format_descriptor()
+            .ok_or_else(|| error::invalid("Vector resource mutation requires an existing exact descriptor"))?;
         mutation.validate_metadata(expected_metadata, expected_descriptor, &self.candidate_metadata, &self.format_descriptor)?;
         self.request_digest = mutation.request_digest(&self)?;
         self.vector_resource_mutation = Some(mutation);
@@ -3107,207 +3138,72 @@ impl<'de> Deserialize<'de> for VectorIndexDeletePhase {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateParentV1 {
-    pub bucket_entry_etag: String,
-    pub bucket: VectorBucketBindingV1,
-    pub state: TableCatalogEntryState,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateParentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            bucket_entry_etag: String,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            #[serde(deserialize_with = "deserialize_vector_entry_state")]
-            state: TableCatalogEntryState,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            bucket_entry_etag: fields.bucket_entry_etag,
-            bucket: fields.bucket,
-            state: fields.state,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateNameV1 {
-    pub table_id: String,
-    pub version_token: String,
-    pub generation: u64,
-    pub state: TableCatalogEntryState,
-    pub entry_etag: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateNameV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            table_id: String,
-            version_token: String,
-            generation: u64,
-            #[serde(deserialize_with = "deserialize_vector_entry_state")]
-            state: TableCatalogEntryState,
-            entry_etag: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            table_id: fields.table_id,
-            version_token: fields.version_token,
-            generation: fields.generation,
-            state: fields.state,
-            entry_etag: fields.entry_etag,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateCandidateV1 {
-    pub metadata: CatalogMetadataRefRecordV1,
-    pub descriptor: CatalogFormatDescriptorRecordV1,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateCandidateV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            #[serde(deserialize_with = "deserialize_vector_metadata_record")]
-            metadata: CatalogMetadataRefRecordV1,
-            #[serde(deserialize_with = "deserialize_vector_descriptor_record")]
-            descriptor: CatalogFormatDescriptorRecordV1,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            metadata: fields.metadata,
-            descriptor: fields.descriptor,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexCreateIntentV1 {
-    pub version: u16,
-    pub bucket: VectorBucketBindingV1,
-    pub namespace: String,
-    pub name: String,
-    pub table_id: String,
-    pub create_id: String,
-    pub request_id: String,
-    pub request_sha256: String,
-    pub expected_parent: VectorIndexCreateParentV1,
-    pub expected_name: Option<VectorIndexCreateNameV1>,
-    pub definition: VectorIndexDefinitionV1,
-    pub initialization_payload_base64: String,
-    pub planned_manifest: CatalogMetadataRefRecordV1,
-    pub candidate: Option<VectorIndexCreateCandidateV1>,
-    pub phase: VectorIndexCreatePhase,
-    pub published_head: Option<TableEntry>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexCreateIntentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            namespace: String,
-            name: String,
-            table_id: String,
-            create_id: String,
-            request_id: String,
-            request_sha256: String,
-            expected_parent: VectorIndexCreateParentV1,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            expected_name: Option<VectorIndexCreateNameV1>,
-            definition: VectorIndexDefinitionV1,
-            initialization_payload_base64: String,
-            #[serde(deserialize_with = "deserialize_vector_metadata_record")]
-            planned_manifest: CatalogMetadataRefRecordV1,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            candidate: Option<VectorIndexCreateCandidateV1>,
-            phase: VectorIndexCreatePhase,
-            #[serde(deserialize_with = "deserialize_vector_required_option")]
-            published_head: Option<TableEntry>,
-            created_at: String,
-            updated_at: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            bucket: fields.bucket,
-            namespace: fields.namespace,
-            name: fields.name,
-            table_id: fields.table_id,
-            create_id: fields.create_id,
-            request_id: fields.request_id,
-            request_sha256: fields.request_sha256,
-            expected_parent: fields.expected_parent,
-            expected_name: fields.expected_name,
-            definition: fields.definition,
-            initialization_payload_base64: fields.initialization_payload_base64,
-            planned_manifest: fields.planned_manifest,
-            candidate: fields.candidate,
-            phase: fields.phase,
-            published_head: fields.published_head,
-            created_at: fields.created_at,
-            updated_at: fields.updated_at,
-        })
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VectorIndexDeleteIntentV1 {
-    pub version: u16,
-    pub bucket: VectorBucketBindingV1,
-    pub namespace: String,
-    pub name: String,
-    pub table_id: String,
-    pub delete_id: String,
-    pub phase: VectorIndexDeletePhase,
-    pub expected_entry: TableEntry,
-    pub deleted_entry: TableEntry,
-    pub request_sha256: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-impl<'de> Deserialize<'de> for VectorIndexDeleteIntentV1 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            version: u16,
-            #[serde(deserialize_with = "deserialize_vector_bucket_record")]
-            bucket: VectorBucketBindingV1,
-            namespace: String,
-            name: String,
-            table_id: String,
-            delete_id: String,
-            phase: VectorIndexDeletePhase,
-            expected_entry: TableEntry,
-            deleted_entry: TableEntry,
-            request_sha256: String,
-            created_at: String,
-            updated_at: String,
-        }
-        let fields: Fields = deserialize_vector_record(deserializer)?;
-        Ok(Self {
-            version: fields.version,
-            bucket: fields.bucket,
-            namespace: fields.namespace,
-            name: fields.name,
-            table_id: fields.table_id,
-            delete_id: fields.delete_id,
-            phase: fields.phase,
-            expected_entry: fields.expected_entry,
-            deleted_entry: fields.deleted_entry,
-            request_sha256: fields.request_sha256,
-            created_at: fields.created_at,
-            updated_at: fields.updated_at,
-        })
-    }
-}
+
+vector_index_record! { VectorIndexCreateParentV1 {
+    bucket_entry_etag: String,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    #[serde(deserialize_with = "deserialize_vector_entry_state")]
+    state: TableCatalogEntryState,
+} }
+
+vector_index_record! { VectorIndexCreateNameV1 {
+    table_id: String,
+    version_token: String,
+    generation: u64,
+    #[serde(deserialize_with = "deserialize_vector_entry_state")]
+    state: TableCatalogEntryState,
+    entry_etag: String,
+} }
+
+vector_index_record! { VectorIndexCreateCandidateV1 {
+    #[serde(deserialize_with = "deserialize_vector_metadata_record")]
+    metadata: CatalogMetadataRefRecordV1,
+    #[serde(deserialize_with = "deserialize_vector_descriptor_record")]
+    descriptor: CatalogFormatDescriptorRecordV1,
+} }
+
+vector_index_record! { VectorIndexCreateIntentV1 {
+    version: u16,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    namespace: String,
+    name: String,
+    table_id: String,
+    create_id: String,
+    request_id: String,
+    request_sha256: String,
+    expected_parent: VectorIndexCreateParentV1,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    expected_name: Option<VectorIndexCreateNameV1>,
+    definition: VectorIndexDefinitionV1,
+    initialization_payload_base64: String,
+    #[serde(deserialize_with = "deserialize_vector_metadata_record")]
+    planned_manifest: CatalogMetadataRefRecordV1,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    candidate: Option<VectorIndexCreateCandidateV1>,
+    phase: VectorIndexCreatePhase,
+    #[serde(deserialize_with = "deserialize_vector_required_option")]
+    published_head: Option<TableEntry>,
+    created_at: String,
+    updated_at: String,
+} }
+
+vector_index_record! { VectorIndexDeleteIntentV1 {
+    version: u16,
+    #[serde(deserialize_with = "deserialize_vector_bucket_record")]
+    bucket: VectorBucketBindingV1,
+    namespace: String,
+    name: String,
+    table_id: String,
+    delete_id: String,
+    phase: VectorIndexDeletePhase,
+    expected_entry: TableEntry,
+    deleted_entry: TableEntry,
+    request_sha256: String,
+    created_at: String,
+    updated_at: String,
+} }
 fn deserialize_vector_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -3370,11 +3266,9 @@ fn deserialize_vector_descriptor_record<'de, D: serde::Deserializer<'de>>(
 }
 
 fn validate_vector_intent_uuid(value: &str) -> TableCatalogStoreResult<()> {
-    let id = Uuid::parse_str(value).map_err(|_| TableCatalogStoreError::Invalid("invalid Vector lifecycle UUID".into()))?;
+    let id = Uuid::parse_str(value).map_err(|_| error::invalid("invalid Vector lifecycle UUID"))?;
     if id.is_nil() || id.to_string() != value {
-        return Err(TableCatalogStoreError::Invalid(
-            "Vector lifecycle UUID must be canonical and non-nil".into(),
-        ));
+        return Err(error::invalid("Vector lifecycle UUID must be canonical and non-nil"));
     }
     Ok(())
 }
@@ -3382,14 +3276,12 @@ fn validate_vector_intent_uuid(value: &str) -> TableCatalogStoreResult<()> {
 fn validate_vector_intent_timestamps(created_at: &str, updated_at: &str) -> TableCatalogStoreResult<()> {
     let parse = |value| {
         OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid Vector lifecycle UTC timestamp".into()))
+            .map_err(|_| error::invalid("invalid Vector lifecycle UTC timestamp"))
     };
     let created = parse(created_at)?;
     let updated = parse(updated_at)?;
     if created.offset() != time::UtcOffset::UTC || updated.offset() != time::UtcOffset::UTC || updated < created {
-        return Err(TableCatalogStoreError::Invalid(
-            "invalid Vector lifecycle timestamp order or offset".into(),
-        ));
+        return Err(error::invalid("invalid Vector lifecycle timestamp order or offset"));
     }
     Ok(())
 }
@@ -3439,7 +3331,7 @@ impl VectorIndexCreateIntentV1 {
         }
         let resource = self.resource_identity()?;
         if self.namespace != "indexes" {
-            return Err(TableCatalogStoreError::Invalid("Vector create intent has another namespace".into()));
+            return Err(error::invalid("Vector create intent has another namespace"));
         }
         CatalogName::parse(&self.name).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
         validate_vector_intent_uuid(&self.create_id)?;
@@ -3448,7 +3340,7 @@ impl VectorIndexCreateIntentV1 {
         validate_vector_intent_timestamps(&self.created_at, &self.updated_at)?;
         validate_catalog_identity_text(&self.expected_parent.bucket_entry_etag, "Vector parent ETag")?;
         if self.expected_parent.bucket != self.bucket || self.expected_parent.state != TableCatalogEntryState::Active {
-            return Err(TableCatalogStoreError::Invalid("Vector create parent differs from its resource".into()));
+            return Err(error::invalid("Vector create parent differs from its resource"));
         }
         if let Some(previous) = &self.expected_name {
             validate_vector_intent_uuid(&previous.table_id)?;
@@ -3456,29 +3348,23 @@ impl VectorIndexCreateIntentV1 {
             validate_catalog_identity_text(&previous.entry_etag, "Vector replaced entry ETag")?;
             if previous.table_id == self.table_id || previous.generation == 0 || previous.state != TableCatalogEntryState::Deleted
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector name replacement requires another deleted resource".into(),
-                ));
+                return Err(error::invalid("Vector name replacement requires another deleted resource"));
             }
         }
         let initialization = base64_simd::STANDARD
             .decode_to_vec(self.initialization_payload_base64.as_bytes())
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid Vector initialization payload base64".into()))?;
+            .map_err(|_| error::invalid("invalid Vector initialization payload base64"))?;
         if initialization.is_empty()
             || base64_simd::STANDARD.encode_to_string(&initialization) != self.initialization_payload_base64
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector initialization payload requires canonical nonempty base64".into(),
-            ));
+            return Err(error::invalid("Vector initialization payload requires canonical nonempty base64"));
         }
         let planned = CatalogMetadataRef::try_from(&self.planned_manifest)?;
         if !planned.object_key().as_str().starts_with(&resource.dataset_prefix())
             || planned.body_revision().is_some()
             || planned.etag().is_some()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector creation plan must bind immutable bytes before upload".into(),
-            ));
+            return Err(error::invalid("Vector creation plan must bind immutable bytes before upload"));
         }
         if let Some(candidate) = &self.candidate {
             let metadata = CatalogMetadataRef::try_from(&candidate.metadata)?;
@@ -3489,9 +3375,7 @@ impl VectorIndexCreateIntentV1 {
                 || metadata.content_sha256() != planned.content_sha256()
                 || metadata.body_revision().is_none()
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector creation candidate differs from reserved content".into(),
-                ));
+                return Err(error::invalid("Vector creation candidate differs from reserved content"));
             }
         }
         if let Some(published) = &self.published_head {
@@ -3499,7 +3383,7 @@ impl VectorIndexCreateIntentV1 {
             let candidate = self
                 .candidate
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("published Vector create has no candidate".into()))?;
+                .ok_or_else(|| error::invalid("published Vector create has no candidate"))?;
             if published.version != 3
                 || published.namespace != self.namespace
                 || published.table != self.name
@@ -3510,9 +3394,7 @@ impl VectorIndexCreateIntentV1 {
                 || CatalogMetadataRefRecordV1::from(head.metadata()) != candidate.metadata
                 || CatalogFormatDescriptorRecordV1::from(head.format_descriptor()) != candidate.descriptor
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "published Vector create differs from its reservation".into(),
-                ));
+                return Err(error::invalid("published Vector create differs from its reservation"));
             }
         }
         let consistent_phase = match self.phase {
@@ -3523,9 +3405,7 @@ impl VectorIndexCreateIntentV1 {
             VectorIndexCreatePhase::ManualReview => true,
         };
         if !consistent_phase || decode_catalog_digest(&self.request_sha256)? != self.canonical_request_digest()?.0 {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector creation phase or request digest is inconsistent".into(),
-            ));
+            return Err(error::invalid("Vector creation phase or request digest is inconsistent"));
         }
         Ok(())
     }
@@ -3538,7 +3418,7 @@ impl VectorIndexDeleteIntentV1 {
             .expected_entry
             .vector_index_definition
             .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion requires an exact Index definition".into()))?;
+            .ok_or_else(|| error::invalid("Vector deletion requires an exact Index definition"))?;
         let prepared = PreparedCatalogCommit::try_from_validated_parts(
             CatalogCommitParts {
                 resource_identity: head.resource_identity().clone(),
@@ -3588,7 +3468,7 @@ impl VectorIndexDeleteIntentV1 {
             return Err(TableCatalogStoreError::Unsupported("unsupported Vector delete intent version".into()));
         }
         if self.expected_entry.version != 3 || self.deleted_entry.version != 3 {
-            return Err(TableCatalogStoreError::Invalid("v1 deletion requires v3 entries".into()));
+            return Err(error::invalid("v1 deletion requires v3 entries"));
         }
         self.validate_transition(self.canonical_request_digest()?)
     }
@@ -3603,7 +3483,7 @@ impl VectorIndexDeleteIntentV1 {
             .expected_entry
             .generation
             .checked_add(1)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector deletion generation overflow".into()))?;
+            .ok_or_else(|| error::invalid("Vector deletion generation overflow"))?;
         let mut intended = self.expected_entry.clone();
         intended.state = TableCatalogEntryState::Deleted;
         intended.version_token.clone_from(&self.deleted_entry.version_token);
@@ -3622,9 +3502,7 @@ impl VectorIndexDeleteIntentV1 {
             || intended != self.deleted_entry
             || decode_catalog_digest(&self.request_sha256)? != digest.0
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector delete intent does not bind the exact resource transition".into(),
-            ));
+            return Err(error::invalid("Vector delete intent does not bind the exact resource transition"));
         }
         Ok(())
     }
@@ -3701,6 +3579,11 @@ pub enum RestMutationRejectionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum RestMutationReceiptOutcome {
+    /// A destructive retry may only resume the original table, even if the final
+    /// successful response could not be recorded after the name was released.
+    Purging {
+        table_id: String,
+    },
     Payload {
         body: serde_json::Value,
     },
@@ -3757,26 +3640,23 @@ impl RestMutationIdempotencyReceipt {
             )));
         }
         if self.table_bucket.is_empty() {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency receipt table_bucket must not be empty".to_string(),
-            ));
+            return Err(error::invalid("REST idempotency receipt table_bucket must not be empty"));
         }
         crate::validate_rest_idempotency_principal_scope(&self.principal_scope)?;
         let canonical_key = parse_iceberg_rest_idempotency_key(&self.idempotency_key)?;
         if canonical_key != self.idempotency_key {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency receipt key must be normalized lowercase".to_string(),
-            ));
+            return Err(error::invalid("REST idempotency receipt key must be normalized lowercase"));
         }
         if !crate::is_sha256_lowercase_hex(&self.request_fingerprint) {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency receipt fingerprint must be a 64-character lowercase hex SHA-256".to_string(),
+            return Err(error::invalid(
+                "REST idempotency receipt fingerprint must be a 64-character lowercase hex SHA-256",
             ));
         }
+        if matches!(&self.outcome, RestMutationReceiptOutcome::Purging { table_id } if table_id.is_empty()) {
+            return Err(TableCatalogStoreError::Invalid("missing purge table identity".into()));
+        }
         if self.expires_at_unix_secs < self.created_at_unix_secs {
-            return Err(TableCatalogStoreError::Invalid(
-                "REST idempotency receipt expiration precedes creation timestamp".to_string(),
-            ));
+            return Err(error::invalid("REST idempotency receipt expiration precedes creation timestamp"));
         }
         Ok(())
     }

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rustfs_config::server_config::{KV, KVS};
+use super::kv;
+use rustfs_config::server_config::KVS;
 use rustfs_config::{
     DEFAULT_SCANNER_BITROT_CYCLE_SECS, DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS, DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES,
     DEFAULT_SCANNER_CYCLE_MAX_DURATION_SECS, DEFAULT_SCANNER_CYCLE_MAX_OBJECTS, DEFAULT_SCANNER_DISK_IO_BUDGET,
@@ -35,135 +36,63 @@ use std::sync::LazyLock;
 
 pub static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
-        KV {
-            key: SCANNER_SPEED.to_owned(),
-            value: DEFAULT_SCANNER_SPEED.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_DELAY.to_owned(),
-            value: String::new(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: SCANNER_MAX_WAIT.to_owned(),
-            value: String::new(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: SCANNER_CYCLE.to_owned(),
-            value: String::new(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: SCANNER_START_DELAY.to_owned(),
-            value: String::new(),
-            hidden_if_empty: true,
-        },
-        KV {
-            key: SCANNER_CYCLE_MAX_DURATION.to_owned(),
-            value: DEFAULT_SCANNER_CYCLE_MAX_DURATION_SECS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_CYCLE_MAX_OBJECTS.to_owned(),
-            value: DEFAULT_SCANNER_CYCLE_MAX_OBJECTS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_CYCLE_MAX_DIRECTORIES.to_owned(),
-            value: DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BUCKET_QUANTUM_DURATION.to_owned(),
-            value: DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BUCKET_QUANTUM_OBJECTS.to_owned(),
-            value: DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BUCKET_QUANTUM_DIRECTORIES.to_owned(),
-            value: DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BUCKET_QUANTUM_ENTRIES.to_owned(),
-            value: DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BUCKET_QUANTUM_NAME_BYTES.to_owned(),
-            value: DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_BITROT_CYCLE.to_owned(),
-            value: DEFAULT_SCANNER_BITROT_CYCLE_SECS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_IDLE_MODE.to_owned(),
-            value: DEFAULT_SCANNER_IDLE_MODE.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_CACHE_SAVE_TIMEOUT.to_owned(),
-            value: DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_RECOVERY_BACKOFF_CAP.to_owned(),
-            value: DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_MAX_CONCURRENT_SET_SCANS.to_owned(),
-            value: DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_MAX_CONCURRENT_DISK_SCANS.to_owned(),
-            value: DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_WALKERS_PER_DISK.to_owned(),
-            value: DEFAULT_SCANNER_WALKERS_PER_DISK.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_DISK_IO_BUDGET_IOPS.to_owned(),
-            value: DEFAULT_SCANNER_DISK_IO_BUDGET.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC.to_owned(),
-            value: DEFAULT_SCANNER_DISK_IO_BUDGET.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_YIELD_EVERY_N_OBJECTS.to_owned(),
-            value: DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_ALERT_EXCESS_VERSIONS.to_owned(),
-            value: rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_VERSIONS.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_ALERT_EXCESS_VERSION_SIZE.to_owned(),
-            value: rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_VERSION_SIZE.to_string(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: SCANNER_ALERT_EXCESS_FOLDERS.to_owned(),
-            value: rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_FOLDERS.to_string(),
-            hidden_if_empty: false,
-        },
+        kv(SCANNER_SPEED, DEFAULT_SCANNER_SPEED, false),
+        kv(SCANNER_DELAY, "", true),
+        kv(SCANNER_MAX_WAIT, "", true),
+        kv(SCANNER_CYCLE, "", true),
+        kv(SCANNER_START_DELAY, "", true),
+        kv(SCANNER_CYCLE_MAX_DURATION, DEFAULT_SCANNER_CYCLE_MAX_DURATION_SECS.to_string(), false),
+        kv(SCANNER_CYCLE_MAX_OBJECTS, DEFAULT_SCANNER_CYCLE_MAX_OBJECTS.to_string(), false),
+        kv(SCANNER_CYCLE_MAX_DIRECTORIES, DEFAULT_SCANNER_CYCLE_MAX_DIRECTORIES.to_string(), false),
+        kv(
+            SCANNER_BUCKET_QUANTUM_DURATION,
+            DEFAULT_SCANNER_BUCKET_QUANTUM_DURATION_SECS.to_string(),
+            false,
+        ),
+        kv(SCANNER_BUCKET_QUANTUM_OBJECTS, DEFAULT_SCANNER_BUCKET_QUANTUM_OBJECTS.to_string(), false),
+        kv(
+            SCANNER_BUCKET_QUANTUM_DIRECTORIES,
+            DEFAULT_SCANNER_BUCKET_QUANTUM_DIRECTORIES.to_string(),
+            false,
+        ),
+        kv(SCANNER_BUCKET_QUANTUM_ENTRIES, DEFAULT_SCANNER_BUCKET_QUANTUM_ENTRIES.to_string(), false),
+        kv(
+            SCANNER_BUCKET_QUANTUM_NAME_BYTES,
+            DEFAULT_SCANNER_BUCKET_QUANTUM_NAME_BYTES.to_string(),
+            false,
+        ),
+        kv(SCANNER_BITROT_CYCLE, DEFAULT_SCANNER_BITROT_CYCLE_SECS.to_string(), false),
+        kv(SCANNER_IDLE_MODE, DEFAULT_SCANNER_IDLE_MODE.to_string(), false),
+        kv(SCANNER_CACHE_SAVE_TIMEOUT, DEFAULT_SCANNER_CACHE_SAVE_TIMEOUT_SECS.to_string(), false),
+        kv(SCANNER_RECOVERY_BACKOFF_CAP, DEFAULT_SCANNER_RECOVERY_BACKOFF_CAP_SECS.to_string(), false),
+        kv(
+            SCANNER_MAX_CONCURRENT_SET_SCANS,
+            DEFAULT_SCANNER_MAX_CONCURRENT_SET_SCANS.to_string(),
+            false,
+        ),
+        kv(
+            SCANNER_MAX_CONCURRENT_DISK_SCANS,
+            DEFAULT_SCANNER_MAX_CONCURRENT_DISK_SCANS.to_string(),
+            false,
+        ),
+        kv(SCANNER_WALKERS_PER_DISK, DEFAULT_SCANNER_WALKERS_PER_DISK.to_string(), false),
+        kv(SCANNER_DISK_IO_BUDGET_IOPS, DEFAULT_SCANNER_DISK_IO_BUDGET, false),
+        kv(SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, DEFAULT_SCANNER_DISK_IO_BUDGET, false),
+        kv(SCANNER_YIELD_EVERY_N_OBJECTS, DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS.to_string(), false),
+        kv(
+            SCANNER_ALERT_EXCESS_VERSIONS,
+            rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_VERSIONS.to_string(),
+            false,
+        ),
+        kv(
+            SCANNER_ALERT_EXCESS_VERSION_SIZE,
+            rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_VERSION_SIZE.to_string(),
+            false,
+        ),
+        kv(
+            SCANNER_ALERT_EXCESS_FOLDERS,
+            rustfs_config::DEFAULT_SCANNER_ALERT_EXCESS_FOLDERS.to_string(),
+            false,
+        ),
     ])
 });

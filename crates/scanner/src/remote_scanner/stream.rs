@@ -809,6 +809,7 @@ where
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let rpc_lifetime = tokio::time::sleep(NS_SCANNER_MAX_RPC_LIFETIME);
     tokio::pin!(rpc_lifetime);
+    let mut last_progress = RemoteScannerProgress::default();
     let mut sequence = 0_u64;
     let mut persistence_announced = false;
 
@@ -875,15 +876,13 @@ where
                 }
             }
             _ = heartbeat.tick() => {
+                let progress = budget_progress(&budget);
+                let current_phase = remote_scanner_phase(&phase);
                 if let Err(err) = write_frame_bounded_with_memory(
                     &mut writer,
                     &authenticator,
                     &mut sequence,
-                    &RemoteScannerFrame::with_phase(
-                        budget_progress(&budget),
-                        remote_scanner_phase(&phase),
-                        RemoteScannerFrameResult::Progress,
-                    ),
+                    &RemoteScannerFrame::with_phase(progress, current_phase, RemoteScannerFrameResult::Progress),
                     &disconnect,
                     NS_SCANNER_WRITE_TIMEOUT,
                     memory.as_ref(),
@@ -899,6 +898,7 @@ where
                     await_remote_scan_shutdown(scan.as_mut()).await;
                     return Err(err);
                 }
+                renew_worker_on_delivered_progress(rpc_lifetime.as_mut(), current_phase, &mut last_progress, progress);
             }
         }
     }
@@ -1817,7 +1817,7 @@ async fn consume_remote_scanner_stream_until<R>(
     budget: Arc<ScannerCycleBudget>,
     expected: RemoteScannerResponseExpectation<'_>,
     authenticator: FrameAuthenticator,
-    rpc_deadline: Instant,
+    mut rpc_deadline: Instant,
 ) -> RemoteScannerStreamResult<RemoteScannerOutcome>
 where
     R: AsyncRead + Unpin,
@@ -1850,6 +1850,11 @@ where
             return Err(RemoteScannerStreamError::uncertain(StorageError::other(
                 "remote namespace scanner phase moved backwards",
             )));
+        }
+        // A throttled bucket can make steady progress for days. A duplicate
+        // heartbeat, persistence, or a terminal frame must not buy more time.
+        if advanced && frame.phase == RemoteScannerPhase::Scanning && matches!(frame.result, RemoteScannerFrameResult::Progress) {
+            rpc_deadline = Instant::now() + NS_SCANNER_MAX_RPC_LIFETIME;
         }
         let phase_advanced = frame.phase != last_phase;
         last_phase = frame.phase;
@@ -2101,6 +2106,18 @@ fn apply_remote_progress(
     );
     *last = current;
     Ok(advanced)
+}
+
+fn renew_worker_on_delivered_progress(
+    lifetime: Pin<&mut tokio::time::Sleep>,
+    phase: RemoteScannerPhase,
+    last: &mut RemoteScannerProgress,
+    current: RemoteScannerProgress,
+) {
+    if phase == RemoteScannerPhase::Scanning && current != *last {
+        lifetime.reset(Instant::now() + NS_SCANNER_MAX_RPC_LIFETIME);
+        *last = current;
+    }
 }
 
 fn budget_progress(budget: &ScannerCycleBudget) -> RemoteScannerProgress {

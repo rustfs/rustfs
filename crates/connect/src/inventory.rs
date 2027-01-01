@@ -32,7 +32,10 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::config::HeartbeatConfig;
+#[cfg(target_os = "linux")]
+use super::process_uid;
 use super::telemetry::{TelemetryDelivery, TelemetryError, TelemetryTransport, is_exact_utc_seconds};
+use crate::encoding::{hex_lower, is_lower_hex_sha256};
 
 const PROTOCOL_VERSION: &str = "v1";
 const RUSTFS_VERSION: &str = concat!(
@@ -228,7 +231,7 @@ impl InventorySnapshot {
         let mut digest = Sha256::new();
         digest.update(HASH_PREFIX);
         digest.update(canonical);
-        Ok(hex_simd::encode_to_string(digest.finalize(), hex_simd::AsciiCase::Lower))
+        Ok(hex_lower(&digest.finalize()))
     }
 
     pub(crate) fn rustfs_version(&self) -> &str {
@@ -664,7 +667,7 @@ impl InventoryStateStore {
                 .map_err(|_| InventoryError::StateIo)?;
             self.validate_anchor()?;
             let state: InventoryState = serde_json::from_slice(&bytes).map_err(|_| InventoryError::StateInvalid)?;
-            let last_hash_valid = state.last_accepted_content_hash.as_deref().is_none_or(valid_content_hash);
+            let last_hash_valid = state.last_accepted_content_hash.as_deref().is_none_or(is_lower_hex_sha256);
             let pending_valid = state.pending.as_ref().is_none_or(|pending| {
                 pending.sequence == state.next_sequence
                     && pending.is_valid()
@@ -827,7 +830,7 @@ fn envelope_hash(format_version: &str, captured_at: &str, snapshot: &InventorySn
     digest.update(ENVELOPE_HASH_PREFIX);
     digest.update([0]);
     digest.update(canonical);
-    Ok(hex_simd::encode_to_string(digest.finalize(), hex_simd::AsciiCase::Lower))
+    Ok(hex_lower(&digest.finalize()))
 }
 
 #[allow(dead_code)] // Used by the crate-private stopped-server reader.
@@ -841,7 +844,7 @@ fn decode_envelope(bytes: &[u8], now: chrono::DateTime<chrono::Utc>) -> Result<P
     }
     envelope.snapshot.validate()?;
     let expected = envelope_hash(&envelope.format_version, &envelope.captured_at, &envelope.snapshot)?;
-    if envelope.envelope_hash != expected || !valid_content_hash(&envelope.envelope_hash) {
+    if envelope.envelope_hash != expected || !is_lower_hex_sha256(&envelope.envelope_hash) {
         return Err(InventoryError::EnvelopeHash);
     }
     let captured_at = chrono::DateTime::parse_from_rfc3339(&envelope.captured_at)
@@ -857,13 +860,6 @@ fn decode_envelope(bytes: &[u8], now: chrono::DateTime<chrono::Utc>) -> Result<P
         captured_at: envelope.captured_at,
         age,
     })
-}
-
-fn valid_content_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(target_os = "linux")]
@@ -1113,13 +1109,6 @@ fn file_identity(file: &fs::File) -> Result<(u64, u64), InventoryError> {
 #[cfg(target_os = "linux")]
 fn c_name(name: &str) -> Result<std::ffi::CString, InventoryError> {
     std::ffi::CString::new(name).map_err(|_| InventoryError::StatePath)
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[derive(Debug, thiserror::Error)]

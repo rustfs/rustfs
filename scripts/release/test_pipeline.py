@@ -69,6 +69,20 @@ def fixture(directory, selection="all", version="1.2.3"):
     return value, runs
 
 
+class AdminDependenciesTest(unittest.TestCase):
+    def test_check_both_stable_clients_before_freezing(self):
+        value = {"console": {"tag": "v1.2.3"}, "cli": {"linux": {"version": "v2.0.0"}}}
+        with patch.object(c, "github", side_effect=[{"status": "ahead"}, {"status": "identical"}]) as api:
+            pipeline.check_admin_dependencies(value)
+            self.assertIn("/console/compare/", api.call_args_list[0].args[0])
+            self.assertIn("/cli/compare/", api.call_args_list[1].args[0])
+        for repo, replies in (("console", [{"status": "behind"}]),
+                              ("cli", [{"status": "identical"}, {"status": "diverged"}])):
+            with self.subTest(repo=repo), patch.object(c, "github", side_effect=replies):
+                with self.assertRaisesRegex(ValueError, f"rustfs/{repo} .*Admin V5"):
+                    pipeline.check_admin_dependencies(value)
+
+
 class CertificationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

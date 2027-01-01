@@ -132,9 +132,22 @@ pub(super) fn mutation(deployment: Uuid, tier: &str, id: Uuid, phase: &str) -> V
     json!({"name":name,"progress":{"state":phase},"etag":etag})
 }
 
+fn with_scan_progress(mut value: Value, (kind, seq, idle): (&str, u64, u64)) -> Value {
+    value["progress"]["kind"] = json!(kind);
+    value["progress"]["progressSeq"] = json!(seq.to_string());
+    value["progress"]["idleMillis"] = json!(idle.to_string());
+    value
+}
+
 async fn read_mutation(req: AdminRequest, params: Params<'_, '_>, latest: bool) -> S3Result<AdminResponse> {
     let app = authorize(&req).await?;
-    let tier = tier_parameter(&req, &params)?;
+    let detail = match req.uri().query() {
+        None | Some("") => false,
+        Some("view=DETAIL") => true,
+        _ => return Err(s3_error!(InvalidArgument)),
+    };
+    let tier = tier_mutation_name(&params)?;
+    check_tier(&tier)?;
     let id = if latest {
         None
     } else {
@@ -155,7 +168,13 @@ async fn read_mutation(req: AdminRequest, params: Params<'_, '_>, latest: bool) 
                 unavailable()
             }
         })?;
-    reply(&req, &app, mutation(store.id, &tier, status.mutation_id(), status.phase()))
+    let value = mutation(store.id, &tier, status.mutation_id(), status.phase());
+    let value = if detail {
+        with_scan_progress(value, status.scan_progress())
+    } else {
+        value
+    };
+    reply(&req, &app, value)
 }
 
 #[async_trait::async_trait]
@@ -214,6 +233,18 @@ mod tests {
                 .unwrap_err()
                 .code(),
             &S3ErrorCode::NoSuchKey
+        );
+    }
+
+    #[test]
+    fn tier_scan_counters_are_lossless_and_do_not_invalidate_phase_etags() {
+        let base = mutation(Uuid::new_v4(), "COLD", Uuid::new_v4(), "SCANNING");
+        let detail = with_scan_progress(base.clone(), ("REMOVE", u64::MAX, 900_000));
+        assert_eq!(base["progress"], json!({"state":"SCANNING"}));
+        assert_eq!(detail["etag"], base["etag"]);
+        assert_eq!(
+            detail["progress"],
+            json!({"state":"SCANNING","kind":"REMOVE","progressSeq":u64::MAX.to_string(),"idleMillis":"900000"})
         );
     }
 

@@ -22,6 +22,7 @@ use self::commit::lock_rename_commit_directories;
 #[cfg(target_os = "linux")]
 use rustfs_cgroup_resources::memory::MemoryPressure;
 
+pub(crate) mod admin_publication;
 mod commit;
 mod delete_log;
 #[cfg(all(unix, any(test, feature = "test-util")))]
@@ -48,6 +49,7 @@ pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
 pub(in crate::disk) mod multipart_source_state;
 mod multipart_staging;
+pub(crate) use multipart_staging::admin_installation;
 mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
@@ -3107,47 +3109,52 @@ struct DeleteVersionMutation {
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 }
 
-struct DeleteRollbackFailure {
-    stage: &'static str,
-    error: DiskError,
-    namespace_owner: Option<Arc<dyn Send + Sync>>,
+struct DeleteRollback<'a> {
+    object_dir: &'a Path,
+    xl_path: &'a Path,
+    rollback_dir: Option<Uuid>,
+    volume: &'a str,
+    path: &'a str,
+    publication_root: &'a os::PublicationRoot,
+    namespace_owner: Option<&'a Arc<dyn Send + Sync>>,
 }
 
-async fn restore_delete_rollback_after_error(
-    object_dir: &Path,
-    xl_path: &Path,
-    rollback_dir: Option<Uuid>,
-    volume: &str,
-    path: &str,
-    failure: DeleteRollbackFailure,
-    publication_root: &os::PublicationRoot,
-) -> DiskError {
-    let DeleteRollbackFailure {
-        stage,
-        error,
-        namespace_owner,
-    } = failure;
-    let Some(rollback_dir) = rollback_dir else {
-        return error;
-    };
+impl DeleteRollback<'_> {
+    async fn restore(&self, stage: &'static str, error: DiskError, reserved: bool) -> DiskError {
+        let namespace_owner = self.namespace_owner.cloned();
+        let Some(rollback_dir) = self.rollback_dir else {
+            return error;
+        };
 
-    if let Err(restore_err) =
-        restore_delete_rollback_with_namespace_owner(volume, object_dir, xl_path, rollback_dir, publication_root, namespace_owner)
-            .boxed()
-            .await
-    {
-        warn!(
-            volume,
-            path,
-            rollback_dir = %rollback_dir,
-            stage,
-            cause = ?error,
-            error = ?restore_err,
-            "failed to restore delete rollback after local delete error"
-        );
+        // Reserved deletes reconstruct the metadata path from the object directory.
+        // Ordinary rollback reuses the exact path used for the initial read.
+        let reserved_path = reserved.then(|| self.object_dir.join(STORAGE_FORMAT_FILE));
+        let xl_path = reserved_path.as_deref().unwrap_or(self.xl_path);
+        if let Err(restore_err) = restore_delete_rollback_with_namespace_owner(
+            self.volume,
+            self.object_dir,
+            xl_path,
+            rollback_dir,
+            self.publication_root,
+            namespace_owner,
+        )
+        .boxed()
+        .await
+        {
+            let Self { volume, path, .. } = *self;
+            warn!(
+                volume,
+                path,
+                rollback_dir = %rollback_dir,
+                stage,
+                cause = ?error,
+                error = ?restore_err,
+                "failed to restore delete rollback after local delete error"
+            );
+        }
+
+        error
     }
-
-    error
 }
 
 /// Whether a failed `remove_dir` while cleaning up an object path is benign.
@@ -5937,10 +5944,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for StallTimeoutReader<R> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "reclaim metrics emitter reached only from the Linux-gated reclaim paths (backlog#1823)"
-)]
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, started: std::time::Instant) {
     // Runs per read-stream page-cache reclaim window; skip the whole emission
     // (three metric-key constructions) when general metrics are disabled.
@@ -5955,6 +5959,7 @@ fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, sta
     metrics::histogram!("rustfs_page_cache_reclaim_duration_seconds", "kind" => kind).record(started.elapsed().as_secs_f64());
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_error(kind: &'static str) {
     if !rustfs_io_metrics::metrics_enabled() {
         return;
@@ -6815,10 +6820,8 @@ impl AsyncWrite for ResourceFileWriter {
         std::task::ready!(self.poll_complete(cx))?;
         #[cfg(target_os = "linux")]
         if self.reclaim_on_shutdown {
-            if let ResourceWriteState::Idle(Some(inner)) = &self.state
-                && reclaim_stream_file_cache(&inner.file, 0, self.reclaim_len, "write").is_err()
-            {
-                record_file_cache_reclaim_error("write");
+            if let ResourceWriteState::Idle(Some(inner)) = &self.state {
+                advise_cache_drop(&inner.file, 0, self.reclaim_len, "write");
             }
             self.reclaim_on_shutdown = false;
         }
@@ -12229,6 +12232,21 @@ impl LocalDisk {
         self.local_disk_bucket_and_object_path(self.io_root(), bucket, key)
     }
 
+    /// Open a retained read-only descriptor for a shard before the GET
+    /// namespace read lock is released. Prefix replay uses this descriptor,
+    /// not a later path lookup, so a concurrent overwrite or delete cannot
+    /// replace the inode already being streamed.
+    #[cfg(test)]
+    pub(crate) fn snapshot_path_for_tests(&self, volume: &str, key: &str) -> Result<PathBuf> {
+        Ok(self.io_get_checked_read_paths(volume, key)?.1)
+    }
+
+    pub(crate) async fn open_read_snapshot_file(&self, volume: &str, key: &str) -> Result<std::fs::File> {
+        let (_bucket_path, file_path) = self.io_get_checked_read_paths(volume, key)?;
+        let file = super::fs::open_snapshot_file(&file_path).await.map_err(to_file_error)?;
+        Ok(file.into_std().await)
+    }
+
     fn io_get_checked_read_paths(&self, bucket: &str, key: &str) -> Result<(PathBuf, PathBuf)> {
         let (bucket_path, path) = self.io_get_bucket_and_object_path(bucket, key)?;
         #[cfg(test)]
@@ -12503,7 +12521,7 @@ impl LocalDisk {
         &self,
         volume: &str,
         path: &str,
-        fi: FileInfo,
+        mut fi: FileInfo,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
@@ -12540,6 +12558,9 @@ impl LocalDisk {
         } else {
             false
         };
+        if initial_source && rustfs_utils::http::contains_key_str(&fi.metadata, admin_installation::LAYOUT) {
+            self.consume_admin_installation(path, &mut fi).await?;
+        }
         let xl_rel_path = format!("{path}/{STORAGE_FORMAT_FILE}");
         let (source_admission, volume_dir, p) = if let Some((volume_dir, recovery)) = validated_multipart_recovery {
             let Some(upload_dir) = recovery.parent() else {
@@ -12576,6 +12597,7 @@ impl LocalDisk {
             }
         }
 
+        admin_publication::protect_async(self, &meta, fi.version_id).await?;
         meta.add_version(fi)?;
 
         let fm_bytes: Bytes = meta.marshal_msg()?.into();
@@ -13335,6 +13357,11 @@ impl LocalDisk {
         };
 
         let mut meta = FileMeta::load(&buf)?;
+        // A native failed-write rollback is the only operation allowed to
+        // withdraw its own partial, uncommitted publication.
+        if !opts.undo_write {
+            admin_publication::protect_async(self, &meta, fi.version_id).await?;
+        }
         // Also protect legacy undo requests. Keep the metadata lease through
         // comparison and mutation, using the same snapshot for both.
         if opts.undo_write
@@ -13365,7 +13392,7 @@ impl LocalDisk {
             }
         }
         let cleanup = meta.delete_version_with_cleanup(&fi)?;
-        let mut reserved_version_delete = false;
+        let mut reserved = false;
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -13397,24 +13424,20 @@ impl LocalDisk {
             }
         }
 
+        let rollback = DeleteRollback {
+            object_dir: file_path.as_path(),
+            xl_path: &xl_path,
+            rollback_dir,
+            volume,
+            path,
+            publication_root: &self.publication_root,
+            namespace_owner: namespace_owner.as_ref(),
+        };
         if let Some(removed) = cleanup
             && let Err(err) = removed.remove_inline(&mut meta.data)
         {
             let err: DiskError = err.into();
-            return Err(restore_delete_rollback_after_error(
-                file_path.as_path(),
-                &xl_path,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_version_metadata_update",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_version_metadata_update", err, reserved).await);
         }
         if let Some(uuid) = cleanup.and_then(|removed| removed.data_dir) {
             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
@@ -13428,20 +13451,7 @@ impl LocalDisk {
             #[cfg(not(target_os = "macos"))]
             let old_path_check = check_path_length(old_path.to_string_lossy().as_ref());
             if let Err(err) = old_path_check {
-                return Err(restore_delete_rollback_after_error(
-                    file_path.as_path(),
-                    &xl_path,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_version_data_path",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_version_data_path", err, reserved).await);
             }
 
             if let Some(rollback_dir) = rollback_dir
@@ -13464,45 +13474,19 @@ impl LocalDisk {
                     .await
                     .map_err(|err| to_file_error(err).into());
                 if let Err(err) = mkdir_res {
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_rollback_dir",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_rollback_dir", err, reserved).await);
                 }
-                reserved_version_delete = match self
+                reserved = match self
                     .reserve_version_delete_with_namespace_owner(volume, path, uuid, rollback_dir, namespace_owner.clone())
                     .await
                 {
                     Ok(reserved) => reserved,
                     Err(err) => {
-                        return Err(restore_delete_rollback_after_error(
-                            file_path.as_path(),
-                            &xl_path,
-                            Some(rollback_dir),
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_version_reserve_data",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                            &self.publication_root,
-                        )
-                        .await);
+                        return Err(rollback.restore("delete_version_reserve_data", err, reserved).await);
                     }
                 };
                 let rollback_data_path = rollback_path.join(uuid.to_string());
-                if !reserved_version_delete
+                if !reserved
                     && let Err(err) = os::rename_all_ignore_missing_source_with_owner(
                         &old_path,
                         &rollback_data_path,
@@ -13512,51 +13496,12 @@ impl LocalDisk {
                     )
                     .await
                 {
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_stage_data",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_stage_data", err, reserved).await);
                 }
                 if should_fail_after_delete_data_staged(path) {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                file_path.as_path(),
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_version_test_after_stage",
-                                    error: DiskError::Unexpected,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_test_after_stage",
-                            error: DiskError::Unexpected,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback
+                        .restore("delete_version_test_after_stage", DiskError::Unexpected, reserved)
+                        .await);
                 }
             } else if let Err(err) = self
                 .remove_user_data_dir(volume, &old_path, None, namespace_owner.clone())
@@ -13580,35 +13525,7 @@ impl LocalDisk {
                 Ok(buf) => buf,
                 Err(err) => {
                     let err: DiskError = err.into();
-                    if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                file_path.as_path(),
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_version_metadata_encode",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        file_path.as_path(),
-                        &xl_path,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_metadata_encode",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_version_metadata_encode", err, reserved).await);
                 }
             };
             self.write_all_meta_with_namespace_owner(
@@ -13626,60 +13543,20 @@ impl LocalDisk {
         };
 
         if let Err(err) = commit_result {
-            if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        file_path.as_path(),
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_version_commit",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
-            }
-            return Err(restore_delete_rollback_after_error(
-                file_path.as_path(),
-                &xl_path,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_version_commit",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_version_commit", err, reserved).await);
         }
 
         if let Some(transaction) = rollback_dir {
             self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
         }
 
-        if reserved_version_delete
+        if reserved
             && let Some(rollback_dir) = rollback_dir
             && let Err(err) = self
                 .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                 .await
         {
-            return Err(self
-                .abort_reserved_version_delete_with_failure(
-                    file_path.as_path(),
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_version_commit_intent",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                )
-                .await);
+            return Err(rollback.restore("delete_version_commit_intent", err, reserved).await);
         }
 
         if should_fail_after_delete_commit(self.root.as_path(), path) {
@@ -15875,9 +15752,10 @@ impl LocalDisk {
                 return Err(DiskError::ConditionalDeleteConflict);
             }
         }
+        admin_publication::protect_batch(self, &fm, fis).await?;
         let data_dirs = fm.delete_versions(fis)?;
         let rollback_dir = opts.old_data_dir;
-        let mut reserved_version_delete = false;
+        let mut any_reserved = false;
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -15909,6 +15787,15 @@ impl LocalDisk {
             }
         }
 
+        let rollback = DeleteRollback {
+            object_dir,
+            xl_path: &xlpath,
+            rollback_dir,
+            volume,
+            path,
+            publication_root: &self.publication_root,
+            namespace_owner: namespace_owner.as_ref(),
+        };
         for dir in data_dirs.into_iter().flatten() {
             #[cfg(target_os = "macos")]
             let dir_path_res = self.io_get_macos_long_data_dir_path(volume, format!("{path}/{dir}").as_str(), None);
@@ -15917,35 +15804,7 @@ impl LocalDisk {
             let dir_path = match dir_path_res {
                 Ok(dir_path) => dir_path,
                 Err(err) => {
-                    if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_data_path",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_data_path",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_data_path", err, any_reserved).await);
                 }
             };
             if let Some(rollback_dir) = rollback_dir
@@ -15970,35 +15829,7 @@ impl LocalDisk {
                     .await
                     .map_err(|err| to_file_error(err).into());
                 if let Err(err) = mkdir_res {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_rollback_dir",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_rollback_dir",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_rollback_dir", err, any_reserved).await);
                 }
                 let reserved = match self
                     .reserve_version_delete_with_namespace_owner(volume, path, dir, rollback_dir, namespace_owner.clone())
@@ -16006,22 +15837,12 @@ impl LocalDisk {
                 {
                     Ok(reserved) => reserved,
                     Err(err) => {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_reserve_data",
-                                    error: err,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
+                        // Batch reservation can fail after earlier directories were reserved.
+                        // Always restore via the reserved path, including on the first failure.
+                        return Err(rollback.restore("delete_versions_reserve_data", err, true).await);
                     }
                 };
-                reserved_version_delete |= reserved;
+                any_reserved |= reserved;
                 let rollback_data_path = rollback_path.join(dir.to_string());
                 if !reserved
                     && let Err(err) = os::rename_all_ignore_missing_source_with_owner(
@@ -16033,51 +15854,12 @@ impl LocalDisk {
                     )
                     .await
                 {
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_stage_data",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback.restore("delete_versions_stage_data", err, reserved).await);
                 }
                 if should_fail_after_delete_data_staged(path) {
-                    if reserved_version_delete {
-                        return Err(self
-                            .abort_reserved_version_delete_with_failure(
-                                object_dir,
-                                rollback_dir,
-                                volume,
-                                path,
-                                DeleteRollbackFailure {
-                                    stage: "delete_versions_test_after_stage",
-                                    error: DiskError::Unexpected,
-                                    namespace_owner: namespace_owner.clone(),
-                                },
-                            )
-                            .await);
-                    }
-                    return Err(restore_delete_rollback_after_error(
-                        object_dir,
-                        &xlpath,
-                        Some(rollback_dir),
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_test_after_stage",
-                            error: DiskError::Unexpected,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                        &self.publication_root,
-                    )
-                    .await);
+                    return Err(rollback
+                        .restore("delete_versions_test_after_stage", DiskError::Unexpected, any_reserved)
+                        .await);
                 }
             } else if let Err(err) = self
                 .remove_user_data_dir(volume, &dir_path, None, namespace_owner.clone())
@@ -16104,58 +15886,18 @@ impl LocalDisk {
                 .delete_file_with_namespace_owner(delete_base, &xlpath, true, false, namespace_owner.clone(), None)
                 .await
             {
-                if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                    return Err(self
-                        .abort_reserved_version_delete_with_failure(
-                            object_dir,
-                            rollback_dir,
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_versions_commit_delete",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                        )
-                        .await);
-                }
-                return Err(restore_delete_rollback_after_error(
-                    object_dir,
-                    &xlpath,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_commit_delete",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_versions_commit_delete", err, any_reserved).await);
             }
             if let Some(transaction) = rollback_dir {
                 self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
             }
-            if reserved_version_delete
+            if any_reserved
                 && let Some(rollback_dir) = rollback_dir
                 && let Err(err) = self
                     .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                     .await
             {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        object_dir,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_commit_intent",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
+                return Err(rollback.restore("delete_versions_commit_intent", err, any_reserved).await);
             }
             if should_fail_after_delete_commit(self.root.as_path(), path) {
                 return Err(DiskError::Unexpected);
@@ -16169,35 +15911,7 @@ impl LocalDisk {
             Ok(buf) => buf,
             Err(err) => {
                 let err: DiskError = err.into();
-                if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                    return Err(self
-                        .abort_reserved_version_delete_with_failure(
-                            object_dir,
-                            rollback_dir,
-                            volume,
-                            path,
-                            DeleteRollbackFailure {
-                                stage: "delete_versions_metadata_encode",
-                                error: err,
-                                namespace_owner: namespace_owner.clone(),
-                            },
-                        )
-                        .await);
-                }
-                return Err(restore_delete_rollback_after_error(
-                    object_dir,
-                    &xlpath,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_metadata_encode",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
+                return Err(rollback.restore("delete_versions_metadata_encode", err, any_reserved).await);
             }
         };
 
@@ -16211,60 +15925,20 @@ impl LocalDisk {
             )
             .await
         {
-            if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
-                return Err(self
-                    .abort_reserved_version_delete_with_failure(
-                        object_dir,
-                        rollback_dir,
-                        volume,
-                        path,
-                        DeleteRollbackFailure {
-                            stage: "delete_versions_commit_write",
-                            error: err,
-                            namespace_owner: namespace_owner.clone(),
-                        },
-                    )
-                    .await);
-            }
-            return Err(restore_delete_rollback_after_error(
-                object_dir,
-                &xlpath,
-                rollback_dir,
-                volume,
-                path,
-                DeleteRollbackFailure {
-                    stage: "delete_versions_commit_write",
-                    error: err,
-                    namespace_owner: namespace_owner.clone(),
-                },
-                &self.publication_root,
-            )
-            .await);
+            return Err(rollback.restore("delete_versions_commit_write", err, any_reserved).await);
         }
 
         if let Some(transaction) = rollback_dir {
             self.delete_recovery_barrier(volume, path, transaction, "APPLIED").await?;
         }
 
-        if reserved_version_delete
+        if any_reserved
             && let Some(rollback_dir) = rollback_dir
             && let Err(err) = self
                 .commit_reserved_version_delete_with_namespace_owner(volume, path, rollback_dir, namespace_owner.clone())
                 .await
         {
-            return Err(self
-                .abort_reserved_version_delete_with_failure(
-                    object_dir,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_versions_commit_intent",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                )
-                .await);
+            return Err(rollback.restore("delete_versions_commit_intent", err, any_reserved).await);
         }
 
         if should_fail_after_delete_commit(self.root.as_path(), path) {
@@ -16303,6 +15977,7 @@ impl LocalDisk {
         let original = self.read_all(volume, &metadata_path).await?;
         let original_digest = rustfs_utils::crypto::hex(<sha2::Sha256 as sha2::Digest>::digest(&original));
         let mut metadata = FileMeta::load(&original)?;
+        admin_publication::protect_async(self, &metadata, version_id).await?;
         let (_, selected) = metadata.find_version(version_id)?;
         if selected.into_fileinfo(volume, object, true)?.transition_tier != condition.tier {
             return Err(DiskError::OutdatedXLMeta);
@@ -17191,6 +16866,10 @@ impl LocalDisk {
                     continue 'walk;
                 }
 
+                // A prefix walk has already probed the plain key. A PUT can publish
+                // its xl.meta between that probe and descent. It belongs at the
+                // parent sort position, never at the slash key (a separate marker).
+                let skip_current_dir_object = skip_current_dir_object || current.ends_with(SLASH_SEPARATOR);
                 let current = current.trim_matches('/').to_owned();
 
                 let bucket = opts.bucket.as_str();
@@ -19395,27 +19074,6 @@ impl LocalDisk {
         first_err.map_or(Ok((found, !deferred)), Err)
     }
 
-    async fn abort_reserved_version_delete_with_failure(
-        &self,
-        object_dir: &Path,
-        rollback_dir: Uuid,
-        volume: &str,
-        object: &str,
-        failure: DeleteRollbackFailure,
-    ) -> DiskError {
-        let xl_path = object_dir.join(STORAGE_FORMAT_FILE);
-        restore_delete_rollback_after_error(
-            object_dir,
-            &xl_path,
-            Some(rollback_dir),
-            volume,
-            object,
-            failure,
-            &self.publication_root,
-        )
-        .await
-    }
-
     /// Execute every deferred data-dir deletion pending on `volume` right now,
     /// even while snapshot leases are still held. Bucket deletion requires it:
     /// a streaming reader defers the physical cleanup of an already-deleted
@@ -19890,6 +19548,15 @@ impl DiskAPI for LocalDisk {
     ) -> Result<super::BoundedDeleteRecoveryDiscovery> {
         self.delete_recovery_discover_bounded(volume, object, max_entries).await
     }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<super::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<super::DeleteRecoveryPage> {
+        self.delete_recovery_discover(volume, None, prefix, cursor, limit).await
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -19897,7 +19564,7 @@ impl DiskAPI for LocalDisk {
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<super::DeleteRecoveryPage> {
-        self.delete_recovery_discover(volume, object, cursor, limit).await
+        self.delete_recovery_discover(volume, object, "", cursor, limit).await
     }
     async fn settle_delete_transaction_bounded(
         &self,
@@ -20282,7 +19949,10 @@ impl DiskAPI for LocalDisk {
             Ok(())
         };
         #[cfg(any(unix, windows))]
-        let file_path = self.io_get_object_path(volume, path)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        #[cfg(any(unix, windows))]
+        let ensure_parent =
+            volume == RUSTFS_META_BUCKET && path.starts_with(admin_publication::CONTROL_PREFIX) && replacement.is_some();
         #[cfg(any(unix, windows))]
         let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
 
@@ -20291,6 +19961,7 @@ impl DiskAPI for LocalDisk {
             use std::io::Write as _;
 
             let path = path.to_string();
+            let publication_root = self.publication_root.clone();
             os::record_native_publication(&file_path);
             #[cfg(target_os = "linux")]
             let mount_lease = self.mount_lease.clone();
@@ -20301,12 +19972,20 @@ impl DiskAPI for LocalDisk {
                 commit_allowed()?;
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
+                let parent = file_path
+                    .parent()
+                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?;
+                let created_dirs = if ensure_parent {
+                    Some(
+                        os::mkdir_all_below_existing_base_std(parent, &volume_dir, &publication_root)
+                            .map_err(DiskError::conditional_file_not_committed)?,
+                    )
+                } else {
+                    None
+                };
                 // A persistent directory lock bounds metadata growth. Removing
                 // per-target lock files can split flock ownership across inodes.
-                let lock_path = file_path
-                    .parent()
-                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?
-                    .join(".rustfs-cas.lock");
+                let lock_path = parent.join(".rustfs-cas.lock");
                 let lock = std::fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -20391,9 +20070,15 @@ impl DiskAPI for LocalDisk {
                                 let _ = std::fs::remove_file(&temporary);
                                 return Err(err);
                             }
-                            if sync_metadata && let Err(err) = os::fsync_dir_std(parent) {
-                                rollback_after_fsync_failure(parent)?;
-                                return Err(err);
+                            if sync_metadata {
+                                let sync_result = match &created_dirs {
+                                    Some(dirs) => os::fsync_directory_guard_std(dirs, parent, &volume_dir),
+                                    None => os::fsync_dir_std(parent),
+                                };
+                                if let Err(err) = sync_result {
+                                    rollback_after_fsync_failure(parent)?;
+                                    return Err(err);
+                                }
                             }
                         }
                         None => {
@@ -20421,6 +20106,13 @@ impl DiskAPI for LocalDisk {
             move |_: &dyn Fn() -> bool| {
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
+                if ensure_parent {
+                    let parent = file_path
+                        .parent()
+                        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?;
+                    let _ = os::mkdir_all_below_existing_base_std(parent, &volume_dir, &publication_root)
+                        .map_err(DiskError::conditional_file_not_committed)?;
+                }
                 os::compare_and_update_control_file(
                     &file_path,
                     expected.as_deref(),
@@ -22743,6 +22435,7 @@ impl DiskAPI for LocalDisk {
                             return Ok(Err(DiskError::FileVersionNotFound));
                         }
                         let (wbuf, status_only) = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                            admin_publication::protect(&publication_root, &xl_meta, fi.version_id)?;
                             let stored = status_only_candidate.then(|| xl_meta.clone());
                             if let Some((patch, key)) = &audited_replica_patch {
                                 if !xl_meta.apply_replica_metadata_patch(&usage_bucket, key, fi.version_id, patch)? {
@@ -22801,6 +22494,7 @@ impl DiskAPI for LocalDisk {
             }
 
             let mut xl_meta = FileMeta::load(buf.as_ref())?;
+            admin_publication::protect_async(self, &xl_meta, fi.version_id).await?;
             let stored = status_only_candidate.then(|| xl_meta.clone());
 
             if let Some(patch) = &opts.audited_replica_patch {

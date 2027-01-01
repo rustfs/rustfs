@@ -113,11 +113,11 @@ impl<B: TableCatalogObjectBackend> IcebergTableCleanupExt for ObjectTableCatalog
                         .ok_or_else(|| cleanup_conflict("table maintenance record changed during cleanup"))?;
                     if suffix == MAINTENANCE_CONFIG_FILE {
                         let config = serde_json::from_slice(&value.data)
-                            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table maintenance config: {err}")))?;
+                            .map_err(|err| invalid(format!("invalid table maintenance config: {err}")))?;
                         validate_table_maintenance_config(&config)?;
                     } else {
                         let report: TableMetadataMaintenanceReport = serde_json::from_slice(&value.data)
-                            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table maintenance report: {err}")))?;
+                            .map_err(|err| invalid(format!("invalid table maintenance report: {err}")))?;
                         validate_table_maintenance_report_path(&self.paths, bucket, &object.key, suffix, &report)?;
                         if matches!(
                             report.job.status,

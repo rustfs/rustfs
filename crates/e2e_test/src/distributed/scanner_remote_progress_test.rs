@@ -114,7 +114,7 @@ async fn coordinator(cluster: &DistCluster) -> TestResult<Option<usize>> {
         let (status, body) = admin_request(
             &node.admin_url(),
             http::Method::GET,
-            "/rustfs/admin/v3/scanner/status",
+            "/rustfs/admin/v5/scanner?view=DETAIL",
             None,
             &cluster.cluster.access_key,
             &cluster.cluster.secret_key,

@@ -424,33 +424,8 @@ const REASON_LABEL: &str = "reason";
 const DIRECTION_LABEL: &str = "direction";
 const MESSAGE_LABEL: &str = "message";
 const CODEC_LABEL: &str = "codec";
-const INTERNODE_OPERATION_SENT_BYTES_TOTAL: &str = "rustfs_system_network_internode_operation_sent_bytes_total";
-const INTERNODE_OPERATION_RECV_BYTES_TOTAL: &str = "rustfs_system_network_internode_operation_recv_bytes_total";
-const INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL: &str = "rustfs_system_network_internode_operation_requests_outgoing_total";
-const INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL: &str = "rustfs_system_network_internode_operation_requests_incoming_total";
-const INTERNODE_OPERATION_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_errors_total";
-const INTERNODE_OPERATION_DURATION_MS: &str = "rustfs_system_network_internode_operation_duration_ms";
-const INTERNODE_OPERATION_SERVER_DURATION_MS: &str = "rustfs_system_network_internode_operation_server_duration_ms";
-const INTERNODE_RPC_ACTIVE: &str = "rustfs_system_network_internode_rpc_active";
-const INTERNODE_RPC_COMPLETIONS_TOTAL: &str = "rustfs_system_network_internode_rpc_completions_total";
-const INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL: &str = "rustfs_system_network_internode_channel_rebuild_attempts_total";
 #[cfg(feature = "diagnostic-internode-http2-ping")]
 const INTERNODE_HTTP2_PING_TIMEOUTS_TOTAL: &str = "rustfs_system_network_internode_http2_ping_timeouts_total";
-const INTERNODE_BULK_BODY_WAIT_DURATION_MS: &str = "rustfs_system_network_internode_bulk_body_wait_duration_ms";
-const INTERNODE_BULK_BODY_WAITERS: &str = "rustfs_system_network_internode_bulk_body_waiters";
-const INTERNODE_BULK_BODY_ACTIVE: &str = "rustfs_system_network_internode_bulk_body_active";
-const INTERNODE_BULK_BODY_ADMISSIONS_TOTAL: &str = "rustfs_system_network_internode_bulk_body_admissions_total";
-const INTERNODE_OPERATION_STAGE_DURATION_MS: &str = "rustfs_system_network_internode_operation_stage_duration_ms";
-const INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_classified_errors_total";
-const INTERNODE_OPERATION_RETRIES_TOTAL: &str = "rustfs_system_network_internode_operation_retries_total";
-const INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL: &str = "rustfs_system_network_internode_operation_retry_successes_total";
-const INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL: &str = "rustfs_system_network_internode_operation_http_versions_total";
-const INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL: &str = "rustfs_system_network_internode_operation_stall_timeouts_total";
-const INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL: &str =
-    "rustfs_system_network_internode_operation_write_shutdown_errors_total";
-const INTERNODE_RPC_AUTH_FAILURES_TOTAL: &str = "rustfs_system_network_internode_rpc_auth_failures_total";
-const INTERNODE_OPERATION_PAYLOAD_BYTES: &str = "rustfs_system_network_internode_operation_payload_bytes";
-const INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL: &str = "rustfs_system_network_internode_operation_large_payloads_total";
 const INTERNODE_MSGPACK_JSON_DECODE_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_total";
 const INTERNODE_MSGPACK_JSON_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_fallback_total";
 const INTERNODE_MSGPACK_JSON_DECODE_ERROR_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_error_total";
@@ -476,13 +451,6 @@ pub fn is_internode_http2_client_task() -> bool {
 }
 const INTERNODE_REPLAY_SCOPE_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_replay_scope_fallback_total";
 const INTERNODE_REPLAY_CACHE_OVERFLOW_TOTAL: &str = "rustfs_system_network_internode_replay_cache_overflow_total";
-const INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL: &str =
-    "rustfs_system_network_internode_replay_cache_overflow_by_operation_total";
-const INTERNODE_REPLAY_CACHE_RECORDS_TOTAL: &str = "rustfs_system_network_internode_replay_cache_records_total";
-const INTERNODE_REPLAY_CACHE_ENTRIES: &str = "rustfs_system_network_internode_replay_cache_entries";
-const INTERNODE_REPLAY_CACHE_CAPACITY: &str = "rustfs_system_network_internode_replay_cache_capacity";
-const INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL: &str = "rustfs_system_network_internode_replay_cache_evictions_total";
-const ERASURE_WRITE_QUORUM_FAILURES_TOTAL: &str = "rustfs_system_storage_erasure_write_quorum_failures_total";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InternodeOperationMetricDescriptor {
@@ -506,156 +474,185 @@ const SERVER_LABELS: &[&str] = &[SERVER_LABEL];
 const SERVER_REASON_LABELS: &[&str] = &[SERVER_LABEL, REASON_LABEL];
 const SERVER_QUORUM_FAILURE_LABELS: &[&str] = &[SERVER_LABEL, STAGE_LABEL, DOMINANT_ERROR_LABEL];
 
-pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &[
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_SENT_BYTES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RECV_BYTES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_STAGE_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_STAGE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RETRIES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_HTTP_VERSION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_AUTH_FAILURES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_FAILURE_REASON_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_RPC_PATH_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_RECORDS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_RPC_PATH_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_ENTRIES,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_CAPACITY,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL,
-        labels: SERVER_REASON_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: ERASURE_WRITE_QUORUM_FAILURES_TOTAL,
-        labels: SERVER_QUORUM_FAILURE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_PAYLOAD_BYTES,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_SERVER_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_ACTIVE,
-        labels: SERVER_OPERATION_BACKEND_SIDE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_COMPLETIONS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_OUTCOME_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL,
-        labels: SERVER_CLASS_REASON_OUTCOME_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_WAIT_DURATION_MS,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_WAITERS,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_ACTIVE,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
-        labels: SERVER_OUTCOME_LABELS,
-    },
-];
+// Keep the metric names used by recorders and the ordered public descriptor list together.
+macro_rules! operation_metrics {
+    ($($key:ident, $labels:ident => $name:literal;)+) => {
+        $(const $key: &str = $name;)+
+
+        pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &[
+            $(InternodeOperationMetricDescriptor { name: $key, labels: $labels },)+
+        ];
+    };
+}
+
+operation_metrics! {
+    INTERNODE_OPERATION_SENT_BYTES_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_sent_bytes_total";
+    INTERNODE_OPERATION_RECV_BYTES_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_recv_bytes_total";
+    INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_requests_outgoing_total";
+    INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_requests_incoming_total";
+    INTERNODE_OPERATION_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_errors_total";
+    INTERNODE_OPERATION_DURATION_MS, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_duration_ms";
+    INTERNODE_OPERATION_STAGE_DURATION_MS, SERVER_OPERATION_BACKEND_STAGE_LABELS =>
+        "rustfs_system_network_internode_operation_stage_duration_ms";
+    INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_classified_errors_total";
+    INTERNODE_OPERATION_RETRIES_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_retries_total";
+    INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_retry_successes_total";
+    INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL, SERVER_OPERATION_BACKEND_HTTP_VERSION_LABELS =>
+        "rustfs_system_network_internode_operation_http_versions_total";
+    INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_stall_timeouts_total";
+    INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_write_shutdown_errors_total";
+    INTERNODE_RPC_AUTH_FAILURES_TOTAL, SERVER_OPERATION_BACKEND_FAILURE_REASON_LABELS =>
+        "rustfs_system_network_internode_rpc_auth_failures_total";
+    INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL, SERVER_OPERATION_BACKEND_RPC_PATH_LABELS =>
+        "rustfs_system_network_internode_replay_cache_overflow_by_operation_total";
+    INTERNODE_REPLAY_CACHE_RECORDS_TOTAL, SERVER_OPERATION_BACKEND_RPC_PATH_LABELS =>
+        "rustfs_system_network_internode_replay_cache_records_total";
+    INTERNODE_REPLAY_CACHE_ENTRIES, SERVER_LABELS =>
+        "rustfs_system_network_internode_replay_cache_entries";
+    INTERNODE_REPLAY_CACHE_CAPACITY, SERVER_LABELS =>
+        "rustfs_system_network_internode_replay_cache_capacity";
+    INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL, SERVER_REASON_LABELS =>
+        "rustfs_system_network_internode_replay_cache_evictions_total";
+    ERASURE_WRITE_QUORUM_FAILURES_TOTAL, SERVER_QUORUM_FAILURE_LABELS =>
+        "rustfs_system_storage_erasure_write_quorum_failures_total";
+    INTERNODE_OPERATION_PAYLOAD_BYTES, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_payload_bytes";
+    INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_large_payloads_total";
+    INTERNODE_OPERATION_SERVER_DURATION_MS, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_server_duration_ms";
+    INTERNODE_RPC_ACTIVE, SERVER_OPERATION_BACKEND_SIDE_LABELS =>
+        "rustfs_system_network_internode_rpc_active";
+    INTERNODE_RPC_COMPLETIONS_TOTAL, SERVER_OPERATION_BACKEND_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_rpc_completions_total";
+    INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL, SERVER_CLASS_REASON_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_channel_rebuild_attempts_total";
+    INTERNODE_BULK_BODY_WAIT_DURATION_MS, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_wait_duration_ms";
+    INTERNODE_BULK_BODY_WAITERS, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_waiters";
+    INTERNODE_BULK_BODY_ACTIVE, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_active";
+    INTERNODE_BULK_BODY_ADMISSIONS_TOTAL, SERVER_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_bulk_body_admissions_total";
+}
 
 static STABLE_SERVER_LABEL: OnceLock<String> = OnceLock::new();
 
-#[cfg(not(test))]
-struct InternodeServerMetricHandles {
-    sent_bytes: metrics::Counter,
-    recv_bytes: metrics::Counter,
-    outgoing_requests: metrics::Counter,
-    incoming_requests: metrics::Counter,
-    errors: metrics::Counter,
-}
-
-#[cfg(not(test))]
-impl InternodeServerMetricHandles {
-    fn new(server: &'static str) -> Self {
-        Self {
-            sent_bytes: counter!("rustfs_system_network_internode_sent_bytes_total", SERVER_LABEL => server),
-            recv_bytes: counter!("rustfs_system_network_internode_recv_bytes_total", SERVER_LABEL => server),
-            outgoing_requests: counter!("rustfs_system_network_internode_requests_outgoing_total", SERVER_LABEL => server),
-            incoming_requests: counter!("rustfs_system_network_internode_requests_incoming_total", SERVER_LABEL => server),
-            errors: counter!("rustfs_system_network_internode_errors_total", SERVER_LABEL => server),
+// Each traffic counter has a local total, a server series and an operation series.
+// Keep the two cached registrations and the uncached paths on the same names.
+macro_rules! traffic_counters {
+    ($(
+        $field:ident, $total:ident, $server_metric:literal, $operation_metric:ident,
+        $record:ident($($bytes:ident)?), $by_operation:ident, $by_backend:ident;
+    )+) => {
+        #[cfg(not(test))]
+        struct TrafficCounterHandles {
+            $($field: metrics::Counter,)+
         }
-    }
+
+        #[cfg(not(test))]
+        impl TrafficCounterHandles {
+            fn for_server(server: &'static str) -> Self {
+                Self {
+                    $($field: counter!($server_metric, SERVER_LABEL => server),)+
+                }
+            }
+
+            fn for_grpc_read_version(server: &'static str) -> Self {
+                Self {
+                    $($field: counter!(
+                        $operation_metric,
+                        SERVER_LABEL => server,
+                        OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
+                        BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
+                    ),)+
+                }
+            }
+        }
+
+        impl InternodeMetrics {
+            $(
+                pub fn $record(&self $(, $bytes: usize)?) {
+                    let amount = traffic_counters!(@amount $($bytes)?);
+                    if amount == 0 {
+                        return;
+                    }
+                    self.$total.fetch_add(amount, Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    if let Some(handles) = server_metric_handles_if_ready() {
+                        handles.$field.increment(amount);
+                        return;
+                    }
+                    counter!($server_metric, SERVER_LABEL => current_server_label()).increment(amount);
+                }
+
+                pub fn $by_operation(&self, operation: &'static str $(, $bytes: usize)?) {
+                    self.$by_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN $(, $bytes)?);
+                }
+
+                pub fn $by_backend(&self, operation: &'static str, backend: &'static str $(, $bytes: usize)?) {
+                    self.$record($($bytes)?);
+                    let amount = traffic_counters!(@amount $($bytes)?);
+                    if amount == 0 {
+                        return;
+                    }
+                    #[cfg(not(test))]
+                    if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
+                        handles.traffic.$field.increment(amount);
+                        return;
+                    }
+                    counter!(
+                        $operation_metric,
+                        SERVER_LABEL => current_server_label(),
+                        OPERATION_LABEL => operation,
+                        BACKEND_LABEL => backend
+                    )
+                    .increment(amount);
+                }
+            )+
+        }
+    };
+    (@amount $bytes:ident) => { $bytes as u64 };
+    (@amount) => { 1u64 };
+}
+
+traffic_counters! {
+    sent_bytes, sent_bytes_total,
+    "rustfs_system_network_internode_sent_bytes_total", INTERNODE_OPERATION_SENT_BYTES_TOTAL,
+    record_sent_bytes(bytes), record_sent_bytes_for_operation, record_sent_bytes_for_operation_and_backend;
+
+    recv_bytes, recv_bytes_total,
+    "rustfs_system_network_internode_recv_bytes_total", INTERNODE_OPERATION_RECV_BYTES_TOTAL,
+    record_recv_bytes(bytes), record_recv_bytes_for_operation, record_recv_bytes_for_operation_and_backend;
+
+    outgoing_requests, outgoing_requests_total,
+    "rustfs_system_network_internode_requests_outgoing_total", INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL,
+    record_outgoing_request(), record_outgoing_request_for_operation, record_outgoing_request_for_operation_and_backend;
+
+    incoming_requests, incoming_requests_total,
+    "rustfs_system_network_internode_requests_incoming_total", INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL,
+    record_incoming_request(), record_incoming_request_for_operation, record_incoming_request_for_operation_and_backend;
+
+    errors, errors_total,
+    "rustfs_system_network_internode_errors_total", INTERNODE_OPERATION_ERRORS_TOTAL,
+    record_error(), record_error_for_operation, record_error_for_operation_and_backend;
 }
 
 #[cfg(not(test))]
-static INTERNODE_SERVER_METRIC_HANDLES: LazyLock<InternodeServerMetricHandles> =
-    LazyLock::new(|| InternodeServerMetricHandles::new(current_server_label()));
+static INTERNODE_SERVER_METRIC_HANDLES: LazyLock<TrafficCounterHandles> =
+    LazyLock::new(|| TrafficCounterHandles::for_server(current_server_label()));
 
 /// Measures a unary handler from entry through its returned response or cancellation. The
 /// handler metric is separate from client round trips, which include transport and body decode.
@@ -964,11 +961,7 @@ impl Drop for InternodeBulkBodyAdmissionGuard {
 
 #[cfg(not(test))]
 struct GrpcReadVersionMetricHandles {
-    sent_bytes: metrics::Counter,
-    recv_bytes: metrics::Counter,
-    outgoing_requests: metrics::Counter,
-    incoming_requests: metrics::Counter,
-    errors: metrics::Counter,
+    traffic: TrafficCounterHandles,
     duration: metrics::Histogram,
     request_encode: metrics::Histogram,
     request_decode: metrics::Histogram,
@@ -983,36 +976,7 @@ struct GrpcReadVersionMetricHandles {
 impl GrpcReadVersionMetricHandles {
     fn new(server: &'static str) -> Self {
         Self {
-            sent_bytes: counter!(
-                INTERNODE_OPERATION_SENT_BYTES_TOTAL,
-                SERVER_LABEL => server,
-                OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
-                BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
-            ),
-            recv_bytes: counter!(
-                INTERNODE_OPERATION_RECV_BYTES_TOTAL,
-                SERVER_LABEL => server,
-                OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
-                BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
-            ),
-            outgoing_requests: counter!(
-                INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL,
-                SERVER_LABEL => server,
-                OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
-                BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
-            ),
-            incoming_requests: counter!(
-                INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL,
-                SERVER_LABEL => server,
-                OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
-                BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
-            ),
-            errors: counter!(
-                INTERNODE_OPERATION_ERRORS_TOTAL,
-                SERVER_LABEL => server,
-                OPERATION_LABEL => INTERNODE_OPERATION_GRPC_READ_VERSION,
-                BACKEND_LABEL => INTERNODE_TRANSPORT_BACKEND_GRPC
-            ),
+            traffic: TrafficCounterHandles::for_grpc_read_version(server),
             duration: metrics::histogram!(
                 INTERNODE_OPERATION_DURATION_MS,
                 SERVER_LABEL => server,
@@ -1130,7 +1094,7 @@ fn operation_duration_histogram(name: &'static str, operation: &'static str, bac
 }
 
 #[cfg(not(test))]
-fn server_metric_handles_if_ready() -> Option<&'static InternodeServerMetricHandles> {
+fn server_metric_handles_if_ready() -> Option<&'static TrafficCounterHandles> {
     STABLE_SERVER_LABEL.get()?;
     Some(&INTERNODE_SERVER_METRIC_HANDLES)
 }
@@ -1216,174 +1180,6 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
 }
 
 impl InternodeMetrics {
-    pub fn record_sent_bytes(&self, bytes: usize) {
-        let bytes = bytes as u64;
-        if bytes == 0 {
-            return;
-        }
-        self.sent_bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        #[cfg(not(test))]
-        if let Some(handles) = server_metric_handles_if_ready() {
-            handles.sent_bytes.increment(bytes);
-            return;
-        }
-        counter!("rustfs_system_network_internode_sent_bytes_total", SERVER_LABEL => current_server_label()).increment(bytes);
-    }
-
-    pub fn record_sent_bytes_for_operation(&self, operation: &'static str, bytes: usize) {
-        self.record_sent_bytes_for_operation_and_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN, bytes);
-    }
-
-    pub fn record_sent_bytes_for_operation_and_backend(&self, operation: &'static str, backend: &'static str, bytes: usize) {
-        self.record_sent_bytes(bytes);
-
-        let bytes = bytes as u64;
-        if bytes == 0 {
-            return;
-        }
-        #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.sent_bytes.increment(bytes);
-            return;
-        }
-        counter!(
-            INTERNODE_OPERATION_SENT_BYTES_TOTAL,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .increment(bytes);
-    }
-
-    pub fn record_recv_bytes(&self, bytes: usize) {
-        let bytes = bytes as u64;
-        if bytes == 0 {
-            return;
-        }
-        self.recv_bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        #[cfg(not(test))]
-        if let Some(handles) = server_metric_handles_if_ready() {
-            handles.recv_bytes.increment(bytes);
-            return;
-        }
-        counter!("rustfs_system_network_internode_recv_bytes_total", SERVER_LABEL => current_server_label()).increment(bytes);
-    }
-
-    pub fn record_recv_bytes_for_operation(&self, operation: &'static str, bytes: usize) {
-        self.record_recv_bytes_for_operation_and_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN, bytes);
-    }
-
-    pub fn record_recv_bytes_for_operation_and_backend(&self, operation: &'static str, backend: &'static str, bytes: usize) {
-        self.record_recv_bytes(bytes);
-
-        let bytes = bytes as u64;
-        if bytes == 0 {
-            return;
-        }
-        #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.recv_bytes.increment(bytes);
-            return;
-        }
-        counter!(
-            INTERNODE_OPERATION_RECV_BYTES_TOTAL,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .increment(bytes);
-    }
-
-    pub fn record_outgoing_request(&self) {
-        self.outgoing_requests_total.fetch_add(1, Ordering::Relaxed);
-        #[cfg(not(test))]
-        if let Some(handles) = server_metric_handles_if_ready() {
-            handles.outgoing_requests.increment(1);
-            return;
-        }
-        counter!("rustfs_system_network_internode_requests_outgoing_total", SERVER_LABEL => current_server_label()).increment(1);
-    }
-
-    pub fn record_outgoing_request_for_operation(&self, operation: &'static str) {
-        self.record_outgoing_request_for_operation_and_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN);
-    }
-
-    pub fn record_outgoing_request_for_operation_and_backend(&self, operation: &'static str, backend: &'static str) {
-        self.record_outgoing_request();
-        #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.outgoing_requests.increment(1);
-            return;
-        }
-        counter!(
-            INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .increment(1);
-    }
-
-    pub fn record_incoming_request(&self) {
-        self.incoming_requests_total.fetch_add(1, Ordering::Relaxed);
-        #[cfg(not(test))]
-        if let Some(handles) = server_metric_handles_if_ready() {
-            handles.incoming_requests.increment(1);
-            return;
-        }
-        counter!("rustfs_system_network_internode_requests_incoming_total", SERVER_LABEL => current_server_label()).increment(1);
-    }
-
-    pub fn record_incoming_request_for_operation(&self, operation: &'static str) {
-        self.record_incoming_request_for_operation_and_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN);
-    }
-
-    pub fn record_incoming_request_for_operation_and_backend(&self, operation: &'static str, backend: &'static str) {
-        self.record_incoming_request();
-        #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.incoming_requests.increment(1);
-            return;
-        }
-        counter!(
-            INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .increment(1);
-    }
-
-    pub fn record_error(&self) {
-        self.errors_total.fetch_add(1, Ordering::Relaxed);
-        #[cfg(not(test))]
-        if let Some(handles) = server_metric_handles_if_ready() {
-            handles.errors.increment(1);
-            return;
-        }
-        counter!("rustfs_system_network_internode_errors_total", SERVER_LABEL => current_server_label()).increment(1);
-    }
-
-    pub fn record_error_for_operation(&self, operation: &'static str) {
-        self.record_error_for_operation_and_backend(operation, INTERNODE_TRANSPORT_BACKEND_UNKNOWN);
-    }
-
-    pub fn record_error_for_operation_and_backend(&self, operation: &'static str, backend: &'static str) {
-        self.record_error();
-        #[cfg(not(test))]
-        if let Some(handles) = grpc_read_version_metric_handles_if_ready(operation, backend) {
-            handles.errors.increment(1);
-            return;
-        }
-        counter!(
-            INTERNODE_OPERATION_ERRORS_TOTAL,
-            SERVER_LABEL => current_server_label(),
-            OPERATION_LABEL => operation,
-            BACKEND_LABEL => backend
-        )
-        .increment(1);
-    }
-
     pub fn record_duration_for_operation_and_backend(&self, operation: &'static str, backend: &'static str, duration: Duration) {
         let duration_ms = duration.as_secs_f64() * 1000.0;
         #[cfg(not(test))]

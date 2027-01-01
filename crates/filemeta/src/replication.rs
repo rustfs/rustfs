@@ -817,17 +817,7 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
     }
 
     fn to_mrf_entry(&self) -> MrfReplicateEntry {
-        MrfReplicateEntry {
-            bucket: self.bucket.clone(),
-            object: self.name.clone(),
-            version_id: self.version_id,
-            retry_count: self.retry_count as i32,
-            size: self.size,
-            op: MrfOpKind::Object,
-            delete_marker_version_id: None,
-            delete_marker: false,
-            delete_marker_mtime: None,
-        }
+        ReplicateObjectInfo::to_mrf_entry(self)
     }
 
     fn get_bucket(&self) -> &str {

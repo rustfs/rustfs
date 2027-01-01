@@ -34,10 +34,6 @@ pub(super) struct CompactionDeleteInput {
     pub(super) equality_ids: Option<Vec<i32>>,
 }
 
-fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(message.into())
-}
-
 fn field_id(field: &Field) -> Option<i32> {
     field.metadata().get(PARQUET_FIELD_ID_META_KEY)?.parse().ok()
 }

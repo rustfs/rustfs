@@ -10,9 +10,9 @@ use super::{
     keys::{encode_id, key_id, state_name},
     write::{refusal, reply},
 };
+use crate::admin::handlers::mutation_v5::{UpdateQuery, present_request_id};
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
-    bucket_settings_v5::present_request_id,
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::parse_query,
     recovery_identity,
@@ -34,14 +34,6 @@ pub(in crate::admin::handlers) enum KmsMetadataV5Handler {
     Update,
     AddTags,
     RemoveTags,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +126,14 @@ pub(super) fn supported(snapshot: &KmsAdminSnapshot) -> bool {
     snapshot.status == KmsServiceStatus::Running && snapshot.backend == Some(KmsBackend::Local)
 }
 
+pub(super) fn transit_deletion(snapshot: &KmsAdminSnapshot) -> bool {
+    snapshot.status == KmsServiceStatus::Running && snapshot.backend == Some(KmsBackend::VaultTransit)
+}
+
+pub(in crate::admin::handlers) fn transit_deletion_available(req: &AdminRequest) -> bool {
+    app_context_from_envelope(req.envelope()).is_some_and(|app| transit_deletion(&app.kms().handle().admin_snapshot(false)))
+}
+
 pub(in crate::admin::handlers) fn conditional_writes_available(req: &AdminRequest) -> bool {
     app_context_from_envelope(req.envelope()).is_some_and(|app| supported(&app.kms().handle().admin_snapshot(false)))
 }
@@ -165,7 +165,7 @@ async fn read_metadata_change(
 ) -> S3Result<(String, Change, Option<String>)> {
     match handler {
         KmsMetadataV5Handler::Update => {
-            let query: Query = parse_query(req.uri().query())?;
+            let query: UpdateQuery = parse_query(req.uri().query())?;
             let body: Update = read_json_body_with_validated_query(req, BODY_LIMIT).await?;
             if query.update_mask != "description"
                 || body.name != format!("kmsKeys/{}", encode_id(id))

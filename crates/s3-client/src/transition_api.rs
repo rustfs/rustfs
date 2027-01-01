@@ -153,7 +153,8 @@ pub type TierConnector = HttpsConnector<HttpConnector<OutboundHyperDnsResolver>>
 pub trait TransitionConnector: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static {}
 impl<C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static> TransitionConnector for C {}
 
-fn is_retryable_transport_error(error: &std::io::Error) -> bool {
+/// Classify transport failures. The caller must establish that replay is safe for the operation.
+pub fn is_retryable_transport_error(error: &std::io::Error) -> bool {
     // Hyper wraps connection and body errors; the outer io::Error is often Other.
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(error) = current {
@@ -776,9 +777,13 @@ impl<C: TransitionConnector> TransitionClient<C> {
             };
             let parsed_error =
                 http_resp_to_error_response(resp_status, &h, body_vec, &metadata.bucket_name, &metadata.object_name);
-            let retryable_response = is_http_status_retryable(&resp_status) || is_s3code_retryable(parsed_error.code.as_str());
+            let retryable_code = is_s3code_retryable(parsed_error.code.as_str());
+            let retryable_response = is_http_status_retryable(&resp_status) || retryable_code;
             let routing_region = parsed_error.region;
+            // DELETE is never replayed here. Its caller needs the retry classification
+            // after checking object ownership. Only pass through exact allowlist matches.
             let code = match parsed_error.code {
+                code if method == http::Method::DELETE && retryable_code => code,
                 code if code.is_custom() => RemoteErrorCode::RESPONSE_INTERRUPTED,
                 code => code,
             };
@@ -938,8 +943,12 @@ impl<C: TransitionConnector> TransitionClient<C> {
             }
         }
 
-        //req.content_length = metadata.content_length;
-        if metadata.content_length <= -1 {
+        // An empty HTTP body alone is not a length declaration. S3 requires
+        // an explicit length even for zero-byte PutObject requests.
+        if metadata.content_length == 0 && *method == http::Method::PUT {
+            req.headers_mut()
+                .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        } else if metadata.content_length <= -1 {
             req.headers_mut()
                 .insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         }

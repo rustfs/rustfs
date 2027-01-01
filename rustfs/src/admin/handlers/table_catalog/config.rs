@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::table_catalog::IcebergCatalogBackupExt;
 
 pub struct GetCatalogConfigHandler {}
 
@@ -42,6 +43,7 @@ pub struct EnableTableBucketHandler {}
 #[async_trait::async_trait]
 impl Operation for EnableTableBucketHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::app::bucket_usecase::notify_table_bucket_metadata_reload;
         let warehouse = warehouse_from_params(&params)?;
         let resource = TableCatalogResource::warehouse(&warehouse);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableBucketAction).await?;
@@ -51,10 +53,23 @@ impl Operation for EnableTableBucketHandler {
             .ok_or_else(|| table_catalog_internal_error("request object store is not initialized"))?;
         let store = table_catalog_store_from_backend(backend.clone())?;
         let publication = TableCommitObjectBackend::preauthorized(backend);
-        let response = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?;
-        crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context)
-            .await;
-        build_json_response(StatusCode::OK, &response)
+        let enablement = crate::app::table_usecase::bucket_config::TableBucketEnablementContext::for_request(
+            object_store,
+            app_context.as_deref(),
+        );
+        let response = enable_table_bucket_response(&enablement, &store, &publication, &warehouse).await?;
+        let reload = notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context);
+        // A pending enablement already protects the bucket, and a background completer finishes
+        // it. A busy or unreachable peer would hold this broadcast as long as it held the drain,
+        // so it does not delay the answer; the completer reloads every peer when it finishes.
+        let status = if response.enablement_pending {
+            tokio::spawn(reload);
+            StatusCode::ACCEPTED
+        } else {
+            reload.await;
+            StatusCode::OK
+        };
+        build_json_response(status, &response)
     }
 }
 
@@ -172,6 +187,11 @@ impl Operation for ImportTableCatalogBackupHandler {
         let resource = TableCatalogResource::warehouse(&warehouse);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::MigrateTableCatalogAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
+        let store = table_catalog_object_store_from_envelope(req.envelope())?;
+        store
+            .ensure_backup_target_ready(&warehouse, false)
+            .await
+            .map_err(catalog_store_error)?;
         let data = read_limited_body(
             req.take_body(),
             CATALOG_BACKUP_IMPORT_BODY_MAX_SIZE,
@@ -179,10 +199,9 @@ impl Operation for ImportTableCatalogBackupHandler {
             Some("catalog backup import"),
         )
         .await?;
-        let store = table_catalog_store_from_envelope(req.envelope())?;
         let started = Instant::now();
         let result = store
-            .import_catalog_backup(&warehouse, data.to_vec())
+            .import_object_catalog_backup(&warehouse, data.to_vec())
             .await
             .map_err(catalog_store_error);
         record_table_catalog_admin_operation_result("catalog-backup-import", &warehouse, "", "", started, &result);
@@ -200,6 +219,11 @@ impl Operation for PrepareTableCatalogBackupObjectHandler {
         let resource = TableCatalogResource::warehouse(&warehouse);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::MigrateTableCatalogAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
+        let store = table_catalog_object_store_from_envelope(req.envelope())?;
+        store
+            .ensure_backup_target_ready(&warehouse, false)
+            .await
+            .map_err(catalog_store_error)?;
         let body = req.take_body();
         let request = read_bounded_json_body::<CatalogBackupObjectPrepareRequest>(
             req.headers(),
@@ -217,10 +241,9 @@ impl Operation for PrepareTableCatalogBackupObjectHandler {
         let data = base64_simd::STANDARD
             .decode_to_vec(request.data_base64.as_bytes())
             .map_err(|_| S3Error::from(ApiError::invalid_request("data-base64 must be standard padded Base64")))?;
-        let store = table_catalog_store_from_envelope(req.envelope())?;
         let started = Instant::now();
         let result = store
-            .prepare_catalog_backup_object(&warehouse, &request.backup_id, &request.object, data)
+            .prepare_object_catalog_backup_object(&warehouse, &request.backup_id, &request.object, data)
             .await
             .map_err(catalog_store_error);
         record_table_catalog_admin_operation_result("catalog-backup-prepare", &warehouse, "", "", started, &result);
@@ -237,11 +260,15 @@ impl Operation for RestoreTableCatalogBackupHandler {
         let resource = TableCatalogResource::warehouse(&warehouse);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::MigrateTableCatalogAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
+        let store = table_catalog_object_store_from_envelope(req.envelope())?;
+        store
+            .ensure_backup_target_ready(&warehouse, true)
+            .await
+            .map_err(catalog_store_error)?;
         let request = read_json_body::<CatalogRestoreRequest>(req.take_body()).await?;
-        let store = table_catalog_store_from_envelope(req.envelope())?;
         let started = Instant::now();
         let result = store
-            .restore_catalog_backup_with_id(
+            .restore_object_catalog_backup_with_id(
                 &warehouse,
                 &request.backup_id,
                 request.expected_snapshot_etag.as_deref(),
@@ -266,6 +293,7 @@ impl Operation for BackfillTableWarehouseIndexHandler {
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::MigrateTableCatalogAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
         let store = table_catalog_object_store_from_envelope(req.envelope())?;
+        ensure_table_bucket_entry(&store, &warehouse, true).await?;
         let started = Instant::now();
         let result = store
             .backfill_table_warehouse_index(&warehouse)
@@ -282,9 +310,7 @@ pub struct ExternalCatalogBridgeHandler {}
 #[async_trait::async_trait]
 impl Operation for ExternalCatalogBridgeHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -299,9 +325,7 @@ pub struct PutExternalCatalogBridgeHandler {}
 #[async_trait::async_trait]
 impl Operation for PutExternalCatalogBridgeHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RegisterTableAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -317,9 +341,7 @@ pub struct SyncExternalCatalogBridgeHandler {}
 #[async_trait::async_trait]
 impl Operation for SyncExternalCatalogBridgeHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal =
             authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableMetadataLocationAction).await?;

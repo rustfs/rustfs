@@ -754,6 +754,9 @@ impl DefaultObjectUsecase {
                     error!(error = %e, "Failed to resolve actual object size");
                     ApiError::from(e)
                 })?;
+                if content_length == 0 && is_positive_suffix(rs.as_ref()) {
+                    rs = None;
+                }
                 let content_range = if empty_part {
                     content_length = 0;
                     None

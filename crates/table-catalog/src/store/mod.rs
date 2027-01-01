@@ -56,9 +56,9 @@ pub use backup_types::{
 };
 pub use cleanup::{EmptyTableBucketCleanup, TableBucketDisablement, cleanup_conflict};
 pub use manifest::table_catalog_backing_manifest;
-pub use object::ObjectTableCatalogStore;
 #[cfg(test)]
 pub(super) use object::bounded_table_entry_objects_for_data_plane_scan;
+pub use object::{ObjectTableCatalogStore, parse_table_catalog_update_time};
 
 pub struct PeriodicTableMaintenanceQueueGuard<'a> {
     pub table_id: &'a str,
@@ -89,16 +89,16 @@ pub(crate) fn catalog_lock_acquisition_error(operation: &str, err: rustfs_lock::
 fn validate_table_bucket_entry(entry: &TableBucketEntry) -> TableCatalogStoreResult<()> {
     validate_catalog_entry_version("table bucket", entry.version)?;
     if entry.vector_bucket_binding.is_some() {
-        return Err(TableCatalogStoreError::Invalid("Table scope rejects Vector bucket binding".to_string()));
+        return Err(error::invalid("Table scope rejects Vector bucket binding"));
     }
     if entry.table_bucket.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("table bucket name cannot be empty".to_string()));
+        return Err(error::invalid("table bucket name cannot be empty"));
     }
     if entry.catalog_type != TABLE_BUCKET_CATALOG_TYPE {
-        return Err(TableCatalogStoreError::Invalid("unsupported table bucket catalog type".to_string()));
+        return Err(error::invalid("unsupported table bucket catalog type"));
     }
     if entry.active_rename_id.as_ref().is_some_and(String::is_empty) {
-        return Err(TableCatalogStoreError::Invalid("active table rename id cannot be empty".to_string()));
+        return Err(error::invalid("active table rename id cannot be empty"));
     }
     Ok(())
 }
@@ -109,12 +109,10 @@ fn validate_table_entry_version_and_id(entry: &TableEntry) -> TableCatalogStoreR
         || entry.vector_index_definition.is_some()
         || !entry.format.eq_ignore_ascii_case("iceberg")
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "Table scope requires Iceberg without Vector binding".to_string(),
-        ));
+        return Err(error::invalid("Table scope requires Iceberg without Vector binding"));
     }
     if entry.table_id.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("table id cannot be empty".to_string()));
+        return Err(error::invalid("table id cannot be empty"));
     }
     Ok(())
 }
@@ -122,7 +120,7 @@ fn validate_table_entry_version_and_id(entry: &TableEntry) -> TableCatalogStoreR
 fn validate_view_entry_version_and_id(entry: &ViewEntry) -> TableCatalogStoreResult<()> {
     validate_catalog_entry_version("view", entry.version)?;
     if entry.view_id.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("view id cannot be empty".to_string()));
+        return Err(error::invalid("view id cannot be empty"));
     }
     Ok(())
 }
@@ -131,9 +129,7 @@ fn validate_namespace_entry_identity(entry: &NamespaceEntry) -> TableCatalogStor
     validate_catalog_entry_version("namespace", entry.version)?;
     let namespace = parse_namespace_for_store(&entry.namespace)?;
     if entry.namespace_id != namespace.storage_id() {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog namespace entry storage identity does not match its namespace".to_string(),
-        ));
+        return Err(error::invalid("catalog namespace entry storage identity does not match its namespace"));
     }
     Ok(namespace)
 }
@@ -147,9 +143,7 @@ fn direct_namespace_children(
     let mut children = BTreeMap::new();
     for entry in entries {
         if entry.table_bucket != table_bucket {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog namespace entry belongs to a different table bucket".to_string(),
-            ));
+            return Err(error::invalid("catalog namespace entry belongs to a different table bucket"));
         }
         let namespace = validate_namespace_entry_identity(&entry)?;
         if entry.state != TableCatalogEntryState::Active
@@ -177,16 +171,103 @@ fn direct_namespace_children(
     Ok(children.into_values().collect())
 }
 
-#[async_trait::async_trait]
-pub trait TableCatalogStore: Send + Sync {
+// Keep the store contract and configured dispatch together. Even methods with
+// default bodies must reach the selected backend's implementation.
+// Pass parameter tokens through unchanged so async_trait recognizes borrowed
+// inputs. Only the call needs to extract argument names.
+macro_rules! define_table_catalog_store {
+    (@call $store:ident, $method:ident $(, $arg:ident: $ty:ty)* $(,)?) => {
+        $store.$method($($arg),*)
+    };
+    ($(
+        $(#[$attr:meta])*
+        async fn $method:ident(&$this:ident $($params:tt)*) -> TableCatalogStoreResult<$out:ty> $body:tt
+    )+) => {
+        #[async_trait::async_trait]
+        pub trait TableCatalogStore: Send + Sync {
+            /// The server this store was built for. See [`EcStoreTableCatalogObjectBackend::with_owner`].
+            fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+                None
+            }
+
+            $(
+                $(#[$attr])*
+                async fn $method(&$this $($params)*) -> TableCatalogStoreResult<$out> $body
+            )+
+        }
+
+        #[async_trait::async_trait]
+        impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
+        where
+            B: TableCatalogObjectBackend,
+        {
+            fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+                match self {
+                    Self::ObjectBacked(store) => store.owner(),
+                }
+            }
+
+            $(
+                $(#[$attr])*
+                async fn $method(&$this $($params)*) -> TableCatalogStoreResult<$out> {
+                    match $this {
+                        Self::ObjectBacked(store) => define_table_catalog_store!(@call store, $method $($params)*).await,
+                    }
+                }
+            )+
+        }
+    };
+}
+
+define_table_catalog_store! {
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>>;
 
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()>;
+
+    /// Write an enablement transition under the caller's publication lease. A store
+    /// that cannot propagate the lease to the mutation must reject the transition.
+    async fn put_table_bucket_with_publication(
+        &self,
+        _entry: TableBucketEntry,
+        _publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        Err(TableCatalogStoreError::Unsupported(
+            "fenced table bucket writes are unavailable".to_string(),
+        ))
+    }
 
     async fn ensure_table_bucket(&self, _entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         Err(TableCatalogStoreError::Unsupported(
             "table bucket initialization is not supported by this catalog store".to_string(),
         ))
+    }
+
+    /// Reads a table-bucket entry with an opaque version that changes on every write of the
+    /// entry. Stores without versions return `None`.
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        Ok(self.get_table_bucket(table_bucket).await?.map(|entry| (entry, None)))
+    }
+
+    /// Turns an `Enabling` table-bucket entry `Active`, only while it is still the entry version
+    /// `expected_version` read before the drain, in one conditional write. Returns whether this
+    /// call activated it: `false` when the entry is missing, retired, already active, or was
+    /// written again in the meantime. Stores without conditional writes cannot activate.
+    ///
+    /// Catalog read permits that `publication` holds are not acquired again, because a waiting
+    /// backup or restore would block the second acquisition. The write fails once `publication`
+    /// has lost one of its locks.
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        _expected_version: Option<&str>,
+        _publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        Err(TableCatalogStoreError::Unsupported(format!(
+            "table bucket {table_bucket} needs a catalog store with conditional activation"
+        )))
     }
 
     /// Persists an inactive entry only when no namespace or retained resource exists,
@@ -343,6 +424,12 @@ pub trait TableCatalogStore: Send + Sync {
     }
 
     async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>>;
+
+    /// Bind a purge retry without making a partially deleted table visible to readers.
+    async fn purge_target_table_id(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<String>> {
+        Ok(self.load_table(table_bucket, namespace, table).await?.map(|entry| entry.table_id))
+    }
+
 
     async fn rename_table(
         &self,
@@ -528,9 +615,7 @@ pub(crate) fn validate_rest_idempotency_receipt_object(
     if let Some(expected_principal_scope) = expected_principal_scope
         && receipt.principal_scope != expected_principal_scope
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "REST idempotency receipt principal_scope mismatch".to_string(),
-        ));
+        return Err(error::invalid("REST idempotency receipt principal_scope mismatch"));
     }
     let expected = paths.rest_idempotency_entry_path(table_bucket, &receipt.principal_scope, &receipt.idempotency_key);
     if object != expected {
@@ -551,6 +636,11 @@ pub trait TableCommitPublication: Send + Sync {
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         Arc::new(TablePublicationPreparation::default())
+    }
+
+    /// Whether newly written commit logs may persist `request_fingerprint`.
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()>;
@@ -894,6 +984,7 @@ impl TableCatalogLockGuard {
 
 #[derive(Clone, Default)]
 pub struct TableCatalogObjectMutationFence {
+    expected_bucket_incarnation: Option<Uuid>,
     signals: Vec<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
 }
 
@@ -901,6 +992,7 @@ impl TableCatalogObjectMutationFence {
     pub fn from_signals(signals: impl IntoIterator<Item = Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>>) -> Self {
         Self {
             signals: signals.into_iter().flatten().collect(),
+            expected_bucket_incarnation: None,
         }
     }
 
@@ -970,8 +1062,19 @@ pub(crate) fn catalog_list_next_continuation(
     Ok(Some(next))
 }
 
+/// Plans and reauthorizes an explicit purge while the catalog holds the
+/// table and bucket publication locks. Implementations must prove ownership.
+#[async_trait::async_trait]
+pub trait TablePurgePlanner: Sync {
+    async fn prepare(&self, entry: &TableEntry) -> TableCatalogStoreResult<BTreeMap<String, TablePurgeObject>>;
+}
+
 #[async_trait::async_trait]
 pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     fn prepared_catalog_object_reader(&self) -> TableCatalogStoreResult<&dyn CatalogObjectReader> {
         Err(TableCatalogStoreError::Unsupported(
             "prepared catalog object reader is unavailable".into(),
@@ -987,6 +1090,11 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Err(TableCatalogStoreError::Unsupported(
             "bucket identity validation is unavailable".to_string(),
         ))
+    }
+
+    /// Check physical retirement when an empty Vector registration left no Catalog authority.
+    async fn physical_bucket_retired(&self, _expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        Ok(false)
     }
 
     async fn set_vector_bucket_retiring_state(&self, _expected: &BucketHandle, _retiring: bool) -> TableCatalogStoreResult<()> {
@@ -1336,6 +1444,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Arc::new(TablePublicationPreparation::default())
     }
 
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
+    }
+
     async fn begin_table_bucket_commit_publication(&self, _table_bucket: &str) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -1379,6 +1491,10 @@ where
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         self.table_publication_preparation_budget()
+    }
+
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        self.persist_table_commit_request_fingerprint()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()> {
@@ -1457,21 +1573,24 @@ impl TableCatalogObjectPaths {
         let binding = entry
             .vector_bucket_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector bucket binding is required".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector bucket binding is required"))?;
         let handle = binding.to_handle()?;
         if entry.version != 2
             || entry.catalog_type != "s3vectors"
             || entry.table_bucket != handle.storage_bucket_id().as_str()
             || entry.active_rename_id.is_some()
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector bucket entry contradicts scope or identity".to_string(),
-            ));
+            return Err(error::invalid("Vector bucket entry contradicts scope or identity"));
         }
         Ok(())
     }
 
     fn validate_table_entry(&self, entry: &TableEntry) -> TableCatalogStoreResult<()> {
+        if entry.purge.is_some() && (self.scope != CatalogScope::Table || entry.state != TableCatalogEntryState::Deleting) {
+            return Err(TableCatalogStoreError::Invalid(
+                "purge inventory requires a deleting Iceberg table".into(),
+            ));
+        }
         if self.scope == CatalogScope::Table {
             return validate_table_entry_version_and_id(entry);
         }
@@ -1482,14 +1601,14 @@ impl TableCatalogObjectPaths {
         if self.scope == CatalogScope::Table {
             validate_catalog_entry_version("commit", entry.version)?;
             if entry.vector_commit_binding.is_some() || entry.vector_resource_mutation.is_some() {
-                return Err(TableCatalogStoreError::Invalid("Table scope rejects Vector commit binding".to_string()));
+                return Err(error::invalid("Table scope rejects Vector commit binding"));
             }
             return Ok(());
         }
         let binding = entry
             .vector_commit_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector commit binding is required".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector commit binding is required"))?;
         binding.validate_log(entry, bucket, table_id)
     }
 
@@ -1917,355 +2036,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
-impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
-where
-    B: TableCatalogObjectBackend,
-{
-    async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_table_bucket(table_bucket).await,
-        }
-    }
-
-    async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.put_table_bucket(entry).await,
-        }
-    }
-
-    async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.ensure_table_bucket(entry).await,
-        }
-    }
-
-    async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.retire_empty_table_bucket(entry).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.disable_empty_table_bucket(entry).await,
-        }
-    }
-
-    async fn create_namespace(&self, entry: NamespaceEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_namespace(entry).await,
-        }
-    }
-
-    async fn list_namespaces(&self, table_bucket: &str) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces(table_bucket).await,
-        }
-    }
-
-    async fn list_namespaces_under(&self, table_bucket: &str, parent: &str) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces_under(table_bucket, parent).await,
-        }
-    }
-
-    async fn list_namespace_children(
-        &self,
-        table_bucket: &str,
-        parent: Option<&str>,
-    ) -> TableCatalogStoreResult<Vec<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespace_children(table_bucket, parent).await,
-        }
-    }
-
-    async fn list_namespace_children_page(
-        &self,
-        table_bucket: &str,
-        parent: Option<&str>,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespace_children_page(table_bucket, parent, cursor, limit).await,
-        }
-    }
-
-    async fn list_namespaces_page(
-        &self,
-        table_bucket: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_namespaces_page(table_bucket, cursor, limit).await,
-        }
-    }
-
-    async fn get_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Option<NamespaceEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_namespace(table_bucket, namespace).await,
-        }
-    }
-
-    async fn update_namespace_properties(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        update: NamespacePropertiesUpdate,
-    ) -> TableCatalogStoreResult<NamespacePropertiesUpdateResult> {
-        match self {
-            Self::ObjectBacked(store) => store.update_namespace_properties(table_bucket, namespace, update).await,
-        }
-    }
-
-    async fn drop_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_namespace(table_bucket, namespace).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn create_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_table(entry).await,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    async fn register_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.register_table(entry).await,
-        }
-    }
-
-    async fn register_table_with_publication(
-        &self,
-        entry: TableEntry,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.register_table_with_publication(entry, publication).await,
-        }
-    }
-
-    async fn list_tables(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Vec<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_tables(table_bucket, namespace).await,
-        }
-    }
-
-    async fn list_all_tables(&self, table_bucket: &str) -> TableCatalogStoreResult<Vec<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_all_tables(table_bucket).await,
-        }
-    }
-
-    async fn ensure_table_warehouse_location_available(&self, candidate: &TableEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.ensure_table_warehouse_location_available(candidate).await,
-        }
-    }
-
-    async fn list_tables_page(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_tables_page(table_bucket, namespace, cursor, limit).await,
-        }
-    }
-
-    async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.load_table(table_bucket, namespace, table).await,
-        }
-    }
-
-    async fn rename_table(
-        &self,
-        table_bucket: &str,
-        source_namespace: &str,
-        source_table: &str,
-        destination_namespace: &str,
-        destination_table: &str,
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .rename_table(table_bucket, source_namespace, source_table, destination_namespace, destination_table)
-                    .await
-            }
-        }
-    }
-
-    async fn resolve_table_data_plane_resource(
-        &self,
-        table_bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
-        match self {
-            Self::ObjectBacked(store) => store.resolve_table_data_plane_resource(table_bucket, object).await,
-        }
-    }
-
-    async fn resolve_table_metadata_data_plane_resource(
-        &self,
-        table_bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
-        match self {
-            Self::ObjectBacked(store) => store.resolve_table_metadata_data_plane_resource(table_bucket, object).await,
-        }
-    }
-
-    async fn commit_prepared(&self, prepared: PreparedCatalogCommit) -> TableCatalogStoreResult<TableCommitResult> {
-        match self {
-            Self::ObjectBacked(store) => store.commit_prepared(prepared).await,
-        }
-    }
-
-    async fn commit_prepared_with_publication(
-        &self,
-        prepared: PreparedCatalogCommit,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<TableCommitResult> {
-        match self {
-            Self::ObjectBacked(store) => store.commit_prepared_with_publication(prepared, publication).await,
-        }
-    }
-
-    async fn drop_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_table(table_bucket, namespace, table).await,
-        }
-    }
-
-    async fn create_view(&self, entry: ViewEntry) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_view(entry).await,
-        }
-    }
-
-    async fn create_view_with_publication(
-        &self,
-        entry: ViewEntry,
-        publication: &(dyn TableCommitPublication + Sync),
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.create_view_with_publication(entry, publication).await,
-        }
-    }
-
-    async fn list_views(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Vec<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_views(table_bucket, namespace).await,
-        }
-    }
-
-    async fn list_views_page(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        cursor: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> TableCatalogStoreResult<TableCatalogListPage<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.list_views_page(table_bucket, namespace, cursor, limit).await,
-        }
-    }
-
-    async fn load_view(&self, table_bucket: &str, namespace: &str, view: &str) -> TableCatalogStoreResult<Option<ViewEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.load_view(table_bucket, namespace, view).await,
-        }
-    }
-
-    async fn drop_view(&self, table_bucket: &str, namespace: &str, view: &str) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.drop_view(table_bucket, namespace, view).await,
-        }
-    }
-
-    async fn get_commit_by_id(
-        &self,
-        table_bucket: &str,
-        table_id: &str,
-        commit_id: &str,
-    ) -> TableCatalogStoreResult<Option<CommitLogEntry>> {
-        match self {
-            Self::ObjectBacked(store) => store.get_commit_by_id(table_bucket, table_id, commit_id).await,
-        }
-    }
-
-    async fn get_commit_by_idempotency_key(
-        &self,
-        table_bucket: &str,
-        table_id: &str,
-        idempotency_key: &str,
-    ) -> TableCatalogStoreResult<Option<CommitLogEntry>> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .get_commit_by_idempotency_key(table_bucket, table_id, idempotency_key)
-                    .await
-            }
-        }
-    }
-
-    async fn acquire_rest_idempotency_lease(
-        &self,
-        table_bucket: &str,
-        principal_scope: &str,
-        idempotency_key: &str,
-        now_unix_secs: i64,
-    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .acquire_rest_idempotency_lease(table_bucket, principal_scope, idempotency_key, now_unix_secs)
-                    .await
-            }
-        }
-    }
-
-    async fn finalize_rest_idempotency_receipt(
-        &self,
-        lease: RestIdempotencyLease,
-        receipt: RestMutationIdempotencyReceipt,
-    ) -> TableCatalogStoreResult<()> {
-        match self {
-            Self::ObjectBacked(store) => store.finalize_rest_idempotency_receipt(lease, receipt).await,
-        }
-    }
-
-    async fn reap_expired_rest_idempotency_receipts(
-        &self,
-        table_bucket: &str,
-        now_unix_secs: i64,
-        max_delete: usize,
-    ) -> TableCatalogStoreResult<usize> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .reap_expired_rest_idempotency_receipts(table_bucket, now_unix_secs, max_delete)
-                    .await
-            }
-        }
-    }
-
-    async fn purge_rest_idempotency_receipts(&self, table_bucket: &str) -> TableCatalogStoreResult<usize> {
-        match self {
-            Self::ObjectBacked(store) => store.purge_rest_idempotency_receipts(table_bucket).await,
-        }
-    }
-}
-
 impl<B> ConfiguredTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
@@ -2394,6 +2164,7 @@ pub struct EcStoreTableCatalogObjectBackend<S> {
     store: Arc<S>,
     registration_cache: TableCatalogRegistrationCache,
     managed_candidate_reader: Option<Arc<dyn CatalogManagedCandidateReader>>,
+    owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
@@ -2402,6 +2173,7 @@ impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
             store: self.store.clone(),
             registration_cache: self.registration_cache.clone(),
             managed_candidate_reader: self.managed_candidate_reader.clone(),
+            owner: self.owner.clone(),
         }
     }
 }
@@ -2419,7 +2191,15 @@ where
             store,
             registration_cache,
             managed_candidate_reader: None,
+            owner: None,
         }
+    }
+
+    /// Records the server that owns the storage, so work started from a catalog call can run
+    /// with that server's context rather than the process's.
+    pub fn with_owner(mut self, owner: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     pub fn new_with_managed_candidate_reader(store: Arc<S>, reader: Arc<dyn CatalogManagedCandidateReader>) -> Self {
@@ -2427,6 +2207,7 @@ where
             store,
             registration_cache: TableCatalogRegistrationCache::default(),
             managed_candidate_reader: Some(reader),
+            owner: None,
         }
     }
 }
@@ -2438,6 +2219,10 @@ impl<S> TableCatalogObjectBackend for EcStoreTableCatalogObjectBackend<S>
 where
     S: TableCatalogStorage,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.owner.as_deref()
+    }
+
     async fn read_table_bucket_incarnation(&self, bucket: &str) -> TableCatalogStoreResult<Uuid> {
         let metadata = self
             .store
@@ -2449,23 +2234,48 @@ where
             .map_err(|err| storage_error_to_catalog("validate table bucket kind", err))?
             != BucketKind::Table
         {
-            return Err(TableCatalogStoreError::Invalid("catalog requires a Table bucket".to_string()));
+            return Err(error::invalid("catalog requires a Table bucket"));
         }
         if metadata.bucket_incarnation_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid("table bucket has no persistent incarnation".to_string()));
+            return Err(error::invalid("table bucket has no persistent incarnation"));
         }
         Ok(metadata.bucket_incarnation_id)
     }
 
     async fn revalidate_bucket_handle(&self, expected: &BucketHandle) -> TableCatalogStoreResult<()> {
-        let metadata = self
-            .store
-            .get_managed_bucket_metadata(expected.storage_bucket_id().as_str())
+        let bucket = expected.storage_bucket_id().as_str();
+        let metadata = self.store.get_managed_bucket_metadata(bucket).await.map_err(|err| {
+            if err.is_missing_incarnation_sidecar(bucket) {
+                TableCatalogStoreError::Io {
+                    classification: CatalogIoErrorKind::Internal,
+                    context: "read managed bucket identity",
+                    source: Box::new(err),
+                }
+            } else {
+                storage_error_to_catalog("read managed bucket identity", err)
+            }
+        })?;
+        // A replacement may not yet have a committed name or deployment binding.
+        if expected.kind() == BucketKind::Vector
+            && !metadata.bucket_incarnation_id.is_nil()
+            && metadata.bucket_incarnation_id != expected.incarnation().as_uuid()
+        {
+            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+        }
+        let current = metadata
+            .bucket_handle(expected.account_namespace_id(), expected.region())
+            .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))?;
+        if current != *expected {
+            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+        }
+        Ok(())
+    }
+
+    async fn physical_bucket_retired(&self, expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        self.store
+            .managed_bucket_retired(expected.storage_bucket_id().as_str(), expected.incarnation().as_uuid())
             .await
-            .map_err(|err| storage_error_to_catalog("read managed bucket identity", err))?;
-        metadata
-            .validate_bucket_handle(expected)
-            .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))
+            .map_err(|err| storage_error_to_catalog("read managed bucket retirement", err))
     }
 
     async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
@@ -2490,13 +2300,8 @@ where
                         if io_err
                             .to_string()
                             .contains("bucket incarnation metadata is not authoritative")
-                ) && matches!(
-                    self.store.get_managed_bucket_metadata(bucket_id).await,
-                    Err(StorageError::BucketNotFound(_) | StorageError::ConfigNotFound | StorageError::VolumeNotFound)
                 ) {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "acquire managed bucket lifecycle guard: bucket {bucket_id}"
-                    )));
+                    self.revalidate_bucket_handle(expected).await?;
                 }
                 return Err(storage_error_to_catalog("acquire managed bucket lifecycle guard", err));
             }
@@ -2741,6 +2546,7 @@ where
             return Err(TableCatalogStoreError::Internal("catalog delete has no namespace owner".to_string()));
         }
         let mut options = ObjectOptions {
+            expected_bucket_incarnation_id: fence.expected_bucket_incarnation,
             no_lock: true,
             http_preconditions: Some(HTTPPreconditions {
                 if_match: Some(expected_etag.to_string()),
@@ -2806,9 +2612,7 @@ where
         fence: &TableCatalogObjectMutationFence,
     ) -> TableCatalogStoreResult<()> {
         if expected_incarnation_id.is_nil() {
-            return Err(TableCatalogStoreError::Invalid(
-                "cleanup requires a non-nil bucket incarnation".to_string(),
-            ));
+            return Err(error::invalid("cleanup requires a non-nil bucket incarnation"));
         }
         fence.ensure_held()?;
         self.delete_object_if_match_with_fence(bucket, object, expected_etag, Some(fence), Some(expected_incarnation_id))
@@ -2869,8 +2673,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogObjectListPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let result = self
             .store
             .clone()
@@ -2897,8 +2700,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogObjectListPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -2924,8 +2726,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -2956,8 +2757,7 @@ where
         start_after: Option<&str>,
         limit: NonZeroUsize,
     ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
-        let max_keys = i32::try_from(limit.get())
-            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let max_keys = i32::try_from(limit.get()).map_err(|_| error::invalid("catalog page size exceeds storage API range"))?;
         let page = self
             .store
             .clone()
@@ -3323,7 +3123,7 @@ impl VectorCatalogEntry {
         let definition = entry
             .vector_index_definition
             .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector v3 entry has no Index definition".into()))?;
+            .ok_or_else(|| error::invalid("Vector v3 entry has no Index definition"))?;
         Ok(Self { head, definition, entry })
     }
     pub fn head(&self) -> &CatalogHead {
@@ -3337,11 +3137,11 @@ impl VectorCatalogEntry {
             .entry
             .created_at
             .as_deref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector entry has no creation time".into()))?;
+            .ok_or_else(|| error::invalid("Vector entry has no creation time"))?;
         let timestamp = OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-            .map_err(|_| TableCatalogStoreError::Invalid("Vector entry creation time is invalid".into()))?;
+            .map_err(|_| error::invalid("Vector entry creation time is invalid"))?;
         if timestamp.offset() != time::UtcOffset::UTC {
-            return Err(TableCatalogStoreError::Invalid("Vector entry creation time is not UTC".into()));
+            return Err(error::invalid("Vector entry creation time is not UTC"));
         }
         Ok(timestamp)
     }
@@ -3372,7 +3172,7 @@ impl VectorIndexCreateReservation {
         let planned_manifest = CatalogMetadataRef::try_from(&intent.planned_manifest)?;
         let initialization_payload = base64_simd::STANDARD
             .decode_to_vec(intent.initialization_payload_base64.as_bytes())
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid reserved initialization payload".into()))?;
+            .map_err(|_| error::invalid("invalid reserved initialization payload"))?;
         Ok(Self {
             intent,
             expected_head,
