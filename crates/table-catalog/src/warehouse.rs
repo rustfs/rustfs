@@ -89,6 +89,14 @@ pub fn table_warehouse_object_prefix(entry: &TableEntry) -> TableCatalogStoreRes
     table_warehouse_object_prefix_from_location(&entry.table_bucket, &entry.warehouse_location)
 }
 
+impl TableEntry {
+    /// A purge hides the table immediately, but keeps the warehouse reserved
+    /// for authorization and retries until the final catalog deletion.
+    pub(crate) fn reserves_warehouse(&self) -> bool {
+        self.state == TableCatalogEntryState::Active || (self.state == TableCatalogEntryState::Deleting && self.purge.is_some())
+    }
+}
+
 pub fn table_warehouse_index_entry(entry: &TableEntry) -> TableCatalogStoreResult<TableWarehouseIndexEntry> {
     Ok(TableWarehouseIndexEntry {
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -97,7 +105,11 @@ pub fn table_warehouse_index_entry(entry: &TableEntry) -> TableCatalogStoreResul
         table: entry.table.clone(),
         table_id: entry.table_id.clone(),
         warehouse_object_prefix: table_warehouse_object_prefix(entry)?,
-        state: entry.state.clone(),
+        state: if entry.reserves_warehouse() {
+            TableCatalogEntryState::Active
+        } else {
+            entry.state.clone()
+        },
     })
 }
 

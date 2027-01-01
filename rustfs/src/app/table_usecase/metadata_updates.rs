@@ -269,6 +269,7 @@ pub(crate) fn table_entry_from_register_request(
 
     let table_id = Uuid::new_v4().to_string();
     Ok(crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -306,6 +307,7 @@ pub(crate) fn table_entry_from_import_request(
 
     let table_id = Uuid::new_v4().to_string();
     Ok(crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -369,6 +371,7 @@ pub(crate) fn table_entry_from_create_table_request(
         .map_err(catalog_store_error)?;
 
     let entry = crate::table_catalog::TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,

@@ -1211,6 +1211,7 @@ mod tests {
                 LanceManifestAdapter::new(store.clone(), objects.clone(), access.clone(), name.clone(), index.clone(), limits)
                     .expect("Lance catalog adapter");
             let mut entry = TableEntry {
+                purge: None,
                 vector_head_binding: None,
                 vector_index_definition: None,
                 vector_maintenance_binding: None,
@@ -1910,6 +1911,7 @@ mod managed_bridge_tests {
             updated_at: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,
+            purge: None,
             vector_head_binding: None,
         };
         let initial = adapter

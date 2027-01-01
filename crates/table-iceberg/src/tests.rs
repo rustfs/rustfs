@@ -1809,6 +1809,7 @@ fn catalog_entry_structures_serialize_stable_fields() {
     let table = TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "analytics".to_string(),
@@ -1869,6 +1870,7 @@ fn catalog_entry_deserialization_rejects_unknown_fields() {
     let table = TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "analytics".to_string(),
@@ -3099,6 +3101,7 @@ async fn snapshot_validation_bounds_changed_statistics_object_fanout() {
     let entry = TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
@@ -3163,6 +3166,7 @@ async fn snapshot_validation_bounds_changed_statistics_object_bytes() {
     let entry = TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
@@ -3677,6 +3681,7 @@ async fn iceberg_snapshot_graph_rejects_unknown_partition_specs() {
     let entry = TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),

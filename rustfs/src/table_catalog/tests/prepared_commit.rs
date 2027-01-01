@@ -133,6 +133,7 @@ async fn prepared_fixture() -> PreparedFixture {
         updated_at: None,
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &initial, &initial_descriptor).unwrap()),
     };
     store.create_table(entry.clone()).await.unwrap();
@@ -1178,6 +1179,7 @@ async fn native_vector_delete_child_at(
             effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
             tags: BTreeMap::new(),
         }),
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &metadata, &descriptor).unwrap()),
     };
     let backend = EcStoreTableCatalogObjectBackend::new_with_managed_candidate_reader(fixture.storage.clone(), objects);

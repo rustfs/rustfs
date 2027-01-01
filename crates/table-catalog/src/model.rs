@@ -224,6 +224,20 @@ pub fn synthetic_namespace_entry(table_bucket: &str, namespace: &Namespace) -> N
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePurgeObject {
+    pub etag: String,
+    pub body_revision: uuid::Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePurgeInventory {
+    pub bucket_incarnation: uuid::Uuid,
+    pub objects: BTreeMap<String, TablePurgeObject>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableEntry {
@@ -250,6 +264,9 @@ pub struct TableEntry {
     pub properties: BTreeMap<String, String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Frozen object identities only while an explicit Iceberg purge is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge: Option<TablePurgeInventory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2749,6 +2766,8 @@ impl<'de> Deserialize<'de> for TableEntry {
             vector_index_definition: Option<VectorIndexDefinitionV1>,
             #[serde(default, deserialize_with = "deserialize_present_maintenance_binding")]
             vector_maintenance_binding: Option<VectorMaintenanceBindingV1>,
+            #[serde(default)]
+            purge: Option<TablePurgeInventory>,
         }
         impl Fields {
             fn finish<E: serde::de::Error>(self, object: bool) -> Result<TableEntry, E> {
@@ -2766,6 +2785,7 @@ impl<'de> Deserialize<'de> for TableEntry {
                     return Err(E::custom("Vector maintenance binding does not match entry version"));
                 }
                 Ok(TableEntry {
+                    purge: self.purge,
                     vector_head_binding: self.vector_head_binding.map(|binding| binding.into_binding()),
                     vector_index_definition: self.vector_index_definition,
                     vector_maintenance_binding: self.vector_maintenance_binding,
@@ -3559,6 +3579,11 @@ pub enum RestMutationRejectionKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum RestMutationReceiptOutcome {
+    /// A destructive retry may only resume the original table, even if the final
+    /// successful response could not be recorded after the name was released.
+    Purging {
+        table_id: String,
+    },
     Payload {
         body: serde_json::Value,
     },
@@ -3626,6 +3651,9 @@ impl RestMutationIdempotencyReceipt {
             return Err(error::invalid(
                 "REST idempotency receipt fingerprint must be a 64-character lowercase hex SHA-256",
             ));
+        }
+        if matches!(&self.outcome, RestMutationReceiptOutcome::Purging { table_id } if table_id.is_empty()) {
+            return Err(TableCatalogStoreError::Invalid("missing purge table identity".into()));
         }
         if self.expires_at_unix_secs < self.created_at_unix_secs {
             return Err(error::invalid("REST idempotency receipt expiration precedes creation timestamp"));
