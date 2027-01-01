@@ -4440,10 +4440,11 @@ fn topology_stamp(updated_at: OffsetDateTime) -> String {
 }
 
 /// What to apply of a final record that a reconcile pass of the site that ran an add sends. That site can have missed what
-/// has happened here since the join. The join has brought every member, so one that is missing has been removed since, and
-/// nothing is applied. If this site still has the topology of the join, which is the one of `added_at`, it takes the record
-/// as it is. Otherwise anything in the record, the name as well, can be older than an edit, and it only closes a sync state
-/// that is still open.
+/// has happened here since the join. A join that this site applied has brought every member, so one that is missing has been
+/// removed since, and nothing is applied. A site that refused the join can lack the new member as well. Nothing tells the two
+/// cases apart here, so that site needs another add. If this site still has the topology of the join, which is the one of
+/// `added_at`, it takes the record as it is. Otherwise anything in the record, the name as well, can be older than an edit,
+/// and it only closes a sync state that is still open.
 fn resumed_final_record(state: &SiteReplicationState, incoming: PeerInfo, added_at: &str) -> Option<PeerInfo> {
     let known = state.peers.get(&incoming.deployment_id)?;
     if state.updated_at.map(topology_stamp).as_deref() == Some(added_at) {
