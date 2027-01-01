@@ -9429,24 +9429,27 @@ impl Operation for SRPeerRemoveHandler {
             .and_then(|stamp| stamp.parse::<i128>().ok())
             .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
+        let admitted_at = load_site_replication_state().await?.updated_at;
         // The fence can outlast the wait of the sender, and the removal would end with the connection. While a
         // site that does not answer slows down every bucket change here, each attempt could end like that.
-        tokio::spawn(Self::remove(remove_req, remove_id_valid, remove_at))
+        tokio::spawn(Self::remove(remove_req, remove_id_valid, remove_at, admitted_at))
             .await
             .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("the removal stopped: {err}")))?
     }
 }
 
 impl SRPeerRemoveHandler {
+    /// `admitted_at` is the time of the topology that the request found.
     async fn remove(
         remove_req: SRRemoveReq,
         remove_id_valid: bool,
         remove_at: Option<OffsetDateTime>,
+        admitted_at: Option<OffsetDateTime>,
     ) -> S3Result<AdminResponse> {
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let bucket_mutations = acquire_bucket_mutation_fence().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-        let removed_deployment_ids = update_site_replication_topology(move |state| {
+        let removed_deployment_ids = update_site_replication_topology_when_changed(move |state| {
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "legacy peer removal cannot cross a durable decommission"));
             }
@@ -9464,11 +9467,22 @@ impl SRPeerRemoveHandler {
             }
 
             let removed_deployment_ids = removed_deployment_ids_for_remove_req(state, &remove_req);
+            // The sender can have given up during the wait. Another node then can have applied its next attempt
+            // and a later add of the same site, which this request must not undo.
+            if state.updated_at != admitted_at {
+                if removed_deployment_ids.is_empty() {
+                    return Ok(StateCommit::Unchanged(removed_deployment_ids));
+                }
+                return Err(s3_error!(
+                    OperationAborted,
+                    "the site replication group changed while the removal waited, try the removal again"
+                ));
+            }
             *state = remove_sites(std::mem::take(state), remove_req);
             if state.removal_v2_fence.is_some() {
                 state.updated_at = remove_at;
             }
-            Ok(removed_deployment_ids)
+            Ok(StateCommit::Changed(removed_deployment_ids))
         })
         .await?;
         drop(bucket_mutations);

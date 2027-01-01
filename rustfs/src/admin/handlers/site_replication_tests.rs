@@ -665,6 +665,32 @@ async fn begin_bucket_deletion_on_another_node() -> (tokio::sync::oneshot::Sende
     (finish, deletion)
 }
 
+/// Lets the removal run until it waits for the deletion of [`begin_bucket_deletion_on_another_node`].
+async fn poll_removal_until_it_waits(removal: &mut (impl Future<Output = S3Result<AdminResponse>> + Unpin)) {
+    let begun = || SiteReplicationLifecycleGuard::try_acquire().is_none();
+    for _ in 0..100 {
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut *removal).await.is_err());
+        if begun() {
+            break;
+        }
+    }
+    assert!(begun(), "the removal waits for the deletion");
+}
+
+/// The removal of another site, as another node of this site applies it.
+async fn remove_third_site_on_another_node() {
+    update_site_replication_topology(|state| {
+        let removal = SRRemoveReq {
+            site_names: vec!["site-c".to_string()],
+            ..Default::default()
+        };
+        *state = remove_sites(std::mem::take(state), removal);
+        Ok(())
+    })
+    .await
+    .expect("removal on another node");
+}
+
 /// The removal keeps the shared credentials and leaves the other sites in an enabled group, so only the
 /// origin tells that the deletion comes from a site that has left.
 #[tokio::test]
@@ -684,16 +710,7 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
         let bucket = format!("sender-left-{operation}");
         let options = MakeBucketOptions::default();
         store.make_bucket(&bucket, &options).await.expect("bucket");
-        update_site_replication_topology(|state| {
-            let removal = SRRemoveReq {
-                site_names: vec!["site-c".to_string()],
-                ..Default::default()
-            };
-            *state = remove_sites(std::mem::take(state), removal);
-            Ok(())
-        })
-        .await
-        .expect("another site has removed the sender");
+        remove_third_site_on_another_node().await;
 
         let err = deletion(operation, &bucket, Some(SITE_C_ID))
             .await
@@ -786,20 +803,39 @@ async fn a_removal_goes_on_when_its_sender_stops_waiting() {
     let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
     let handler = SRPeerRemoveHandler {};
     let mut removal = handler.call(third_site_removal(&credentials), Params::new());
-    let begun = || SiteReplicationLifecycleGuard::try_acquire().is_none();
-    for _ in 0..100 {
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut removal).await.is_err());
-        if begun() {
-            break;
-        }
-    }
-    assert!(begun(), "the removal waits for the deletion");
+    poll_removal_until_it_waits(&mut removal).await;
     drop(removal);
 
     let _ = finish.send(());
     deletion.await.expect("deletion task");
     let _ended = SiteReplicationLifecycleGuard::acquire().await.expect("the removal ends");
     assert!(!third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The next attempt of the sender reaches another node, which does not wait for this one. Without a later add the
+/// site is gone as requested, and the sender must not see a failure.
+#[tokio::test]
+#[serial]
+async fn a_removal_that_waited_does_not_undo_a_later_add() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    for added_again in [false, true] {
+        add_third_site_to_the_group().await;
+        let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
+        let handler = SRPeerRemoveHandler {};
+        let mut removal = handler.call(third_site_removal(&credentials), Params::new());
+        poll_removal_until_it_waits(&mut removal).await;
+        remove_third_site_on_another_node().await;
+        if added_again {
+            add_third_site_to_the_group().await;
+        }
+
+        let _ = finish.send(());
+        deletion.await.expect("deletion task");
+        let refused = removal.await.err().map(|err| err.code().clone());
+        assert_eq!(refused, added_again.then_some(S3ErrorCode::OperationAborted));
+        assert_eq!(third_site_is_member().await, added_again);
+    }
     clear_seeded_state().await;
 }
 
