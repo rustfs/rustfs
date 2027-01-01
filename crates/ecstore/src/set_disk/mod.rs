@@ -144,7 +144,6 @@ use rustfs_lock::LockClient;
 #[cfg(test)]
 use rustfs_lock::LockManager;
 use rustfs_lock::distributed_lock::same_write_voters;
-use rustfs_lock::fast_lock::types::LockResult;
 use rustfs_lock::{FastLockGuard, NamespaceLock, NamespaceLockGuard, NamespaceLockWrapper, ObjectKey};
 use rustfs_madmin::heal_commands::{HealDriveInfo, HealResultItem, Infos};
 use rustfs_object_capacity::capacity_scope::{
