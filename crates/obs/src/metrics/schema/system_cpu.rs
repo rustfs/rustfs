@@ -18,59 +18,50 @@ use crate::node_identity::SERVER_LABEL;
 use crate::{MetricName, subsystems};
 
 metric_descriptors! {
-    subsystems::SYSTEM_CPU;
+    subsystems::SYSTEM_CPU, &[SERVER_LABEL];
 
     SYS_CPU_AVG_IDLE_MD = new_gauge_md(
         MetricName::SysCPUAvgIdle,
         "Average CPU idle time",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_AVG_IOWAIT_MD = new_gauge_md(
         MetricName::SysCPUAvgIOWait,
         "Average CPU IOWait time",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_LOAD_MD = new_gauge_md(
         MetricName::SysCPULoad,
         "CPU load average 1min",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_LOAD_PERC_MD = new_gauge_md(
         MetricName::SysCPULoadPerc,
         "CPU load average 1min (percentage)",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_USAGE_PERC_MD = new_gauge_md(
         "usage_perc",
         "Total CPU usage percentage across all measured CPU time categories",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_NICE_MD = new_gauge_md(
         MetricName::SysCPUNice,
         "CPU nice time",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_STEAL_MD = new_gauge_md(
         MetricName::SysCPUSteal,
         "CPU steal time",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_SYSTEM_MD = new_gauge_md(
         MetricName::SysCPUSystem,
         "CPU system time",
-        &[SERVER_LABEL],
     );
 
     SYS_CPU_USER_MD = new_gauge_md(
         MetricName::SysCPUUser,
         "CPU user time",
-        &[SERVER_LABEL],
     );
 }

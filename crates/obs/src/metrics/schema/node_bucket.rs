@@ -17,27 +17,24 @@ use crate::MetricSubsystem;
 const BUCKET_LABEL: &str = "bucket";
 
 metric_descriptors! {
-    MetricSubsystem::new("/bucket/usage");
+    MetricSubsystem::new("/bucket/usage"), &[BUCKET_LABEL];
 
     /// Cluster-wide logical bytes used by the bucket.
     BUCKET_USAGE_BYTES_MD = new_gauge_md(
         "usage_bytes",
         "Cluster-wide logical bytes used by the bucket",
-        &[BUCKET_LABEL],
     );
 
     /// Cluster-wide logical object count in the bucket.
     BUCKET_OBJECTS_TOTAL_MD = new_gauge_md(
         "objects_total",
         "Cluster-wide logical object count in the bucket",
-        &[BUCKET_LABEL],
     );
 
     /// Quota limit in bytes for the bucket
     BUCKET_QUOTA_BYTES_MD = new_gauge_md(
         "quota_bytes",
         "Quota limit in bytes for the bucket",
-        &[BUCKET_LABEL],
     );
 }
 

@@ -15,23 +15,20 @@
 use crate::{MetricName, subsystems};
 
 metric_descriptors! {
-    subsystems::CLUSTER_HEALTH;
+    subsystems::CLUSTER_HEALTH, &[];
 
     HEALTH_DRIVES_OFFLINE_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesOfflineCount,
         "Count of offline drives in the cluster",
-        &[],
     );
 
     HEALTH_DRIVES_ONLINE_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesOnlineCount,
         "Count of online drives in the cluster",
-        &[],
     );
 
     HEALTH_DRIVES_COUNT_MD = new_gauge_md(
         MetricName::HealthDrivesCount,
         "Count of all drives in the cluster",
-        &[],
     );
 }
