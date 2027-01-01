@@ -8189,7 +8189,7 @@ fn recorded_site_resync(bucket: &str, arn: &str) -> SRResyncOpStatus {
 }
 
 /// Runs `operation` while the saved resync state of `bucket` is locked, so that it can neither be read nor written.
-async fn with_locked_site_resync_state<T: Send + 'static>(
+pub(super) async fn with_locked_site_resync_state<T: Send + 'static>(
     env: &rustfs_test_utils::TestECStoreEnv,
     bucket: &str,
     operation: impl Future<Output = T> + Send + 'static,

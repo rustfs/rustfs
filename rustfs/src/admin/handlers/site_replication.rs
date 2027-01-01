@@ -6300,6 +6300,37 @@ fn settle_site_bucket_resync_start(started: ResyncBucketStatus, resync_id: &str)
     })
 }
 
+/// Settles a cancel for a caller that never comes back to an open bucket. The run ends in its saved state, which needs no
+/// lock on the bucket metadata and is where the node at work looks for a cancel. The bucket target may still name the run
+/// then, but a run that has ended is not taken over and keeps no later one from starting. The bucket stays as it is if the
+/// saved state cannot be changed yet.
+fn settle_site_bucket_resync_cancel(mut bucket: ResyncBucketStatus, resync_id: &str) -> BoxFuture<'_, ResyncBucketStatus> {
+    Box::pin(async move {
+        if !matches!(bucket.status.as_str(), "pending" | "running" | "started") {
+            return bucket;
+        }
+        let Some(pool) = current_replication_pool_handle() else {
+            return bucket;
+        };
+        let opts = replication::resync_opts(&bucket.bucket, bucket.target_arn.clone(), resync_id, None);
+        match pool.cancel_bucket_resync(opts).await {
+            Err(err) if site_bucket_resync_error_can_pass(&err) => return bucket,
+            Err(err) if replication::resync_start_conflict_id(&err).is_none() => {
+                bucket.status = "failed".to_string();
+                bucket.err_detail = summarize_peer_error_detail(&err.to_string());
+            }
+            // A conflict names another saved run. This one was never admitted then, or has been replaced.
+            _ => {
+                bucket.status = "canceled".to_string();
+                bucket.err_detail.clear();
+            }
+        }
+        bucket.updated_at = Some(OffsetDateTime::now_utc());
+        bucket.completed_at = bucket.updated_at;
+        bucket
+    })
+}
+
 /// Starts the run `resync_id` of a bucket, or goes on with it. See [`unfinished_site_bucket_resync`] for what is left of
 /// a start that fails.
 fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id: &'a str) -> BoxFuture<'a, ResyncBucketStatus> {

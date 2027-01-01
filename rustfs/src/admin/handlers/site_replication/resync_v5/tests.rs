@@ -4,7 +4,7 @@
 use super::*;
 use crate::admin::handlers::site_replication::{
     cancel_site_bucket_resync,
-    tests::{admitted_site_resync_run, saved_site_resync_run, site_resync_env},
+    tests::{admitted_site_resync_run, saved_site_resync_run, site_resync_env, with_locked_site_resync_state},
 };
 use crate::admin::storage_api::bucket::{metadata_sys::acquire_bucket_metadata_transaction_lock, replication::ResyncStatusType};
 use crate::site_replication::{PendingRotation, save_site_replication_state};
@@ -33,6 +33,20 @@ fn fixture() -> SRResyncOpStatus {
     };
     summarize_site_resync_status(&mut status, OffsetDateTime::UNIX_EPOCH);
     status
+}
+
+/// The state of a site without peers is only kept while something else is pending.
+async fn save_site_state_without_peers() {
+    save_site_replication_state(&SiteReplicationState {
+        pending_rotation: Some(PendingRotation {
+            id: "rotation".to_owned(),
+            access_key: "svc-account".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .expect("seed the site state");
 }
 
 /// Saves `status` as the site resync from `local` to the site `remote`.
@@ -206,17 +220,7 @@ async fn request_admission_survives_reopen_and_never_overwrites_another_claim() 
 async fn a_bucket_that_cannot_be_started_at_the_create_does_not_keep_the_run_open() {
     let scenario = Box::pin(async {
         let env = site_resync_env("site_resync_v5_not_started").await;
-        // The state of a site without peers is only kept while something else is pending.
-        save_site_replication_state(&SiteReplicationState {
-            pending_rotation: Some(PendingRotation {
-                id: "rotation".to_owned(),
-                access_key: "svc-account".to_owned(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-        .expect("seed the site state");
+        save_site_state_without_peers().await;
         let bucket = "locked-at-the-create";
         let arn = admitted_site_resync_run(&env, bucket, "previous").await;
         let previous = cancel_site_bucket_resync(bucket, &arn, "previous").await;
@@ -254,6 +258,78 @@ async fn a_bucket_that_cannot_be_started_at_the_create_does_not_keep_the_run_ope
         assert_eq!(plan.status.state, "failed");
         let recorded = load_site_replication_state().await.expect("read the site state");
         assert_eq!(recorded.resync_status["remote"].state, "failed");
+    });
+    temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
+}
+
+/// The metadata of a bucket can be locked at the moment of the cancel. Nothing in this API comes back to it, so the run has
+/// to end in the saved state, where the node that works on it looks. Only if that is locked as well can the bucket wait for
+/// another cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_cancel_ends_the_saved_run_of_a_bucket_whose_metadata_is_locked() {
+    let scenario = Box::pin(async {
+        let env = site_resync_env("site_resync_v5_cancel_locked").await;
+        save_site_state_without_peers().await;
+        let mut plan = Plan {
+            peer: "remote".to_owned(),
+            previous: [0; 32],
+            status: fixture(),
+        };
+        plan.status.op_type = SITE_REPL_RESYNC_CANCEL.to_owned();
+        let run = plan.status.resync_id.clone();
+        let recorded = plan.status.buckets.remove(0);
+        for (bucket, saved) in [
+            ("admitted-run", run.as_str()),
+            ("never-admitted-run", "previous"),
+            ("replaced-run", "another"),
+            ("locked-saved-run", run.as_str()),
+        ] {
+            let target_arn = admitted_site_resync_run(&env, bucket, saved).await;
+            plan.status.buckets.push(ResyncBucketStatus {
+                bucket: bucket.to_owned(),
+                target_arn,
+                ..recorded.clone()
+            });
+        }
+        let arns: Vec<_> = plan.status.buckets.iter().map(|bucket| bucket.target_arn.clone()).collect();
+        let previous = cancel_site_bucket_resync("never-admitted-run", &arns[1], "previous").await;
+        assert_eq!(previous.status, "canceled", "{}", previous.err_detail);
+
+        let mut locks = Vec::new();
+        for bucket in ["admitted-run", "never-admitted-run", "replaced-run"] {
+            let lock = acquire_bucket_metadata_transaction_lock(bucket)
+                .await
+                .expect("lock the bucket metadata");
+            locks.push(lock);
+        }
+        let plan = with_locked_site_resync_state(&env, "locked-saved-run", drive(env.ecstore.clone(), plan)).await;
+        drop(locks);
+        let (ended, open) = plan.status.buckets.split_at(3);
+        for bucket in ended {
+            assert_eq!(bucket.status, "canceled", "{}: {}", bucket.bucket, bucket.err_detail);
+            assert!(bucket.err_detail.is_empty(), "{}: {}", bucket.bucket, bucket.err_detail);
+            assert!(bucket.completed_at.is_some(), "{}", bucket.bucket);
+        }
+        assert_eq!(open[0].status, "running");
+        assert!(!open[0].err_detail.is_empty());
+        assert!(open[0].completed_at.is_none());
+        assert_eq!(plan.status.state, "canceling");
+        for (bucket, arn, id, state) in [
+            ("admitted-run", &arns[0], run.as_str(), ResyncStatusType::ResyncCanceled),
+            ("replaced-run", &arns[2], "another", ResyncStatusType::ResyncPending),
+            ("locked-saved-run", &arns[3], run.as_str(), ResyncStatusType::ResyncPending),
+        ] {
+            let saved = saved_site_resync_run(bucket, arn).await;
+            assert_eq!(saved.resync_id, id, "{bucket}");
+            assert_eq!(saved.resync_status, state, "{bucket}");
+        }
+
+        let plan = drive(env.ecstore.clone(), plan).await;
+        assert_eq!(plan.status.buckets[3].status, "canceled", "{}", plan.status.buckets[3].err_detail);
+        assert_eq!(plan.status.state, "canceled");
+        let saved = saved_site_resync_run("locked-saved-run", &arns[3]).await;
+        assert_eq!(saved.resync_status, ResyncStatusType::ResyncCanceled);
     });
     temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
 }
