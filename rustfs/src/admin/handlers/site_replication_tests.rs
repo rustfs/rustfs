@@ -6361,6 +6361,11 @@ fn test_removed_deployment_ids_for_remove_req_uses_pre_remove_state() {
     );
 }
 
+/// Ids as sites give them to themselves, in the order of the names. Under another kind of id a removal goes by the name.
+const REAL_ID_A: &str = "1f6c2b9e-40d7-4a83-9c15-7e0b58d3a264";
+const REAL_ID_B: &str = "6b03e8d1-95fa-4c2e-8a47-d1f92c60b73e";
+const REAL_ID_C: &str = "b8d54f07-2e61-4396-a0fb-395c7ae81d42";
+
 /// The peers may know a site by other names than the sender, and one of them may have the name that
 /// another site had before.
 #[test]
@@ -6374,7 +6379,7 @@ fn a_removal_sent_to_a_peer_goes_by_deployment_not_by_name() {
     };
     let state = SiteReplicationState {
         name: "a".to_string(),
-        peers: BTreeMap::from([site("a-dep", "a"), site("b-dep", "old-b"), site("c-dep", "c")]),
+        peers: BTreeMap::from([site(REAL_ID_A, "a"), site(REAL_ID_B, "old-b"), site(REAL_ID_C, "c")]),
         ..Default::default()
     };
     let removed = |names: &[&str], ids: &[&str], local_id: &str| {
@@ -6390,15 +6395,18 @@ fn a_removal_sent_to_a_peer_goes_by_deployment_not_by_name() {
 
     // The rename of B did not get here.
     assert_eq!(
-        removed(&["new-b"], &["b-dep"], "a-dep"),
-        (1, vec!["a-dep".to_string(), "c-dep".to_string()])
+        removed(&["new-b"], &[REAL_ID_B], REAL_ID_A),
+        (1, vec![REAL_ID_A.to_string(), REAL_ID_C.to_string()])
     );
     // The sender knows B as "a". This site is not the one that leaves.
-    assert_eq!(removed(&["a"], &["b-dep"], "a-dep"), (1, vec!["a-dep".to_string(), "c-dep".to_string()]));
+    assert_eq!(
+        removed(&["a"], &[REAL_ID_B], REAL_ID_A),
+        (1, vec![REAL_ID_A.to_string(), REAL_ID_C.to_string()])
+    );
     // This site leaves, whatever it is called.
-    assert_eq!(removed(&["new-a"], &["a-dep"], "a-dep"), (3, vec![]));
+    assert_eq!(removed(&["new-a"], &[REAL_ID_A], REAL_ID_A), (3, vec![]));
     // An older sender gives the names only.
-    assert_eq!(removed(&["c"], &[], "a-dep"), (1, vec!["a-dep".to_string(), "b-dep".to_string()]));
+    assert_eq!(removed(&["c"], &[], REAL_ID_A), (1, vec![REAL_ID_A.to_string(), REAL_ID_B.to_string()]));
 }
 
 /// Stores a group of this site, called "a", with "b" and "c".
@@ -6411,13 +6419,13 @@ async fn seed_three_site_group() {
         };
         (id, peer)
     };
-    let local_id = current_deployment_id().unwrap_or_else(|| "a-dep".to_string());
+    let local_id = current_deployment_id().unwrap_or_else(|| REAL_ID_A.to_string());
     save_site_replication_state(&SiteReplicationState {
         name: "a".to_string(),
         peers: BTreeMap::from([
             site(local_id, "a"),
-            site("b-dep".to_string(), "b"),
-            site("c-dep".to_string(), "c"),
+            site(REAL_ID_B.to_string(), "b"),
+            site(REAL_ID_C.to_string(), "c"),
         ]),
         ..Default::default()
     })
@@ -6448,7 +6456,7 @@ fn durable_iam_state_an_operator_removes_sites_by_name_only() {
         seed_three_site_group().await;
         let path = "/rustfs/admin/v3/site-replication/remove";
 
-        for id in ["c-dep", "unknown-dep"] {
+        for id in [REAL_ID_C, "unknown-dep"] {
             let body = serde_json::json!({"sites": ["b"], "removedDeploymentIDs": [id]});
             let err = SiteReplicationRemoveHandler {}
                 .call(removal_request(path, body), Params::new())
@@ -6470,9 +6478,43 @@ fn durable_iam_state_an_operator_removes_sites_by_name_only() {
         assert_eq!(pending.req.site_names, ["b"]);
         assert_eq!(
             pending.req.removed_deployment_ids,
-            ["b-dep"],
+            [REAL_ID_B],
             "the peers get the id that belongs to the name"
         );
+        clear_seeded_state().await;
+    });
+}
+
+/// An id that only this site knows would hide the name from the peers. They would confirm the removal and keep the member.
+#[test]
+#[serial]
+fn durable_iam_state_a_removal_gives_the_peers_no_derived_id() {
+    crate::app::gating_test_env::run_large_stack_test("site-remove-derived-id", || async {
+        for id in derived_ids("https://c.example:9000") {
+            seed_three_site_group().await;
+            let stored_id = id.clone();
+            update_site_replication_state(move |state| {
+                let mut listed = state.peers.remove(REAL_ID_C).expect("seeded site");
+                listed.deployment_id = stored_id.clone();
+                state.peers.insert(stored_id, listed);
+                Ok(())
+            })
+            .await
+            .expect("list c under a derived id");
+
+            SiteReplicationRemoveHandler {}
+                .call(
+                    removal_request("/rustfs/admin/v3/site-replication/remove", serde_json::json!({"sites": ["c"]})),
+                    Params::new(),
+                )
+                .await
+                .expect("remove a site by its name");
+            assert_eq!(stored_site_names().await, ["a", "b"], "{id}");
+            let state = load_site_replication_state().await.expect("reload state");
+            let sent = state.pending_remove.expect("no peer has confirmed the removal").req;
+            assert_eq!(sent.site_names, ["c"], "{id}");
+            assert_eq!(sent.removed_deployment_ids, Vec::<String>::new(), "{id}");
+        }
         clear_seeded_state().await;
     });
 }
@@ -6483,7 +6525,7 @@ fn durable_iam_state_an_operator_removes_sites_by_name_only() {
 fn durable_iam_state_a_peer_removes_sites_by_deployment_id() {
     crate::app::gating_test_env::run_large_stack_test("site-remove-peer-ids", || async {
         seed_three_site_group().await;
-        let body = serde_json::json!({"requestingDepID": "b-dep", "sites": ["b"], "removedDeploymentIDs": ["c-dep"]});
+        let body = serde_json::json!({"requestingDepID": REAL_ID_B, "sites": ["b"], "removedDeploymentIDs": [REAL_ID_C]});
         SRPeerRemoveHandler {}
             .call(removal_request("/rustfs/admin/v3/site-replication/peer/remove", body), Params::new())
             .await
@@ -6495,38 +6537,49 @@ fn durable_iam_state_a_peer_removes_sites_by_deployment_id() {
     });
 }
 
+/// The ids under which a state file of an early version can list the site at `endpoint`: made up from this endpoint, or from
+/// the one that it had before an edit, or, up to 1.0.0-rc.3, a hash that is no UUID.
+fn derived_ids(endpoint: &str) -> [String; 3] {
+    [
+        deployment_id_for_endpoint(endpoint),
+        deployment_id_for_endpoint("https://before-an-edit.example.com"),
+        "0f3c9a51e7d2b864".to_string(),
+    ]
+}
+
 /// A state file of an early version lists the peers under ids that it made up from their endpoints.
 #[test]
 fn a_removal_finds_a_peer_that_is_stored_under_a_derived_id() {
-    let mut derived = peer("b", "https://b.example.com");
-    derived.deployment_id = deployment_id_for_endpoint(&derived.endpoint);
-    let state = SiteReplicationState {
-        name: "a".to_string(),
-        peers: BTreeMap::from([
-            (
-                "a-dep".to_string(),
-                PeerInfo {
-                    deployment_id: "a-dep".to_string(),
-                    ..peer("a", "https://a.example.com")
-                },
-            ),
-            (derived.deployment_id.clone(), derived.clone()),
-        ]),
-        ..Default::default()
-    };
-    let req = SRRemoveReq {
-        site_names: vec!["b".to_string()],
-        removed_deployment_ids: vec!["the-real-id-of-b".to_string()],
-        ..Default::default()
-    };
-    let removed = removed_deployment_ids_for_remove_req(&state, &req, Some("a-dep"));
-    assert!(removed.contains(&derived.deployment_id));
-    assert!(removed.contains("the-real-id-of-b"), "its buckets may refer to it by that");
-    assert!(
-        !remove_sites(state, req, Some("a-dep"))
-            .peers
-            .contains_key(&derived.deployment_id)
-    );
+    let listed = peer("b", "https://b.example.com");
+    for derived_id in derived_ids(&listed.endpoint) {
+        let derived = PeerInfo {
+            deployment_id: derived_id.clone(),
+            ..listed.clone()
+        };
+        let state = SiteReplicationState {
+            name: "a".to_string(),
+            peers: BTreeMap::from([
+                (
+                    REAL_ID_A.to_string(),
+                    PeerInfo {
+                        deployment_id: REAL_ID_A.to_string(),
+                        ..peer("a", "https://a.example.com")
+                    },
+                ),
+                (derived_id.clone(), derived),
+            ]),
+            ..Default::default()
+        };
+        let req = SRRemoveReq {
+            site_names: vec!["b".to_string()],
+            removed_deployment_ids: vec![REAL_ID_B.to_string()],
+            ..Default::default()
+        };
+        let removed = removed_deployment_ids_for_remove_req(&state, &req, Some(REAL_ID_A));
+        assert!(removed.contains(&derived_id), "{derived_id}");
+        assert!(removed.contains(REAL_ID_B), "its buckets may refer to it by that");
+        assert!(!remove_sites(state, req, Some(REAL_ID_A)).peers.contains_key(&derived_id), "{derived_id}");
+    }
 }
 
 /// The site that started a rotation leaves before all of the others have the new secret.

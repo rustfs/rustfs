@@ -4136,10 +4136,12 @@ fn remove_req_selects(req: &SRRemoveReq, peer: &PeerInfo) -> bool {
     }
 }
 
-/// Whether `peer` is listed under an id that was made up from its endpoint before it had joined. A state file of an
-/// early version can hold one, and no other site knows it.
+/// Whether `peer` is listed under an id that was made up from an endpoint before it had joined. A state file of an
+/// early version can hold one, and no other site knows it. Comparing the id with the endpoint is not enough: an edit of
+/// the endpoint keeps the id, and before [`deployment_id_for_endpoint`] made UUIDs the id was a plain hash. The id of a
+/// site itself is a random UUID.
 fn has_derived_deployment_id(peer: &PeerInfo) -> bool {
-    peer.deployment_id == deployment_id_for_endpoint(&peer.endpoint)
+    Uuid::parse_str(&peer.deployment_id).map_or(true, |id| id.get_version() == Some(uuid::Version::Sha1))
 }
 
 /// `local_id` is given for a request of a peer, which may know this site under a former name. The operator sees the
