@@ -13986,6 +13986,70 @@ mod tests {
 
     #[tokio::test]
     #[serial(remote_disk_recovery_probe)]
+    async fn pool_metadata_reads_reconnect_a_formatted_peer_before_the_first_cas() {
+        use crate::config::com::read_config_no_lock_preserve_empty_with_metadata_no_repair;
+        use crate::core::pools::{POOL_META_IDENTITY_NAME, POOL_META_NAME};
+
+        runtime_sources::ensure_test_rpc_secret();
+        let path = tempfile::tempdir().expect("create temporary drive");
+        std::fs::create_dir_all(path.path().join(crate::disk::RUSTFS_META_BUCKET)).expect("create metadata volume");
+        let local = Endpoint::try_from(path.path().to_str().expect("drive path")).expect("local drive endpoint");
+        let drive = crate::disk::new_disk(
+            &local,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create real drive");
+        let mut format = crate::layout::format::FormatV3::new(1, 1);
+        let disk_id = format.erasure.sets[0][0];
+        format.erasure.this = disk_id;
+        let peer = TestGrpcPeer::spawn(Bytes::from(format.to_json().expect("serialize format")), Bytes::new())
+            .await
+            .expect("bind verification peer");
+        *peer.peer.verify_disk.lock().expect("read fixture") = Some(drive);
+
+        let other = missing_read_set(&peer, format.clone()).await;
+        assert!(
+            read_config_no_lock_preserve_empty_with_metadata_no_repair(other.clone(), "pool.bin.backup")
+                .await
+                .is_err()
+        );
+        assert_eq!(peer.peer.read_all_calls(), 0, "unrelated metadata must not probe missing disks");
+        assert!(other.disks.read().await[0].is_none());
+
+        for (object, retry) in [
+            (POOL_META_NAME, false),
+            (POOL_META_IDENTITY_NAME, false),
+            (POOL_META_NAME, true),
+        ] {
+            let set = missing_read_set(&peer, format.clone()).await;
+            if retry {
+                // The peer finishes formatting between the identity and pool reads.
+                peer.peer.fail_format_reads.store(true, Ordering::Release);
+                let failed =
+                    read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), POOL_META_IDENTITY_NAME).await;
+                peer.peer.fail_format_reads.store(false, Ordering::Release);
+                assert!(failed.is_err() && set.disks.read().await[0].is_none());
+                assert!(peer.peer.read_all_calls() > 2, "the initial probe must reach the unavailable peer");
+            }
+            let probes = peer.peer.read_all_calls();
+            let result = read_config_no_lock_preserve_empty_with_metadata_no_repair(set.clone(), object).await;
+            let disk = set.disks.read().await[0]
+                .clone()
+                .expect("a formatted peer must rejoin before the CAS snapshot");
+            assert_eq!(disk.get_disk_id().await.expect("read drive identity"), Some(disk_id));
+            assert!(matches!(result, Err(crate::error::Error::ConfigNotFound)), "{object}: {result:?}");
+            assert_eq!(peer.peer.read_all_calls(), probes + 1, "validate the returning peer once");
+            disk.close().await.expect("close reconnected disk");
+        }
+        peer.stop().await;
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
     async fn missing_read_disks_reconnect_before_periodic_monitor_and_coalesce() {
         runtime_sources::ensure_test_rpc_secret();
         let mut format = crate::layout::format::FormatV3::new(1, 1);

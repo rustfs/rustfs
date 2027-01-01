@@ -1158,6 +1158,10 @@ impl SetDisks {
     /// peers become ready. Refresh those slots before taking the GET metadata
     /// snapshot, without waiting for the periodic reconnect loop.
     pub(crate) async fn get_disks_for_data_read(&self) -> Vec<Option<DiskStore>> {
+        self.get_disks_for_read_snapshot(false).await
+    }
+
+    async fn get_disks_for_read_snapshot(&self, pool_snapshot: bool) -> Vec<Option<DiskStore>> {
         {
             let disks = self.disks.read().await;
             if !disks
@@ -1170,7 +1174,8 @@ impl SetDisks {
         }
 
         let timeout = crate::disk::disk_store::get_drive_active_check_timeout();
-        let deadline = tokio::time::Instant::now()
+        let started = tokio::time::Instant::now();
+        let deadline = started
             .checked_add(timeout)
             .unwrap_or_else(|| tokio::time::sleep(timeout).deadline());
         let mut recovered = 0;
@@ -1178,7 +1183,15 @@ impl SetDisks {
             // Lock order: read_reconnect -> disks. Only this bounded probe sweep
             // holds read_reconnect across I/O; disks guards never cross I/O.
             let mut last_attempt = self.read_reconnect.lock().await;
-            if last_attempt.is_some_and(|at| at.elapsed() < crate::disk::health_state::get_drive_returning_probe_interval()) {
+            // A peer can finish formatting between successive pool metadata
+            // reads. Only share a probe that overlapped this snapshot.
+            if last_attempt.is_some_and(|at| {
+                if pool_snapshot {
+                    at >= started
+                } else {
+                    at.elapsed() < crate::disk::health_state::get_drive_returning_probe_interval()
+                }
+            }) {
                 return false;
             }
             let current = self.disks.read().await;
@@ -1941,8 +1954,12 @@ impl SetDisks {
         // A concurrent invalidation may have advanced the generation during lookup.
         let metadata_cache_generation = cache_hash.and_then(|hash| self.get_object_metadata_cache_generation_for_hash(hash));
 
-        let disks = if read_data && !is_meta_bucket {
-            self.get_disks_for_data_read().await
+        // Refresh missing remote slots before deriving a pool metadata CAS token.
+        let pool_snapshot = opts.no_lock
+            && bucket == RUSTFS_META_BUCKET
+            && matches!(object, crate::core::pools::POOL_META_NAME | crate::core::pools::POOL_META_IDENTITY_NAME);
+        let disks = if read_data && (!is_meta_bucket || pool_snapshot) {
+            self.get_disks_for_read_snapshot(pool_snapshot).await
         } else {
             self.get_disks_internal().await
         };
