@@ -7,6 +7,7 @@
 use super::{
     admin_v5::{etag_mismatch, read_json_body, read_json_body_with_validated_query},
     mutation_receipt_v5::{Admission, Request},
+    mutation_v5::RequestIdQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::parse_query,
     plugin_delegation::{authorized_owner, owner, response, storage_error},
@@ -30,12 +31,6 @@ pub(super) enum PluginDelegationV5Handler {
     Create,
     Get,
     Revoke,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreateQuery {
-    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -163,7 +158,7 @@ async fn create(req: &mut AdminRequest) -> S3Result<AdminResponse> {
     // Original-user authorization resolves IAM directly, without populating ReqInfo.
     let caller = credential_digest(&credentials);
     let user = credentials.access_key;
-    let query: CreateQuery = parse_query(req.uri().query())?;
+    let query: RequestIdQuery = parse_query(req.uri().query())?;
     let signed = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
     // Take the same durable signing snapshot as the compatible endpoint before
     // reading the request. A concurrent replacement must not inherit the grant.

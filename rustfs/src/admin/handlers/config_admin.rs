@@ -195,440 +195,221 @@ impl ConfigHistoryEntry {
     }
 }
 
+const fn optional_key(key: &'static str, type_name: &'static str, description: &'static str) -> HelpKeyMetadata {
+    HelpKeyMetadata {
+        key,
+        type_name,
+        description,
+        optional: true,
+    }
+}
+
+const fn required_key(key: &'static str, type_name: &'static str, description: &'static str) -> HelpKeyMetadata {
+    HelpKeyMetadata {
+        key,
+        type_name,
+        description,
+        optional: false,
+    }
+}
+
 const STORAGE_CLASS_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: "standard",
-        type_name: "string",
-        description: "set the parity count for default standard storage class",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: "rrs",
-        type_name: "string",
-        description: "set the parity count for reduced redundancy storage class",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: "optimize",
-        type_name: "string",
-        description: "optimize parity calculation for standard storage class, set 'capacity' for capacity optimized",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: "inline_block",
-        type_name: "string",
-        description: "set the shard size threshold considered for inline blocks",
-        optional: true,
-    },
+    optional_key("standard", "string", "set the parity count for default standard storage class"),
+    optional_key("rrs", "string", "set the parity count for reduced redundancy storage class"),
+    optional_key(
+        "optimize",
+        "string",
+        "optimize parity calculation for standard storage class, set 'capacity' for capacity optimized",
+    ),
+    optional_key("inline_block", "string", "set the shard size threshold considered for inline blocks"),
 ];
 
 const SCANNER_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: SCANNER_SPEED,
-        type_name: "fastest|fast|default|slow|slowest",
-        description: "set scanner throttling preset",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_DELAY,
-        type_name: "float",
-        description: "override scanner sleep multiplier derived from speed",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_MAX_WAIT,
-        type_name: "seconds",
-        description: "override scanner maximum sleep duration derived from speed",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_CYCLE,
-        type_name: "seconds",
-        description: "override scanner cycle interval in seconds",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_START_DELAY,
-        type_name: "seconds",
-        description: "set scanner startup delay in seconds; used as legacy cycle interval when cycle is unset",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_CYCLE_MAX_DURATION,
-        type_name: "seconds",
-        description: "cap one scanner cycle runtime in seconds, 0 disables the cap",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_CYCLE_MAX_OBJECTS,
-        type_name: "number",
-        description: "cap objects processed by one scanner cycle, 0 disables the cap",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_CYCLE_MAX_DIRECTORIES,
-        type_name: "number",
-        description: "cap directories entered by one scanner cycle, 0 disables the cap",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_BITROT_CYCLE,
-        type_name: "seconds|off",
-        description: "set periodic deep bitrot scan cycle, 0 scans deeply every cycle, off disables periodic deep scans",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_IDLE_MODE,
-        type_name: "on|off",
-        description: "enable scanner throttling sleeps between operations",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_CACHE_SAVE_TIMEOUT,
-        type_name: "seconds",
-        description: "set scanner data-usage cache save timeout in seconds",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_RECOVERY_BACKOFF_CAP,
-        type_name: "seconds",
-        description: "cap automatic scanner recovery retry waits in positive seconds",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_MAX_CONCURRENT_SET_SCANS,
-        type_name: "number",
-        description: "cap concurrent scanner set tasks, 0 uses topology defaults",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_MAX_CONCURRENT_DISK_SCANS,
-        type_name: "number",
-        description: "cap concurrent disk bucket walks per set, 0 uses disk-count defaults",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_WALKERS_PER_DISK,
-        type_name: "number",
-        description: "bucket walkers per local disk, 1 through 16; remote disks keep one walker",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_DISK_IO_BUDGET_IOPS,
-        type_name: "string",
-        description: "per-local-disk ceiling on scanner metadata operations per second: auto picks the media default, off removes the cap, a number is an explicit rate",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
-        type_name: "string",
-        description: "per-local-disk ceiling on scanner metadata bytes per second: auto picks the media default, off removes the cap, a number is an explicit rate",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_YIELD_EVERY_N_OBJECTS,
-        type_name: "number",
-        description: "yield to the async runtime after this many scanned objects, 0 disables extra object-count yields",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_ALERT_EXCESS_VERSIONS,
-        type_name: "number",
-        description: "object version count threshold for scanner alerts",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_ALERT_EXCESS_VERSION_SIZE,
-        type_name: "bytes",
-        description: "retained object version size threshold for scanner alerts",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: SCANNER_ALERT_EXCESS_FOLDERS,
-        type_name: "number",
-        description: "direct subfolder count threshold for scanner alerts",
-        optional: true,
-    },
+    optional_key(SCANNER_SPEED, "fastest|fast|default|slow|slowest", "set scanner throttling preset"),
+    optional_key(SCANNER_DELAY, "float", "override scanner sleep multiplier derived from speed"),
+    optional_key(SCANNER_MAX_WAIT, "seconds", "override scanner maximum sleep duration derived from speed"),
+    optional_key(SCANNER_CYCLE, "seconds", "override scanner cycle interval in seconds"),
+    optional_key(
+        SCANNER_START_DELAY,
+        "seconds",
+        "set scanner startup delay in seconds; used as legacy cycle interval when cycle is unset",
+    ),
+    optional_key(
+        SCANNER_CYCLE_MAX_DURATION,
+        "seconds",
+        "cap one scanner cycle runtime in seconds, 0 disables the cap",
+    ),
+    optional_key(
+        SCANNER_CYCLE_MAX_OBJECTS,
+        "number",
+        "cap objects processed by one scanner cycle, 0 disables the cap",
+    ),
+    optional_key(
+        SCANNER_CYCLE_MAX_DIRECTORIES,
+        "number",
+        "cap directories entered by one scanner cycle, 0 disables the cap",
+    ),
+    optional_key(
+        SCANNER_BITROT_CYCLE,
+        "seconds|off",
+        "set periodic deep bitrot scan cycle, 0 scans deeply every cycle, off disables periodic deep scans",
+    ),
+    optional_key(SCANNER_IDLE_MODE, "on|off", "enable scanner throttling sleeps between operations"),
+    optional_key(
+        SCANNER_CACHE_SAVE_TIMEOUT,
+        "seconds",
+        "set scanner data-usage cache save timeout in seconds",
+    ),
+    optional_key(
+        SCANNER_RECOVERY_BACKOFF_CAP,
+        "seconds",
+        "cap automatic scanner recovery retry waits in positive seconds",
+    ),
+    optional_key(
+        SCANNER_MAX_CONCURRENT_SET_SCANS,
+        "number",
+        "cap concurrent scanner set tasks, 0 uses topology defaults",
+    ),
+    optional_key(
+        SCANNER_MAX_CONCURRENT_DISK_SCANS,
+        "number",
+        "cap concurrent disk bucket walks per set, 0 uses disk-count defaults",
+    ),
+    optional_key(
+        SCANNER_WALKERS_PER_DISK,
+        "number",
+        "bucket walkers per local disk, 1 through 16; remote disks keep one walker",
+    ),
+    optional_key(
+        SCANNER_DISK_IO_BUDGET_IOPS,
+        "string",
+        "per-local-disk ceiling on scanner metadata operations per second: auto picks the media default, off removes the cap, a number is an explicit rate",
+    ),
+    optional_key(
+        SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
+        "string",
+        "per-local-disk ceiling on scanner metadata bytes per second: auto picks the media default, off removes the cap, a number is an explicit rate",
+    ),
+    optional_key(
+        SCANNER_YIELD_EVERY_N_OBJECTS,
+        "number",
+        "yield to the async runtime after this many scanned objects, 0 disables extra object-count yields",
+    ),
+    optional_key(
+        SCANNER_ALERT_EXCESS_VERSIONS,
+        "number",
+        "object version count threshold for scanner alerts",
+    ),
+    optional_key(
+        SCANNER_ALERT_EXCESS_VERSION_SIZE,
+        "bytes",
+        "retained object version size threshold for scanner alerts",
+    ),
+    optional_key(
+        SCANNER_ALERT_EXCESS_FOLDERS,
+        "number",
+        "direct subfolder count threshold for scanner alerts",
+    ),
 ];
 
-const HEAL_HELP_KEYS: &[HelpKeyMetadata] = &[HelpKeyMetadata {
-    key: HEAL_BITROT_CYCLE,
-    type_name: "seconds|off",
-    description: "set scanner-driven periodic deep bitrot scan cycle, 0 scans deeply every cycle, off disables periodic deep scans",
-    optional: true,
-}];
+const HEAL_HELP_KEYS: &[HelpKeyMetadata] = &[optional_key(
+    HEAL_BITROT_CYCLE,
+    "seconds|off",
+    "set scanner-driven periodic deep bitrot scan cycle, 0 scans deeply every cycle, off disables periodic deep scans",
+)];
 
 const OIDC_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: OIDC_CONFIG_URL,
-        type_name: "url",
-        description: "openid discovery document URL e.g. \"https://accounts.google.com/.well-known/openid-configuration\"",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: OIDC_ISSUER,
-        type_name: "url",
-        description: "expected OpenID issuer URL when it differs from config_url",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_CLIENT_ID,
-        type_name: "string",
-        description: "unique public identifier for the client application",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: OIDC_CLIENT_SECRET,
-        type_name: "string",
-        description: "secret for the client application identifier",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_SCOPES,
-        type_name: "csv",
-        description: "comma-separated list of OpenID scopes for the server",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_REDIRECT_URI,
-        type_name: "url",
-        description: "static redirect URI used when dynamic redirects are disabled",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_REDIRECT_URI_DYNAMIC,
-        type_name: "on|off",
-        description: "enable Host header based dynamic redirect URI",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_CLAIM_NAME,
-        type_name: "string",
-        description: "JWT canned policy claim name",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_CLAIM_PREFIX,
-        type_name: "string",
-        description: "prefix added to claims before policy mapping",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_ROLE_POLICY,
-        type_name: "string",
-        description: "IAM access policies mapped to this client application and identity provider",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_DISPLAY_NAME,
-        type_name: "string",
-        description: "friendly display name for this provider",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_GROUPS_CLAIM,
-        type_name: "string",
-        description: "claim name containing group memberships",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_ALLOWED_GROUPS,
-        type_name: "csv",
-        description: "comma-separated exact group values an authenticated identity must match",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_ALLOWED_GROUPS_CLAIM,
-        type_name: "string",
-        description: "claim name containing the values checked against allowed_groups (defaults to groups_claim)",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_EMAIL_CLAIM,
-        type_name: "string",
-        description: "claim name containing the user email",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: OIDC_USERNAME_CLAIM,
-        type_name: "string",
-        description: "claim name containing the username",
-        optional: true,
-    },
+    required_key(
+        OIDC_CONFIG_URL,
+        "url",
+        "openid discovery document URL e.g. \"https://accounts.google.com/.well-known/openid-configuration\"",
+    ),
+    optional_key(OIDC_ISSUER, "url", "expected OpenID issuer URL when it differs from config_url"),
+    required_key(OIDC_CLIENT_ID, "string", "unique public identifier for the client application"),
+    optional_key(OIDC_CLIENT_SECRET, "string", "secret for the client application identifier"),
+    optional_key(OIDC_SCOPES, "csv", "comma-separated list of OpenID scopes for the server"),
+    optional_key(OIDC_REDIRECT_URI, "url", "static redirect URI used when dynamic redirects are disabled"),
+    optional_key(OIDC_REDIRECT_URI_DYNAMIC, "on|off", "enable Host header based dynamic redirect URI"),
+    optional_key(OIDC_CLAIM_NAME, "string", "JWT canned policy claim name"),
+    optional_key(OIDC_CLAIM_PREFIX, "string", "prefix added to claims before policy mapping"),
+    optional_key(
+        OIDC_ROLE_POLICY,
+        "string",
+        "IAM access policies mapped to this client application and identity provider",
+    ),
+    optional_key(OIDC_DISPLAY_NAME, "string", "friendly display name for this provider"),
+    optional_key(OIDC_GROUPS_CLAIM, "string", "claim name containing group memberships"),
+    optional_key(
+        OIDC_ALLOWED_GROUPS,
+        "csv",
+        "comma-separated exact group values an authenticated identity must match",
+    ),
+    optional_key(
+        OIDC_ALLOWED_GROUPS_CLAIM,
+        "string",
+        "claim name containing the values checked against allowed_groups (defaults to groups_claim)",
+    ),
+    optional_key(OIDC_EMAIL_CLAIM, "string", "claim name containing the user email"),
+    optional_key(OIDC_USERNAME_CLAIM, "string", "claim name containing the username"),
 ];
 
 const WEBHOOK_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: WEBHOOK_ENDPOINT,
-        type_name: "url",
-        description: "webhook server endpoint e.g. \"http://localhost:8080/rustfs/events\"",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_AUTH_TOKEN,
-        type_name: "string",
-        description: "opaque string or JWT authorization token",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_QUEUE_DIR,
-        type_name: "path",
-        description: "staging dir for undelivered messages e.g. '/home/events'",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_QUEUE_LIMIT,
-        type_name: "number",
-        description: "maximum limit for undelivered messages",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_CLIENT_CERT,
-        type_name: "string",
-        description: "client cert for webhook mTLS authentication",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_CLIENT_KEY,
-        type_name: "string",
-        description: "client cert key for webhook mTLS authentication",
-        optional: true,
-    },
+    required_key(
+        WEBHOOK_ENDPOINT,
+        "url",
+        "webhook server endpoint e.g. \"http://localhost:8080/rustfs/events\"",
+    ),
+    optional_key(WEBHOOK_AUTH_TOKEN, "string", "opaque string or JWT authorization token"),
+    optional_key(WEBHOOK_QUEUE_DIR, "path", "staging dir for undelivered messages e.g. '/home/events'"),
+    optional_key(WEBHOOK_QUEUE_LIMIT, "number", "maximum limit for undelivered messages"),
+    optional_key(WEBHOOK_CLIENT_CERT, "string", "client cert for webhook mTLS authentication"),
+    optional_key(WEBHOOK_CLIENT_KEY, "string", "client cert key for webhook mTLS authentication"),
 ];
 
 const AUDIT_WEBHOOK_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: WEBHOOK_ENDPOINT,
-        type_name: "url",
-        description: "HTTP(s) endpoint e.g. \"http://localhost:8080/rustfs/logs/audit\"",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_AUTH_TOKEN,
-        type_name: "string",
-        description: "opaque string or JWT authorization token",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_CLIENT_CERT,
-        type_name: "string",
-        description: "mTLS certificate for webhook authentication",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_CLIENT_KEY,
-        type_name: "string",
-        description: "mTLS certificate key for webhook authentication",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_BATCH_SIZE,
-        type_name: "number",
-        description: "number of events per HTTP send to the webhook target",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_QUEUE_LIMIT,
-        type_name: "number",
-        description: "channel queue size for webhook targets",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_QUEUE_DIR,
-        type_name: "path",
-        description: "staging dir for undelivered audit messages e.g. '/home/audit-events'",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_MAX_RETRY,
-        type_name: "number",
-        description: "maximum retry count before audit events are dropped",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_RETRY_INTERVAL,
-        type_name: "duration",
-        description: "sleep between retries e.g. '10s'",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: WEBHOOK_HTTP_TIMEOUT,
-        type_name: "duration",
-        description: "maximum duration for each HTTP request",
-        optional: true,
-    },
+    required_key(
+        WEBHOOK_ENDPOINT,
+        "url",
+        "HTTP(s) endpoint e.g. \"http://localhost:8080/rustfs/logs/audit\"",
+    ),
+    optional_key(WEBHOOK_AUTH_TOKEN, "string", "opaque string or JWT authorization token"),
+    optional_key(WEBHOOK_CLIENT_CERT, "string", "mTLS certificate for webhook authentication"),
+    optional_key(WEBHOOK_CLIENT_KEY, "string", "mTLS certificate key for webhook authentication"),
+    optional_key(WEBHOOK_BATCH_SIZE, "number", "number of events per HTTP send to the webhook target"),
+    optional_key(WEBHOOK_QUEUE_LIMIT, "number", "channel queue size for webhook targets"),
+    optional_key(
+        WEBHOOK_QUEUE_DIR,
+        "path",
+        "staging dir for undelivered audit messages e.g. '/home/audit-events'",
+    ),
+    optional_key(WEBHOOK_MAX_RETRY, "number", "maximum retry count before audit events are dropped"),
+    optional_key(WEBHOOK_RETRY_INTERVAL, "duration", "sleep between retries e.g. '10s'"),
+    optional_key(WEBHOOK_HTTP_TIMEOUT, "duration", "maximum duration for each HTTP request"),
 ];
 
 const MQTT_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: MQTT_BROKER,
-        type_name: "uri",
-        description: "MQTT server endpoint e.g. `tcp://localhost:1883`",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: MQTT_TOPIC,
-        type_name: "string",
-        description: "name of the MQTT topic to publish",
-        optional: false,
-    },
-    HelpKeyMetadata {
-        key: MQTT_USERNAME,
-        type_name: "string",
-        description: "MQTT username",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_PASSWORD,
-        type_name: "string",
-        description: "MQTT password",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_QOS,
-        type_name: "number",
-        description: "quality of service priority for MQTT delivery",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_KEEP_ALIVE_INTERVAL,
-        type_name: "duration",
-        description: "keep-alive interval for MQTT connections in s,m,h,d",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_RECONNECT_INTERVAL,
-        type_name: "duration",
-        description: "reconnect interval for MQTT connections in s,m,h,d",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_QUEUE_DIR,
-        type_name: "path",
-        description: "staging dir for undelivered messages e.g. '/home/events'",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: MQTT_QUEUE_LIMIT,
-        type_name: "number",
-        description: "maximum limit for undelivered messages",
-        optional: true,
-    },
+    required_key(MQTT_BROKER, "uri", "MQTT server endpoint e.g. `tcp://localhost:1883`"),
+    required_key(MQTT_TOPIC, "string", "name of the MQTT topic to publish"),
+    optional_key(MQTT_USERNAME, "string", "MQTT username"),
+    optional_key(MQTT_PASSWORD, "string", "MQTT password"),
+    optional_key(MQTT_QOS, "number", "quality of service priority for MQTT delivery"),
+    optional_key(
+        MQTT_KEEP_ALIVE_INTERVAL,
+        "duration",
+        "keep-alive interval for MQTT connections in s,m,h,d",
+    ),
+    optional_key(MQTT_RECONNECT_INTERVAL, "duration", "reconnect interval for MQTT connections in s,m,h,d"),
+    optional_key(MQTT_QUEUE_DIR, "path", "staging dir for undelivered messages e.g. '/home/events'"),
+    optional_key(MQTT_QUEUE_LIMIT, "number", "maximum limit for undelivered messages"),
 ];
 
 const VECTOR_MAINTENANCE_HELP_KEYS: &[HelpKeyMetadata] = &[
-    HelpKeyMetadata {
-        key: ENABLE_KEY,
-        type_name: "on|off",
-        description: "enable Vector maintenance after restart",
-        optional: true,
-    },
-    HelpKeyMetadata {
-        key: rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT,
-        type_name: "string",
-        description: "existing ordinary IAM account for Vector maintenance (empty selects the built-in maintenance identity)",
-        optional: true,
-    },
+    optional_key(ENABLE_KEY, "on|off", "enable Vector maintenance after restart"),
+    optional_key(
+        rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT,
+        "string",
+        "existing ordinary IAM account for Vector maintenance (empty selects the built-in maintenance identity)",
+    ),
 ];
 
 const HELP_SUBSYSTEMS: &[HelpSubSystemMetadata] = &[
@@ -689,52 +470,27 @@ const HELP_SUBSYSTEMS: &[HelpSubSystemMetadata] = &[
 ];
 
 pub fn register_config_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/get-config-kv").as_str(),
-        AdminOperation(&GetConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/set-config-kv").as_str(),
-        AdminOperation(&SetConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/del-config-kv").as_str(),
-        AdminOperation(&DelConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/help-config-kv").as_str(),
-        AdminOperation(&HelpConfigKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/list-config-history-kv").as_str(),
-        AdminOperation(&ListConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/clear-config-history-kv").as_str(),
-        AdminOperation(&ClearConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/restore-config-history-kv").as_str(),
-        AdminOperation(&RestoreConfigHistoryKVHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/config").as_str(),
-        AdminOperation(&GetConfigHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{ADMIN_PREFIX}/v3/config").as_str(),
-        AdminOperation(&SetConfigHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/get-config-kv", AdminOperation(&GetConfigKVHandler {})),
+        (Method::PUT, "/v3/set-config-kv", AdminOperation(&SetConfigKVHandler {})),
+        (Method::DELETE, "/v3/del-config-kv", AdminOperation(&DelConfigKVHandler {})),
+        (Method::GET, "/v3/help-config-kv", AdminOperation(&HelpConfigKVHandler {})),
+        (Method::GET, "/v3/list-config-history-kv", AdminOperation(&ListConfigHistoryKVHandler {})),
+        (
+            Method::DELETE,
+            "/v3/clear-config-history-kv",
+            AdminOperation(&ClearConfigHistoryKVHandler {}),
+        ),
+        (
+            Method::PUT,
+            "/v3/restore-config-history-kv",
+            AdminOperation(&RestoreConfigHistoryKVHandler {}),
+        ),
+        (Method::GET, "/v3/config", AdminOperation(&GetConfigHandler {})),
+        (Method::PUT, "/v3/config", AdminOperation(&SetConfigHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 
@@ -1559,12 +1315,23 @@ fn build_help_entries(
     key_filter: Option<&str>,
     env_only: bool,
 ) -> S3Result<Vec<ConfigHelpEntry>> {
-    let enable_entry = metadata.multiple_targets.then(|| ConfigHelpEntry {
-        key: if env_only {
-            env_help_key(metadata.key, ENABLE_KEY)
+    let display_key = |key: &str| {
+        if env_only {
+            env_help_key(metadata.key, key)
         } else {
-            ENABLE_KEY.to_string()
-        },
+            key.to_owned()
+        }
+    };
+    let help_entry = |entry: &HelpKeyMetadata| ConfigHelpEntry {
+        key: display_key(entry.key),
+        type_name: entry.type_name.to_string(),
+        description: help_description(metadata.key, entry.key, entry.description),
+        optional: entry.optional,
+        multiple_targets: false,
+    };
+
+    let enable_entry = metadata.multiple_targets.then(|| ConfigHelpEntry {
+        key: display_key(ENABLE_KEY),
         type_name: "on|off".to_string(),
         description: format!("enable {} target, default is 'off'", metadata.key),
         optional: false,
@@ -1572,11 +1339,7 @@ fn build_help_entries(
     });
 
     let comment_entry = ConfigHelpEntry {
-        key: if env_only {
-            env_help_key(metadata.key, COMMENT_KEY)
-        } else {
-            COMMENT_KEY.to_string()
-        },
+        key: display_key(COMMENT_KEY),
         type_name: "sentence".to_string(),
         description: DEFAULT_COMMENT_DESCRIPTION.to_string(),
         optional: true,
@@ -1592,34 +1355,10 @@ fn build_help_entries(
                 .iter()
                 .find(|entry| entry.key == key_filter)
                 .ok_or_else(|| s3_error!(InvalidRequest, "unknown key {} for sub-system {}", key_filter, metadata.key))?;
-            vec![ConfigHelpEntry {
-                key: if env_only {
-                    env_help_key(metadata.key, entry.key)
-                } else {
-                    entry.key.to_string()
-                },
-                type_name: entry.type_name.to_string(),
-                description: help_description(metadata.key, entry.key, entry.description),
-                optional: entry.optional,
-                multiple_targets: false,
-            }]
+            vec![help_entry(entry)]
         }
     } else {
-        let mut entries = metadata
-            .keys
-            .iter()
-            .map(|entry| ConfigHelpEntry {
-                key: if env_only {
-                    env_help_key(metadata.key, entry.key)
-                } else {
-                    entry.key.to_string()
-                },
-                type_name: entry.type_name.to_string(),
-                description: help_description(metadata.key, entry.key, entry.description),
-                optional: entry.optional,
-                multiple_targets: false,
-            })
-            .collect::<Vec<_>>();
+        let mut entries = metadata.keys.iter().map(help_entry).collect::<Vec<_>>();
         entries.push(comment_entry);
         entries
     };

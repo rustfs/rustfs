@@ -843,7 +843,7 @@
       },
       "post": {
         "operationId": "CreateUser",
-        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. Initial assignments require a single server.",
+        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, namespace locks and a stable topology. With active site replication, omit initialAccess. Creation queues a durable IAM snapshot for each remote site. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. Initial assignments require a single server.",
         "parameters": [
           {"name": "userId", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "description": "A regular IAM access key of 3 to 250 UTF-8 bytes, leaving room for the policy mapping suffix."}},
           {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
@@ -2407,12 +2407,13 @@
           {
             "name": "view",
             "in": "query",
-            "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. No request probes a target.",
+            "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. Only the explicit ONLINE view checks connectivity and returns the reachable subset of registered targets visible to the caller.",
             "schema": {
               "type": "string",
               "enum": [
                 "FULL",
-                "ARN"
+                "ARN",
+                "ONLINE"
               ],
               "default": "FULL"
             }
@@ -3738,7 +3739,7 @@
       "/pools": {
         "get": {
           "operationId": "ListPools",
-          "description": "Requires admin:ServerInfo or admin:Decommission. List by stable pool name. OPERATIONS includes a topology revision, maintenance, this page's decommissions and separately authorized rebalance progress. Progress changes do not invalidate the topology cursor. Only AVAILABLE sections provide data.",
+          "description": "Requires admin:ServerInfo or admin:Decommission. List by stable pool name. OPERATIONS includes a topology revision, maintenance, this page's decommissions and separately authorized rebalance progress. Progress changes do not invalidate the topology cursor. Only AVAILABLE sections provide data. DETAIL returns one unpaginated snapshot with capacity or evacuation counters and opaque pool names. It requires admin:Decommission and admin:Rebalance and cannot be combined with other query parameters.",
           "parameters": [
             {
               "name": "filter",
@@ -3755,7 +3756,8 @@
                 "type": "string",
                 "enum": [
                   "BASIC",
-                  "OPERATIONS"
+                  "OPERATIONS",
+                  "DETAIL"
                 ],
                 "default": "BASIC"
               }
@@ -3786,7 +3788,7 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListPoolsResponse"
+                    "oneOf": [{"$ref": "#/components/schemas/ListPoolsResponse"}, {"$ref": "#/components/schemas/PoolDetailSnapshot"}]
                   }
                 }
               }
@@ -4014,7 +4016,7 @@
       "/healJobs/{job}": {
         "get": {
           "operationId": "GetHealJob",
-          "description": "Requires admin:Heal. Query the original coordinator without starting work. Without a paging argument only progress is returned. Set pageSize for a snapshot of retained results. Continue within the same authenticated management origin and job generation. Missing or expired tasks are not recreated.",
+          "description": "Requires admin:Heal. Query the original coordinator or the owner of an automatic task without starting work. Without a paging argument only progress is returned. Set pageSize for a snapshot of retained results. Continue within the same authenticated management origin and job generation. Missing or expired tasks are not recreated.",
           "parameters": [
             {
               "name": "job",
@@ -4026,6 +4028,11 @@
                 "format": "uuid"
               }
             },
+            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC","REPAIR","EXECUTION"]},"description":"Read a local automatic worker or the redacted drive observations for one version of an admitted job. AUTOMATIC and REPAIR require bucket and object. EXECUTION returns bounded typed evidence for the admitted scope and rejects selectors. All three views disallow paging."},
+            {"name":"afterSequence","in":"query","schema":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},"description":"Exclusive unsigned 64-bit result cursor for an EXECUTION view. Root scans report only aggregate sequence bounds and counts. Start at 0. Only advance through returned rows, starting at the greater of minSeq and the supplied cursor plus one."},
+            {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC or REPAIR."},
+            {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC or REPAIR. Maximum 1024 bytes."},
+            {"name":"versionId","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Required only for REPAIR. Maximum 1024 bytes."},
             {
               "name": "pageSize",
               "in": "query",
@@ -4923,6 +4930,12 @@
           "description": "Local observations in sequence order. Requires admin:GetMetrics. Sample local realtime counters on demand, at most once a second. No sample is synthesized for an earlier window. Missing fields produce no row. The default window ends now and spans one minute. The maximum is five minutes. A gap marks a possibly incomplete interval. A continuation is bound to this node, caller, selection and snapshot for one minute. Lost continuations return 409 OBSERVATION_GAP with startTime and endTime in ErrorInfo metadata.",
           "parameters": [
             {
+              "name": "view",
+              "in": "query",
+              "description": "DETAIL reads the current local HTTP request counters grouped by method, operation and outcome. Send it alone. No sampled history, filters or pagination apply to this view.",
+              "schema": {"type": "string", "enum": ["DETAIL"]}
+            },
+            {
               "name": "startTime",
               "in": "query",
               "schema": {
@@ -4968,7 +4981,10 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListMetricSamplesResponse"
+                    "oneOf": [
+                      {"$ref": "#/components/schemas/ListMetricSamplesResponse"},
+                      {"$ref": "#/components/schemas/HttpMetricsDetail"}
+                    ]
                   }
                 }
               }
@@ -5539,6 +5555,9 @@
       "/poolMaintenance": {
         "get": {
           "operationId": "GetPoolMaintenance",
+          "parameters": [
+            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["DETAIL"]}, "description": "Include live pool geometry and peer reachability without the configuration file path or configuration hashes."}
+          ],
           "description": "Requires admin:ServerInfo or admin:Decommission. Read the persisted maintenance window and its affected pools. Owner information is redacted.",
           "responses": {
             "200": {
@@ -5603,8 +5622,9 @@
         },
         "get": {
           "operationId": "ListDecommissions",
-          "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress.",
+          "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress. DETAIL returns one unpaginated snapshot with capacity or evacuation counters and opaque pool names. It requires admin:Decommission and admin:Rebalance and cannot be combined with other query parameters.",
           "parameters": [
+            {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}},
             {
               "name": "pool",
               "in": "query",
@@ -5639,7 +5659,7 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListDecommissionsResponse"
+                    "oneOf": [{"$ref": "#/components/schemas/ListDecommissionsResponse"}, {"$ref": "#/components/schemas/PoolDetailSnapshot"}]
                   }
                 }
               }
@@ -5684,6 +5704,7 @@
           "operationId": "GetReplacementRecovery",
           "description": "Read the current replacement task records. Requires admin:Heal. Counts refer to tasks, not objects or bytes. A single task can identify its generation. An inconclusive snapshot reports UNKNOWN without counts.",
           "parameters": [
+            {"in":"query","name":"view","description":"DETAIL includes selected generations only for a definitive cluster snapshot. Missing records mean unknown. An empty array means idle.","schema":{"type":"string","enum":["BASIC","DETAIL"],"default":"BASIC"}},
             {"in":"query","name":"pool","description":"Stable pool name from ListDecommissions.","schema":{"type":"string","pattern":"^pools/[0-9a-f]{64}$"}},
             {"in":"query","name":"set","description":"Zero-based set index in the selected pool or in each matching pool.","schema":{"type":"integer","minimum":0}}
           ],
@@ -5699,6 +5720,9 @@
       "/objectDataCache": {
         "get": {
           "operationId": "GetObjectDataCache",
+          "parameters": [
+            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}, "description": "DETAIL adds cache mode, disabled state, peak and maximum entries and measured lookup and hit counts, including adapter measurements while disabled."}
+          ],
           "description": "Read the responding node's object data cache without listing keys. Requires admin:ServerInfo. A missing counter is unmeasured. A disabled cache omits the entry count.",
           "responses": {
             "200": {
@@ -5834,6 +5858,7 @@
         "get": {
           "operationId": "GetExpiryStatus",
           "description": "Read the responding node's lifecycle expiry backlog. Requires admin:ServerInfo. Pending counts queued and active work. Missing counters are unknown.",
+          "parameters": [{"name":"view","in":"query","schema":{"type":"string","enum":["DETAIL"]},"description":"Include the responding node's measured lifecycle counters when the queue is initialized."}],
           "responses": {
             "200": {
               "description": "The latest expiry queue sample, when available.",
@@ -6260,7 +6285,7 @@
       "/kmsKeys/{key}:scheduleDeletion": {
         "post": {
           "operationId": "ScheduleKmsKeyDeletion",
-          "description": "Schedule only a reversible 7 to 30 day deletion with kms:DeleteKey. Includes deleteTime and configuration impact. An incomplete configuration scan refuses scheduling. More than 1000 references yield a report limited to 1000 and marked observed-only. The worker rechecks live references at expiry. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "description": "Schedule only a reversible 7 to 30 day deletion with kms:DeleteKey. Includes deleteTime and configuration impact. An incomplete configuration scan refuses scheduling. More than 1000 references yield a report limited to 1000 and marked observed-only. The worker rechecks live references at expiry. Requires a running Local or Vault Transit backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
           "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
           "requestBody": {
             "required": true,
@@ -6279,7 +6304,7 @@
       "/kmsKeys/{key}:cancelDeletion": {
         "post": {
           "operationId": "CancelKmsKeyDeletion",
-          "description": "Cancel only a matching pending deletion with kms:DeleteKey. A new schedule has a different etag. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "description": "Cancel only a matching pending deletion with kms:DeleteKey. A new schedule has a different etag. Requires a running Local or Vault Transit backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
           "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
           "requestBody": {
             "required": true,
@@ -7436,7 +7461,8 @@
       "/rebalance": {
         "get": {
           "operationId": "GetRebalance",
-          "description": "Requires admin:Rebalance independently of the pool inventory. A historical pool reference is local to that run and never identifies a current pool.",
+          "description": "Requires admin:Rebalance independently of the pool inventory. A historical pool reference is local to that run and never identifies a current pool. DETAIL reports usage at the start of the run and its progress counters. It never attributes current drives to historical pool indexes. No detail is returned before the first run.",
+          "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}}],
           "responses": {
             "200": {
               "description": "Authorized snapshot.",
@@ -7601,6 +7627,28 @@
         "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
         "responses": {
           "200": {"description": "Authorized access-key metadata.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccessKey"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/accessKeys:revokeSessions": {
+      "post": {
+        "operationId": "RevokeAccessKeySessions",
+        "description": "Revoke temporary sessions for one parent and provider. Requires admin:RemoveServiceAccount, plus admin:ListUsers outside the caller's own provider and parent. Service accounts are unaffected.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object", "additionalProperties": false, "required": ["provider", "parent"],
+            "properties": {
+              "provider": {"type": "string", "enum": ["builtin", "ldap", "openid"]},
+              "parent": {"type": "string", "minLength": 1}
+            }
+          }}}
+        },
+        "responses": {
+          "200": {"description": "Number of sessions revoked.", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["revokedCount"], "properties": {"revokedCount": {"type": "string", "pattern": "^[0-9]+$"}}
+          }}}},
           "default": {"$ref": "#/components/responses/Error"}
         }
       }
@@ -8023,11 +8071,52 @@
         }
       }
     },
+    "/buckets/{bucket}/engine": {
+      "get": {
+        "operationId": "GetBucketEngine",
+        "description": "Read the persisted bucket engine name with s3:GetBucketLocation. An ordinary bucket reports object. The response excludes engine configuration.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The engine bound to this bucket.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketEngine" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/bucketEngines": {
+      "get": {
+        "operationId": "ListBucketEngines",
+        "description": "List matching persisted bindings in ascending bucket name order. An explicit s3:ListAllMyBuckets denial rejects the request. Without a global grant, s3:ListBucket or s3:GetBucketLocation is required per bucket. Excludes internal vector storage, uncommitted identities and buckets with unreadable tags required for authorization. Each request checks at most 500 candidates including permission checks. Follow nextPageToken on 202 and on short or empty 200 pages. Exhausting the search without a grant returns 403. Transient storage or policy failures and the 10-second timeout return 503.",
+        "parameters": [
+          { "name": "engine", "in": "query", "required": true, "description": "Exact persisted engine name.", "schema": { "$ref": "#/components/schemas/BucketEngineName" } },
+          { "name": "prefix", "in": "query", "description": "Case-sensitive bucket name prefix.", "schema": { "type": "string" } },
+          { "name": "pageSize", "in": "query", "description": "Zero or omitted selects 50. Values above 500 are limited to 500.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
+          { "name": "pageToken", "in": "query", "description": "Opaque token bound to the caller, engine and prefix. Page size may change.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of visible bindings.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListBucketEnginesResponse" } } }
+          },
+          "202": {
+            "description": "Visibility is still being evaluated. Continue with the returned page token.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketEngineSearch" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/bucketSummaries": {
       "get": {
         "operationId": "ListBucketSummaries",
-        "description": "Requires s3:ListAllMyBuckets. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
+        "description": "Unfiltered and GENERAL requests require s3:ListAllMyBuckets. TABLE requires admin:GetTableBucket at account scope. GENERAL and TABLE return only buckets authorized for admin:GetTableBucket. VECTOR uses s3vectors:ListVectorBuckets and returns public identities in native order, with optional prefix, BASIC or FULL. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
         "parameters": [
+          { "name": "kind", "in": "query", "description": "Select one bucket family before pagination. Omit to list the existing S3 namespace.", "schema": { "type": "string", "enum": ["GENERAL", "TABLE", "VECTOR"] } },
+          { "name": "prefix", "in": "query", "description": "Literal public name prefix for VECTOR only. VECTOR supports ascending name order and no filter expression.", "schema": { "type": "string" } },
           { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC", "FULL", "CATALOG"], "default": "FULL" } },
           { "name": "filter", "in": "query", "description": "A single bucket : \"substring\" (case insensitive), bucket = \"exact-name\" or name = \"buckets/exact-name\" comparison.", "schema": { "type": "string" } },
           { "name": "orderBy", "in": "query", "description": "Sort by name, bucket, or createTime, optionally followed by asc or desc. Creation time ties are ordered by name ascending.", "schema": { "type": "string", "pattern": "^(name|bucket|createTime)( (asc|desc))?$", "default": "name" } },
@@ -9331,6 +9420,12 @@
         "description": "Recover the active reference check for a tier. Use the returned mutation name to read its retained terminal status after the active check finishes. Requires admin:ListTier.",
         "parameters": [
           {
+            "name": "view",
+            "in": "query",
+            "description": "DETAIL includes the intent kind, progress sequence and idle time in milliseconds observed on this node. These do not affect the phase etag.",
+            "schema": {"type": "string", "enum": ["DETAIL"]}
+          },
+          {
             "name": "tier",
             "in": "path",
             "required": true,
@@ -9362,6 +9457,12 @@
         "operationId": "GetTierMutation",
         "description": "Read the named reference check only if it affects this tier. Idle time and local scan counters do not change the phase revision. Requires admin:ListTier.",
         "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "description": "DETAIL includes the intent kind, progress sequence and idle time in milliseconds observed on this node. These do not affect the phase etag.",
+            "schema": {"type": "string", "enum": ["DETAIL"]}
+          },
           {
             "name": "tier",
             "in": "path",
@@ -10360,7 +10461,7 @@
     "/siteResyncs": {
       "post": {
         "operationId": "CreateSiteResync",
-        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Admits one active resync per remote deployment. Only targets named by the site replication rules are eligible.",
+        "description": "Requires admin:SiteReplicationResync and revisioned writes. Use the same optional requestId to recover a previous response without starting more work. Admits one active resync per remote deployment. Only targets named by the site replication rules are eligible.",
         "parameters": [
           {
             "name": "requestId",
@@ -10406,7 +10507,7 @@
     "/siteResyncs/{resync}:cancel": {
       "post": {
         "operationId": "CancelSiteResync",
-        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Stops only the named active resync at its current etag. Read the run again if its generation, manifest or phase changes.",
+        "description": "Requires admin:SiteReplicationResync and revisioned writes. Use the same optional requestId to recover a previous response without starting more work. Stops only the named active resync at its current etag. Read the run again if its generation, manifest or phase changes.",
         "parameters": [
           {
             "name": "resync",
@@ -10486,7 +10587,7 @@
     "/siteReplication:rotateServiceAccount": {
       "post": {
         "operationId": "RotateSiteServiceAccount",
-        "description": "Requires admin:SiteReplicationOperation. Supported only on a single-node deployment. Submit a signed JSON object of at most 16 KiB with the current siteReplication etag. Incomplete peer sets are rejected before the service account changes. A pending rotation keeps its original credentials across restarts and completes only after each peer confirms the handoff. Retry with the same requestId and arguments to read the original operation. The service keeps up to 256 unexpired receipts for 30 days and rejects new rotations if full. The operation is not cancelable.",
+        "description": "Requires admin:SiteReplicationOperation. Supported only and revisioned writes. Submit a signed JSON object of at most 16 KiB with the current siteReplication etag. Incomplete peer sets are rejected before the service account changes. A pending rotation keeps its original credentials across restarts and completes only after each peer confirms the handoff. Retry with the same requestId and arguments to read the original operation. The service keeps up to 256 unexpired receipts for 30 days and rejects new rotations if full. The operation is not cancelable.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10526,7 +10627,7 @@
     "/replicationSites/{site}": {
       "patch": {
         "operationId": "UpdateReplicationSite",
-        "description": "Requires admin:SiteReplicationAdd. Single-node deployments only. Use the member etag, an exact comma-separated top-level field mask without duplicates, and a signed JSON object of at most 16 KiB. Establish changed origins first through the existing management registration on every site. This method confirms management and S3 deployment identity again before applying the member edit. Submit S3 moves separately from renames or options. A pending move is resumed by the existing endpoint-refresh journal. Reuse requestId and the original arguments to read a committed result without another edit.",
+        "description": "Requires admin:SiteReplicationAdd. Requires revisioned writes on all participating nodes. Use the member etag, an exact comma-separated top-level field mask without duplicates, and a signed JSON object of at most 16 KiB. Establish changed origins first through the existing management registration on every site. This method confirms management and S3 deployment identity again before applying the member edit. Submit S3 moves separately from renames or options. A pending move is resumed by the existing endpoint-refresh journal. Reuse requestId and the original arguments to read a committed result without another edit.",
         "parameters": [
           {
             "name": "site",
@@ -10686,6 +10787,12 @@
             }
           },
           {
+            "name": "force",
+            "in": "query",
+            "description": "Allow removal despite a lifecycle configuration reference. Persisted object versions still prevent deletion.",
+            "schema": {"type": "boolean", "default": false}
+          },
+          {
             "name": "requestId",
             "in": "query",
             "required": false,
@@ -10718,6 +10825,10 @@
           },
           "409": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "description": "TIER_PROOF_STALLED identifies a reference check that exhausted its idle budget. Other unavailable outcomes do not establish a timeout.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -11176,7 +11287,7 @@
     "/siteReplication:removeSites": {
       "post": {
         "operationId": "RemoveReplicationSites",
-        "description": "Requires admin:SiteReplicationRemove. Send signed JSON of at most 16 KiB. Every site must be single-node and advertise acknowledged cleanup for all participants. First validate the selected deployments and current topology etag with validateOnly set to true. The inline preview makes no changes. To confirm, submit the same selection and etag with validateOnly set to false and the returned planId. The plan is bound to the caller and protocol. Unavailable sites cannot be forcibly retired with this method. The server never falls back to legacy removal. Retain the UUIDv4 requestId to resume an interrupted operation. Terminal receipts are retained for 30 days with a limit of 32 unexpired entries.",
+        "description": "Requires admin:SiteReplicationRemove. Send signed JSON of at most 16 KiB. Every site must advertise acknowledged cleanup for all participants. First validate the selected deployments and current topology etag with validateOnly set to true. The inline preview makes no changes. To confirm, submit the same selection and etag with validateOnly set to false and the returned planId. The plan is bound to the caller and protocol. Unavailable sites cannot be forcibly retired with this method. The server never falls back to legacy removal. Retain the UUIDv4 requestId to resume an interrupted operation. Terminal receipts are retained for 30 days with a limit of 32 unexpired entries.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11225,7 +11336,7 @@
     "/siteReplication:addSites": {
       "post": {
         "operationId": "AddReplicationSites",
-        "description": "Requires admin:SiteReplicationAdd on a single-node deployment. Send signed JSON of at most 16 KiB. Register the S3 and management origins of every site before joining. Include all existing remote sites unchanged and at least one new remote site. The local site may be omitted. Supply the S3 CA as dataCaCertPem when needed. The management CA comes from the verified registration. Credentials are write-only. Retain the UUIDv4 requestId to read the original result after a disconnect. Reusing it never repeats the join. Terminal receipts are retained for 30 days with a limit of 32 live entries.",
+        "description": "Requires admin:SiteReplicationAdd and revisioned writes. Send signed JSON of at most 16 KiB. Register the S3 and management origins of every site before joining. Include all existing remote sites unchanged and at least one new remote site. The local site may be omitted. Supply the S3 CA as dataCaCertPem when needed. The management CA comes from the verified registration. Credentials are write-only. Retain the UUIDv4 requestId to read the original result after a disconnect. Reusing it never repeats the join. Terminal receipts are retained for 30 days with a limit of 32 live entries.",
         "requestBody": {
           "required": true,
           "content": {
@@ -12535,7 +12646,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_KIND_FILTER enables kind on ListBucketSummaries and the account-level GetTableBucket permission check. STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -16237,9 +16348,11 @@
       "BucketReplicationTarget": {
         "type": "object",
         "required": ["name", "arn", "source", "state", "etag"],
-        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
+        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "lastOnline": {"type": "string", "format": "date-time", "readOnly": true, "description": "Last successful heartbeat observed here for this bucket, target and origin. Omitted when no matching observation is available."}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
 "skipTlsVerify": {"type": "boolean"},
 "hasCaCert": {"type": "boolean"},
+"deploymentId": {"type": "string"},
+"accessKeyFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
 "hasCredentials": {"type": "boolean"},"replicationSync": {"type": "boolean"}, "healthCheckDuration": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"}, "storageClass": {"type":"string"}, "bandwidthLimit":{"type":"integer","minimum":0}, "disableProxy":{"type":"boolean"}, "path":{"type":"string"}, "adminEndpoint": {"type": "string", "format": "uri"}}}}
       },
       "ListReplicationTargetsResponse": {
@@ -16505,6 +16618,7 @@
             }
           }
         },
+        "PoolDetailSnapshot": {"type": "object", "required": ["pools", "snapshotEtag"], "properties": {"snapshotEtag": {"type": "string"}, "pools": {"type": "array", "items": {"type": "object", "required": ["id", "name", "cmdline", "status"], "properties": {"id": {"type": "integer", "minimum": 0}, "name": {"type": "string", "pattern": "^pools/[0-9a-f]{64}$"}, "cmdline": {"type": "string"}, "status": {"type": "string"}, "decommissionInfo": {"type": ["object", "null"]}}}}}},
         "ListPoolsResponse": {
           "type": "object",
           "additionalProperties": false,
@@ -16656,6 +16770,7 @@
             "etag": {
               "$ref": "#/components/schemas/Etag"
             },
+            "maintenanceActive": {"type": "boolean"},
             "candidateVolumes": {
               "type": "array",
               "items": {
@@ -16793,6 +16908,10 @@
                 "CANCELLED"
               ]
             },
+            "objectsHealed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Measured healed object count. Absent if unknown."},
+            "objectsFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Measured failed object count. Absence does not mean zero."},
+            "executionComplete": {"type":"boolean","description":"The terminal report confirms completed execution. Missing evidence does not prove completion."},
+            "coverageComplete": {"type":"boolean","description":"The terminal report confirms complete coverage. Missing evidence does not prove coverage."},
             "completed": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -16815,6 +16934,86 @@
               "type": "string",
               "pattern": "^healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             },
+            "versionReceipt": {
+              "description": "Present only for a completed automatic task with complete coverage, one matching object result and no truncation. Missing identity fields are never proof of a match.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "versionId", "bucketIncarnationId", "poolIndex", "setIndex", "disposition", "counters"],
+              "properties": {
+                "kind": {"type":"string","enum":["object","metadata","decode","delete_marker_purge"]},
+                "versionId": {"type":["string","null"]},
+                "bucketIncarnationId": {"type":["string","null"],"format":"uuid"},
+                "poolIndex": {"type":["integer","null"],"minimum":0},
+                "setIndex": {"type":["integer","null"],"minimum":0},
+                "disposition": {"type":"string","enum":["REPAIRED","METADATA_HEALTHY","VERIFIED_HEALTHY","AUTHORITATIVELY_ABSENT"]},
+                "counters": {
+                  "type":"object",
+                  "additionalProperties":false,
+                  "required":["processed","healed","unchanged","skipped","failed","unknown","attemptFailures","overflowed"],
+                  "properties":{
+                    "processed":{"type":"integer","minimum":0},
+                    "healed":{"type":"integer","minimum":0},
+                    "unchanged":{"type":"integer","minimum":0},
+                    "skipped":{"type":"integer","minimum":0},
+                    "failed":{"type":"integer","minimum":0},
+                    "unknown":{"type":"integer","minimum":0},
+                    "attemptFailures":{"type":"integer","minimum":0},
+                    "overflowed":{"type":"boolean"}
+                  }
+                }
+              }
+            },
+            "measurements": {
+              "description": "EXECUTION observations for authorized objects in non-root jobs. The digest binds the compact JSON array of the bucket, object and raw version ID, as in REPAIR. Before and after contain only drive states, never addresses or paths.",
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["targetDigest", "objectSize", "before", "after"],
+                "properties": {
+                  "targetDigest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "objectSize": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+                  "before": {"type": "array", "maxItems": 256, "items": {"enum": ["OK", "ISSUE", "UNKNOWN"]}},
+                  "after": {"type": "array", "maxItems": 256, "items": {"enum": ["OK", "ISSUE", "UNKNOWN"]}}
+                }
+              }
+            },
+            "measurementsTruncated": {"type": "boolean", "description": "True when filtering, retention or the 64 KiB measurement budget omitted object observations."},
+            "resultsTruncated": {"type":"boolean","readOnly":true},
+            "resultWindow": {
+              "description": "Authorized bucket and object results in coordinator sequence order. minSeq is the oldest retained sequence. nextSeq is the next to allocate. A pair of zeroes means the worker has no sequence yet. A bucket-only row occupies one sequence. Truncation can indicate a retention gap or a trimmed response.",
+              "type": "object",
+              "readOnly": true,
+              "additionalProperties": false,
+              "required": ["minSeq","nextSeq","truncated"],
+              "oneOf": [{"required":["items"]},{"required":["returnedCount"]}],
+              "properties": {
+                "returnedCount": {"type":"integer","minimum":0,"maximum":1024},
+                "minSeq": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+                "nextSeq": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+                "truncated": {"type":"boolean"},
+                "items": {
+                  "type": "array",
+                  "maxItems": 1024,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "oneOf": [{"required":["bucket"],"maxProperties":1},{"required":["bucket","object","versionId","objectSize"]}],
+                    "properties": {
+                      "bucket": {"type":"string","minLength":1,"maxLength":63},
+                      "object": {"type":"string","minLength":1,"maxLength":1024},
+                      "versionId": {"type":"string","maxLength":1024},
+                      "objectSize": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"}
+                    }
+                  }
+                }
+              }
+            },
+            "settings": {"type":"object","readOnly":true,"description":"Effective traversal options observed by the coordinator."},
+            "outcome": {"$ref":"#/components/schemas/HealExecutionOutcome"},
+            "repairEvidence": {"$ref":"#/components/schemas/HealRepairEvidence"},
+            "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted task UUID in its canonical UTF-8 representation. For correlation only."},
             "bucket": {
               "type": "string",
               "minLength": 3,
@@ -16855,6 +17054,157 @@
             "etag"
           ]
         },
+        "HealDriveObservation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "OK",
+                "ISSUE",
+                "UNKNOWN"
+              ]
+            },
+            "driveDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "serverDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "endpointDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "HealExecutionOutcome": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Bounded execution evidence without storage diagnostics. Root jobs omit object identities. Filtered or evicted entries set objectsTruncated.",
+          "required": [
+            "execution",
+            "coverage",
+            "counters",
+            "objectsTruncated",
+            "objects"
+          ],
+          "properties": {
+            "execution": {
+              "type": "object",
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            },
+            "coverage": {
+              "type": "string",
+              "enum": [
+                "unknown",
+                "partial",
+                "complete"
+              ]
+            },
+            "counters": {
+              "type": "object",
+              "properties": {
+                "processed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "healed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unchanged": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "skipped": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unknown": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "attemptFailures": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "overflowed": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "objectsTruncated": {
+              "type": "boolean"
+            },
+            "objects": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "identity",
+                  "disposition"
+                ],
+                "properties": {
+                  "identity": {
+                    "type": "object"
+                  },
+                  "disposition": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "HealRepairEvidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "targetDigest",
+            "before",
+            "after"
+          ],
+          "properties": {
+            "targetDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of the compact UTF-8 JSON array of bucket, object, and version."
+            },
+            "before": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/HealDriveObservation"
+              }
+            },
+            "after": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/HealDriveObservation"
+              }
+            }
+          }
+        },
         "CreateHealJobRequest": {
           "type": "object",
           "additionalProperties": false,
@@ -16872,6 +17222,11 @@
             },
             "options": {
               "$ref": "#/components/schemas/HealJobOptions"
+            },
+            "requireNew": {
+              "type": "boolean",
+              "default": false,
+              "description": "Reject admission to an existing scan. Cannot be combined with forceStart."
             },
             "forceStart": {
               "type": "boolean"
@@ -17217,6 +17572,35 @@
             }
           }
         },
+        "HttpMetricsDetail": {
+          "type": "object",
+          "required": ["http"],
+          "additionalProperties": false,
+          "properties": {
+            "http": {
+              "type": "object",
+              "required": ["collected", "requests"],
+              "additionalProperties": false,
+              "properties": {
+                "collected": {"type": "string", "format": "date-time"},
+                "requests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["method", "operation", "outcome", "total"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "method": {"type": "string"},
+                      "operation": {"type": "string"},
+                      "outcome": {"type": "string"},
+                      "total": {"type": "integer", "minimum": 0}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "ListMetricSamplesResponse": {
           "type": "object",
           "required": [
@@ -17549,6 +17933,50 @@
             "pendingCommit"
           ],
           "properties": {
+            "deploymentId": {"type": "string", "format": "uuid"},
+            "activePoolCount": {"type": "integer", "minimum": 1},
+            "activePools": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "poolIndex": {"type": "integer"},
+                  "cmdLine": {"type": "string"},
+                  "setCount": {"type": "integer"},
+                  "drivesPerSet": {"type": "integer"},
+                  "parityDrives": {"type": "integer"},
+                  "dataDrives": {"type": "integer"},
+                  "endpointCount": {"type": "integer"},
+                  "localEndpointCount": {"type": "integer"},
+                  "hosts": {"type": "array", "items": {"type": "string"}},
+                  "decommissioned": {"type": "boolean"},
+                  "decommissionComplete": {"type": "boolean"},
+                  "unresolvedEntries": {"type": "integer"},
+                  "hostFailureRisk": {"type": "boolean"}
+                }
+              }
+            },
+            "configFileExists": {"type": "boolean"},
+            "configFileLocked": {"type": "boolean"},
+            "configFileChanged": {"type": "boolean"},
+            "peers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "endpoint": {"type": "string"},
+                  "isLocal": {"type": "boolean"},
+                  "reachable": {"type": "boolean"},
+                  "maintenanceActive": {"type": "boolean"},
+                  "topologyGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+                }
+              }
+            },
+            "configLocked": {"type": "boolean"},
+            "processPid": {"type": "integer", "minimum": 1, "description": "Serving process identifier on a live read."},
+            "topologyGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "Serving node's observed topology revision."},
             "activeVolumes": {
               "type": "array",
               "items": {"type": "string"},
@@ -17655,6 +18083,7 @@
           "properties": {
             "startTime": {"type":"string","format":"date-time"},
             "objectsDecommissioned": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "unresolvedEntryCount": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "objectsDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "bytesDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "state": {
@@ -17727,6 +18156,8 @@
                 "UNKNOWN"
               ]
             },
+            "movedObjects": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "movedVersions": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "movedBytes": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]{0,19})$"
@@ -17778,7 +18209,21 @@
           "properties": {
             "name": {"type": "string", "const": "replacementRecovery"},
             "progress": {"$ref": "#/components/schemas/Progress"},
-            "generation": {"type": "string", "format": "uuid"}
+            "generation": {"type": "string", "format": "uuid"},
+            "records": {"type": "array", "items": {"$ref": "#/components/schemas/ReplacementGeneration"}}
+          }
+        },
+        "ReplacementGeneration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["generation", "setDiskId", "targetSlotDigests", "state", "hasReason"],
+          "properties": {
+            "generation": {"type":"string","format":"uuid","description":"Canonical task UUID, checked against the stored generation."},
+            "setDiskId": {"type":"string","pattern":"^pool_[0-9]+_set_[0-9]+$"},
+            "targetSlotDigests": {"type":"array","minItems":1,"description":"Lowercase SHA-256 of each exact UTF-8 target slot identifier in the recovery record.","items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+            "state": {"type":"string","enum":["WAITING_FOR_REPLACEMENT","RUNNING","INCOMPLETE","UNRECOVERABLE","TRANSFERRED","CLEANUP_PENDING","COMPLETED"]},
+            "hasReason": {"type":"boolean","description":"A diagnostic is present. Its text is private."},
+            "verifiedAt": {"type":"string","format":"date-time","description":"Time of verification, present only for a completed generation."}
           }
         },
         "Progress": {
@@ -17800,6 +18245,12 @@
           "properties": {
             "name": {"type": "string", "const": "objectDataCache"},
             "node": {"type": "string", "pattern": "^nodes/[0-9a-f]{64}$"},
+            "mode": {"type": "string"},
+            "disabled": {"type": "boolean"},
+            "lookups": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "peakEntries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "maxEntries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "hits": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "entries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
           }
@@ -18060,6 +18511,23 @@
           "required": ["name"],
           "properties": {
             "name": {"type": "string", "const": "expiryStatus"},
+            "lifecycleExpiry": {
+              "type":"object",
+              "additionalProperties":false,
+              "required":["current_queue_capacity", "current_queued", "current_active", "current_workers", "queue_missed", "scanner_queued", "scanner_missed", "scanner_blocked", "scanner_not_enqueued", "delete_failed"],
+              "properties":{
+                "current_queue_capacity":{"type":"integer","minimum":0},
+                "current_queued":{"type":"integer","minimum":0},
+                "current_active":{"type":"integer","minimum":0},
+                "current_workers":{"type":"integer","minimum":0},
+                "queue_missed":{"type":"integer","minimum":0},
+                "scanner_queued":{"type":"integer","minimum":0},
+                "scanner_missed":{"type":"integer","minimum":0},
+                "scanner_blocked":{"type":"integer","minimum":0},
+                "scanner_not_enqueued":{"type":"integer","minimum":0},
+                "delete_failed":{"type":"integer","minimum":0}
+              }
+            },
             "pending": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "sampleTime": {"type": "string", "format": "date-time"}
           }
@@ -18099,6 +18567,7 @@
             "partial": {"type": "boolean"},
             "coverage": {"$ref": "#/components/schemas/BackgroundHealCoverage"},
             "queueLength": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "activeAdminTasks": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Active tasks submitted by administrators, only when all nodes reported initialized counts."},
             "activeTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "retryingTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "readRepairCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
@@ -18128,6 +18597,7 @@
             "enabled"
           ],
           "properties": {
+            "operationSummary": {"type": "object", "required": ["pendingRetries", "failedRetries"], "properties": {"pendingRetries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "failedRetries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "serviceAccountFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "pendingOperation": {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}, "id": {"type": "string"}}}}},
             "name": {
               "type": "string",
               "const": "siteReplication"
@@ -18149,6 +18619,26 @@
             },
             "identityStatus": {
               "$ref": "#/components/schemas/SectionStatus"
+            },
+            "consistency": {
+              "description": "HEALTH only, with both identity and queue access. Compare the opaque account revision across sites. A missing revision means the current IAM credential could not be confirmed. Require a revision on both sites before comparing them.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operationPending",
+                "retryQueueEmpty"
+              ],
+              "properties": {
+                "accountRevision": {
+                  "$ref": "#/components/schemas/Etag"
+                },
+                "operationPending": {
+                  "type": "boolean"
+                },
+                "retryQueueEmpty": {
+                  "type": "boolean"
+                }
+              }
             },
             "localSite": {
               "type": "string"
@@ -18289,6 +18779,7 @@
             "state"
           ],
           "properties": {
+            "inventoryMaxima": {"type": "object", "required": ["buckets", "users", "groups", "policies", "ilmExpiryRules"], "properties": {"buckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "users": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "groups": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "policies": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "ilmExpiryRules": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}},
             "name": {
               "type": "string",
               "const": "siteReplication/status"
@@ -19572,6 +20063,7 @@
             "pendingTerminalReload"
           ],
           "properties": {
+            "detail": {"type": "object", "required": ["id", "pools", "stopPropagation", "usageBasis"], "properties": {"usageBasis": {"const": "AT_START"}, "id": {"type": "string"}, "pools": {"type": "array", "items": {"type": "object", "required": ["id", "status", "used", "stopping"]}}, "stopPropagation": {"type": "object", "required": ["failedPeers", "terminalReloadFailedPeers", "pendingTerminalReload"]}}},
             "name": {
               "type": "string",
               "const": "rebalance"
@@ -19972,7 +20464,7 @@
         "properties": {
           "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Unique within this request, at most 128 UTF-8 bytes."},
           "action": {"type": "string", "minLength": 1, "pattern": "^(s3|admin|kms):[^*?]+$", "description": "A concrete, recognized S3, Admin or KMS action."},
-          "bucket": {"type": "string", "maxLength": 255, "description": "Bucket name, at most 255 UTF-8 bytes."},
+          "bucket": {"type": "string", "maxLength": 255, "description": "Bucket name, at most 255 UTF-8 bytes. For admin:GetTableBucket an explicit empty string checks the account-level listing grant. Omission probes potential grants."},
           "object": {"type": "string", "maxLength": 1024, "description": "Literal object key or catalog scope, at most 1024 UTF-8 bytes."},
           "versionId": {
             "type": "string",
@@ -20707,6 +21199,36 @@
           "message": { "type": "string" }
         }
       },
+      "BucketEngineName": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$",
+        "description": "Persisted bucket engine name. An ordinary bucket uses object. This field does not indicate runtime availability.",
+        "examples": ["object", "kv-cache"]
+      },
+      "BucketEngine": {
+        "type": "object",
+        "required": ["name", "bucket", "engine"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/engine$" },
+          "bucket": { "type": "string" },
+          "engine": { "$ref": "#/components/schemas/BucketEngineName" }
+        }
+      },
+      "BucketEngineSearch": {
+        "type": "object",
+        "required": ["nextPageToken"],
+        "properties": {
+          "nextPageToken": { "type": "string", "minLength": 1 }
+        }
+      },
+      "ListBucketEnginesResponse": {
+        "type": "object",
+        "required": ["bucketEngines"],
+        "properties": {
+          "bucketEngines": { "type": "array", "items": { "$ref": "#/components/schemas/BucketEngine" }, "maxItems": 500 },
+          "nextPageToken": { "type": "string", "minLength": 1 }
+        }
+      },
       "ListBucketSummariesResponse": {
         "type": "object",
         "required": ["bucketSummaries"],
@@ -20719,8 +21241,10 @@
         "type": "object",
         "required": ["name", "bucket"],
         "properties": {
-          "name": { "type": "string", "pattern": "^buckets/[^/]+$" },
+          "name": { "type": "string", "pattern": "^(buckets|vectorBuckets)/[^/]+$" },
           "bucket": { "type": "string" },
+          "kind": { "type": "string", "enum": ["GENERAL", "TABLE", "VECTOR"], "description": "Present for requests selecting a kind." },
+          "arn": { "type": "string", "description": "Public ARN for a vector bucket." },
           "createTime": { "type": "string", "format": "date-time" },
           "etag": { "type": "string", "description": "Quoted token bound to the bucket generation. Omitted when the published identity is unavailable." },
           "policyStatus": { "$ref": "#/components/schemas/SectionStatus" },
@@ -21855,6 +22379,9 @@
               "state"
             ],
             "properties": {
+              "kind": {"type": "string", "enum": ["ADD", "EDIT", "REMOVE", "CLEAR"]},
+              "progressSeq": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+              "idleMillis": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
               "state": {
                 "type": "string",
                 "enum": [
@@ -23079,6 +23606,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "bindSite": {
+            "type": "string",
+            "pattern": "^replicationSites/[0-9a-f-]{36}$",
+            "description": "Transfer an ordinary target to the named remote site. Requires SiteReplicationOperation, a matching S3 endpoint and replacement credentials. Operator targets may be rebound to the same verified deployment after an address change. Site-managed rules and credentials remain protected."
+          },
           "source": {
             "type": "object",
             "additionalProperties": false,

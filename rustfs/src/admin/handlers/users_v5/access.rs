@@ -6,9 +6,10 @@
 
 use super::{DirectoryRequest, User, mutations::write_error, user_etag};
 use crate::admin::handlers::iam_directory_v5::IamWrite;
+use crate::admin::handlers::mutation_v5::present_request_id;
 use crate::admin::handlers::{
     admin_v5::{read_limited_json_body, valid_etag},
-    bucket_settings_v5::{authenticate_settings_request, present_request_id, present_value},
+    bucket_settings_v5::{authenticate_settings_request, present_value},
     groups_v5::batch,
     iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id},
     mutation_receipt_v5::{Admission, Request},
@@ -171,7 +172,7 @@ impl Operation for SetUserAccessV5Handler {
             (AdminAction::RemoveUserFromGroupAdminAction, change.remove_groups.len()),
         ];
         authorize(&DirectoryRequest::resolve(&req).await?, &actions).await?;
-        let guards = IamWrite::acquire(
+        let mut guards = IamWrite::acquire(
             &req,
             &store,
             "SetUserAccess",
@@ -207,24 +208,41 @@ impl Operation for SetUserAccessV5Handler {
             return response(&id, value);
         }
         tokio::spawn(async move {
-            let matches = |record: &UserAccessRecord| access_etag(store.id, &id, record) == change.etag;
+            let mut removal = None;
+            let clearing = change.policies.as_ref().is_some_and(Vec::is_empty);
+            let matches = |record: &UserAccessRecord| {
+                if clearing && !record.direct.policies.is_empty() {
+                    let Some(previous) = record.direct.mapping_revision else {
+                        return false;
+                    };
+                    removal = Some(rustfs_site_replication::PendingIamRemoval {
+                        user: id.clone(),
+                        principal: record.direct.principal_revision,
+                        mapping: Some(previous),
+                        started: time::OffsetDateTime::now_utc(),
+                    });
+                }
+                access_etag(store.id, &id, record) == change.etag
+            };
             let mut changed = false;
-            let (permit, committed) = if let Some(site) = guards.site() {
+            let (permit, committed) = if let Some(site) = guards.site().cloned() {
                 let policies = change.policies.as_deref().ok_or_else(|| s3_error!(InvalidArgument))?;
                 let plan = iam
                     .prepare_user_policy_replacement(&id, policies, matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication(removal).await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,
                 };
-                (permit, plan.commit_fenced(&mut changed, site).await)
+                (permit, plan.commit_fenced(&mut changed, &site).await)
             } else {
                 let plan = iam
                     .prepare_user_access(&id, &change.add_groups, &change.remove_groups, change.policies.as_deref(), matches)
                     .await
                     .map_err(write_error)?;
+                guards.prepare_replication(removal).await?;
                 let permit = match request.begin(&store).await? {
                     Admission::Replay(value) => return response(&id, value),
                     Admission::Fresh(permit) => permit,

@@ -556,6 +556,34 @@ impl TableCatalogStore for TestTableCatalogStore {
         self.put_table_bucket(entry).await
     }
 
+    /// The entry's serialized bytes stand in for an object ETag.
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        Ok(self.get_table_bucket(table_bucket).await?.map(|entry| {
+            let version = serde_json::to_string(&entry).ok();
+            (entry, version)
+        }))
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+        _publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        let mut table_buckets = self.table_buckets.lock().await;
+        let Some(entry) = table_buckets.iter_mut().find(|entry| entry.table_bucket == table_bucket) else {
+            return Ok(false);
+        };
+        if entry.state != TableCatalogEntryState::Enabling || serde_json::to_string(&*entry).ok().as_deref() != expected_version {
+            return Ok(false);
+        }
+        entry.state = TableCatalogEntryState::Active;
+        Ok(true)
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         Ok(self
             .table_buckets
@@ -906,6 +934,7 @@ impl IcebergCatalogCommit for NoopTableCatalogStore {
         let table = TableEntry {
             vector_maintenance_binding: None,
             vector_index_definition: None,
+            purge: None,
             vector_head_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: request.table_bucket,
@@ -925,6 +954,7 @@ impl IcebergCatalogCommit for NoopTableCatalogStore {
             updated_at: None,
         };
         let commit_log = CommitLogEntry {
+            request_fingerprint: None,
             vector_resource_mutation: None,
             vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
@@ -1031,6 +1061,7 @@ impl IcebergCatalogCommit for TestTableCatalogStore {
         drop(tables);
 
         let commit_log = CommitLogEntry {
+            request_fingerprint: None,
             vector_resource_mutation: None,
             vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,

@@ -24,8 +24,8 @@ use crate::{
     store::{FailedEventStore, Key, QueueStore, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetTlsState, TargetType, build_queued_payload_with_records, build_target_tls_fingerprint, is_connectivity_error,
-        open_target_queue_store_typed, persist_queued_payload_to_store, redacted_secret, with_delivery_deadline,
+        TargetTlsState, TargetType, build_queued_payload_with_records, build_target_tls_fingerprint, enqueue_or_return_payload,
+        is_connectivity_error, open_target_queue_store_typed, redacted_secret, with_delivery_deadline,
     },
 };
 use async_trait::async_trait;
@@ -107,7 +107,7 @@ impl NATSArgs {
         }
 
         validate_nats_address(&self.address)?;
-        validate_nats_auth(self)?;
+        validate_nats_auth(&self.username, &self.password, &self.token, &self.credentials_file)?;
 
         if self.subject.trim().is_empty() || self.subject.chars().any(char::is_whitespace) {
             return Err(TargetError::Configuration(
@@ -118,20 +118,7 @@ impl NATSArgs {
         if !self.credentials_file.is_empty() && !Path::new(&self.credentials_file).is_absolute() {
             return Err(TargetError::Configuration(format!("{NATS_CREDENTIALS_FILE} must be an absolute path")));
         }
-        if !self.tls_ca.is_empty() && !Path::new(&self.tls_ca).is_absolute() {
-            return Err(TargetError::Configuration(format!("{NATS_TLS_CA} must be an absolute path")));
-        }
-        if !self.tls_client_cert.is_empty() && !Path::new(&self.tls_client_cert).is_absolute() {
-            return Err(TargetError::Configuration(format!("{NATS_TLS_CLIENT_CERT} must be an absolute path")));
-        }
-        if !self.tls_client_key.is_empty() && !Path::new(&self.tls_client_key).is_absolute() {
-            return Err(TargetError::Configuration(format!("{NATS_TLS_CLIENT_KEY} must be an absolute path")));
-        }
-        if self.tls_client_cert.is_empty() != self.tls_client_key.is_empty() {
-            return Err(TargetError::Configuration(
-                "NATS tls_client_cert and tls_client_key must be specified together".to_string(),
-            ));
-        }
+        validate_nats_tls_paths(&self.tls_ca, &self.tls_client_cert, &self.tls_client_key)?;
 
         if !self.queue_dir.is_empty() && !Path::new(&self.queue_dir).is_absolute() {
             return Err(TargetError::Configuration("NATS queue directory must be an absolute path".to_string()));
@@ -167,31 +154,44 @@ pub fn validate_nats_address(address: &str) -> Result<async_nats::ServerAddr, Ta
     Ok(server)
 }
 
-fn validate_nats_auth(args: &NATSArgs) -> Result<(), TargetError> {
-    let mut auth_methods = 0usize;
-
-    if !args.token.is_empty() {
-        auth_methods += 1;
+pub(crate) fn validate_nats_auth(username: &str, password: &str, token: &str, credentials_file: &str) -> Result<(), TargetError> {
+    let has_user = !username.is_empty();
+    let has_password = !password.is_empty();
+    if has_user != has_password {
+        return Err(TargetError::Configuration(
+            "NATS username and password must be specified together".to_string(),
+        ));
     }
 
-    if !args.credentials_file.is_empty() {
+    let mut auth_methods = usize::from(has_user);
+    if !token.is_empty() {
         auth_methods += 1;
     }
-
-    let has_user = !args.username.is_empty();
-    let has_password = !args.password.is_empty();
-    if has_user || has_password {
-        if has_user != has_password {
-            return Err(TargetError::Configuration(
-                "NATS username and password must be specified together".to_string(),
-            ));
-        }
+    if !credentials_file.is_empty() {
         auth_methods += 1;
     }
-
     if auth_methods > 1 {
         return Err(TargetError::Configuration(
             "NATS supports only one auth method at a time: token, username/password, or credentials_file".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_nats_tls_paths(ca: &str, client_cert: &str, client_key: &str) -> Result<(), TargetError> {
+    for (field, path) in [
+        (NATS_TLS_CA, ca),
+        (NATS_TLS_CLIENT_CERT, client_cert),
+        (NATS_TLS_CLIENT_KEY, client_key),
+    ] {
+        if !path.is_empty() && !Path::new(path).is_absolute() {
+            return Err(TargetError::Configuration(format!("{field} must be an absolute path")));
+        }
+    }
+    if client_cert.is_empty() != client_key.is_empty() {
+        return Err(TargetError::Configuration(
+            "NATS tls_client_cert and tls_client_key must be specified together".to_string(),
         ));
     }
 
@@ -548,27 +548,13 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match self.build_queued_payload(&event) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, self.build_queued_payload(&event))? else {
+            return Ok(());
         };
 
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
-            Ok(())
-        } else {
-            if let Err(err) = self.send_body(queued.body).await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-            Ok(())
-        }
+        self.send_body(queued.body)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError> {

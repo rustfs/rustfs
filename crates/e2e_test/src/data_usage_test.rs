@@ -21,7 +21,7 @@ use tokio::time::{Duration, sleep};
 use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, RustFSTestEnvironment, TEST_BUCKET, awscurl_get, init_logging};
 
 async fn get_data_usage_info(env: &RustFSTestEnvironment) -> Result<DataUsageInfo, Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/datausageinfo", env.management_url()?);
+    let url = format!("{}/rustfs/admin/v5/dataUsage?view=DETAIL", env.management_url()?);
     let resp = awscurl_get(&url, &env.access_key, &env.secret_key).await?;
     Ok(serde_json::from_str(&resp)?)
 }

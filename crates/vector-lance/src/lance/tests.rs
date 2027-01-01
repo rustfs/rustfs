@@ -915,6 +915,7 @@ async fn catalog_fixture_with_layout(legacy: bool) -> CatalogFixture {
     .unwrap();
     let resource = resource_identity();
     let mut entry = TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -2437,6 +2438,7 @@ async fn distance_catalog_fixture(metric: super::VectorDistanceMetric, dimension
     .unwrap();
     let resource = resource_identity();
     let mut entry = TableEntry {
+        purge: None,
         vector_head_binding: None,
         vector_index_definition: None,
         vector_maintenance_binding: None,
@@ -3958,6 +3960,50 @@ async fn compact_indexed_fixture(
     adapter.committed_snapshot(working, handler.rewrite.get().unwrap()).unwrap()
 }
 
+#[tokio::test]
+async fn maintenance_compaction_conflict_while_opening_the_input_requires_a_new_version() {
+    use crate::table_catalog::{CatalogHead, TableCatalogStore};
+
+    let fixture = catalog_fixture().await;
+    let access = managed_access();
+    let mut input = fixture.request(80_010).await;
+    input.parts.operation = "reserve-fragments".into();
+    let open = async |request: &super::ManifestPrepareRequest| fixture.adapter.open_write_base(&access, request, None).await;
+    assert!(open(&input).await.expect("open current compaction input").is_some());
+    fixture
+        .adapter
+        .put_vectors(&access, fixture.request(80_011).await, &[dataset_record("new", [1.0, 2.0, 3.0], None)])
+        .await
+        .expect("advance compaction input");
+    assert!(open(&input).await.expect("recognize superseded compaction input").is_none());
+    assert!(matches!(
+        fixture.adapter.write_base(&access, &input).await,
+        Err(LanceManifestError::ExpectedHeadConflict)
+    ));
+    input.parts.operation = "ann-build".into();
+    assert!(matches!(open(&input).await, Err(LanceManifestError::ExpectedHeadConflict)));
+
+    input.parts.operation = "reserve-fragments".into();
+    let current = fixture
+        .store
+        .load_table(access.bucket().storage_bucket_id().as_str(), "indexes", "index.v1")
+        .await
+        .expect("read advanced entry")
+        .expect("active entry");
+    for (generation, token) in [
+        (current.generation - 1, current.version_token.clone()),
+        (current.generation, "different-token".into()),
+    ] {
+        let mut previous = current.clone();
+        previous.generation = generation;
+        previous.version_token = token;
+        input.parts.expected_head = CatalogHead::from_vector_entry(&previous)
+            .expect("comparison head")
+            .expected_head();
+        assert!(matches!(open(&input).await, Err(LanceManifestError::ExpectedHeadConflict)));
+    }
+}
+
 async fn compaction_conflict_fixture(after_reserve: bool) {
     use crate::table_catalog::*;
     let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
@@ -4022,11 +4068,13 @@ async fn compaction_conflict_fixture(after_reserve: bool) {
             .await
             .unwrap();
         pause.release.notify_one();
+        let conflict = tokio::time::timeout(std::time::Duration::from_secs(30), compaction)
+            .await
+            .expect("conflicted rewrite timed out")
+            .expect_err("the foreground write superseded the rewrite");
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(30), compaction)
-                .await
-                .expect("conflicted rewrite timed out")
-                .is_err()
+            !handler.reservation_superseded(&conflict),
+            "a published reservation requires its diagnostic"
         );
         let reserved = adapter
             .open_committed_version(&access, &resource, NonZeroU64::new(base.info().manifest_version + 1).unwrap())
@@ -4039,16 +4087,29 @@ async fn compaction_conflict_fixture(after_reserve: bool) {
             .put_vectors(&access, request, &[dataset_record("foreground", [4.0, 5.0, 6.0], None)])
             .await
             .unwrap();
+        let conflict = lance::dataset::optimize::commit_compaction(
+            &mut working,
+            results,
+            Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .expect_err("the foreground write superseded the reservation");
+        assert!(handler.reservation_superseded(&conflict), "unexpected reservation error: {conflict:?}");
+        let unknown = lance_core::Error::commit_status_unknown_source(base.info().manifest_version + 1, Box::new(conflict));
+        assert!(!handler.reservation_superseded(&unknown), "ambiguous publication requires its diagnostic");
+        let unrelated = lance_core::Error::wrapped(Box::new(LanceManifestError::ExpectedHeadConflict));
         assert!(
-            lance::dataset::optimize::commit_compaction(
-                &mut working,
-                results,
-                Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
-                &options
-            )
-            .await
-            .is_err()
+            !handler.reservation_superseded(&unrelated),
+            "a generic conflict lacks reservation evidence"
         );
+        let Err(super::DatasetError::Engine(missing)) = adapter
+            .open_for_compaction(base.info().manifest_version + 2, handler.clone())
+            .await
+        else {
+            panic!("opening an unpublished manifest version must fail");
+        };
+        assert!(missing.is_not_found() && !handler.reservation_superseded(&missing));
         assert!(adapter.native_delete_attempts() > 0, "native reservation failure requested cleanup");
     }
     let current = adapter.open_current(&access, &resource).await.unwrap();

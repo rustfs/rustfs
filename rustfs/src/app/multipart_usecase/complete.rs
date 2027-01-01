@@ -659,21 +659,7 @@ impl DefaultMultipartUsecase {
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
                 if completion_replication_decision.replicate_any() {
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_GENERATION,
-                        Uuid::new_v4().to_string(),
-                    );
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_TIMESTAMP,
-                        jiff::ZonedDateTime::now().to_string(),
-                    );
-                    insert_str(
-                        &mut completion_replication_metadata,
-                        SUFFIX_REPLICATION_STATUS,
-                        completion_replication_decision.pending_status().unwrap_or_default(),
-                    );
+                    insert_pending_replication(&mut completion_replication_metadata, &completion_replication_decision);
                 }
                 // `Some(empty)` deliberately means that completion re-evaluated the
                 // session as not admitted; storage removes stale Create-MPU admission
@@ -684,6 +670,14 @@ impl DefaultMultipartUsecase {
                 None
             };
 
+        if envelope.admin_publication_id.is_some() {
+            envelope.apply_admin_publication(opts.eval_metadata.get_or_insert_with(HashMap::new));
+            opts.admin_publication_id = envelope.admin_publication_id;
+            if envelope.admin_upload_settlement {
+                // The upload receipt owns this event. Retain request auditing.
+                helper = helper.suppress_event();
+            }
+        }
         let requested_part_number = opts.part_number.unwrap_or(0);
         let complete_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);

@@ -50,6 +50,8 @@ use super::manifest::{
 use super::manifest_entry::ManifestEntry;
 #[cfg(target_os = "linux")]
 use super::redaction::{REDACTION_VERSION, RULESET_HASH, RedactionSource, redact_json};
+#[cfg(target_os = "linux")]
+use crate::encoding::hex_lower;
 use crate::identity::DeviceIdentity;
 
 #[cfg(target_os = "linux")]
@@ -410,17 +412,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), BundleError> {
 }
 
 #[cfg(target_os = "linux")]
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut output, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    output
-}
-
-#[cfg(target_os = "linux")]
 struct TemporaryBundle {
     directory: File,
     directory_identity: (u64, u64),
@@ -620,7 +611,7 @@ fn validate_directory(directory: &File) -> Result<(), BundleError> {
 
     let metadata = directory.metadata()?;
     let mode = metadata.permissions().mode() & 0o7777;
-    if !metadata.is_dir() || metadata.uid() != process_uid() || mode & 0o022 != 0 {
+    if !metadata.is_dir() || metadata.uid() != crate::process_uid() || mode & 0o022 != 0 {
         return Err(BundleError::UnsafeOutput);
     }
     Ok(())
@@ -673,7 +664,7 @@ fn validate_regular_file(file: &File) -> Result<(u64, u64), BundleError> {
 
     let metadata = file.metadata()?;
     if !metadata.is_file()
-        || metadata.uid() != process_uid()
+        || metadata.uid() != crate::process_uid()
         || metadata.permissions().mode() & 0o7777 != OUTPUT_MODE
         || metadata.nlink() != 1
     {
@@ -742,13 +733,6 @@ fn c_name(name: &std::ffi::OsStr) -> Result<CString, BundleError> {
     CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
         .map_err(Into::into)
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(all(test, target_os = "linux"))]

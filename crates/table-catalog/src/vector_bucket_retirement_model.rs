@@ -2,17 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::error::{ensure, invalid};
 use serde::de::Error as _;
 
 pub(crate) const VECTOR_BUCKET_RETIREMENT_AUTHORITY_MAX_BYTES: usize = 65_536;
 pub(crate) const VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES: usize = VECTOR_MAINTENANCE_RECORD_MAX_BYTES;
 
-fn invalid(message: impl Into<String>) -> TableCatalogStoreError {
-    TableCatalogStoreError::Invalid(message.into())
-}
-fn ensure(condition: bool, message: &str) -> TableCatalogStoreResult<()> {
-    if condition { Ok(()) } else { Err(invalid(message)) }
-}
 fn nonnil(id: Uuid) -> TableCatalogStoreResult<()> {
     ensure(!id.is_nil(), "nil Catalog retirement identity")
 }

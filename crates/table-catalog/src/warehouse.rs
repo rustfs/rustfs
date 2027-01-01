@@ -19,33 +19,23 @@ use super::*;
 fn normalize_warehouse_object_prefix(object_prefix: &str, max_prefix_depth: Option<usize>) -> TableCatalogStoreResult<String> {
     let object_prefix = object_prefix.strip_suffix('/').unwrap_or(object_prefix);
     if object_prefix.is_empty() {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location must include an object prefix".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location must include an object prefix"));
     }
     if object_prefix.contains('\\') {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location contains an invalid path separator".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location contains an invalid path separator"));
     }
     if object_prefix.contains(['*', '?', '[', ']']) {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location cannot contain wildcard characters".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location cannot contain wildcard characters"));
     }
     let mut segment_count = 0;
     for segment in object_prefix.split('/') {
         segment_count += 1;
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(TableCatalogStoreError::Invalid(
-                "table warehouse location contains an invalid path segment".to_string(),
-            ));
+            return Err(error::invalid("table warehouse location contains an invalid path segment"));
         }
     }
     if max_prefix_depth.is_some_and(|max_prefix_depth| segment_count > max_prefix_depth) {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location exceeds the maximum prefix depth".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location exceeds the maximum prefix depth"));
     }
 
     let mut normalized = object_prefix.to_string();
@@ -60,19 +50,15 @@ fn warehouse_object_prefix_from_location(
 ) -> TableCatalogStoreResult<String> {
     let location = warehouse_location
         .strip_prefix("s3://")
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table warehouse location must be an s3 URI".to_string()))?;
+        .ok_or_else(|| error::invalid("table warehouse location must be an s3 URI"))?;
     let (bucket, object_prefix) = location
         .split_once('/')
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table warehouse location must include an object prefix".to_string()))?;
+        .ok_or_else(|| error::invalid("table warehouse location must include an object prefix"))?;
     if bucket != table_bucket {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location must be inside the table bucket".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location must be inside the table bucket"));
     }
     if is_reserved_table_object_key(object_prefix.strip_suffix('/').unwrap_or(object_prefix)) {
-        return Err(TableCatalogStoreError::Invalid(
-            "table warehouse location overlaps the reserved table catalog prefix".to_string(),
-        ));
+        return Err(error::invalid("table warehouse location overlaps the reserved table catalog prefix"));
     }
     normalize_warehouse_object_prefix(object_prefix, max_prefix_depth)
 }
@@ -103,6 +89,14 @@ pub fn table_warehouse_object_prefix(entry: &TableEntry) -> TableCatalogStoreRes
     table_warehouse_object_prefix_from_location(&entry.table_bucket, &entry.warehouse_location)
 }
 
+impl TableEntry {
+    /// A purge hides the table immediately, but keeps the warehouse reserved
+    /// for authorization and retries until the final catalog deletion.
+    pub(crate) fn reserves_warehouse(&self) -> bool {
+        self.state == TableCatalogEntryState::Active || (self.state == TableCatalogEntryState::Deleting && self.purge.is_some())
+    }
+}
+
 pub fn table_warehouse_index_entry(entry: &TableEntry) -> TableCatalogStoreResult<TableWarehouseIndexEntry> {
     Ok(TableWarehouseIndexEntry {
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -111,7 +105,11 @@ pub fn table_warehouse_index_entry(entry: &TableEntry) -> TableCatalogStoreResul
         table: entry.table.clone(),
         table_id: entry.table_id.clone(),
         warehouse_object_prefix: table_warehouse_object_prefix(entry)?,
-        state: entry.state.clone(),
+        state: if entry.reserves_warehouse() {
+            TableCatalogEntryState::Active
+        } else {
+            entry.state.clone()
+        },
     })
 }
 
@@ -151,15 +149,13 @@ pub fn table_data_plane_resource_from_warehouse_index(
     index: &TableWarehouseIndexEntry,
 ) -> TableCatalogStoreResult<TableDataPlaneResource> {
     if index.table_bucket.is_empty() || index.table_id.is_empty() {
-        return Err(TableCatalogStoreError::Invalid(
-            "warehouse index has an empty table bucket or table id".to_string(),
-        ));
+        return Err(error::invalid("warehouse index has an empty table bucket or table id"));
     }
     parse_namespace_for_store(&index.namespace)?;
     parse_table_for_store(&index.table)?;
     let normalized = normalize_warehouse_object_prefix(&index.warehouse_object_prefix, Some(WAREHOUSE_INDEX_MAX_PREFIX_DEPTH))?;
     if normalized != index.warehouse_object_prefix {
-        return Err(TableCatalogStoreError::Invalid("warehouse index prefix is not canonical".to_string()));
+        return Err(error::invalid("warehouse index prefix is not canonical"));
     }
     Ok(TableDataPlaneResource {
         table_bucket: index.table_bucket.clone(),

@@ -1361,7 +1361,8 @@ fn standard_rest_handlers_wire_strict_response_guards() {
     let drop_table = operation_block(&src, "RestDropTableHandler");
     assert!(drop_table.contains("rest_purge_requested_from_query(req.uri())?"));
     assert!(drop_table.contains("if purge_requested"));
-    assert!(drop_table.contains("StatusCode::NOT_ACCEPTABLE"));
+    assert!(drop_table.contains("purge_table_in_store(&store, &caller, &warehouse, &namespace, &table, target.as_deref())"));
+    assert!(drop_table.contains("caller.finish(result).await?;"));
 
     let load_table = operation_block(&src, "RestLoadTableHandler");
     assert!(load_table.contains("rest_table_snapshot_selection_from_query(req.uri())?"));
@@ -1369,6 +1370,28 @@ fn standard_rest_handlers_wire_strict_response_guards() {
 
     let credentials = operation_block(&src, "RestLoadCredentialsHandler");
     assert!(credentials.contains("build_sensitive_json_response(StatusCode::OK, &response)"));
+}
+
+#[test]
+fn enable_table_bucket_answers_accepted_while_enablement_is_pending() {
+    let src = table_catalog_handler_source();
+    let enable = operation_block(&src, "EnableTableBucketHandler");
+    let context = enable
+        .find("TableBucketEnablementContext::for_request(")
+        .expect("enable should run with the server's enablement context");
+    let response = enable
+        .find("enable_table_bucket_response(&enablement, &store, &publication, &warehouse).await?;")
+        .expect("enable should call the enablement use case");
+    let pending = enable
+        .find("let status = if response.enablement_pending {")
+        .expect("enable should branch on a pending enablement");
+    let accepted = enable[pending..]
+        .find("StatusCode::ACCEPTED")
+        .expect("a pending enablement answers 202");
+    let ok = enable[pending..]
+        .find("StatusCode::OK")
+        .expect("a finished enablement answers 200");
+    assert!(context < response && response < pending && accepted < ok);
 }
 
 #[test]
@@ -1916,6 +1939,28 @@ async fn private_backup_transfer_body(response: AdminResponse) -> Bytes {
     assert_eq!(headers.get(http::header::PRAGMA), Some(&HeaderValue::from_static("no-cache")));
     assert_eq!(headers.get(http::header::EXPIRES), Some(&HeaderValue::from_static("0")));
     body
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn catalog_backup_transfer_rejects_enabling_table_bucket_before_staging() {
+    let bucket = format!("pending-transfer-{}", Uuid::new_v4().simple());
+    let target = BackupTransferHandlerFixture::new(&bucket).await;
+    let mut entry = table_bucket_entry_from_metadata_marker(&bucket);
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    target.catalog.put_table_bucket(entry).await.expect("pending target");
+    let before = target.inventory().await;
+    for operation in ["import", "prepare"] {
+        let request = target.operator_request(TABLE_CATALOG_PREFIX, operation, Vec::new());
+        let result = if operation == "import" {
+            call_catalog_backup_import_handler(request).await
+        } else {
+            call_catalog_backup_prepare_handler(request).await
+        };
+        let error = result.expect_err("pending target must be rejected before parsing the body");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(target.inventory().await, before);
+    }
 }
 
 #[tokio::test]
@@ -2591,6 +2636,30 @@ async fn catalog_restore_handler_forwards_restore_id_and_replays_without_writes(
             .expect_err("reuse with different request options must conflict");
             assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
             assert_eq!(inventory().await, before, "request identity conflict mutated objects");
+
+            // Restore may repair damaged catalog bytes through the same ETag CAS.
+            let path = crate::table_catalog::TableCatalogObjectPaths::default().table_bucket_entry_path(&bucket);
+            backend
+                .put_object(
+                    crate::admin::storage_api::RUSTFS_META_BUCKET,
+                    &path,
+                    b"damaged-target".to_vec(),
+                    crate::table_catalog::TableCatalogPutPrecondition::Any,
+                )
+                .await
+                .expect("damage the restore target");
+            let repaired = call_catalog_restore_handler(request(serde_json::json!({
+                "backup-id": backup.backup_id,
+                "restore-id": "repair",
+                "allow-replace": true
+            })))
+            .await
+            .expect("repair a damaged entry");
+            assert_eq!(repaired.into_parts().0, StatusCode::OK);
+            assert_eq!(
+                catalog.get_table_bucket(&bucket).await.expect("load repaired catalog"),
+                Some(table_bucket_entry_from_metadata_marker(&bucket))
+            );
         },
     )
     .await;
@@ -2840,8 +2909,7 @@ async fn cleanup_empty_table_bucket_handler_enforces_request_object_permissions(
                 backend.clone(),
                 crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
             );
-            let metadata_objects =
-                create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+            let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
             let request = |prefix: &str| {
                 table_catalog_request_builder(
                     context.clone(),
@@ -3865,7 +3933,10 @@ async fn rest_idempotency_executor_handles_concurrency_transient_5xx_ttl_and_buc
 #[tokio::test]
 #[serial_test::serial]
 async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_advertised_endpoints() {
-    temp_env::async_with_vars([(crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("object"))], async {
+    temp_env::async_with_vars([
+        (crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("object")),
+        (crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, Some("true")),
+    ], async {
         let (_temp_dir, _disks, object_store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
         object_store
             .make_bucket("warehouse", &MakeBucketOptions::default())
@@ -4944,7 +5015,7 @@ async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_adverti
             serde_json::from_slice::<serde_json::Value>(&rgb2).unwrap()
         );
 
-        // Endpoint 7: DropTable -> 204 + replay 204, query mismatch (`?purgeRequested=true`) -> 422, fresh `?purgeRequested=true` -> 406 + replay 406.
+        // Endpoint 7: DropTable -> 204 + replay 204, query mismatch (`?purgeRequested=true`) -> 422, fresh `?purgeRequested=true` -> 204 + replay 204.
         let k_drop_tbl = "550e8400-e29b-41d4-a716-000000000007";
         for _ in 0..2 {
             let dt = call_op(
@@ -4973,32 +5044,63 @@ async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_adverti
         .expect_err("reusing DropTable key with different purgeRequested query must return 422");
         assert_eq!(purge_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
 
-        let k_purge_406 = "550e8400-e29b-41d4-a716-000000000406";
+        let staged = configured.load_table("warehouse", "analytics", "staged_ctas").await.unwrap().unwrap();
+        let staged_metadata = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &ecstore_backend,
+            "warehouse",
+            &staged.metadata_location,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        temp_env::async_with_vars(
+            [(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, Some("false"))],
+            async {
+                for _ in 0..2 {
+                    let unsupported = call_op(
+                        &DROP_TABLE_HANDLER,
+                        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+                        Method::DELETE,
+                        "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas?purgeRequested=true".to_string(),
+                        (admin_ak, admin_sk),
+                        vec!["550e8400-e29b-41d4-a716-000000000405"],
+                        None,
+                    )
+                    .await
+                    .expect_err("purge without fleet fencing must fail on the first call and replay");
+                    assert_eq!(unsupported.status_code(), Some(StatusCode::NOT_ACCEPTABLE));
+                    assert_eq!(unsupported.code(), &S3ErrorCode::Custom("UnsupportedOperationException".into()));
+                }
+            },
+        )
+        .await;
+        let retained = configured.load_table("warehouse", "analytics", "staged_ctas").await.unwrap().unwrap();
+        assert_eq!(retained.metadata_location, staged.metadata_location);
+        let retained_metadata = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &ecstore_backend,
+            "warehouse",
+            &retained.metadata_location,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained_metadata.data, staged_metadata.data);
+
+        let k_purge = "550e8400-e29b-41d4-a716-000000000406";
         for _ in 0..2 {
-            let purge_err = call_op(
+            let purged = call_op(
                 &DROP_TABLE_HANDLER,
                 "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
                 Method::DELETE,
                 "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas?purgeRequested=true".to_string(),
                 (admin_ak, admin_sk),
-                vec![k_purge_406],
+                vec![k_purge],
                 None,
             )
             .await
-            .expect_err("purgeRequested=true returns and replays 406");
-            assert_eq!(purge_err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNSUPPORTED_OPERATION.into()));
+            .expect("purgeRequested=true succeeds and replays");
+            assert_eq!(purged.into_parts().0, StatusCode::NO_CONTENT);
         }
-        call_op(
-            &DROP_TABLE_HANDLER,
-            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-            Method::DELETE,
-            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
-            (admin_ak, admin_sk),
-            vec![],
-            None,
-        )
-        .await
-        .expect("drop staged_ctas");
 
         // Endpoints 9, 10, 11: CreateView (200), ReplaceView (200), DropView (204).
         let k_view_create = "550e8400-e29b-41d4-a716-000000000009";

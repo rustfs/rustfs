@@ -668,6 +668,8 @@ async fn assert_odm_multipart_replicates_to_rustfs(env: &OdmTestEnv, bucket: &st
             .object_parts()
             .ok_or("the local copy and replica must both expose two parts")?;
         assert_eq!(parts.total_parts_count(), Some(2));
+        assert_eq!(parts.max_parts(), None);
+        assert_eq!(parts.is_truncated(), None);
         assert!(
             parts.parts().is_empty(),
             "AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",

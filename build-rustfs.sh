@@ -106,7 +106,7 @@ BUILD_TYPE="release"
 SIGN=false
 WITH_CONSOLE=true
 FORCE_CONSOLE_UPDATE=false
-CONSOLE_VERSION="latest"
+CONSOLE_VERSION="pinned"
 SKIP_VERIFICATION=false
 CUSTOM_PLATFORM=""
 FEATURES=""
@@ -138,10 +138,10 @@ usage() {
     echo "                                aarch64-pc-windows-msvc"
     echo "  --dev                      Build in dev mode"
     echo "  --sign                     Sign binaries after build"
-    echo "  --with-console             Download console static assets (default)"
+    echo "  --with-console             Build or verify Console assets (default)"
     echo "  --no-console               Skip console static assets"
     echo "  --force-console-update     Force update console assets even if they exist"
-    echo "  --console-version VERSION  Console version to download (default: latest)"
+    echo "  --console-version VERSION  Published Console version (default: pinned)"
     echo "  -f, --features FEATURES    Cargo features to enable (e.g. 'webdav', 'full')"
     echo "  --skip-verification        Skip binary verification after build"
     echo "  -h, --help                 Show this help message"
@@ -249,96 +249,21 @@ setup_rust_environment() {
     fi
 }
 
-# Download console static assets
+# Use the same lock and validation as local development and CI.
 download_console_assets() {
-    local static_dir="rustfs/static"
-    local console_exists=false
-
-    # Check if console assets already exist
-    if [ -d "$static_dir" ] && [ -f "$static_dir/index.html" ]; then
-        console_exists=true
-        local static_size=$(du -sh "$static_dir" 2>/dev/null | cut -f1 || echo "unknown")
-        print_message $YELLOW "Console static assets already exist ($static_size)"
+    if [ "$WITH_CONSOLE" != true ]; then
+        return 0
     fi
-
-    # Determine if we need to download
-    local should_download=false
-    if [ "$WITH_CONSOLE" = true ]; then
-        if [ "$console_exists" = false ]; then
-            print_message $BLUE "🎨 Console assets not found, downloading..."
-            should_download=true
-        elif [ "$FORCE_CONSOLE_UPDATE" = true ]; then
-            print_message $BLUE "🎨 Force updating console assets..."
-            should_download=true
-        else
-            print_message $GREEN "✅ Console assets already available, skipping download"
-        fi
-    else
-        if [ "$console_exists" = true ]; then
-            print_message $GREEN "✅ Using existing console assets"
-        else
-            print_message $YELLOW "⚠️  Console assets not found. Use --download-console to download them."
-        fi
+    local args=()
+    if [ "$CONSOLE_VERSION" != pinned ]; then
+        args+=(--release-tag "$CONSOLE_VERSION")
     fi
-
-    if [ "$should_download" = true ]; then
-        print_message $BLUE "📥 Downloading console static assets..."
-
-        # Create static directory
-        mkdir -p "$static_dir"
-
-        # Download from GitHub Releases (consistent with Docker build)
-        local download_url
-        if [ "$CONSOLE_VERSION" = "latest" ]; then
-            print_message $YELLOW "Getting latest console release info..."
-            # For now, use dl.rustfs.com as fallback until GitHub Releases includes console assets
-            download_url="https://dl.rustfs.com/artifacts/console/rustfs-console-latest.zip"
-        else
-            download_url="https://dl.rustfs.com/artifacts/console/rustfs-console-${CONSOLE_VERSION}.zip"
-        fi
-
-        print_message $YELLOW "Downloading from: $download_url"
-
-        # Download with retries
-        local temp_file="console-assets-temp.zip"
-        local download_success=false
-
-        for i in {1..3}; do
-            if curl -L "$download_url" -o "$temp_file" --retry 3 --retry-delay 5 --max-time 300; then
-                download_success=true
-                break
-            else
-                print_message $YELLOW "Download attempt $i failed, retrying..."
-                sleep 2
-            fi
-        done
-
-        if [ "$download_success" = true ]; then
-            # Verify the downloaded file
-            if [ -f "$temp_file" ] && [ -s "$temp_file" ]; then
-                print_message $BLUE "📦 Extracting console assets..."
-
-                # Extract to static directory
-                if unzip -o "$temp_file" -d "$static_dir"; then
-                    rm "$temp_file"
-                    local final_size=$(du -sh "$static_dir" 2>/dev/null | cut -f1 || echo "unknown")
-                    print_message $GREEN "✅ Console assets downloaded successfully ($final_size)"
-                else
-                    print_message $RED "❌ Failed to extract console assets"
-                    rm -f "$temp_file"
-                    return 1
-                fi
-            else
-                print_message $RED "❌ Downloaded file is empty or invalid"
-                rm -f "$temp_file"
-                return 1
-            fi
-        else
-            print_message $RED "❌ Failed to download console assets after 3 attempts"
-            print_message $YELLOW "💡 Console assets are optional. Build will continue without them."
-            rm -f "$temp_file"
-        fi
+    if [ "$FORCE_CONSOLE_UPDATE" = true ]; then
+        args+=(--replace)
+    elif [ "$CONSOLE_VERSION" = pinned ]; then
+        args+=(--reuse)
     fi
+    python3 scripts/release/console_assets.py "${args[@]}"
 }
 
 # Verify binary functionality

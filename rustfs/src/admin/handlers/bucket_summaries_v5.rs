@@ -11,10 +11,13 @@ use crate::admin::auth::{
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::bucket::metadata::BucketMetadata;
-use crate::admin::storage_api::contract::bucket::BucketOptions;
+use crate::admin::storage_api::contract::bucket::{BucketKind, BucketOptions};
 use crate::admin::storage_api::data_usage::AdminUsageSnapshot;
+use crate::admin::storage_api::metadata_sys::{BucketMetadataSys, CachedBucketSummary};
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::bucket_policy_has_unconditional_public_grant;
+use crate::app::vector_usecase::list_vector_buckets_for_admin;
 use crate::auth::get_scoped_admin_condition_values;
 use http::StatusCode;
 use jiff::Timestamp;
@@ -31,6 +34,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -77,6 +81,8 @@ impl Filter {
 
 #[derive(Debug)]
 struct Query {
+    kind: Option<BucketKind>,
+    prefix: Option<String>,
     view: View,
     filter: Option<Filter>,
     order: String,
@@ -92,12 +98,19 @@ impl Query {
             return Err(s3_error!(InvalidArgument, "empty query parameter"));
         }
         for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
-            if !matches!(key.as_ref(), "view" | "filter" | "orderBy" | "pageSize" | "pageToken")
+            if !matches!(key.as_ref(), "view" | "kind" | "prefix" | "filter" | "orderBy" | "pageSize" | "pageToken")
                 || params.insert(key.into_owned(), value.into_owned()).is_some()
             {
                 return Err(s3_error!(InvalidArgument, "unknown or duplicate query parameter"));
             }
         }
+        let kind = match params.get("kind").map(String::as_str) {
+            None => None,
+            Some("GENERAL") => Some(BucketKind::General),
+            Some("TABLE") => Some(BucketKind::Table),
+            Some("VECTOR") => Some(BucketKind::Vector),
+            _ => return Err(s3_error!(InvalidArgument, "invalid bucket kind")),
+        };
         let view = match params.get("view").map(String::as_str) {
             None | Some("FULL") => View::Full,
             Some("BASIC") => View::Basic,
@@ -109,7 +122,20 @@ impl Query {
             ("name" | "bucket" | "createTime", "asc" | "desc") => {}
             _ => return Err(s3_error!(InvalidArgument, "invalid bucket summary order")),
         }
+        let prefix = params.remove("prefix");
+        if kind == Some(BucketKind::Vector) {
+            if view == View::Catalog
+                || !matches!(order.as_str(), "name" | "name asc" | "bucket" | "bucket asc")
+                || params.contains_key("filter")
+            {
+                return Err(s3_error!(InvalidArgument, "vector buckets support prefix and ascending name order"));
+            }
+        } else if prefix.is_some() {
+            return Err(s3_error!(InvalidArgument, "prefix requires VECTOR"));
+        }
         Ok(Self {
+            kind,
+            prefix,
             view,
             filter: params.get("filter").map(|value| Filter::parse(value)).transpose()?,
             order,
@@ -124,7 +150,7 @@ struct Entry {
     created: Option<OffsetDateTime>,
 }
 
-fn select_page(req: &AdminRequest, query: &Query, entries: &mut [Entry]) -> S3Result<(std::ops::Range<usize>, Option<String>)> {
+fn page_start(req: &AdminRequest, query: &Query, entries: &mut [Entry]) -> S3Result<(PageScope, usize)> {
     let by_time = query.order.starts_with("createTime");
     let descending = query.order.ends_with(" desc");
     entries.sort_unstable_by(|a, b| {
@@ -143,15 +169,106 @@ fn select_page(req: &AdminRequest, query: &Query, entries: &mut [Entry]) -> S3Re
         hash.update(entry.created.map_or(0, |time| time.unix_timestamp_nanos()).to_be_bytes());
     }
     let snapshot = faster_hex::hex_string(&hash.finalize());
-    let scope = PageScope::new(req, "ListBucketSummaries", &(query.view, &query.filter, &query.order, snapshot))?;
+    let selection = (query.view, &query.filter, &query.order, snapshot);
+    let scope = match query.kind {
+        Some(kind) => PageScope::new(req, "ListBucketSummaries", &(kind, selection))?,
+        None => PageScope::new(req, "ListBucketSummaries", &selection)?,
+    };
     let cursor = scope.decode::<usize>(query.token.as_deref())?;
     if cursor.is_some_and(|start| start == 0 || start >= entries.len()) {
         return Err(invalid_page_token());
     }
-    let start = cursor.unwrap_or_default();
-    let end = start.saturating_add(query.size).min(entries.len());
-    let next = (end < entries.len()).then(|| scope.encode(&end)).transpose()?;
-    Ok((start..end, next))
+    Ok((scope, cursor.unwrap_or_default()))
+}
+
+async fn vector_page(req: &AdminRequest, query: Query) -> S3Result<AdminResponse> {
+    let scope = PageScope::new(req, "ListBucketSummaries", &(query.kind, query.view, &query.prefix, &query.order))?;
+    let cursor = scope.decode::<String>(query.token.as_deref())?;
+    let page = list_vector_buckets_for_admin(req.envelope(), query.prefix, cursor, query.size).await?;
+    let mut rows = Vec::with_capacity(page.vector_buckets.len());
+    for item in page.vector_buckets {
+        let bucket = item.vector_bucket_name;
+        let created = OffsetDateTime::from_unix_timestamp_nanos((item.creation_time * 1e9) as i128)
+            .ok()
+            .and_then(|time| time.format(&Rfc3339).ok())
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        rows.push(json!({
+            "name":format!("vectorBuckets/{bucket}"), "bucket":bucket,
+            "kind":"VECTOR", "arn":item.vector_bucket_arn, "createTime":created
+        }));
+    }
+    let mut response = json!({"bucketSummaries":rows});
+    if let Some(next) = page.next_token {
+        response["nextPageToken"] = json!(scope.encode(&next)?);
+    }
+    owned_json_response(StatusCode::OK, &response)
+}
+
+/// Use the serving instance's peer-reloaded bucket metadata. Only cold
+/// candidates require storage reads, bounded independently of the page size.
+async fn read_candidates(
+    store: &Arc<ECStore>,
+    sys: &BucketMetadataSys,
+    names: &[String],
+) -> S3Result<HashMap<String, CachedBucketSummary>> {
+    let mut rows = sys
+        .cached_bucket_summaries(store, names)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let missing = names.iter().filter(|name| !rows.contains_key(*name)).collect::<Vec<_>>();
+    for batch in missing.chunks(16) {
+        let metadata = futures::future::try_join_all(batch.iter().map(|name| sys.read_bucket_summary(store, name)))
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "Bucket metadata unavailable"))?;
+        for (name, row) in batch.iter().zip(metadata) {
+            if let Some(row) = row {
+                rows.insert((**name).clone(), row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+type SummaryPage = (Vec<String>, HashMap<String, CachedBucketSummary>, Option<String>);
+
+async fn typed_page(
+    req: &AdminRequest,
+    query: &Query,
+    kind: BucketKind,
+    store: &Arc<ECStore>,
+    sys: &BucketMetadataSys,
+    access: &FieldAccess<'_>,
+    entries: &mut [Entry],
+) -> S3Result<SummaryPage> {
+    let by_time = query.order.starts_with("createTime");
+    let (scope, start) = page_start(req, query, entries)?;
+    let mut names = Vec::with_capacity(query.size);
+    let mut page = HashMap::new();
+    let batch_size = query.size.clamp(16, 128);
+    for (offset, candidates) in entries[start..].chunks(batch_size).enumerate() {
+        let allowed = if by_time {
+            candidates.iter().map(|entry| entry.bucket.clone()).collect()
+        } else {
+            access.classifiable(candidates).await?
+        };
+        let mut index = read_candidates(store, sys, &allowed).await?;
+        for (position, entry) in candidates.iter().enumerate() {
+            let Some(row) = index.remove(&entry.bucket) else { continue };
+            if by_time && row.created() != entry.created {
+                return Err(s3_error!(ServiceUnavailable, "Bucket inventory changed"));
+            }
+            if row.bucket_kind().map_err(|_| s3_error!(ServiceUnavailable))? != kind {
+                continue;
+            }
+            if names.len() == query.size {
+                let next = scope.encode(&(start + offset * batch_size + position))?;
+                return Ok((names, page, Some(next)));
+            }
+            names.push(entry.bucket.clone());
+            page.insert(entry.bucket.clone(), row);
+        }
+    }
+    Ok((names, page, None))
 }
 
 struct FieldAccess<'a> {
@@ -162,6 +279,21 @@ struct FieldAccess<'a> {
 }
 
 impl FieldAccess<'_> {
+    async fn classifiable(&self, entries: &[Entry]) -> S3Result<Vec<String>> {
+        let mut allowed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match self
+                .check(&entry.bucket, &[Action::AdminAction(AdminAction::GetTableBucketAction)])
+                .await
+            {
+                Ok(()) => allowed.push(entry.bucket.clone()),
+                Err("PERMISSION_DENIED") => {}
+                Err(_) => return Err(s3_error!(ServiceUnavailable, "Bucket kind authorization unavailable")),
+            }
+        }
+        Ok(allowed)
+    }
+
     async fn check(&self, bucket: &str, actions: &[Action]) -> Result<(), &'static str> {
         // An external evaluator has no bulk authorization API. Do not contact
         // it once per field per row or substitute a local IAM decision.
@@ -277,17 +409,53 @@ pub(super) fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> 
     format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
+pub(super) async fn inventory_bucket_names(store: &ECStore) -> S3Result<impl Iterator<Item = String> + use<>> {
+    let listing = timeout(
+        Duration::from_secs(5),
+        store.list_bucket_for_scanner(&BucketOptions {
+            no_metadata: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .map_err(|_| s3_error!(ServiceUnavailable))?
+    .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if !listing.topology_complete
+        && (listing.divergent_buckets.is_empty()
+            || listing
+                .divergent_buckets
+                .iter()
+                .any(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
+    {
+        return Err(s3_error!(ServiceUnavailable, "Bucket inventory incomplete"));
+    }
+    Ok(listing
+        .buckets
+        .into_iter()
+        .map(|entry| entry.name)
+        .filter(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
+}
+
 #[async_trait::async_trait]
 impl Operation for ListBucketSummariesV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query = Query::parse(req.uri().query())?;
         let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+        if query.kind == Some(BucketKind::Vector) {
+            return vector_page(&req, query).await;
+        }
+        let owner = owner && cred.session_token.is_empty() && !cred.is_service_account();
+        let action = if query.kind == Some(BucketKind::Table) {
+            Action::AdminAction(AdminAction::GetTableBucketAction)
+        } else {
+            Action::S3Action(S3Action::ListAllMyBucketsAction)
+        };
         authorize_authenticated_admin_envelope_with_context_and_scope(
             req.envelope(),
             &cred,
             owner,
-            vec![Action::S3Action(S3Action::ListAllMyBucketsAction)],
+            vec![action],
             AdminResourceScope::bucket(""),
         )
         .await?;
@@ -295,59 +463,11 @@ impl Operation for ListBucketSummariesV5Handler {
         let generation = store.topology_generation();
         let sys = store.instance_bucket_metadata_sys().await.ok();
         let metadata_generation = sys.as_ref().and_then(|sys| sys.summary_generation(&store));
-        // Discovery returns volume names and creation times without fetching
-        // per-bucket metadata. As in S3 ListBuckets, vector storage is private.
-        let listing = timeout(
-            Duration::from_secs(5),
-            store.list_bucket_for_scanner(&BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .map_err(|_| s3_error!(ServiceUnavailable))?
-        .map_err(|_| s3_error!(ServiceUnavailable))?;
-        if !listing.topology_complete
-            && (listing.divergent_buckets.is_empty()
-                || listing
-                    .divergent_buckets
-                    .iter()
-                    .any(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
-        {
-            return Err(s3_error!(ServiceUnavailable, "Bucket inventory incomplete"));
-        }
-        let mut entries = listing
-            .buckets
-            .into_iter()
-            .filter(|entry| !BucketMetadata::is_canonical_vector_storage_bucket_id(&entry.name))
-            .filter(|entry| query.filter.as_ref().is_none_or(|filter| filter.matches(&entry.name)))
-            .map(|entry| Entry {
-                bucket: entry.name,
-                created: None,
-            })
+        let mut entries = inventory_bucket_names(&store)
+            .await?
+            .filter(|name| query.filter.as_ref().is_none_or(|filter| filter.matches(name)))
+            .map(|bucket| Entry { bucket, created: None })
             .collect::<Vec<_>>();
-        // ListVolumes does not stat individual directories. Only a time sort
-        // needs the creation keys for all matching names before pagination.
-        if query.order.starts_with("createTime") && !entries.is_empty() {
-            let names = entries.iter().map(|entry| entry.bucket.as_str()).collect::<Vec<_>>();
-            let times = sys
-                .as_ref()
-                .ok_or_else(|| s3_error!(ServiceUnavailable))?
-                .cached_bucket_creation_times(&store, &names)
-                .await
-                .ok_or_else(|| s3_error!(ServiceUnavailable, "Bucket creation times unavailable"))?;
-            for (entry, time) in entries.iter_mut().zip(times) {
-                entry.created = Some(time);
-            }
-        }
-        let (range, next) = select_page(&req, &query, &mut entries)?;
-        let page = &entries[range];
-        let names = page.iter().map(|entry| entry.bucket.clone()).collect::<Vec<_>>();
-        let index = match &sys {
-            Some(sys) if metadata_generation.is_some() => sys.cached_bucket_summaries(&store, &names).await.ok(),
-            Some(_) => Some(HashMap::new()),
-            None => None,
-        };
         let root = action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
         let conditions = get_scoped_admin_condition_values(
@@ -387,12 +507,75 @@ impl Operation for ListBucketSummariesV5Handler {
         let delegated = ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
             .iter()
             .any(|claim| cred.claims_or_empty().contains_key(*claim));
-        let mut rows = Vec::with_capacity(page.len());
+        if query.kind.is_some() && delegated {
+            return Err(s3_error!(AccessDenied));
+        }
+        // Only a time sort needs metadata from the whole candidate set. Keep
+        // just the keys until the page is known, including on distributed stores.
+        if query.order.starts_with("createTime") && !entries.is_empty() {
+            let sys = sys.as_ref().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let mut ordered = Vec::with_capacity(entries.len());
+            for batch in entries.chunks(128) {
+                let allowed = if query.kind.is_some() {
+                    access.classifiable(batch).await?
+                } else {
+                    batch.iter().map(|entry| entry.bucket.clone()).collect()
+                };
+                let rows = read_candidates(&store, sys, &allowed).await?;
+                for bucket in allowed {
+                    let Some(row) = rows.get(&bucket) else {
+                        if query.kind.is_some() {
+                            continue;
+                        }
+                        return Err(s3_error!(ServiceUnavailable, "Bucket creation times unavailable"));
+                    };
+                    if let Some(kind) = query.kind {
+                        if row.bucket_kind().map_err(|_| s3_error!(ServiceUnavailable))? != kind {
+                            continue;
+                        }
+                    } else if row.created().is_none() {
+                        return Err(s3_error!(ServiceUnavailable, "Bucket creation times unavailable"));
+                    }
+                    // Legacy volumes have no timestamp. Keep them in typed pages
+                    // and use the bucket name to break ties between unknown dates.
+                    ordered.push(Entry {
+                        bucket,
+                        created: row.created(),
+                    });
+                }
+            }
+            entries = ordered;
+        }
+        let (names, index, next) = if let Some(kind) = query.kind {
+            let sys = sys.as_ref().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let (names, index, next) = typed_page(&req, &query, kind, &store, sys, &access, &mut entries).await?;
+            (names, Some(index), next)
+        } else {
+            let (scope, start) = page_start(&req, &query, &mut entries)?;
+            let end = (start + query.size).min(entries.len());
+            let next = (end < entries.len()).then(|| scope.encode(&end)).transpose()?;
+            let names = entries[start..end]
+                .iter()
+                .map(|entry| entry.bucket.clone())
+                .collect::<Vec<_>>();
+            let index = match &sys {
+                Some(sys) if metadata_generation.is_some() => sys.cached_bucket_summaries(&store, &names).await.ok(),
+                Some(sys) if query.view == View::Catalog || query.order.starts_with("createTime") => {
+                    read_candidates(&store, sys, &names).await.ok()
+                }
+                Some(_) => Some(HashMap::new()),
+                None => None,
+            };
+            (names, index, next)
+        };
+        let mut rows = Vec::with_capacity(names.len());
         let mut usage_ids = HashMap::new();
         let mut catalog_ready = None;
-        for entry in page {
-            let bucket = &entry.bucket;
+        for bucket in &names {
             let mut row = json!({"name":format!("buckets/{bucket}"), "bucket":bucket});
+            if let Some(kind) = query.kind {
+                row["kind"] = json!(if kind == BucketKind::Table { "TABLE" } else { "GENERAL" });
+            }
             let metadata = index.as_ref().and_then(|map| map.get(bucket));
             if let Some(time) = metadata
                 .and_then(|metadata| metadata.created())
@@ -401,13 +584,17 @@ impl Operation for ListBucketSummariesV5Handler {
             {
                 row["createTime"] = json!(time);
             }
-            if let Some(metadata) = metadata {
+            // Peer reloads suffice for discovery. Preserve the original stricter
+            // generation requirement for policy, usage and conditional writes.
+            let certified = metadata.filter(|row| metadata_generation.is_some() && !row.incarnation().is_nil());
+            if let Some(metadata) = certified {
                 row["etag"] = json!(bucket_etag(store.id, bucket, metadata.incarnation()));
             }
             let missing = if index.is_some() { "UNKNOWN" } else { "UNAVAILABLE" };
             match query.view {
                 View::Basic => {}
                 View::Full => {
+                    let metadata = certified;
                     let state = match metadata.map(|metadata| metadata.policy()) {
                         Some(Ok(Some(policy))) if policy.is_valid().is_ok() => match access.policy_status(bucket, policy).await {
                             Ok(()) => {
@@ -527,6 +714,10 @@ mod tests {
     #[test]
     fn bucket_summary_filters_and_order_have_explicit_whitelists() {
         assert_eq!(Query::parse(None).unwrap().view, View::Full);
+        assert_eq!(Query::parse(None).unwrap().kind, None);
+        let vector = Query::parse(Some("kind=VECTOR&prefix=vec&view=BASIC")).unwrap();
+        assert_eq!(vector.kind, Some(BucketKind::Vector));
+        assert_eq!(vector.prefix.as_deref(), Some("vec"));
         for filter in [r#"bucket : "LPH""#, r#"bucket = "alpha""#, r#"name = "buckets/alpha""#] {
             let filter = Filter::parse(filter).unwrap();
             assert!(filter.matches("alpha"));
@@ -541,6 +732,14 @@ mod tests {
             assert!(Filter::parse(invalid).is_err());
         }
         for invalid in [
+            "kind=general",
+            "kind=TABLE&kind=GENERAL",
+            "kind=DIRECTORY",
+            "kind=",
+            "kind=VECTOR&view=CATALOG",
+            "kind=VECTOR&orderBy=name%20desc",
+            "kind=VECTOR&filter=bucket%3D%22alpha%22",
+            "kind=TABLE&prefix=alpha",
             "view=BASIC&view=FULL",
             "view=BASIC&%76iew=FULL",
             "pageToken=a&pageToken=b",
@@ -565,7 +764,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn bucket_summary_query_rejects_duplicate_selectors(extra in ".{0,128}") {
-            for key in ["view", "filter", "orderBy", "pageSize", "pageToken"] {
+            for key in ["view", "kind", "prefix", "filter", "orderBy", "pageSize", "pageToken"] {
                 let query = format!("{key}=x&{key}={extra}");
                 proptest::prop_assert!(Query::parse(Some(&query)).is_err());
             }

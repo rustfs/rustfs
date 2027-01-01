@@ -19,15 +19,12 @@
 //! rule conclusions defined by the Connect Inspect contract.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read as _, Write as _};
+use std::fs::{self, OpenOptions};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use rustfs_filemeta::{FileInfo, FileMeta};
 use rustfs_utils::HashAlgorithm;
 use serde::Serialize;
@@ -36,8 +33,8 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
@@ -52,14 +49,7 @@ const MAX_FINDINGS: usize = 3;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024;
-const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const OUTPUT_MODE: u32 = 0o600;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const RESULT_PATH: &str = "result.json";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-static INSPECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, INSPECT_ACTIVE, InspectError);
 
 #[derive(Clone, Debug)]
 pub struct InspectRequest {
@@ -271,12 +261,7 @@ pub struct SignedInspectExport {
     pub archive_sha256: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SavedInspectExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedInspectExport);
 
 #[derive(Debug, Error)]
 pub enum InspectError {
@@ -309,6 +294,8 @@ pub enum InspectError {
     #[error("inspect_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+artifact::impl_export_errors!(InspectError);
 
 pub fn export_inspect_summary(
     request: &InspectRequest,
@@ -977,10 +964,7 @@ fn sign_result(
     if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
         return Err(InspectError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -993,22 +977,11 @@ fn sign_result(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: Payload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).map_err(|_| InspectError::LimitExceeded)?,
-            sha256: hex_lower(&Sha256::digest(&result_json)),
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| InspectError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(InspectError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, None)?;
     check_cancel(cancel)?;
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(InspectError::LimitExceeded);
     }
@@ -1031,41 +1004,13 @@ pub fn save_signed_inspect_export(
     if !uuid7(&export.artifact_uid) {
         return Err(InspectError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output.file_name().ok_or(InspectError::InvalidRequest)?.to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(InspectError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(InspectError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(InspectError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(InspectError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedInspectExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| InspectError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl InspectRequest {
@@ -1076,23 +1021,7 @@ impl InspectRequest {
         if self.capability != INSPECT_CAPABILITY {
             return Err(InspectError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(InspectError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(InspectError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(InspectError::Expired)?;
-        if self.produced_at_unix > now.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now
-        {
-            return Err(InspectError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now, InspectError)?;
         if self.drive_roots.is_empty()
             || self.drive_roots.len() > 256
             || self.rules.is_empty()
@@ -1134,23 +1063,6 @@ impl InspectRequest {
             return Err(InspectError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, InspectError> {
-        INSPECT_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| InspectError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        INSPECT_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -1245,92 +1157,6 @@ impl Architecture {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: Payload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Payload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignatureDocument<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, InspectError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| InspectError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| InspectError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&SignatureDocument {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| InspectError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, InspectError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| InspectError::Encoding)?;
-        writer.write_all(bytes).map_err(InspectError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| InspectError::Encoding)
-}
-
-fn map_create_error(error: std::io::Error) -> InspectError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        InspectError::AlreadyExists
-    } else {
-        InspectError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> InspectError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        InspectError::AlreadyExists
-    } else {
-        InspectError::Io(error)
-    }
-}
-
 fn timestamp(unix: i64) -> Result<String, InspectError> {
     OffsetDateTime::from_unix_timestamp(unix)
         .map_err(|_| InspectError::InvalidRequest)?
@@ -1355,13 +1181,4 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), InspectError> {
 
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(30_000)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }

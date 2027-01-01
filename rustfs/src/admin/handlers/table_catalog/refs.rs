@@ -20,9 +20,7 @@ pub struct ListTableRefsHandler {}
 #[async_trait::async_trait]
 impl Operation for ListTableRefsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -38,9 +36,7 @@ pub struct PutTableRefHandler {}
 #[async_trait::async_trait]
 impl Operation for PutTableRefHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let ref_name = ref_name_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
@@ -79,9 +75,7 @@ pub struct DeleteTableRefHandler {}
 #[async_trait::async_trait]
 impl Operation for DeleteTableRefHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let ref_name = ref_name_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;

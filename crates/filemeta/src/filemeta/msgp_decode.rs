@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::{Error, Result};
+use byteorder::{BigEndian, ReadBytesExt};
 use rmp::Marker;
 use std::io::Read;
 
@@ -162,147 +163,78 @@ pub(crate) fn prealloc_hint(len: usize) -> usize {
 /// Read MessagePack nil or array length. Returns None for nil, Some(len) for array.
 #[inline]
 pub(crate) fn read_nil_or_array_len<R: Read>(rd: &mut R) -> Result<Option<usize>> {
-    let mut buf = [0u8; 1];
-    rd.read_exact(&mut buf).map_err(Error::from)?;
-    let marker = buf[0];
+    match Marker::from_u8(rd.read_u8()?) {
+        Marker::Null => Ok(None),
+        marker => read_array_len(rd, marker).map(Some),
+    }
+}
+
+#[inline]
+fn read_array_len<R: Read>(rd: &mut R, marker: Marker) -> Result<usize> {
     match marker {
-        0xc0 => Ok(None), // nil
-        0x90..=0x9f => Ok(Some((marker & 0x0f) as usize)),
-        0xdc => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            Ok(Some(u16::from_be_bytes(b) as usize))
-        }
-        0xdd => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            Ok(Some(u32::from_be_bytes(b) as usize))
-        }
-        _ => Err(Error::other(format!("expected nil or array, got marker 0x{marker:02x}"))),
+        Marker::FixArray(n) => Ok(n as usize),
+        Marker::Array16 => Ok(rd.read_u16::<BigEndian>()? as usize),
+        Marker::Array32 => Ok(rd.read_u32::<BigEndian>()? as usize),
+        _ => Err(Error::other(format!("expected nil or array, got marker 0x{:02x}", marker.to_u8()))),
     }
 }
 
 /// Read MessagePack nil or map length. Returns None for nil, Some(len) for map.
 #[inline]
 pub(crate) fn read_nil_or_map_len<R: Read>(rd: &mut R) -> Result<Option<usize>> {
-    let mut buf = [0u8; 1];
-    rd.read_exact(&mut buf).map_err(Error::from)?;
-    let marker = buf[0];
+    match Marker::from_u8(rd.read_u8()?) {
+        Marker::Null => Ok(None),
+        marker => read_map_len(rd, marker).map(Some),
+    }
+}
+
+#[inline]
+fn read_map_len<R: Read>(rd: &mut R, marker: Marker) -> Result<usize> {
     match marker {
-        0xc0 => Ok(None), // nil
-        0x80..=0x8f => Ok(Some((marker & 0x0f) as usize)),
-        0xde => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            Ok(Some(u16::from_be_bytes(b) as usize))
-        }
-        0xdf => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            Ok(Some(u32::from_be_bytes(b) as usize))
-        }
-        _ => Err(Error::other(format!("expected nil or map, got marker 0x{marker:02x}"))),
+        Marker::FixMap(n) => Ok(n as usize),
+        Marker::Map16 => Ok(rd.read_u16::<BigEndian>()? as usize),
+        Marker::Map32 => Ok(rd.read_u32::<BigEndian>()? as usize),
+        _ => Err(Error::other(format!("expected nil or map, got marker 0x{:02x}", marker.to_u8()))),
     }
 }
 
 /// Skip a single MessagePack value. Used for unknown map keys.
 pub(crate) fn skip_msgp_value<R: Read>(rd: &mut R) -> Result<()> {
+    // Containers have no closing marker. Count their values together and save a
+    // batch only when its count cannot be combined with the next one.
+    let mut deferred = Vec::new();
+    let mut remaining = 1u64;
+    loop {
+        while remaining > 0 {
+            remaining -= 1;
+            let children = skip_msgp_item(rd)?;
+            if let Some(total) = remaining.checked_add(children) {
+                remaining = total;
+            } else {
+                deferred.push(remaining);
+                remaining = children;
+            }
+        }
+        let Some(next) = deferred.pop() else { return Ok(()) };
+        remaining = next;
+    }
+}
+
+/// Consume one marker and its scalar payload. A map has one key and one value per entry.
+fn skip_msgp_item<R: Read>(rd: &mut R) -> Result<u64> {
     let marker = rmp::decode::read_marker(rd).map_err(Error::from)?;
     let skip_len: usize = match marker {
-        Marker::Null | Marker::False | Marker::True => 0,
-        Marker::FixPos(_) | Marker::FixNeg(_) => 0,
-        Marker::U8 => 1,
-        Marker::U16 => 2,
-        Marker::U32 => 4,
-        Marker::U64 => 8,
-        Marker::I8 => 1,
-        Marker::I16 => 2,
-        Marker::I32 => 4,
-        Marker::I64 => 8,
-        Marker::F32 => 4,
-        Marker::F64 => 8,
+        Marker::Null | Marker::False | Marker::True | Marker::FixPos(_) | Marker::FixNeg(_) | Marker::Reserved => 0,
+        Marker::U8 | Marker::I8 => 1,
+        Marker::U16 | Marker::I16 => 2,
+        Marker::U32 | Marker::I32 | Marker::F32 => 4,
+        Marker::U64 | Marker::I64 | Marker::F64 => 8,
         Marker::FixStr(n) => n as usize,
-        Marker::Str8 => {
-            let mut b = [0u8; 1];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            b[0] as usize
-        }
-        Marker::Str16 => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            u16::from_be_bytes(b) as usize
-        }
-        Marker::Str32 => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            u32::from_be_bytes(b) as usize
-        }
-        Marker::Bin8 => {
-            let mut b = [0u8; 1];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            b[0] as usize
-        }
-        Marker::Bin16 => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            u16::from_be_bytes(b) as usize
-        }
-        Marker::Bin32 => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            u32::from_be_bytes(b) as usize
-        }
-        Marker::FixArray(n) => {
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
-        Marker::Array16 => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let n = u16::from_be_bytes(b);
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
-        Marker::Array32 => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let n = u32::from_be_bytes(b);
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
-        Marker::FixMap(n) => {
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
-        Marker::Map16 => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let n = u16::from_be_bytes(b);
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
-        Marker::Map32 => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let n = u32::from_be_bytes(b);
-            for _ in 0..n {
-                skip_msgp_value(rd)?;
-                skip_msgp_value(rd)?;
-            }
-            return Ok(());
-        }
+        Marker::Str8 | Marker::Bin8 => rd.read_u8()? as usize,
+        Marker::Str16 | Marker::Bin16 => rd.read_u16::<BigEndian>()? as usize,
+        Marker::Str32 | Marker::Bin32 => rd.read_u32::<BigEndian>()? as usize,
+        Marker::FixArray(_) | Marker::Array16 | Marker::Array32 => return Ok(read_array_len(rd, marker)? as u64),
+        Marker::FixMap(_) | Marker::Map16 | Marker::Map32 => return Ok(2 * read_map_len(rd, marker)? as u64),
         // fixext N = marker + 1 type byte + N data bytes
         Marker::FixExt1 => 2,
         Marker::FixExt2 => 3,
@@ -310,25 +242,9 @@ pub(crate) fn skip_msgp_value<R: Read>(rd: &mut R) -> Result<()> {
         Marker::FixExt8 => 9,
         Marker::FixExt16 => 17,
         // ext 8/16/32 = marker + length bytes (read here) + 1 type byte + data
-        Marker::Ext8 => {
-            let mut b = [0u8; 1];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let len = b[0] as usize;
-            1 + len
-        }
-        Marker::Ext16 => {
-            let mut b = [0u8; 2];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let len = u16::from_be_bytes(b) as usize;
-            1 + len
-        }
-        Marker::Ext32 => {
-            let mut b = [0u8; 4];
-            rd.read_exact(&mut b).map_err(Error::from)?;
-            let len = u32::from_be_bytes(b) as usize;
-            1 + len
-        }
-        Marker::Reserved => 0,
+        Marker::Ext8 => 1 + rd.read_u8()? as usize,
+        Marker::Ext16 => 1 + rd.read_u16::<BigEndian>()? as usize,
+        Marker::Ext32 => 1 + rd.read_u32::<BigEndian>()? as usize,
     };
     if skip_len > 0 {
         // Discard the payload without allocating a buffer sized by the
@@ -341,7 +257,7 @@ pub(crate) fn skip_msgp_value<R: Read>(rd: &mut R) -> Result<()> {
             )));
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

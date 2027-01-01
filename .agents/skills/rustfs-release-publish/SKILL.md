@@ -9,7 +9,7 @@ Require the exact final SemVer target before version edits or publication. If un
 ## Invariants
 
 - Cargo and every candidate executable contain the exact public product version, including an explicitly requested `X.Y.Z-preview.N` prerelease. The additional `-preview.<run_number>` on `<target>-preview.<run_number>` identifies an internal candidate and is not part of the displayed version or public tag.
-- Freeze the exact source, reviewed workflow recipe, toolchain, Console, CLI, dependency lock, previous stable version and validation plan. Newer unrelated main or Console releases do not change those inputs.
+- Freeze the exact source, reviewed workflow recipe, toolchain, Console from `.config/console.lock.json` at that commit, CLI, dependency lock, previous stable version and validation plan. Newer unrelated main or Console releases do not change those inputs.
 - Retain `release/<target>` history when a release branch is used; backport only reviewed fixes. Pin `CANDIDATE_SHA` to its exact CI-validated commit. Never force-push a release branch or move a public tag.
 - Build Linux first and complete field acceptance before packaging. Only stable releases build macOS and Windows. Prereleases ship all four Linux targets. Both require full certification and final acceptance before publication.
 - Promote the accepted bytes. Final publication never recompiles binaries or rebuilds packages/images. Infrastructure retries reuse successful artifacts; changed source or inputs require a new candidate and affected acceptance.

@@ -112,6 +112,7 @@ impl Fixture {
             .expect("create catalog namespace");
         catalog
             .create_table(TableEntry {
+                purge: None,
                 vector_head_binding: None,
                 vector_index_definition: None,
                 vector_maintenance_binding: None,

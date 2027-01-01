@@ -30,6 +30,8 @@ use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::encoding::{hex_lower, is_lower_hex_sha256};
+
 pub const LICENSE_PURPOSE: &str = "RUSTFS_CONNECT_SERVICE_LICENSE";
 pub const LICENSE_SCHEMA: &str = "rustfs.connect.serviceLicense/1";
 pub const LICENSE_ALGORITHM: &str = "Ed25519";
@@ -218,7 +220,7 @@ impl LicenseVerificationContext {
     ) -> Result<Self, LicenseArtifactError> {
         let verifying_key = VerifyingKey::from_bytes(&public_key)
             .map_err(|_| failure(LicenseArtifactStatus::InvalidConfiguration, "the trusted Ed25519 public key is invalid"))?;
-        let actual_key_id = hex_simd::encode_to_string(Sha256::digest(public_key), hex_simd::AsciiCase::Lower);
+        let actual_key_id = hex_lower(&Sha256::digest(public_key));
         if !is_lower_hex_sha256(&key_id) || key_id != actual_key_id {
             return Err(failure(
                 LicenseArtifactStatus::InvalidConfiguration,
@@ -633,7 +635,7 @@ fn state_path(directory: &Path, context: &LicenseVerificationContext) -> PathBuf
     hasher.update(context.deployment.as_bytes());
     hasher.update([0]);
     hasher.update(context.service_code.as_bytes());
-    let scope = hex_simd::encode_to_string(hasher.finalize(), hex_simd::AsciiCase::Lower);
+    let scope = hex_lower(&hasher.finalize());
     directory.join(format!("service-license-{scope}.json"))
 }
 
@@ -656,13 +658,6 @@ fn validate_resource_scope(organization: &str, deployment: &str) -> Result<(), &
 
 fn is_canonical_uuid_v7(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.get_version_num() == 7 && parsed.to_string() == value)
-}
-
-fn is_lower_hex_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn is_bounded_label(value: &str, maximum: usize) -> bool {

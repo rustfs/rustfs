@@ -557,6 +557,8 @@ fn admin_pool_set_repairs_five_shards_and_retains_exact_terminal_after_restart()
                         assert_eq!(&actual, body);
                     }
                     manager.stop().await.expect("stop completed manager");
+                    // The server clears crash markers after all workers have stopped.
+                    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
                     drop(manager);
                     let restarted = HealManager::new(storage, Some(config));
                     restarted.start().await.expect("recover retained terminal");
@@ -567,7 +569,7 @@ fn admin_pool_set_repairs_five_shards_and_retains_exact_terminal_after_restart()
                         serde_json::to_value(&restored.progress).expect("restored progress"),
                         serde_json::to_value(&terminal.progress).expect("original progress")
                     );
-                    assert_eq!(restarted.get_queue_length().await, 0);
+                    assert_no_replay(&restarted).await;
                     restarted.stop().await.expect("stop restarted manager");
                 });
         })
@@ -736,6 +738,20 @@ fn admin_normal_protected_repairs_report_repaired_for_data_and_parity() {
         .expect("heal fixture result");
 }
 
+async fn assert_no_replay(manager: &rustfs_heal::heal::manager::HealManager) {
+    let snapshot = manager.operations_snapshot().await;
+    assert_eq!(
+        (
+            snapshot.queue_length,
+            snapshot.active_tasks,
+            snapshot.retrying_tasks,
+            snapshot.admission.accepted
+        ),
+        (0, 0, 0, 0),
+        "terminal batch must not replay: {snapshot:?}"
+    );
+}
+
 #[test]
 #[serial]
 fn admin_mixed_batch_retains_repairs_after_object_retry_exhaustion() {
@@ -836,6 +852,7 @@ fn admin_mixed_batch_retains_repairs_after_object_retry_exhaustion() {
                     .await
                     .expect("mixed task terminal deadline");
                     manager.stop().await.expect("stop mixed task manager");
+                    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
                     for (object, path, original, missing) in originals {
                         if object == "failed" && missing {
                             assert!(!path.exists(), "below-R failure must not invent a shard");
@@ -890,7 +907,7 @@ fn admin_mixed_batch_retains_repairs_after_object_retry_exhaustion() {
                         object.deep_check_observed = false;
                     }
                     assert_eq!(restored.outcome.as_deref(), Some(&expected_outcome));
-                    assert_eq!(restarted.get_queue_length().await, 0, "terminal batch must not replay");
+                    assert_no_replay(&restarted).await;
                     restarted.stop().await.expect("stop restarted mixed batch manager");
                 });
         })

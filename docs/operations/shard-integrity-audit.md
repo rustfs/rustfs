@@ -10,46 +10,37 @@ Both `RUSTFS_SHARD_INTEGRITY_WRITE` and `RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED`
 
 Disabling the write flags stops protection for new writes without an inherited mode; it does not remove existing commitments or make an old binary safe. Keep compatible readers for already migrated objects. Normal S3 requests and existing legacy reads do not depend on the integrity job worker being available.
 
-## Administrative API
+## Administrative commands
 
-Use an authenticated, signed admin client. Paths use `/rustfs/admin/v3/integrity` and normal RustFS admin request authentication and body conventions.
+Use a current `rc` alias with a private V5 management endpoint. Run `rc admin integrity --help` for the supported workflow. Readiness is local and cannot establish that every peer is ready.
 
-| Method and suffix | Permission | Behavior |
+| Command | Permission | Result |
 |---|---|---|
-| `GET /readiness` | `admin:ServerInfo` | Local support, local flags, operator attestation, and unverified fleet requirements |
-| `GET /{bucket}/inventory` | `admin:InspectData` | One page of version observations, no payload scan |
-| `POST /{bucket}/jobs` | `admin:StartBatchJob` | Persist a paused manifest and return its ID |
-| `GET /{bucket}/jobs/{job_id}` | `admin:DescribeBatchJob` | Durable status and per-item outcomes |
-| `POST /{bucket}/jobs/{job_id}/control` | `admin:StartBatchJob` | Explicit `resume`, `pause`, or `cancel` |
+| `rc admin integrity readiness local` | `admin:ServerInfo` | Local support, flags and attestation |
+| `rc admin integrity inventory local photos` | `admin:InspectData` | One page of version observations |
+| `rc admin integrity audit` | `admin:StartBatchJob` | A paused job and the receipt for later controls |
+| `rc admin integrity job local photos "$JOB_ID"` | `admin:DescribeBatchJob` | Durable status and per-item outcomes |
+| `rc admin integrity resume`, `pause` or `cancel` | `admin:StartBatchJob` | Explicit control of the identified job |
 
-Inventory accepts `prefix`, `key-marker`, `version-marker`, and `limit` (1–100). Continue with both returned markers only after storing the entire page. Each inventory item returns a reusable string version selector, including `"null"` for the null version. Pages are observations, not a bucket snapshot: concurrent creates and deletes can affect enumeration. A recreated bucket has a different incarnation; do not combine observations across incarnations. Inventory and audit suppress their own read-repair submissions and bypass the body cache for content verification; they do not stop unrelated normal reads or background maintenance.
+Use `rc admin integrity inventory --help` for paging and output options. Save the inventory page used to select the job items. Keep the object key and exact version together.
 
-Example job body:
+Example `rc` manifest containing one selected object from that page.
 
 ```json
-{
-  "mode": "audit",
-  "items": [
-    {
-      "key": "archive/object.bin",
-      "version_id": null,
-      "expected_sha256": "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
-    }
-  ],
-  "bytes_per_second": 10485760,
-  "max_object_bytes": 1073741824
-}
+[
+  {
+    "key": "archive/object.bin",
+    "version_id": null,
+    "expected_sha256": "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+  }
+]
 ```
 
 The example digest is illustrative; supply the expected digest of your own object from an independent trusted record. `version_id` omitted or JSON null selects the current version; the string `"null"` selects the null version. A non-null version must be a UUID. The job records and rechecks the observed source identity. For `mode: "migrate"`, each item also requires a distinct `target_key` in the same bucket. No target may equal any source key in the manifest.
 
 `expected_sha256` is canonical Base64 of 32 bytes, not hex or an ETag. When omitted, only a canonical stored single-part SHA256 is eligible. A stored checksum verifies consistency with stored metadata; it does not establish an external historical provenance. The service never derives a new expected digest from an unchecked read and calls that historical evidence.
 
-Start the persisted job with:
-
-```json
-{"operation":"resume"}
-```
+Use `rc admin integrity audit --help` to supply the manifest, inventory file, byte rate, maximum object size and receipt path. Review the saved receipt before starting. Use `rc admin integrity resume --help` for the exact receipt and scope arguments. Reuse the same receipt when checking or controlling the job.
 
 Use the same control endpoint with `pause` or `cancel`. Poll status by ID and retain the ID externally; there is no job-list endpoint.
 

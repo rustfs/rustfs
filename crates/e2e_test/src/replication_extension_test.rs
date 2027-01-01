@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::common::{
-    AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user,
-    awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client, parse_assume_role_credentials,
-    replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client, signed_request_with_session_token,
+    RustFSTestEnvironment, admin_ok, awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client,
+    parse_assume_role_credentials, replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client,
+    signed_request_with_session_token,
 };
 use crate::fake_s3_target::{
     FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation,
@@ -424,6 +424,135 @@ async fn set_replication_target(
 }
 
 pub(crate) async fn set_replication_target_with_options(
+    source_env: &RustFSTestEnvironment,
+    source_bucket: &str,
+    options: ReplicationTargetOptions<'_>,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let scheme = if options.secure { "https" } else { "http" };
+    let mut body = serde_json::json!({
+        "source": { "provider": "S3", "endpoint": format!("{scheme}://{}", options.endpoint), "bucket": options.target_bucket },
+        "credentials": { "accessKey": options.access_key, "secretKey": options.secret_key },
+        "options": { "skipTlsVerify": options.skip_tls_verify }
+    });
+    if let Some(pem) = options.ca_cert_pem {
+        body["options"]["caCertPem"] = serde_json::json!(pem);
+    }
+    let response = source_env
+        .signed_s3_request(
+            http::Method::POST,
+            &target_collection_url(source_env, source_bucket)?,
+            Some(body.to_string()),
+            Some("application/json"),
+            &http::HeaderMap::new(),
+        )
+        .await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("create replication target failed: {}", response.status()).into());
+    }
+    let target: serde_json::Value = response.json().await?;
+    let arn = target["arn"]
+        .as_str()
+        .filter(|arn| arn.starts_with("arn:"))
+        .ok_or("missing replication target ARN")?;
+    if target["name"] != format!("buckets/{source_bucket}/replicationTargets/{arn}") {
+        return Err("replication target identity mismatch".into());
+    }
+    Ok(arn.to_owned())
+}
+
+fn target_collection_url(env: &RustFSTestEnvironment, bucket: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+    Ok(format!(
+        "{}/rustfs/admin/v5/buckets/{}/replicationTargets",
+        env.management_url()?,
+        urlencoding::encode(bucket)
+    ))
+}
+
+async fn replication_targets(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    let base = target_collection_url(env, bucket)?;
+    let client = env.http_client_builder().build()?;
+    let mut targets = Vec::new();
+    let mut url = base.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let response =
+            signed_request_with_client(&client, http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
+        let page: serde_json::Value = response.error_for_status()?.json().await?;
+        targets.extend(
+            page["replicationTargets"]
+                .as_array()
+                .ok_or("missing replication target list")?
+                .iter()
+                .cloned(),
+        );
+        let Some(token) = page["nextPageToken"].as_str().filter(|token| !token.is_empty()) else {
+            return Ok(targets);
+        };
+        if !seen.insert(token.to_owned()) {
+            return Err("repeated replication target page token".into());
+        }
+        url = format!("{base}?pageToken={}", urlencoding::encode(token));
+    }
+}
+
+async fn delete_replication_target(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    arn: &str,
+) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
+    let targets = replication_targets(env, bucket).await?;
+    let etag = targets
+        .iter()
+        .find(|t| t["arn"] == arn)
+        .and_then(|t| t["etag"].as_str())
+        .filter(|etag| !etag.is_empty())
+        .ok_or("missing target revision")?;
+    let url = format!(
+        "{}/{}?etag={}",
+        target_collection_url(env, bucket)?,
+        urlencoding::encode(arn),
+        urlencoding::encode(etag)
+    );
+    signed_request_with_client(
+        &env.http_client_builder().build()?,
+        http::Method::DELETE,
+        &url,
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await
+}
+
+// Upgrade fixtures and V3 wire-error cases deliberately exercise the historical endpoint.
+async fn set_legacy_replication_target(
+    source_env: &RustFSTestEnvironment,
+    source_bucket: &str,
+    target_env: &RustFSTestEnvironment,
+    target_bucket: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let ca_cert_pem = target_env.tls_certificate_pem();
+    set_legacy_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &target_env.address,
+            access_key: &target_env.access_key,
+            secret_key: &target_env.secret_key,
+            target_bucket,
+            secure: ca_cert_pem.is_some(),
+            skip_tls_verify: false,
+            ca_cert_pem,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn set_legacy_replication_target_with_options(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     options: ReplicationTargetOptions<'_>,
@@ -934,36 +1063,30 @@ fn create_user_s3_client(env: &RustFSTestEnvironment, access_key: &str, secret_k
     env.create_s3_client_with_credentials(access_key, secret_key)
 }
 
-async fn admin_add_canned_policy(
+// These compatibility cases publish IAM after enabling site replication.
+// V5 explicitly rejects IAM publication on an active site replication group.
+async fn seed_federated_iam(
     env: &RustFSTestEnvironment,
     policy_name: &str,
     policy: &serde_json::Value,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    admin_add_canned_policy_via(
-        AdminTransport::Signed,
-        &env.admin_url(),
-        &env.access_key,
-        &env.secret_key,
-        policy_name,
-        &policy.to_string(),
-    )
-    .await
-}
-
-async fn admin_attach_policy_to_user(
-    env: &RustFSTestEnvironment,
-    policy_name: &str,
     username: &str,
+    secret: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    admin_attach_user_policy_via(
-        AdminTransport::Signed,
-        &env.admin_url(),
-        &env.access_key,
-        &env.secret_key,
-        policy_name,
-        username,
+    admin_ok(
+        env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-canned-policy?name={policy_name}"),
+        Some(policy.to_string()),
     )
-    .await
+    .await?;
+    admin_ok(
+        env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-user?accessKey={username}"),
+        Some(serde_json::json!({"secretKey":secret,"status":"enabled"}).to_string()),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn admin_update_group_members(
@@ -1903,17 +2026,14 @@ async fn list_replication_targets_request(
 
 async fn wait_for_remote_target_arn(env: &RustFSTestEnvironment, bucket: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        let response = list_replication_targets_request(env, Some(bucket)).await?;
-        if response.status() == StatusCode::OK {
-            let targets: Vec<serde_json::Value> = response.json().await?;
-            if let Some(arn) = targets
+        if let Ok(targets) = replication_targets(env, bucket).await
+            && let Some(arn) = targets
                 .first()
                 .and_then(|target| target.get("arn"))
                 .and_then(|arn| arn.as_str())
                 .filter(|arn| !arn.is_empty())
-            {
-                return Ok(arn.to_string());
-            }
+        {
+            return Ok(arn.to_string());
         }
         sleep(Duration::from_millis(250)).await;
     }
@@ -1927,15 +2047,13 @@ async fn wait_for_remote_target_health_check(
     arn: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        let response = list_replication_targets_request(env, Some(bucket)).await?;
-        if response.status() == StatusCode::OK {
-            let targets: Vec<serde_json::Value> = response.json().await?;
-            if targets.iter().any(|target| {
+        if let Ok(targets) = replication_targets(env, bucket).await
+            && targets.iter().any(|target| {
                 target.get("arn").and_then(|value| value.as_str()) == Some(arn)
                     && target.get("lastOnline").is_some_and(|value| !value.is_null())
-            }) {
-                return Ok(());
-            }
+            })
+        {
+            return Ok(());
         }
         sleep(Duration::from_millis(250)).await;
     }
@@ -2401,8 +2519,7 @@ async fn test_site_decommission_dead_peer_recovers_pending_remove_and_bucket_del
     env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source.start_rustfs_server_with_env(vec![], &env).await?;
     target.start_rustfs_server_without_cleanup_with_env(&env).await?;
-    let added = site_endpoints::join_single_nodes(&[("survivor", &source), ("retired", &target)]).await?;
-    assert!(added.success, "{added:?}");
+    site_endpoints::join_single_nodes(&[("survivor", &source), ("retired", &target)]).await?;
     let source_client = source.create_s3_client();
     let target_client = target.create_s3_client();
     let bucket = "decommission-pending-delete";
@@ -2496,8 +2613,7 @@ async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_repli
         Some("/minio/admin/v3/site-replication/peer/remove-v2"),
     )
     .await?;
-    let added = site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
-    assert!(added.success, "{added:?}");
+    site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
     let info = wait_for_site_replication_enabled(&a, 3).await?;
     let retired_id = info
         .sites
@@ -2742,11 +2858,7 @@ async fn assert_site_replication_bucket_detached(
     env: &RustFSTestEnvironment,
     bucket: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let targets_response = list_replication_targets_request(env, Some(bucket)).await?;
-    if targets_response.status() != StatusCode::OK {
-        return Err(format!("list remote targets failed after site removal: {}", targets_response.status()).into());
-    }
-    let targets: Vec<serde_json::Value> = targets_response.json().await?;
+    let targets = replication_targets(env, bucket).await?;
     if !targets.is_empty() {
         return Err(format!("site removal left remote targets for {bucket}: {targets:?}").into());
     }
@@ -3059,7 +3171,7 @@ async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> R
     enable_bucket_versioning(&source_env, source_bucket).await?;
     enable_bucket_versioning(&target_env, target_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("a target bucket without Object Lock must be refused for a locked source bucket");
     let err = err.to_string();
@@ -3164,7 +3276,7 @@ async fn test_set_remote_target_rejects_unversioned_source_bucket() -> Result<()
 
     enable_bucket_versioning(&target_env, target_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("unversioned source bucket should be rejected during remote target setup");
     let err = err.to_string();
@@ -3312,7 +3424,7 @@ async fn test_set_remote_target_rejects_unversioned_target_bucket() -> Result<()
     target_client.create_bucket().bucket(target_bucket).send().await?;
     enable_bucket_versioning(&source_env, source_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("unversioned target bucket should be rejected during remote target setup");
     assert!(
@@ -3645,7 +3757,7 @@ async fn test_set_remote_target_rejects_self_signed_https_target_without_skip_tl
         .await
         .map_err(|err| std::io::Error::other(format!("enable target HTTPS bucket versioning failed: {err}")))?;
 
-    let err = set_replication_target_with_options(
+    let err = set_legacy_replication_target_with_options(
         &source_env,
         source_bucket,
         ReplicationTargetOptions {
@@ -3840,7 +3952,7 @@ async fn test_set_remote_target_rejects_private_ca_https_target_without_ca_cert_
         .await
         .map_err(|err| std::io::Error::other(format!("enable target HTTPS bucket versioning failed: {err}")))?;
 
-    let err = set_replication_target_with_options(
+    let err = set_legacy_replication_target_with_options(
         &source_env,
         source_bucket,
         ReplicationTargetOptions {
@@ -6842,8 +6954,7 @@ async fn test_site_replication_resync_replicates_delete_marker() -> Result<(), B
     source_client.create_bucket().bucket(bucket).send().await?;
     enable_bucket_versioning(&source_env, bucket).await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -6968,8 +7079,7 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
     })
     .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
     let remote_peer = source_info
@@ -6981,19 +7091,14 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
 
     // Both targets: the operator's (untouched) and the site's same-name one.
     let list_targets = || async {
-        let response = list_replication_targets_request(&source_env, Some(source_bucket)).await?;
-        let targets: Vec<serde_json::Value> = if response.status() == StatusCode::OK {
-            response.json().await?
-        } else {
-            Vec::new()
-        };
+        let targets = replication_targets(&source_env, source_bucket).await?;
         Ok::<Vec<(String, String)>, Box<dyn Error + Send + Sync>>(
             targets
                 .iter()
                 .map(|target| {
                     (
                         target["arn"].as_str().unwrap_or_default().to_string(),
-                        target["targetbucket"].as_str().unwrap_or_default().to_string(),
+                        target["source"]["bucket"].as_str().unwrap_or_default().to_string(),
                     )
                 })
                 .collect(),
@@ -7130,8 +7235,7 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
     target_client.create_bucket().bucket(source_bucket).send().await?;
     enable_bucket_versioning(&target_env, source_bucket).await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7340,16 +7444,12 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
         .send()
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[
+    site_endpoints::join_single_nodes(&[
         ("source-site", &source_env),
         ("target-site", &target_env),
         ("relay-site", &relay_env),
     ])
     .await?;
-    assert!(
-        add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
-        "unexpected site add result: {add_status:?}"
-    );
 
     let source_info = wait_for_site_replication_enabled(&source_env, 3).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 3).await?;
@@ -7429,12 +7529,10 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
         let mut endpoints_replaced = false;
         let mut last_targets = Vec::new();
         for _ in 0..40 {
-            let response = list_replication_targets_request(env, Some(bucket)).await?;
-            if response.status() == StatusCode::OK {
-                let targets: Vec<serde_json::Value> = response.json().await?;
+            if let Ok(targets) = replication_targets(env, bucket).await {
                 let mut endpoints = targets
                     .iter()
-                    .filter_map(|target| target.get("endpoint").and_then(|endpoint| endpoint.as_str()))
+                    .filter_map(|target| target["source"]["endpoint"].as_str().and_then(|s| s.strip_prefix("http://")))
                     .collect::<Vec<_>>();
                 endpoints.sort_unstable();
                 let mut expected = vec![new_target_address.as_str(), unchanged_endpoint.as_str()];
@@ -7567,8 +7665,7 @@ async fn test_site_replication_remove_all_real_dual_node() -> Result<(), Box<dyn
     let post_remove_key = "after-remove.txt";
     let racing_bucket = "site-repl-remove-racing-create";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7664,8 +7761,7 @@ async fn test_site_replication_rotate_svc_acct_completes_and_replication_survive
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-rotate-svc-acct";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {add_status:?}");
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7746,8 +7842,7 @@ async fn test_site_replication_state_edit_fresh_and_stale_real_dual_node() -> Re
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7865,8 +7960,7 @@ async fn test_site_replication_replicates_object_with_bucket_versioning_real_dua
     let key = "hello.txt";
     let payload = b"site replication should replicate after enabling versioning".to_vec();
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7932,9 +8026,8 @@ async fn test_site_replication_replays_bucket_created_during_peer_outage_real_du
         let key = "after-recovery.txt";
         let payload = b"site replication recovered the missed bucket".to_vec();
 
-        let add_status = site_endpoints::join_single_nodes(&[("outage-site-a", &site_a_env), ("outage-site-b", &site_b_env)])
+        site_endpoints::join_single_nodes(&[("outage-site-a", &site_a_env), ("outage-site-b", &site_b_env)])
         .await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
         wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
 
@@ -8009,9 +8102,7 @@ async fn test_site_replication_config_broadcast_keeps_reverse_direction_real_dua
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-config-broadcast";
 
-    let add_status =
-        site_endpoints::join_single_nodes(&[("broadcast-source", &source_env), ("broadcast-target", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {add_status:?}");
+    site_endpoints::join_single_nodes(&[("broadcast-source", &source_env), ("broadcast-target", &target_env)]).await?;
     wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
 
@@ -8135,9 +8226,7 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
         let site_b_client = site_b_env.create_s3_client();
         let bucket = "site-repl-active-active";
 
-        let add_status =
-            site_endpoints::join_single_nodes(&[("active-site-a", &site_a_env), ("active-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("active-site-a", &site_a_env), ("active-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -8660,9 +8749,7 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
             mut site_b_response_hold,
         ) = start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks, None).await?;
 
-        let add_status =
-            site_endpoints::join_single_nodes(&[("pending-site-a", &site_a_env), ("pending-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("pending-site-a", &site_a_env), ("pending-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -8908,8 +8995,7 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
         let bucket = "site-repl-tag-lww";
         let key = "lww.txt";
 
-        let add_status = site_endpoints::join_single_nodes(&[("lww-site-a", &site_a_env), ("lww-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("lww-site-a", &site_a_env), ("lww-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -9094,8 +9180,7 @@ async fn test_site_replication_replicates_policy_backed_user_access_real_dual_no
     let username = "site-repl-user";
     let secret_key = "site-repl-user-secret-key-123456";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9128,9 +9213,14 @@ async fn test_site_replication_replicates_policy_backed_user_access_real_dual_no
             }
         ]
     });
-    admin_add_canned_policy(&source_env, policy_name, &policy).await?;
-    admin_create_user(&source_env, username, secret_key).await?;
-    admin_attach_policy_to_user(&source_env, policy_name, username).await?;
+    seed_federated_iam(&source_env, policy_name, &policy, username, secret_key).await?;
+    admin_ok(
+        &source_env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={username}&isGroup=false"),
+        None,
+    )
+    .await?;
 
     let target_user_client = create_user_s3_client(&target_env, username, secret_key);
     let fetched = wait_for_user_get_object(&target_user_client, bucket, key).await?;
@@ -9164,8 +9254,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
     let username = "site-repl-group-user";
     let secret_key = "site-repl-group-user-secret-key-12";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9198,8 +9287,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
             }
         ]
     });
-    admin_add_canned_policy(&source_env, policy_name, &policy).await?;
-    admin_create_user(&source_env, username, secret_key).await?;
+    seed_federated_iam(&source_env, policy_name, &policy, username, secret_key).await?;
     admin_update_group_members(&source_env, group_name, &[username]).await?;
     admin_attach_policy_to_group(&source_env, policy_name, group_name).await?;
 
@@ -9275,8 +9363,7 @@ async fn test_site_replication_replicates_multiple_service_accounts_real_dual_no
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9356,8 +9443,7 @@ async fn test_site_replication_replicates_service_accounts_created_from_sts_sess
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -12023,7 +12109,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     );
 
     // Delete the old target outright.
-    let response = remove_replication_target(&source_env, source_bucket, &removed_arn).await?;
+    let response = delete_replication_target(&source_env, source_bucket, &removed_arn).await?;
     assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
 
     // The scanner heals the FAILED version onto the current target, and the
@@ -12401,7 +12487,7 @@ async fn replace_replication_target(
     .await?;
     assert_ne!(current_arn, fixture.removed_arn);
     put_bucket_replication_target_rules(&fixture.source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
-    let response = remove_replication_target(&fixture.source_env, source_bucket, &fixture.removed_arn).await?;
+    let response = delete_replication_target(&fixture.source_env, source_bucket, &fixture.removed_arn).await?;
     assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
     Ok(current_arn)
 }

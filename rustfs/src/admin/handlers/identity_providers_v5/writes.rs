@@ -12,6 +12,7 @@ use super::{
     StatusCode, binding, load_oidc_config_snapshot, owned_json_response, parse_query, project_at,
     read_optional_admin_server_config, revision_key,
 };
+use crate::admin::handlers::mutation_v5::{DeleteQuery, UpdateQuery};
 use crate::admin::{
     handlers::{
         admin_v5::{
@@ -33,7 +34,7 @@ use crate::admin::{
     },
 };
 use crate::app::express_usecase::revoke_express_principal_cluster_wide;
-use input::{Create, CreateQuery, DeleteQuery, Revoke, Update, UpdateQuery};
+use input::{Create, CreateQuery, Revoke, Update};
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_iam::oidc::{
     OidcConfigError, OidcProviderConfigInput, build_upsert_provider_config, delete_persisted_provider_config,

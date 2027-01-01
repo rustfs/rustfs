@@ -19,11 +19,11 @@ use crate::bucket::metadata_sys::acquire_transaction_lock_for_store;
 use crate::bucket::replication::ReplicationMigrationBridge;
 use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
 use crate::error::{Error, Result, is_err_strict_not_found, is_err_strict_volume_not_found, to_object_err};
-use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader, WriteCompletion};
+use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
 use crate::storage_api_contracts::{
     bucket::{BucketInfo, BucketOperations, BucketOptions},
     list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
-    object::{DeletedObject, EcstoreObjectOperations, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete},
+    object::{DeletedObject, EcstoreObjectOperations, ObjectIO, ObjectOperations, ObjectToDelete},
     range::HTTPRangeSpec,
 };
 use crate::store::ECStore;
@@ -237,6 +237,24 @@ fn is_policy_mapping_path(path: &str) -> bool {
     path.starts_with(IAM_POLICY_DB_PREFIX) && path.ends_with(".json")
 }
 
+/// Keep the legacy import allowlist and decommission diagnostics in sync.
+/// Labels must never include identity names, policy contents or credentials.
+pub(crate) fn legacy_iam_migration_record_kind(path: &str) -> Option<&'static str> {
+    if path == IAM_FORMAT_FILE_PATH {
+        Some("IAM format")
+    } else if is_identity_path(path) {
+        Some("IAM identity")
+    } else if is_group_path(path) {
+        Some("IAM group")
+    } else if is_policy_doc_path(path) {
+        Some("IAM policy")
+    } else if is_policy_mapping_path(path) {
+        Some("IAM policy mapping")
+    } else {
+        None
+    }
+}
+
 fn is_resync_meta_path(path: &str) -> bool {
     path.ends_with(&format!("{REPLICATION_META_DIR}/{RESYNC_META_FILE}"))
 }
@@ -304,21 +322,6 @@ fn migration_write_error(err: Error, path: &str) -> Error {
     to_object_err(err, vec![RUSTFS_META_BUCKET, path])
 }
 
-/// A startup probe can race another node importing the same record into a
-/// different pool. A conditional PUT under the normal object locks checks
-/// absence across pools again at commit, after placement.
-fn migration_create_options() -> ObjectOptions {
-    ObjectOptions {
-        max_parity: true,
-        http_preconditions: Some(HTTPPreconditions {
-            if_none_match: Some("*".to_owned()),
-            ..Default::default()
-        }),
-        write_completion: WriteCompletion::TailDrained,
-        ..Default::default()
-    }
-}
-
 /// Imports one bucket's legacy records in a single critical section.
 ///
 /// The native `.metadata.bin` marks the bucket's RustFS incarnation: once it
@@ -379,7 +382,9 @@ async fn migrate_bucket_records(store: &Arc<ECStore>, bucket: &str) -> Result<()
     // Live writers such as the resync status saver serialize on the record's
     // object lock and its preconditions, not on the bucket locks. Create the
     // record under that lock and only if it is still absent, as they do.
-    let mut opts = migration_create_options();
+    // A peer may import into another pool after the startup probe. The
+    // conditional PUT checks absence across pools again at commit.
+    let mut opts = ObjectOptions::record_write_if_absent();
     // The commit fences on both guards, so a loss during a write fails it.
     opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
     opts.add_namespace_lock_guard(&transaction_guard);
@@ -468,13 +473,7 @@ async fn read_legacy_bucket_record(store: &ECStore, path: &str) -> Result<Option
 /// A lost migration lock is transient: startup retries
 /// `NamespaceLockQuorumUnavailable`, so the node retries the bucket.
 fn migration_locks_lost(bucket: &str, path: &str) -> Error {
-    Error::NamespaceLockQuorumUnavailable {
-        mode: "bucket_metadata_migration",
-        bucket: bucket.to_owned(),
-        object: path.to_owned(),
-        required: 1,
-        achieved: 0,
-    }
+    Error::namespace_lock_unavailable("bucket_metadata_migration", bucket, path)
 }
 
 fn migration_lock_error(
@@ -545,7 +544,7 @@ where
     };
     let create_opts = ObjectOptions {
         iam_migration_create: true,
-        ..migration_create_options()
+        ..ObjectOptions::record_write_if_absent()
     };
     let h = HeaderMap::new();
     let prefix = format!("{IAM_CONFIG_PREFIX}/");
@@ -566,12 +565,7 @@ where
         for obj in list_result.objects {
             let path = &obj.name;
             // Unsupported records must not trigger target lookups, reads, or decryption.
-            if path != IAM_FORMAT_FILE_PATH
-                && !is_identity_path(path)
-                && !is_group_path(path)
-                && !is_policy_doc_path(path)
-                && !is_policy_mapping_path(path)
-            {
+            if legacy_iam_migration_record_kind(path).is_none() {
                 continue;
             }
             if migration_target_exists(store.as_ref(), path).await? {

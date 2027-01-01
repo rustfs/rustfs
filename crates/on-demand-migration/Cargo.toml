@@ -42,7 +42,7 @@ rustfs-signer = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 
-rustfs-utils = { workspace = true, features = ["egress", "http"] }
+rustfs-utils = { workspace = true, features = ["egress", "http", "smithy"] }
 
 async-trait = { workspace = true }
 aws-credential-types = { workspace = true }
@@ -58,7 +58,6 @@ google-cloud-auth = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["http1", "http2"] }
 hyper-rustls = { workspace = true, default-features = false, features = ["native-tokio", "http1", "tls12", "logging", "http2", "aws-lc-rs"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 moka = { workspace = true, features = ["sync"] }
@@ -75,7 +74,6 @@ thiserror = { workspace = true }
 time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
-tower = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }

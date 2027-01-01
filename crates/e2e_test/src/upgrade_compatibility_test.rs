@@ -19,7 +19,7 @@ use crate::common::{
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, Operation as FakeTargetOperation};
 use crate::on_demand_migration::common::{ODM_SERVER_ENV, OdmTestEnv, SeedObject, fake_source_client};
 use crate::replication_extension_test::{
-    LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, put_bucket_replication, set_replication_target_with_options,
+    LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, put_bucket_replication, set_legacy_replication_target_with_options,
 };
 use crate::storage_api::upgrade_compatibility::RUSTFS_META_MULTIPART_BUCKET;
 use aws_sdk_s3::Client;
@@ -3406,7 +3406,7 @@ async fn configure_replication(
     target: &FakeS3Target,
     target_bucket: &str,
 ) -> Result<String, BoxError> {
-    let arn = set_replication_target_with_options(
+    let arn = set_legacy_replication_target_with_options(
         env,
         bucket,
         ReplicationTargetOptions {
@@ -4436,12 +4436,8 @@ async fn assert_layout_attributes(client: &Client, case: &LayoutCase, context: &
             "{context}: {label}: AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",
             parts.parts()
         );
-        assert_eq!(parts.max_parts(), Some(100), "{context}: {label}: temporary gateway MaxParts placeholder");
-        assert_eq!(
-            parts.is_truncated(),
-            Some(false),
-            "{context}: {label}: temporary gateway IsTruncated placeholder"
-        );
+        assert_eq!(parts.max_parts(), None, "{context}: {label}: unexpected MaxParts");
+        assert_eq!(parts.is_truncated(), None, "{context}: {label}: unexpected IsTruncated");
     } else {
         assert!(
             attributes.object_parts().is_none_or(|parts| parts.parts().is_empty()),
@@ -4528,7 +4524,7 @@ async fn replicate_layouts(
     let target = FakeS3Target::start().await?;
     target.create_bucket(LAYOUT_REPLICA_BUCKET);
     for bucket in [LAYOUT_PLAIN_BUCKET, LAYOUT_ENCRYPTED_BUCKET] {
-        let arn = set_replication_target_with_options(
+        let arn = set_legacy_replication_target_with_options(
             env,
             bucket,
             ReplicationTargetOptions {

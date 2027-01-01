@@ -137,9 +137,7 @@ fn validate_inventory(objects: &mut [TableCatalogCleanupObject], prefix: &str) -
                 .is_some_and(|version| !version.is_empty() && version != "null")
     }) || objects.windows(2).any(|pair| pair[0].key == pair[1].key)
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "registration requires an unversioned, complete catalog inventory".to_string(),
-        ));
+        return Err(error::invalid("registration requires an unversioned, complete catalog inventory"));
     }
     Ok(())
 }
@@ -226,9 +224,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                 .await?;
                             if page.is_truncated || page.objects.len() > 1 || page.objects.iter().any(|object| object.key != key)
                             {
-                                return Err(TableCatalogStoreError::Invalid(
-                                    "table directory target has an ambiguous authoritative inventory".to_string(),
-                                ));
+                                return Err(error::invalid("table directory target has an ambiguous authoritative inventory"));
                             }
                             Ok(page.objects.into_iter().next())
                         })

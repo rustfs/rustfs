@@ -20,8 +20,7 @@ pub struct RestListViewsHandler {}
 #[async_trait::async_trait]
 impl Operation for RestListViewsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -36,8 +35,7 @@ pub struct RestCreateViewHandler {}
 #[async_trait::async_trait]
 impl Operation for RestCreateViewHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CreateTableAction).await?;
         let principal_scope = principal.idempotency_principal_scope();
@@ -75,9 +73,7 @@ pub struct RestLoadViewHandler {}
 #[async_trait::async_trait]
 impl Operation for RestLoadViewHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let view = view_name_from_params(&params)?;
+        let (warehouse, namespace, view) = view_path_from_params(&params)?;
         let resource = TableCatalogResource::view(&warehouse, &namespace, &view);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -93,9 +89,7 @@ pub struct RestViewExistsHandler {}
 #[async_trait::async_trait]
 impl Operation for RestViewExistsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let view = view_name_from_params(&params)?;
+        let (warehouse, namespace, view) = view_path_from_params(&params)?;
         let resource = TableCatalogResource::view(&warehouse, &namespace, &view);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -109,9 +103,7 @@ pub struct RestReplaceViewHandler {}
 #[async_trait::async_trait]
 impl Operation for RestReplaceViewHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let view = view_name_from_params(&params)?;
+        let (warehouse, namespace, view) = view_path_from_params(&params)?;
         let resource = TableCatalogResource::view(&warehouse, &namespace, &view);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
         let principal_scope = principal.idempotency_principal_scope();
@@ -147,9 +139,7 @@ pub struct RestDropViewHandler {}
 #[async_trait::async_trait]
 impl Operation for RestDropViewHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let view = view_name_from_params(&params)?;
+        let (warehouse, namespace, view) = view_path_from_params(&params)?;
         let resource = TableCatalogResource::view(&warehouse, &namespace, &view);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableAction).await?;
         let principal_scope = principal.idempotency_principal_scope();

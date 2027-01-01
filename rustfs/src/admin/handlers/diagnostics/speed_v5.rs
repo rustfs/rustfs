@@ -12,6 +12,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body_with_validated_query},
     bucket_settings_v5::present_value,
     cluster_v5,
+    mutation_v5::RequestIdQuery as Query,
     operation_claims_v5::credential_digest,
     pagination_v5::parse_query,
     upload_v5::{request_id, request_id_reused},
@@ -37,12 +38,6 @@ use receipt::{Key, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, list_ids, visible};
 
 pub(in crate::admin::handlers) struct CreateSpeedTestV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

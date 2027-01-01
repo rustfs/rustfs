@@ -167,6 +167,7 @@ impl Worker {
                 table: TABLE.into(),
                 table_id: identity.table_id(),
                 table_uuid: fixture_id.to_string(),
+                purge: None,
                 vector_head_binding: None,
                 vector_index_definition: None,
                 vector_maintenance_binding: None,

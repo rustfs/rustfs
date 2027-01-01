@@ -15,7 +15,7 @@
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{TableCatalogStoreError, TableCatalogStoreResult};
+use crate::{TableCatalogStoreResult, error};
 
 pub const ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_ISO8601: &str = "PT30M";
 pub const ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS: i64 = 30 * 60;
@@ -27,17 +27,12 @@ pub const ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS: i64 = 30 * 60;
 /// case-insensitive hex, normalized to lowercase).
 pub fn parse_iceberg_rest_idempotency_key(raw: &str) -> TableCatalogStoreResult<String> {
     if raw.len() != 36 {
-        return Err(TableCatalogStoreError::Invalid(
-            "Idempotency-Key must be a canonical 36-character UUID".to_string(),
-        ));
+        return Err(error::invalid("Idempotency-Key must be a canonical 36-character UUID"));
     }
-    let parsed = Uuid::try_parse(raw)
-        .map_err(|_| TableCatalogStoreError::Invalid("Idempotency-Key must be a canonical 36-character UUID".to_string()))?;
+    let parsed = Uuid::try_parse(raw).map_err(|_| error::invalid("Idempotency-Key must be a canonical 36-character UUID"))?;
     let canonical = parsed.hyphenated().to_string();
     if !raw.eq_ignore_ascii_case(&canonical) {
-        return Err(TableCatalogStoreError::Invalid(
-            "Idempotency-Key must be a canonical 36-character UUID".to_string(),
-        ));
+        return Err(error::invalid("Idempotency-Key must be a canonical 36-character UUID"));
     }
     Ok(canonical)
 }
@@ -46,8 +41,8 @@ pub fn parse_iceberg_rest_idempotency_key(raw: &str) -> TableCatalogStoreResult<
 /// lowercase hexadecimal SHA-256 digest.
 pub fn validate_rest_idempotency_principal_scope(scope: &str) -> TableCatalogStoreResult<()> {
     if !is_sha256_lowercase_hex(scope) {
-        return Err(TableCatalogStoreError::Invalid(
-            "REST idempotency principal_scope must be a 64-character lowercase hex SHA-256".to_string(),
+        return Err(error::invalid(
+            "REST idempotency principal_scope must be a 64-character lowercase hex SHA-256",
         ));
     }
     Ok(())

@@ -65,7 +65,7 @@ fn s3_client(url: &str, access_key: &str, secret_key: &str) -> Client {
 ///
 /// The enforcement switch defaults to off for compatibility, so it has to be set
 /// explicitly; without it every negative case below would silently pass as an allow.
-async fn start_enforcing_server(env: &mut LocalKMSTestEnvironment, extra_env: &[(&str, &str)]) -> TestResult {
+async fn start_enforcing_server(env: &mut LocalKMSTestEnvironment, default_key: &str, extra_env: &[(&str, &str)]) -> TestResult {
     create_key_with_specific_id(&env.kms_keys_dir, ALLOWED_KEY).await?;
     create_key_with_specific_id(&env.kms_keys_dir, OTHER_KEY).await?;
 
@@ -77,7 +77,7 @@ async fn start_enforcing_server(env: &mut LocalKMSTestEnvironment, extra_env: &[
         "--kms-key-dir",
         key_dir.as_str(),
         "--kms-default-key-id",
-        ALLOWED_KEY,
+        default_key,
     ];
 
     let mut envs = vec![("RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS", "true")];
@@ -91,9 +91,9 @@ async fn start_enforcing_server(env: &mut LocalKMSTestEnvironment, extra_env: &[
 async fn provision_user(env: &LocalKMSTestEnvironment, user: &str, policy_document: &str) -> TestResult {
     admin_ok(
         &env.base_env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={user}"),
-        Some(policy_document.to_string()),
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/policies?policyId={user}"),
+        Some(serde_json::json!({"document":serde_json::from_str::<serde_json::Value>(policy_document)?}).to_string()),
     )
     .await?;
     provision_user_with_policy(env, user, user).await
@@ -101,20 +101,16 @@ async fn provision_user(env: &LocalKMSTestEnvironment, user: &str, policy_docume
 
 /// Create `user` and attach an existing policy (built-in or canned) by name.
 async fn provision_user_with_policy(env: &LocalKMSTestEnvironment, user: &str, policy_name: &str) -> TestResult {
-    admin_ok(
+    let created = admin_ok(
         &env.base_env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
-        Some(serde_json::json!({ "secretKey": SECRET, "status": "enabled" }).to_string()),
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/users?userId={user}"),
+        Some(serde_json::json!({"secretKey":SECRET}).to_string()),
     )
     .await?;
-    admin_ok(
-        &env.base_env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={user}&isGroup=false"),
-        None,
-    )
-    .await?;
+    let account: serde_json::Value = serde_json::from_str(&created)?;
+    assert_eq!(account["name"], format!("users/{user}"));
+    crate::common::set_user_policies(&env.base_env, user, &[policy_name]).await?;
     Ok(())
 }
 
@@ -207,12 +203,15 @@ async fn assert_admin_denied(
 ) -> TestResult {
     let (status, response) = admin_request(&env.base_env.management_url()?, method, path, body, user, SECRET).await?;
     assert_eq!(status.as_u16(), 403, "{what} must be denied, got {status}: {response}");
-    assert!(response.contains("AccessDenied"), "{what} must carry AccessDenied: {response}");
+    let error: serde_json::Value = serde_json::from_str(&response)?;
+    assert_eq!(error["error"]["status"], "PERMISSION_DENIED", "{what}: {response}");
+    assert_eq!(error["error"]["details"][0]["reason"], "ACCESS_DENIED", "{what}: {response}");
     Ok(())
 }
 
-fn disable_body(key_id: &str) -> String {
-    serde_json::json!({ "key_id": key_id }).to_string()
+async fn key_revision(env: &LocalKMSTestEnvironment, key: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let etag = super::common::key_etag(&env.base_env, key).await?;
+    Ok(serde_json::json!({"etag":etag}).to_string())
 }
 
 /// Data-path matrix: SSE-KMS writes and reads are authorized against the resolved key.
@@ -221,7 +220,7 @@ async fn sse_kms_per_key_authorization_negative_matrix() -> TestResult {
     init_logging();
 
     let mut env = LocalKMSTestEnvironment::new().await?;
-    start_enforcing_server(&mut env, &[("RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY", "true")]).await?;
+    start_enforcing_server(&mut env, ALLOWED_KEY, &[("RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY", "true")]).await?;
     env.base_env.create_test_bucket(BUCKET).await?;
 
     // Scoped to ALLOWED_KEY only.
@@ -366,7 +365,10 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
     init_logging();
 
     let mut env = LocalKMSTestEnvironment::new().await?;
-    start_enforcing_server(&mut env, &[]).await?;
+    // A referenced default key cannot be disabled, even by a fully authorized caller.
+    let default_key = "kms-matrix-default-key";
+    create_key_with_specific_id(&env.kms_keys_dir, default_key).await?;
+    start_enforcing_server(&mut env, default_key, &[]).await?;
 
     // Built-in role templates, attached by name.
     provision_user_with_policy(&env, "kmsmatrixkeyadmin", "KMSKeyAdministrator").await?;
@@ -388,17 +390,16 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixkeyadmin",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/disable",
-        Some(disable_body(OTHER_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{OTHER_KEY}:disable"),
+        Some(key_revision(&env, OTHER_KEY).await?),
     )
     .await?;
-    admin_request(
-        &env.base_env.management_url()?,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/enable",
-        Some(disable_body(OTHER_KEY)),
+    wait_for_admin_success(
+        &env,
         "kmsmatrixkeyadmin",
-        SECRET,
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/kmsKeys/{OTHER_KEY}:enable"),
+        Some(key_revision(&env, OTHER_KEY).await?),
     )
     .await?;
 
@@ -407,7 +408,7 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixkeyadmin",
         http::Method::GET,
-        "/rustfs/admin/v3/kms/config",
+        "/rustfs/admin/v5/kms/config",
         None,
         "KMSKeyAdministrator reading the KMS backend configuration (kms:Configure)",
     )
@@ -415,9 +416,9 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
     assert_admin_denied(
         &env,
         "kmsmatrixkeyadmin",
-        http::Method::GET,
-        "/rustfs/admin/v3/kms/backup",
-        None,
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/kmsBackups?requestId={}", uuid::Uuid::new_v4()),
+        Some("{}".to_owned()),
         "KMSKeyAdministrator exporting a backup bundle (kms:Backup)",
     )
     .await?;
@@ -426,20 +427,20 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixkeyadmin",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/generate-data-key",
-        Some(serde_json::json!({ "key_id": ALLOWED_KEY }).to_string()),
+        &format!("/rustfs/admin/v5/kmsKeys/{ALLOWED_KEY}:generateDataKey"),
+        Some(serde_json::json!({"keySpec":"AES_256"}).to_string()),
         "KMSKeyAdministrator generating a data key (kms:GenerateDataKey)",
     )
     .await?;
 
     // --- wrong action: the auditor template is read-only ----------------------
-    wait_for_admin_success(&env, "kmsmatrixauditor", http::Method::GET, "/rustfs/admin/v3/kms/keys", None).await?;
+    wait_for_admin_success(&env, "kmsmatrixauditor", http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?;
     assert_admin_denied(
         &env,
         "kmsmatrixauditor",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/disable",
-        Some(disable_body(ALLOWED_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{ALLOWED_KEY}:disable"),
+        Some(key_revision(&env, ALLOWED_KEY).await?),
         "KMSAuditor disabling a key (kms:DisableKey)",
     )
     .await?;
@@ -449,16 +450,16 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixscopedadmin",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/disable",
-        Some(disable_body(ALLOWED_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{ALLOWED_KEY}:disable"),
+        Some(key_revision(&env, ALLOWED_KEY).await?),
     )
     .await?;
     assert_admin_denied(
         &env,
         "kmsmatrixscopedadmin",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/disable",
-        Some(disable_body(OTHER_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{OTHER_KEY}:disable"),
+        Some(key_revision(&env, OTHER_KEY).await?),
         "key-scoped administrator disabling a key outside its scope",
     )
     .await?;
@@ -467,8 +468,8 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixscopedadmin",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/rotate",
-        Some(disable_body(ALLOWED_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{ALLOWED_KEY}:rotate"),
+        Some(key_revision(&env, ALLOWED_KEY).await?),
         "key-scoped administrator rotating a key it may only enable and disable",
     )
     .await?;
@@ -479,8 +480,8 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
         &env,
         "kmsmatrixnokms",
         http::Method::POST,
-        "/rustfs/admin/v3/kms/keys/disable",
-        Some(disable_body(ALLOWED_KEY)),
+        &format!("/rustfs/admin/v5/kmsKeys/{ALLOWED_KEY}:disable"),
+        Some(key_revision(&env, ALLOWED_KEY).await?),
         "identity holding no kms grant disabling a key",
     )
     .await?;

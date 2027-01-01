@@ -1069,6 +1069,18 @@ impl BucketTargetSys {
         })
     }
 
+    /// Return the last successful heartbeat for this exact target. Unlike
+    /// endpoint health, another bucket or ARN cannot supply this observation.
+    pub async fn target_last_online(&self, bucket: &str, arn: &str, origin: &Url) -> Option<OffsetDateTime> {
+        let key = endpoint_health_key(origin);
+        let observations = self.target_h_mutex.read().await;
+        let health = observations.get(bucket)?.get(arn)?;
+        if health.endpoint != key || health.scheme != origin.scheme() {
+            return None;
+        }
+        health.last_online
+    }
+
     fn target_health_stats(&self) -> BoxFuture<'_, BucketArnMap<EpHealth>> {
         Box::pin(async move {
             let health_map = self.target_h_mutex.read().await;
@@ -1582,6 +1594,18 @@ impl BucketTargetSys {
     /// # Errors
     /// Refuses unidentified, mismatched or unreachable listeners.
     pub async fn bind_replica_repair_endpoint(&self, target: &mut BucketTarget) -> Result<(), BucketTargetError> {
+        self.bind_replica_repair_endpoint_with_ca(target, None).await
+    }
+
+    /// Verify a site's management listener using only the CA from its registration.
+    ///
+    /// # Errors
+    /// Refuses unidentified, mismatched or unreachable listeners.
+    pub async fn bind_replica_repair_endpoint_with_ca(
+        &self,
+        target: &mut BucketTarget,
+        admin_ca: Option<String>,
+    ) -> Result<(), BucketTargetError> {
         let Some(binding) = target.replica_repair_endpoint.as_ref() else {
             return Ok(());
         };
@@ -1598,7 +1622,7 @@ impl BucketTargetSys {
         if binding.deployment_id.is_some_and(|previous| previous != deployment) {
             return Err(endpoint_error("the replication target deployment has changed"));
         }
-        let client = new_replica_repair_client(&RemoteS3EndpointSpec::from(&*target), &binding.origin, None)
+        let client = new_replica_repair_client(&RemoteS3EndpointSpec::from(&*target), &binding.origin, admin_ca)
             .await
             .ok_or_else(|| endpoint_error("the management endpoint could not be configured"))?;
         if !target_client.confirm_replica_repair_destination(&client, deployment).await {
@@ -6206,6 +6230,35 @@ mod tests {
         assert!(!is_put_version_id_query_rejected(Some("AccessDenied"), Some("access denied")));
         assert!(!is_put_version_id_query_rejected(Some("InvalidArgument"), Some("bucket name is invalid")));
         assert!(!is_put_version_id_query_rejected(None, None));
+    }
+
+    #[tokio::test]
+    async fn target_last_online_requires_same_bucket_arn_and_origin() {
+        let sys = BucketTargetSys::default();
+        let origin = Url::parse("https://remote.example:9443").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let health = EpHealth {
+            endpoint: endpoint_health_key(&origin),
+            scheme: origin.scheme().to_string(),
+            last_online: Some(now),
+            ..EpHealth::default()
+        };
+        sys.target_h_mutex
+            .write()
+            .await
+            .entry("one".into())
+            .or_default()
+            .insert("arn:one".into(), health);
+        assert_eq!(sys.target_last_online("one", "arn:one", &origin).await, Some(now));
+        assert_eq!(sys.target_last_online("other", "arn:one", &origin).await, None);
+        assert_eq!(sys.target_last_online("one", "arn:other", &origin).await, None);
+        for changed in [
+            "http://remote.example:9443",
+            "https://remote.example:9444",
+            "https://other.example:9443",
+        ] {
+            assert_eq!(sys.target_last_online("one", "arn:one", &Url::parse(changed).unwrap()).await, None);
+        }
     }
 
     #[test]

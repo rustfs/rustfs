@@ -179,7 +179,7 @@ pub(super) fn bind_tag_conditions(
     Ok(())
 }
 
-fn project_lock(result: &mut Value, field: &str, info: &StorageObjectInfo, enabled: Option<bool>) {
+pub(super) fn project_lock(result: &mut Value, field: &str, info: &StorageObjectInfo, enabled: Option<bool>) {
     let state = match enabled {
         None => "UNAVAILABLE",
         Some(false) => "NOT_CONFIGURED",
@@ -216,111 +216,251 @@ fn project_lock(result: &mut Value, field: &str, info: &StorageObjectInfo, enabl
     result[field] = json!({"state":state});
 }
 
+pub(super) struct ReadSnapshot {
+    pub(super) incarnation: Uuid,
+    pub(super) info: StorageObjectInfo,
+    auth: RequestEnvelope,
+    lock_enabled: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Section {
+    Metadata,
+    Tags,
+    Retention,
+    LegalHold,
+}
+
+impl Section {
+    fn read(self, version: Option<&str>) -> Action {
+        match self {
+            Self::Metadata => versioned_read_action(version),
+            Self::Tags => versioned_tagging_action(S3Action::GetObjectTaggingAction, version),
+            Self::Retention => Action::S3Action(S3Action::GetObjectRetentionAction),
+            Self::LegalHold => Action::S3Action(S3Action::GetObjectLegalHoldAction),
+        }
+    }
+}
+
+pub(super) async fn read_snapshot(req: &mut AdminRequest, bucket: &str, input: &Inspect) -> S3Result<ReadSnapshot> {
+    read_selected(req, bucket, input, None).await
+}
+
+/// Bind metadata, policy tag conditions and the bucket generation in one read.
+async fn read_selected(
+    req: &mut AdminRequest,
+    bucket: &str,
+    input: &Inspect,
+    sections: Option<&[Section]>,
+) -> S3Result<ReadSnapshot> {
+    check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+    if get_header(req.headers(), SUFFIX_SOURCE_PROXY_REQUEST).is_some()
+        || get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).is_some()
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    input.validate(bucket)?;
+    let key = input.object.as_str();
+    let version = input.version_id.as_deref();
+    let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+    let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    req.install_req_info(ReqInfo {
+        cred: Some(cred),
+        is_owner,
+        region: current_region(),
+        ..Default::default()
+    });
+    let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await;
+    let mut auth = req.envelope().fork_for_authorization();
+    if let Some(id) = version {
+        // Populate the same version condition as the native signed read.
+        *auth.uri_mut() = format!("/{bucket}?versionId={id}")
+            .parse()
+            .map_err(|_| s3_error!(InvalidArgument))?;
+    }
+    // ExistingObjectTag reads use a storage selector. The policy layer
+    // canonicalizes its nil UUID back to the literal null version.
+    let null_selector = (version == Some("null")).then(|| Uuid::nil().to_string());
+    let selector = null_selector.as_deref().or(version);
+    // Without an explicit selection both the old inspection and every
+    // media stream still require a content read. A tags-only view can
+    // instead be admitted by its own permission.
+    let required = sections.unwrap_or(&[Section::Metadata]);
+    if required.is_empty() || required.len() > 4 || required.iter().enumerate().any(|(i, s)| required[..i].contains(s)) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    for (index, section) in required.iter().enumerate() {
+        match authorize_object_request(&mut auth, bucket, key, selector, section.read(version)).await {
+            Ok(()) => break,
+            Err(err) if err.code() == &S3ErrorCode::AccessDenied && index + 1 < required.len() => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    crate::bucket_engine::dispatch::refuse_unrouted(bucket, "InspectObject")?;
+    let snapshot = snapshot.map_err(|_| s3_error!(ServiceUnavailable))?;
+    let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+    if row.engine_config().is_some() {
+        return Err(s3_error!(AccessDenied));
+    }
+    let incarnation = row.bucket_incarnation_id;
+    // Only the signed JSON selector can influence the object read. In particular,
+    // forwarded replication and range headers must not change the generation.
+    let opts = input.read_options(bucket, &row.versioning_config_xml)?;
+    let info = match store.get_object_info_for_delete(bucket, key, &opts).await {
+        Ok(info) if local_replication_delete_code(&info, version.is_some()).is_none() => info,
+        Ok(_) => return Err(s3_error!(NoSuchKey)),
+        Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
+            if version.is_none() {
+                authorize_missing_object_disclosure(&mut auth).await?;
+            }
+            return Err(s3_error!(NoSuchKey));
+        }
+        Err(_) => return Err(s3_error!(ServiceUnavailable)),
+    };
+    if version.is_some_and(|id| id != s3_response_version_id(info.version_id).as_deref().unwrap_or("null")) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    bind_tag_conditions(&mut auth, bucket, key, selector, &info)?;
+    validate_sse_headers_for_read(&info.user_defined, req.headers())?;
+    validate_ssec_for_read(&info.user_defined, None, None)?;
+    let lock_enabled = snapshot
+        .object_lock()
+        .ok()
+        .map(|config| config.is_some_and(|config| config.object_lock_enabled.as_deref() == Some("Enabled")));
+    Ok(ReadSnapshot {
+        incarnation,
+        info,
+        auth,
+        lock_enabled,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Inspection {
+    object: String,
+    #[serde(default, deserialize_with = "present_version")]
+    version_id: Option<String>,
+    #[serde(default)]
+    include_actions: bool,
+    #[serde(default, deserialize_with = "super::bucket_settings_v5::present_value")]
+    sections: Option<Vec<Section>>,
+}
+
 #[async_trait::async_trait]
 impl Operation for InspectObjectV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
-        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-        if get_header(req.headers(), SUFFIX_SOURCE_PROXY_REQUEST).is_some()
-            || get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).is_some()
-        {
-            return Err(s3_error!(InvalidArgument));
-        }
-        let input = read_json_body::<Inspect>(&mut req).await?;
-        input.validate(bucket)?;
+        let management = crate::admin::route_table::is_object_api_path(req.uri().path());
+        let (input, include_actions, sections) = if management {
+            let request = read_json_body::<Inspection>(&mut req).await?;
+            (
+                Inspect {
+                    object: request.object,
+                    version_id: request.version_id,
+                },
+                request.include_actions,
+                request.sections,
+            )
+        } else {
+            (read_json_body::<Inspect>(&mut req).await?, false, None)
+        };
+        let ReadSnapshot {
+            incarnation,
+            info,
+            auth,
+            lock_enabled,
+        } = read_selected(&mut req, bucket, &input, sections.as_deref()).await?;
+        let selected = |section| sections.as_ref().is_none_or(|list| list.contains(&section));
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let key = input.object.as_str();
         let version = input.version_id.as_deref();
-        let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-        let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-        req.install_req_info(ReqInfo {
-            cred: Some(cred),
-            is_owner,
-            region: current_region(),
-            ..Default::default()
-        });
-        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await;
-        let mut auth = req.envelope().fork_for_authorization();
-        if let Some(id) = version {
-            // Populate the same version condition as the native signed read.
-            *auth.uri_mut() = format!("/{bucket}?versionId={id}")
-                .parse()
-                .map_err(|_| s3_error!(InvalidArgument))?;
-        }
-        // ExistingObjectTag reads use a storage selector. The policy layer
-        // canonicalizes its nil UUID back to the literal null version.
-        let null_selector = (version == Some("null")).then(|| Uuid::nil().to_string());
-        let selector = null_selector.as_deref().or(version);
-        authorize_object_request(&mut auth, bucket, key, selector, versioned_read_action(version)).await?;
-        crate::bucket_engine::dispatch::refuse_unrouted(bucket, "InspectObject")?;
-        let snapshot = snapshot.map_err(|_| s3_error!(ServiceUnavailable))?;
-        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-        if row.engine_config().is_some() {
-            return Err(s3_error!(AccessDenied));
-        }
-        let incarnation = row.bucket_incarnation_id;
-        // Only the signed JSON selector can influence the object read. In particular,
-        // forwarded replication and range headers must not change the generation.
-        let opts = input.read_options(bucket, &row.versioning_config_xml)?;
-        let info = match store.get_object_info_for_delete(bucket, key, &opts).await {
-            Ok(info) if local_replication_delete_code(&info, version.is_some()).is_none() => info,
-            Ok(_) => return Err(s3_error!(NoSuchKey)),
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
-                if version.is_none() {
-                    authorize_missing_object_disclosure(&mut auth).await?;
-                }
-                return Err(s3_error!(NoSuchKey));
-            }
-            Err(_) => return Err(s3_error!(ServiceUnavailable)),
-        };
-        if version.is_some_and(|id| id != s3_response_version_id(info.version_id).as_deref().unwrap_or("null")) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        bind_tag_conditions(&mut auth, bucket, key, selector, &info)?;
-        validate_sse_headers_for_read(&info.user_defined, req.headers())?;
-        validate_ssec_for_read(&info.user_defined, None, None)?;
         let revision = revision(incarnation, key, &info)?;
-        let mut result = json!({
-            "object":key, "revision":revision, "metadata":{"state":"AVAILABLE"}, "info": metadata(bucket, key, &info).await?,
-        });
+        let mut result = json!({"object":key,"revision":revision});
+        if selected(Section::Metadata) {
+            let status = if sections.is_some() {
+                section_access(&auth, Section::Metadata.read(version)).await
+            } else {
+                "AVAILABLE"
+            };
+            result["metadata"] = json!({"state":status});
+            if status == "AVAILABLE" {
+                result["info"] = metadata(bucket, key, &info).await?;
+            }
+        }
         if let Some(id) = s3_response_version_id(info.version_id).or_else(|| input.version_id.clone()) {
             result["versionId"] = json!(id);
         }
-        let tags = section_access(&auth, versioned_tagging_action(S3Action::GetObjectTaggingAction, version)).await;
-        result["tags"] = json!({"state":tags});
-        if tags == "AVAILABLE" {
-            result["tags"]["canEdit"] = json!(false);
-            if let Some(revision) = info.tag_revision(incarnation)
-                && super::object_tags_v5::edits_enabled(&req, &store).await
-            {
-                let put = versioned_tagging_action(S3Action::PutObjectTaggingAction, version);
-                let delete = versioned_tagging_action(S3Action::DeleteObjectTaggingAction, version);
-                let editable =
-                    section_access(&auth, put).await == "AVAILABLE" || section_access(&auth, delete).await == "AVAILABLE";
-                if editable {
-                    result["tags"]["canEdit"] = json!(true);
-                    result["tags"]["etag"] = json!(super::object_tags_v5::tag_etag(bucket, key, revision));
+        if selected(Section::Tags) {
+            let tags = section_access(&auth, Section::Tags.read(version)).await;
+            result["tags"] = json!({"state":tags});
+            if tags == "AVAILABLE" {
+                result["tags"]["canEdit"] = json!(false);
+                if let Some(revision) = info.tag_revision(incarnation)
+                    && super::object_tags_v5::edits_enabled(&req, &store).await
+                {
+                    let put = versioned_tagging_action(S3Action::PutObjectTaggingAction, version);
+                    let delete = versioned_tagging_action(S3Action::DeleteObjectTaggingAction, version);
+                    let editable =
+                        section_access(&auth, put).await == "AVAILABLE" || section_access(&auth, delete).await == "AVAILABLE";
+                    if editable {
+                        result["tags"]["canEdit"] = json!(true);
+                        result["tags"]["etag"] = json!(if management {
+                            super::object_tags_v5::scoped_etag(store.id, bucket, key, revision)
+                        } else {
+                            super::object_tags_v5::tag_etag(bucket, key, revision)
+                        });
+                    }
                 }
+                let values: Vec<_> = decode_stored_tags(&info.user_tags)
+                    .into_iter()
+                    .map(|tag| json!({"key":tag.key, "value":tag.value}))
+                    .collect();
+                result["tagSet"] = Value::Array(values);
             }
-            let values: Vec<_> = decode_stored_tags(&info.user_tags)
-                .into_iter()
-                .map(|tag| json!({"key":tag.key, "value":tag.value}))
-                .collect();
-            result["tagSet"] = Value::Array(values);
         }
-        let lock_enabled = snapshot
-            .object_lock()
-            .ok()
-            .map(|config| config.is_some_and(|config| config.object_lock_enabled.as_deref() == Some("Enabled")));
-        for (field, action) in [
-            ("retention", S3Action::GetObjectRetentionAction),
-            ("legalHold", S3Action::GetObjectLegalHoldAction),
-        ] {
-            let status = section_access(&auth, Action::S3Action(action)).await;
+        for (field, section) in [("retention", Section::Retention), ("legalHold", Section::LegalHold)] {
+            if !selected(section) {
+                continue;
+            }
+            let status = section_access(&auth, section.read(version)).await;
             if status == "AVAILABLE" {
                 project_lock(&mut result, field, &info, lock_enabled);
             } else {
                 result[field] = json!({"state":status});
+            }
+        }
+        if management {
+            let mut actions = Vec::new();
+            if result["metadata"]["state"] == "AVAILABLE" {
+                actions.extend(["DOWNLOAD", "PREVIEW"]);
+            }
+            if result["tags"]["canEdit"].as_bool() == Some(true) {
+                actions.push("EDIT_TAGS");
+            }
+            if let Some(enabled) = lock_enabled {
+                result["objectLockEnabled"] = json!(enabled);
+                if enabled {
+                    for (field, write, action) in [
+                        ("retention", S3Action::PutObjectRetentionAction, "EDIT_RETENTION"),
+                        ("legalHold", S3Action::PutObjectLegalHoldAction, "EDIT_LEGAL_HOLD"),
+                    ] {
+                        if result.get(field).is_none() {
+                            continue;
+                        }
+                        let authorized = section_access(&auth, Action::S3Action(write)).await == "AVAILABLE";
+                        result[field]["canEdit"] = json!(authorized);
+                        if authorized {
+                            actions.push(action);
+                        }
+                    }
+                }
+            }
+            if include_actions {
+                result["actionsStatus"] = json!({"state":"AVAILABLE"});
+                result["allowedActions"] = json!(actions);
             }
         }
         let current = read_scoped_listing_snapshot(&store, bucket, false)

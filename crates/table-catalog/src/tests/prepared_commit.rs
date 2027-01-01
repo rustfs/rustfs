@@ -155,6 +155,7 @@ async fn prepared_fixture() -> PreparedFixture {
         updated_at: None,
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &initial, &initial_descriptor).unwrap()),
     };
     store.create_table(entry.clone()).await.unwrap();
@@ -3150,11 +3151,14 @@ async fn shared_native_vector_ecstore() -> Arc<NativeVectorParentStorage> {
 }
 
 pub(crate) async fn native_vector_parent_fixture() -> (NativeVectorParentFixture, impl Send) {
+    native_vector_parent_fixture_on(shared_native_vector_ecstore().await).await
+}
+
+async fn native_vector_parent_fixture_on(storage: Arc<NativeVectorParentStorage>) -> (NativeVectorParentFixture, impl Send) {
     use crate::ManagedBucketStorage as _;
     use crate::storage_api::table::managed::{AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId};
     use crate::storage_api::table::test_support::MakeBucketOptions;
 
-    let storage = shared_native_vector_ecstore().await;
     let id_hex = Uuid::new_v4().simple().to_string();
     let storage_bucket = format!("rustfs-v-{id_hex}");
     let public_name = format!("vec-{}", &id_hex[..16]);
@@ -3214,8 +3218,9 @@ where
         .expect("native Catalog test thread should finish");
 }
 
-async fn build_native_vector_index_fixture(
+pub(crate) async fn build_native_vector_index_fixture(
     mod_time: Option<OffsetDateTime>,
+    distributed_locks: bool,
 ) -> (
     ObjectTableCatalogStore<EcStoreTableCatalogObjectBackend<NativeVectorParentStorage>>,
     TableEntry,
@@ -3224,7 +3229,21 @@ async fn build_native_vector_index_fixture(
     use crate::storage_api::table::contract::object::ObjectIO as _;
     use crate::storage_api::table::managed::ManagedTableId;
 
-    let (fixture, reset) = native_vector_parent_fixture().await;
+    let directory = distributed_locks.then(|| tempfile::tempdir().expect("distributed Vector fixture directory"));
+    let storage = if let Some(directory) = &directory {
+        rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(directory.path())
+            .distributed_locks()
+            .build()
+            .await
+            .ecstore
+    } else {
+        shared_native_vector_ecstore().await
+    };
+    let (fixture, reset) = native_vector_parent_fixture_on(storage).await;
+    if distributed_locks {
+        assert!(fixture.guard.lock_lost_signal().is_some(), "expected distributed fencing");
+    }
     fixture
         .catalog
         .ensure_vector_catalog_parent(&fixture.bucket, fixture.guard.clone())
@@ -3285,6 +3304,7 @@ async fn build_native_vector_index_fixture(
             effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
             tags: BTreeMap::new(),
         }),
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &metadata, &descriptor).unwrap()),
     };
     let store = ObjectTableCatalogStore::for_vector_scope(
@@ -3298,7 +3318,7 @@ async fn build_native_vector_index_fixture(
     .unwrap();
     store.create_table(entry.clone()).await.unwrap();
     drop(fixture.guard);
-    (store, entry, (fixture.storage, reset))
+    (store, entry, (fixture.storage, reset, directory))
 }
 
 struct UnencryptedTestCandidateReader(
@@ -3336,7 +3356,7 @@ pub(crate) async fn native_vector_index_fixture() -> (
     TableEntry,
     impl Send,
 ) {
-    build_native_vector_index_fixture(None).await
+    build_native_vector_index_fixture(None, false).await
 }
 
 pub(crate) async fn native_vector_index_fixture_at(
@@ -3346,5 +3366,5 @@ pub(crate) async fn native_vector_index_fixture_at(
     TableEntry,
     impl Send,
 ) {
-    build_native_vector_index_fixture(Some(mod_time)).await
+    build_native_vector_index_fixture(Some(mod_time), false).await
 }

@@ -147,115 +147,39 @@ impl BucketConfigXml for PersistedLifecycleConfiguration {
 
 // The gateway writers of these families are infallible: a value that exists is
 // always encodable, so only the readers can refuse bytes.
-impl BucketConfigXml for PersistedAccelerateConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_accelerate(input)?)
-    }
+macro_rules! bucket_config_xml {
+    ($config:ty, $parse:ident, $serialize:ident) => {
+        impl BucketConfigXml for $config {
+            fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
+                Ok($parse(input)?)
+            }
 
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_accelerate(self))
-    }
+            fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
+                Ok($serialize(self))
+            }
+        }
+    };
 }
 
-impl BucketConfigXml for PersistedBucketLoggingStatus {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_bucket_logging(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_bucket_logging(self))
-    }
-}
-
-impl BucketConfigXml for PersistedCorsConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_cors(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_cors(self))
-    }
-}
-
-impl BucketConfigXml for PersistedNotificationConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_notification(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_notification(self))
-    }
-}
-
-impl BucketConfigXml for PersistedObjectLockConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_object_lock(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_object_lock(self))
-    }
-}
-
-impl BucketConfigXml for PersistedPublicAccessBlockConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_public_access_block(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_public_access_block(self))
-    }
-}
-
-impl BucketConfigXml for PersistedRequestPaymentConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_request_payment(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_request_payment(self))
-    }
-}
-
-impl BucketConfigXml for PersistedBucketEncryptionConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_bucket_encryption(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_bucket_encryption(self))
-    }
-}
-
-impl BucketConfigXml for PersistedTagging {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_tagging(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_tagging(self))
-    }
-}
-
-impl BucketConfigXml for PersistedVersioningConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_versioning(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_versioning(self))
-    }
-}
-
-impl BucketConfigXml for PersistedWebsiteConfiguration {
-    fn decode_config_xml(input: &[u8]) -> std::result::Result<Self, BucketConfigXmlError> {
-        Ok(parse_website(input)?)
-    }
-
-    fn encode_config_xml(&self) -> std::result::Result<Vec<u8>, BucketConfigXmlError> {
-        Ok(serialize_website(self))
-    }
-}
+bucket_config_xml!(PersistedAccelerateConfiguration, parse_accelerate, serialize_accelerate);
+bucket_config_xml!(PersistedBucketLoggingStatus, parse_bucket_logging, serialize_bucket_logging);
+bucket_config_xml!(PersistedCorsConfiguration, parse_cors, serialize_cors);
+bucket_config_xml!(PersistedNotificationConfiguration, parse_notification, serialize_notification);
+bucket_config_xml!(PersistedObjectLockConfiguration, parse_object_lock, serialize_object_lock);
+bucket_config_xml!(
+    PersistedPublicAccessBlockConfiguration,
+    parse_public_access_block,
+    serialize_public_access_block
+);
+bucket_config_xml!(PersistedRequestPaymentConfiguration, parse_request_payment, serialize_request_payment);
+bucket_config_xml!(
+    PersistedBucketEncryptionConfiguration,
+    parse_bucket_encryption,
+    serialize_bucket_encryption
+);
+bucket_config_xml!(PersistedTagging, parse_tagging, serialize_tagging);
+bucket_config_xml!(PersistedVersioningConfiguration, parse_versioning, serialize_versioning);
+bucket_config_xml!(PersistedWebsiteConfiguration, parse_website, serialize_website);
 
 pub fn has_bad_path_component(path: &str) -> bool {
     let n = path.len();

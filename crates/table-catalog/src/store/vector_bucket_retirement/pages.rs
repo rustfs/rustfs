@@ -54,9 +54,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             page.page_id,
                         )?
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Catalog retirement plan page identity or path mismatch".into(),
-                    ));
+                    return Err(error::conflict("Catalog retirement plan page identity or path mismatch"));
                 }
                 targets = targets
                     .checked_add(
@@ -173,7 +171,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut inspect = inspect;
             descriptor.validate()?;
             if descriptor.resource.bucket != authority.bucket {
-                return Err(TableCatalogStoreError::Conflict("Catalog proof descriptor has foreign identity".into()));
+                return Err(error::conflict("Catalog proof descriptor has foreign identity"));
             }
             let bucket = authority.bucket.to_handle()?;
             let mut next = Some(descriptor.proof_root.clone());
@@ -207,9 +205,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             page.page_id,
                         )?
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "Catalog proof page identity, sequence or exact path mismatch".into(),
-                    ));
+                    return Err(error::conflict("Catalog proof page identity, sequence or exact path mismatch"));
                 }
                 for fact in &page.facts {
                     digest.push(fact)?;
@@ -274,7 +270,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .as_ref()
             .ok_or_else(|| maintenance_error("Catalog target has no resource"))?;
         if owner.bucket != *bucket {
-            return Err(TableCatalogStoreError::Conflict("Catalog target belongs to another incarnation".into()));
+            return Err(error::conflict("Catalog target belongs to another incarnation"));
         }
         let identity = owner.identity()?;
         let name = CatalogName::parse(owner.name.clone()).map_err(|e| maintenance_error(&e.to_string()))?;
@@ -369,13 +365,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .backend
                         .read_object_limited(self.catalog_bucket(), &candidate.key, VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES)
                         .await?
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Conflict("Catalog retirement source disappeared after discovery".into())
-                        })?;
+                        .ok_or_else(|| error::conflict("Catalog retirement source disappeared after discovery"))?;
                     if object.etag.as_deref() != Some(etag.as_str()) {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "Catalog retirement source changed after discovery".into(),
-                        ));
+                        return Err(error::conflict("Catalog retirement source changed after discovery"));
                     }
                     cursor = Some(candidate.key.clone());
                     collected.push((candidate.key, object));

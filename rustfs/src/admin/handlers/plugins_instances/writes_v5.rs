@@ -11,6 +11,7 @@ mod tests;
 
 use super::reads_v5::{require_action, require_target, revision_key};
 use super::{KeyValue, ResolvedPluginInstanceTarget, supervise_admin_mutation};
+use crate::admin::handlers::mutation_v5::{DeleteQuery, UpdateQuery};
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, read_json_body_with_validated_query},
     bucket_settings_v5::authenticate_settings_request,
@@ -25,7 +26,7 @@ use crate::admin::utils::owned_json_response;
 use crate::server::refresh_persisted_module_switches_from;
 use http::{Method, StatusCode};
 use matchit::Params;
-use request::{CreateBody, CreateQuery, DeleteQuery, UpdateBody, UpdateQuery};
+use request::{CreateBody, CreateQuery, UpdateBody};
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};

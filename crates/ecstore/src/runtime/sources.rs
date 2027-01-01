@@ -18,38 +18,50 @@ use std::{
     time::SystemTime,
 };
 
-use crate::bucket::bandwidth::monitor::Monitor;
 use crate::disk::endpoint::Endpoint;
+pub use crate::runtime::global::{
+    get_global_bucket_monitor as bucket_monitor, get_global_deployment_id as deployment_id,
+    get_global_endpoints_opt as endpoint_pools, get_global_lock_client as global_lock_client,
+    get_global_lock_clients as global_lock_clients, get_global_region as region,
+    get_global_tier_config_mgr as global_tier_config_mgr, global_rustfs_port as rustfs_port,
+    resolve_object_store_handle as object_store_handle,
+};
 use crate::runtime::instance::InstanceContext;
 use crate::{
     bucket::lifecycle::bucket_lifecycle_ops::{ExpiryState, TransitionState},
-    bucket::metadata_sys::{BucketMetadataSys, get_global_bucket_metadata_sys},
     bucket::replication::{DynReplicationPool, ReplicationStats},
-    config::{get_global_storage_class, get_global_storage_class_snapshot, set_global_storage_class, storageclass},
     disk::{DiskAPI, DiskOption, DiskStore, new_disk},
     error::{Error, Result},
     layout::endpoints::{EndpointServerPools, SetupType},
     runtime::global::{
         GLOBAL_BOOT_TIME, GLOBAL_LIFECYCLE_SYS, GLOBAL_LOCAL_NODE_NAME_FALLBACK, GLOBAL_ROOT_DISK_THRESHOLD,
-        get_background_services_cancel_token, get_global_bucket_monitor, get_global_deployment_id, get_global_endpoints,
-        get_global_endpoints_opt, get_global_lock_client, get_global_lock_clients, get_global_region, get_global_tier_config_mgr,
-        global_rustfs_port, init_global_bucket_monitor, is_dist_erasure, is_erasure, is_erasure_sd, is_first_cluster_node_local,
-        replace_global_lock_clients, replace_object_layer, resolve_object_store_handle, set_global_lock_client,
-        set_global_lock_clients, set_object_layer, update_erasure_type,
+        init_global_bucket_monitor, is_dist_erasure, is_erasure, is_erasure_sd, is_first_cluster_node_local, set_object_layer,
+        update_erasure_type,
     },
-    services::batch_processor::{GlobalBatchProcessors, get_global_processors},
-    services::notification_sys::{NotificationSys, get_global_notification_sys},
     services::tier::tier::TierConfigMgr,
     store::ECStore,
+};
+pub(crate) use crate::{
+    bucket::metadata_sys::get_global_bucket_metadata_sys as bucket_metadata_sys,
+    config::{
+        get_global_storage_class as storage_class_config, get_global_storage_class_snapshot as storage_class_config_snapshot,
+        set_global_storage_class as set_storage_class_config,
+    },
+    runtime::global::{
+        get_background_services_cancel_token as background_services_cancel_token,
+        get_global_endpoints as endpoint_pools_or_default, get_global_tier_config_mgr as tier_config_mgr_handle,
+        replace_global_lock_clients as replace_lock_clients, replace_object_layer as replace_object_store,
+        set_global_lock_client as set_primary_lock_client, set_global_lock_clients as set_lock_clients,
+    },
+    services::batch_processor::get_global_processors as batch_processors,
+    services::notification_sys::get_global_notification_sys as notification_sys,
 };
 use rustfs_concurrency::WorkloadAdmissionSnapshotProvider;
 use rustfs_config::server_config::{Config, get_global_server_config, set_global_server_config};
 use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
 use rustfs_io_metrics::internode_metrics::global_internode_metrics;
 use rustfs_lock::client::LockClient;
-use rustfs_s3_types::Region;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
-use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use tonic::transport::Channel;
 use uuid::Uuid;
@@ -179,18 +191,6 @@ pub(crate) fn record_erasure_write_quorum_failure(stage: &'static str, dominant_
     global_internode_metrics().record_erasure_write_quorum_failure(stage, dominant_error);
 }
 
-pub fn object_store_handle() -> Option<Arc<ECStore>> {
-    resolve_object_store_handle()
-}
-
-pub fn endpoint_pools() -> Option<EndpointServerPools> {
-    get_global_endpoints_opt()
-}
-
-pub(crate) fn endpoint_pools_or_default() -> EndpointServerPools {
-    get_global_endpoints()
-}
-
 pub(crate) fn endpoint_erasure_set_count() -> Option<usize> {
     endpoint_pools().map(|endpoints| endpoints.es_count())
 }
@@ -257,14 +257,6 @@ pub(crate) fn default_local_node_name() -> String {
     GLOBAL_LOCAL_NODE_NAME_FALLBACK.to_string()
 }
 
-pub fn rustfs_port() -> u16 {
-    global_rustfs_port()
-}
-
-pub(crate) fn background_services_cancel_token() -> Option<CancellationToken> {
-    get_background_services_cancel_token()
-}
-
 pub(crate) async fn rustfs_host() -> String {
     rustfs_common::get_global_rustfs_host().await
 }
@@ -312,12 +304,7 @@ pub(crate) fn ensure_test_rpc_secret() {
 }
 
 pub(crate) fn deployment_upload_id(upload_id: &str) -> String {
-    base64_simd::URL_SAFE_NO_PAD
-        .encode_to_string(format!("{}.{}", get_global_deployment_id().unwrap_or_default(), upload_id).as_bytes())
-}
-
-pub fn deployment_id() -> Option<String> {
-    get_global_deployment_id()
+    base64_simd::URL_SAFE_NO_PAD.encode_to_string(format!("{}.{}", deployment_id().unwrap_or_default(), upload_id).as_bytes())
 }
 
 /// Test-only inverse of [`deployment_upload_id`]: returns the raw
@@ -348,53 +335,13 @@ pub(crate) fn replication_runtime_initialized() -> bool {
     crate::runtime::global::current_ctx().replication_initialized()
 }
 
-pub fn global_lock_client() -> Option<Arc<dyn LockClient>> {
-    get_global_lock_client()
-}
-
-pub fn global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
-    get_global_lock_clients()
-}
-
 pub(crate) fn lock_registry() -> Option<LockRegistry> {
     global_lock_clients()
         .map(|clients| LockRegistry::new(clients.iter().map(|(host, client)| (host.clone(), client.clone())).collect()))
 }
 
-pub(crate) fn set_primary_lock_client(client: Arc<dyn LockClient>) -> std::result::Result<(), Arc<dyn LockClient>> {
-    set_global_lock_client(client)
-}
-
-pub(crate) fn set_lock_clients(
-    clients: HashMap<String, Arc<dyn LockClient>>,
-) -> std::result::Result<(), HashMap<String, Arc<dyn LockClient>>> {
-    set_global_lock_clients(clients)
-}
-
-pub(crate) fn replace_lock_clients(
-    clients: HashMap<String, Arc<dyn LockClient>>,
-) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
-    replace_global_lock_clients(clients)
-}
-
 pub(crate) async fn publish_object_store(store: Arc<ECStore>) {
     set_object_layer(store).await;
-}
-
-pub(crate) fn replace_object_store(store: Arc<ECStore>) -> Option<Arc<ECStore>> {
-    replace_object_layer(store)
-}
-
-pub(crate) fn notification_sys() -> Option<Arc<NotificationSys>> {
-    get_global_notification_sys()
-}
-
-pub(crate) fn bucket_metadata_sys() -> Option<Arc<RwLock<BucketMetadataSys>>> {
-    get_global_bucket_metadata_sys()
-}
-
-pub fn region() -> Option<Region> {
-    get_global_region()
 }
 
 pub(crate) fn server_config() -> Option<Config> {
@@ -405,38 +352,14 @@ pub(crate) fn set_server_config(config: Config) {
     set_global_server_config(config);
 }
 
-pub(crate) fn storage_class_config() -> Option<storageclass::Config> {
-    get_global_storage_class()
-}
-
-pub(crate) fn storage_class_config_snapshot() -> Arc<storageclass::Config> {
-    get_global_storage_class_snapshot()
-}
-
-pub(crate) fn set_storage_class_config(config: storageclass::Config) {
-    set_global_storage_class(config);
-}
-
-pub(crate) fn batch_processors() -> &'static GlobalBatchProcessors {
-    get_global_processors()
-}
-
-pub fn global_tier_config_mgr() -> Arc<RwLock<TierConfigMgr>> {
-    get_global_tier_config_mgr()
-}
-
 pub(crate) async fn bucket_lifecycle_config(bucket: &str) -> Option<PersistedLifecycleConfiguration> {
     GLOBAL_LIFECYCLE_SYS.get(bucket).await
 }
 
 pub(crate) fn delete_bucket_monitor_entry(bucket: &str) {
-    if let Some(monitor) = get_global_bucket_monitor() {
+    if let Some(monitor) = bucket_monitor() {
         monitor.delete_bucket(bucket);
     }
-}
-
-pub fn bucket_monitor() -> Option<Arc<Monitor>> {
-    get_global_bucket_monitor()
 }
 
 /// Acquire a read guard over the local disk map as an **owned** guard.
@@ -452,7 +375,7 @@ pub async fn local_disk_map_read() -> OwnedRwLockReadGuard<HashMap<String, Optio
 }
 
 pub(crate) fn init_bucket_monitor_for_current_endpoints() {
-    let num_nodes = get_global_endpoints().get_nodes().len().try_into().unwrap_or(u64::MAX);
+    let num_nodes = endpoint_pools_or_default().get_nodes().len().try_into().unwrap_or(u64::MAX);
     init_global_bucket_monitor(num_nodes);
 }
 
@@ -462,10 +385,6 @@ pub(crate) fn local_disk_map_handle() -> Arc<RwLock<HashMap<String, Option<DiskS
 
 pub(crate) fn local_disk_id_map_handle() -> Arc<RwLock<HashMap<Uuid, String>>> {
     crate::runtime::global::current_ctx().local_disk_id_map()
-}
-
-pub(crate) fn tier_config_mgr_handle() -> Arc<RwLock<TierConfigMgr>> {
-    get_global_tier_config_mgr()
 }
 
 pub fn expiry_state_handle() -> Arc<RwLock<ExpiryState>> {

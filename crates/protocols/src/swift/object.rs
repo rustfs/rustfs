@@ -58,10 +58,11 @@ use super::storage_api::error::{SwiftStorageError, is_swift_bucket_not_found, is
 use super::storage_api::object::{
     BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _,
 };
+use super::storage_api::require_object_store;
 use super::{
     SwiftError, SwiftResult, SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
     prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
-    resolve_swift_object_store_handle, validate_metadata,
+    validate_metadata,
 };
 use axum::http::HeaderMap;
 use rustfs_credentials::Credentials;
@@ -92,14 +93,16 @@ const MAX_OBJECT_SIZE_U64: u64 = MAX_OBJECT_SIZE as u64;
 /// Prevents chunked or unknown-length uploads (`content_length == -1`) and
 /// bodies that outrun a declared `Content-Length` from bypassing `MAX_OBJECT_SIZE`
 /// or a reserved container quota.
-pub(crate) struct MaxBytesReader<R> {
+pub(crate) type MaxBytesReader<R> = BoundedReader<R, false>;
+
+pub(crate) struct BoundedReader<R, const ARCHIVE: bool> {
     inner: R,
     max_bytes: u64,
     bytes_read: u64,
     exceeded: Arc<AtomicBool>,
 }
 
-impl<R> MaxBytesReader<R> {
+impl<R, const ARCHIVE: bool> BoundedReader<R, ARCHIVE> {
     pub(crate) fn new(inner: R, max_bytes: u64, exceeded: Arc<AtomicBool>) -> Self {
         Self {
             inner,
@@ -108,38 +111,33 @@ impl<R> MaxBytesReader<R> {
             exceeded,
         }
     }
+
+    fn limit_error(&self) -> std::io::Error {
+        let subject = if ARCHIVE { "decompressed archive" } else { "object size" };
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{subject} exceeds maximum of {} bytes", self.max_bytes),
+        )
+    }
 }
 
-impl<R: AsyncRead + Unpin> AsyncRead for MaxBytesReader<R> {
+impl<R: AsyncRead + Unpin, const ARCHIVE: bool> AsyncRead for BoundedReader<R, ARCHIVE> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         if self.exceeded.load(Ordering::Acquire) {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("object size exceeds maximum of {} bytes", self.max_bytes),
-            )));
+            return Poll::Ready(Err(self.limit_error()));
         }
 
         let remaining = self.max_bytes.saturating_sub(self.bytes_read);
         if remaining == 0 {
-            // Probe at most 1 byte into a local buffer so the caller's ReadBuf is
-            // never modified when returning Poll::Ready(Err(_)).
+            // Probe privately so overflow never advances the caller's buffer.
             let mut probe = [0u8; 1];
             let mut probe_buf = ReadBuf::new(&mut probe);
-            return match Pin::new(&mut self.inner).poll_read(cx, &mut probe_buf) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Ready(Ok(())) => {
-                    if probe_buf.filled().is_empty() {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        self.exceeded.store(true, Ordering::Release);
-                        Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("object size exceeds maximum of {} bytes", self.max_bytes),
-                        )))
-                    }
-                }
-            };
+            std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut probe_buf))?;
+            if probe_buf.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            self.exceeded.store(true, Ordering::Release);
+            return Poll::Ready(Err(self.limit_error()));
         }
 
         let cap = remaining.min(buf.remaining() as u64) as usize;
@@ -147,18 +145,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for MaxBytesReader<R> {
             return Poll::Ready(Ok(()));
         }
 
-        let slice = buf.initialize_unfilled_to(cap);
-        let mut sub = ReadBuf::new(slice);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(())) => {
-                let read = sub.filled().len();
-                buf.advance(read);
-                self.bytes_read = self.bytes_read.saturating_add(read as u64);
-                Poll::Ready(Ok(()))
-            }
-        }
+        let mut sub = ReadBuf::new(buf.initialize_unfilled_to(cap));
+        std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut sub))?;
+        let read = sub.filled().len();
+        buf.advance(read);
+        self.bytes_read = self.bytes_read.saturating_add(read as u64);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -452,6 +444,29 @@ fn valid_overwrite_etag(etag: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn bounded_put_reader<R>(
+    reader: R,
+    stream_limit: u64,
+    content_length: i64,
+    write_plan: SwiftWritePlan,
+) -> SwiftResult<(Arc<AtomicBool>, SwiftPutObjReader)>
+where
+    R: AsyncRead + Unpin + Send + Sync + 'static,
+{
+    let size_exceeded = Arc::new(AtomicBool::new(false));
+    let bounded_reader = MaxBytesReader::new(reader, stream_limit, Arc::clone(&size_exceeded));
+    let buf_reader = tokio::io::BufReader::new(bounded_reader);
+
+    // Create HashReader and apply write plan
+    let hash_reader = HashReader::from_stream(buf_reader, content_length, content_length, None, None, false)
+        .map_err(|e| sanitize_storage_error("Hash reader creation", e))?;
+    let hash_reader = write_plan
+        .apply(hash_reader, content_length)
+        .map_err(|e| sanitize_storage_error("Object encryption setup", e))?;
+
+    Ok((size_exceeded, SwiftPutObjReader::new(hash_reader)))
+}
+
 fn map_put_object_error(
     error: SwiftStorageError,
     size_exceeded: bool,
@@ -595,20 +610,43 @@ fn extract_put_metadata(container: &str, headers: &HeaderMap) -> SwiftResult<(Ha
     Ok((user_metadata, delete_at))
 }
 
+struct ObjectLocation {
+    bucket: String,
+    s3_key: String,
+}
+
+fn resolve_object_location(
+    account: &str,
+    container: &str,
+    object: &str,
+    credentials: &Credentials,
+) -> SwiftResult<ObjectLocation> {
+    let project_id = validate_account_access(account, credentials)?;
+    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
+    let bucket = ContainerMapper::default().swift_to_s3_bucket(container, &project_id);
+    Ok(ObjectLocation { bucket, s3_key })
+}
+
+/// Check the plaintext limit and return the storage length (-1 for a stream of unknown size).
+fn checked_object_length(size: Option<u64>, limit: u64) -> SwiftResult<i64> {
+    match size {
+        Some(size) if size > limit => Err(SwiftError::RequestEntityTooLarge(format!(
+            "Object size {} bytes exceeds maximum of {} bytes",
+            size, limit
+        ))),
+        Some(size) => i64::try_from(size)
+            .map_err(|_| SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", limit))),
+        None => Ok(-1),
+    }
+}
+
 /// Validate the request-level fields accepted by object PUT before version
 /// archiving or quota reservation so rejected requests cannot amplify archive
 /// copies. Returns the validated declared Content-Length, if present.
 pub(crate) fn validate_put_request(container: &str, headers: &HeaderMap) -> SwiftResult<Option<u64>> {
     let _ = extract_put_metadata(container, headers)?;
     let declared_size = parse_content_length(headers)?;
-    if let Some(size) = declared_size
-        && size > MAX_OBJECT_SIZE_U64
-    {
-        return Err(SwiftError::RequestEntityTooLarge(format!(
-            "Object size {} bytes exceeds maximum of {} bytes",
-            size, MAX_OBJECT_SIZE_U64
-        )));
-    }
+    checked_object_length(declared_size, MAX_OBJECT_SIZE_U64)?;
     Ok(declared_size)
 }
 
@@ -644,48 +682,21 @@ async fn put_object_internal<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    // 1. Validate account access and get project_id
-    let project_id = validate_account_access(account, credentials)?;
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, credentials)?;
 
-    // 2. Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
-
-    // 3. Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // 4. Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
-
-    // 5. Extract and validate Swift metadata, expiration, and symlink headers.
+    // Extract and validate Swift metadata, expiration, and symlink headers.
     let (mut user_metadata, delete_at) = extract_put_metadata(container, headers)?;
 
-    // 6. Strictly parse Content-Length (None if omitted; invalid/negative rejected)
+    // Strictly parse Content-Length (None if omitted; invalid/negative rejected)
     let declared_size = parse_content_length(headers)?;
     let effective_max = max_object_size.min(MAX_OBJECT_SIZE_U64);
 
-    // 11. Reject declared lengths exceeding the maximum object size upfront
-    if let Some(size) = declared_size
-        && size > effective_max
-    {
-        return Err(SwiftError::RequestEntityTooLarge(format!(
-            "Object size {} bytes exceeds maximum of {} bytes",
-            size, effective_max
-        )));
-    }
+    let content_length = checked_object_length(declared_size, effective_max)?;
 
-    let content_length = match declared_size {
-        Some(size) => i64::try_from(size)
-            .map_err(|_| SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", effective_max)))?,
-        None => -1i64,
-    };
+    // Get storage layer
+    let store = require_object_store()?;
 
-    // 12. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // 13. Verify bucket/container exists
+    // Verify bucket/container exists
     store.get_bucket_info(&bucket, &BucketOptions::default()).await.map_err(|e| {
         if e.to_string().contains("does not exist") {
             SwiftError::NotFound(format!("Container '{}' not found", container))
@@ -694,7 +705,7 @@ where
         }
     })?;
 
-    // 14. Atomically reserve container quota (held across the write + overlay update)
+    // Atomically reserve container quota (held across the write + overlay update)
     let quota_guard = match existing_reservation {
         Some(guard) => guard,
         None => super::quota::reserve_upload_quota(account, container, declared_size, 1, credentials).await?,
@@ -708,7 +719,7 @@ where
         .filter(|info| !info.delete_marker)
         .map(|info| logical_object_size_u64(&info));
 
-    // 15. Resolve and apply bucket default server-side encryption (SSE-S3 / SSE-KMS)
+    // Resolve and apply bucket default server-side encryption (SSE-S3 / SSE-KMS)
     let prepared_sse = match prepared_sse {
         Some(prepared_sse) => prepared_sse,
         None => sse::prepare_write_encryption(&bucket, &s3_key, declared_size, Some(credentials)).await?,
@@ -719,44 +730,24 @@ where
         user_metadata.extend(prepared_sse.metadata);
     }
 
-    // 16. Prepare object options with metadata
+    // Prepare object options with metadata
     let opts = SwiftObjectOptions {
         user_defined: user_metadata,
         ..Default::default()
     };
 
-    // 17. Enforce a hard streaming ceiling on actual bytes read, covering both
+    // Enforce a hard streaming ceiling on actual bytes read, covering both
     // unknown-length (-1) streams and streams that send more than Content-Length.
     let stream_limit = declared_size.unwrap_or(effective_max);
-    let size_exceeded = Arc::new(AtomicBool::new(false));
-    let bounded_reader = MaxBytesReader::new(reader, stream_limit, Arc::clone(&size_exceeded));
-    let buf_reader = tokio::io::BufReader::new(bounded_reader);
+    let (size_exceeded, mut put_reader) = bounded_put_reader(reader, stream_limit, content_length, write_plan)?;
 
-    // 18. Create HashReader and apply write plan (encryption when bucket default SSE applies)
-    let hash_reader = HashReader::from_stream(buf_reader, content_length, content_length, None, None, false)
-        .map_err(|e| sanitize_storage_error("Hash reader creation", e))?;
-    let hash_reader = write_plan
-        .apply(hash_reader, content_length)
-        .map_err(|e| sanitize_storage_error("Object encryption setup", e))?;
-
-    // 19. Wrap in PutObjReader as expected by storage layer
-    let mut put_reader = SwiftPutObjReader::new(hash_reader);
-
-    // 20. Upload object to storage
+    // Upload object to storage
     let obj_info = store
         .put_object(&bucket, &s3_key, &mut put_reader, &opts)
         .await
-        .map_err(|e| {
-            if size_exceeded.load(Ordering::Acquire) {
-                SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", stream_limit))
-            } else if matches!(&e, SwiftStorageError::PreconditionFailed) {
-                SwiftError::PreconditionFailed("Destination object changed during overwrite".to_string())
-            } else {
-                sanitize_storage_error("Object upload", e)
-            }
-        })?;
+        .map_err(|e| map_put_object_error(e, size_exceeded.load(Ordering::Acquire), stream_limit, false))?;
 
-    // 21. Atomically commit the in-memory bucket usage overlay and release the
+    // Atomically commit the in-memory bucket usage overlay and release the
     // in-flight quota reservation before post-commit expiration tracking.
     let committed_size = logical_object_size_u64(&obj_info);
     quota_guard
@@ -765,7 +756,7 @@ where
 
     update_object_expiration_tracking(account, container, object, delete_at).await;
 
-    // 22. Return ETag (MD5 hash in hex format)
+    // Return ETag (MD5 hash in hex format)
     Ok(obj_info.etag.unwrap_or_default())
 }
 
@@ -840,42 +831,15 @@ where
     let creds = credentials
         .as_ref()
         .ok_or_else(|| SwiftError::Unauthorized("Credentials required for object upload".to_string()))?;
-    let project_id = validate_account_access(account, creds)?;
-
-    // Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
-
-    // Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, creds)?;
 
     // Validate metadata limits
     validate_metadata(metadata)?;
     let delete_at = metadata_delete_at(metadata);
 
-    if let Some(size) = known_size
-        && size > MAX_OBJECT_SIZE_U64
-    {
-        return Err(SwiftError::RequestEntityTooLarge(format!(
-            "Object size {} bytes exceeds maximum of {} bytes",
-            size, MAX_OBJECT_SIZE_U64
-        )));
-    }
+    let content_length = checked_object_length(known_size, MAX_OBJECT_SIZE_U64)?;
 
-    let content_length = match known_size {
-        Some(size) => i64::try_from(size).map_err(|_| {
-            SwiftError::RequestEntityTooLarge(format!("Object size exceeds maximum of {} bytes", MAX_OBJECT_SIZE_U64))
-        })?,
-        None => -1i64,
-    };
-
-    // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify bucket/container exists (skip re-querying bucket info when the caller
     // already verified it and holds a self-copy lock that could share a lock key with `bucket`).
@@ -933,19 +897,7 @@ where
     }
 
     let stream_limit = known_size.unwrap_or(MAX_OBJECT_SIZE_U64);
-    let size_exceeded = Arc::new(AtomicBool::new(false));
-    let bounded_reader = MaxBytesReader::new(reader, stream_limit, Arc::clone(&size_exceeded));
-    let buf_reader = tokio::io::BufReader::new(bounded_reader);
-
-    // Create HashReader and apply write plan
-    let hash_reader = HashReader::from_stream(buf_reader, content_length, content_length, None, None, false)
-        .map_err(|e| sanitize_storage_error("Hash reader creation", e))?;
-    let hash_reader = write_plan
-        .apply(hash_reader, content_length)
-        .map_err(|e| sanitize_storage_error("Object encryption setup", e))?;
-
-    // Wrap in PutObjReader
-    let mut put_reader = SwiftPutObjReader::new(hash_reader);
+    let (size_exceeded, mut put_reader) = bounded_put_reader(reader, stream_limit, content_length, write_plan)?;
 
     // Upload object to storage
     let obj_info = store
@@ -993,28 +945,15 @@ pub async fn get_object(
     credentials: &Credentials,
     range: Option<HTTPRangeSpec>,
 ) -> SwiftResult<SwiftGetObjectReader> {
-    // 1. Validate account access and get project_id
-    let project_id = validate_account_access(account, credentials)?;
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, credentials)?;
 
-    // 2. Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
+    // Get storage layer
+    let store = require_object_store()?;
 
-    // 3. Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // 4. Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
-
-    // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // 6. Prepare object options
+    // Prepare object options
     let opts = SwiftObjectOptions::default();
 
-    // 7. Two-stage prepared read: fetch metadata under the read lock, authorize
+    // Two-stage prepared read: fetch metadata under the read lock, authorize
     // `kms:Decrypt` BEFORE ECStore unwraps the DEK, then open the body reader.
     let prepared = prepare_swift_get_object_reader(&store, &bucket, &s3_key, range, HeaderMap::new(), &opts)
         .await
@@ -1061,28 +1000,15 @@ pub async fn head_object(
     object: &str,
     credentials: &Credentials,
 ) -> SwiftResult<SwiftObjectInfo> {
-    // 1. Validate account access and get project_id
-    let project_id = validate_account_access(account, credentials)?;
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, credentials)?;
 
-    // 2. Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
+    // Get storage layer
+    let store = require_object_store()?;
 
-    // 3. Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // 4. Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
-
-    // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // 6. Prepare object options
+    // Prepare object options
     let opts = SwiftObjectOptions::default();
 
-    // 7. Get object info (metadata only) from storage
+    // Get object info (metadata only) from storage
     let info: SwiftObjectInfo = store.get_object_info(&bucket, &s3_key, &opts).await.map_err(|e| {
         let err_str = e.to_string();
         if err_str.contains("does not exist") || err_str.contains("not found") {
@@ -1092,7 +1018,7 @@ pub async fn head_object(
         }
     })?;
 
-    // 8. Check if this is a delete marker
+    // Check if this is a delete marker
     if info.delete_marker {
         return Err(SwiftError::NotFound(format!(
             "Object '{}' not found in container '{}'",
@@ -1118,28 +1044,15 @@ pub async fn head_object(
 /// * `Ok(())` - Object deleted successfully (or didn't exist)
 /// * `Err(SwiftError)` - Error if validation fails or deletion fails
 pub async fn delete_object(account: &str, container: &str, object: &str, credentials: &Credentials) -> SwiftResult<()> {
-    // 1. Validate account access and get project_id
-    let project_id = validate_account_access(account, credentials)?;
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, credentials)?;
 
-    // 2. Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
+    // Get storage layer
+    let store = require_object_store()?;
 
-    // 3. Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // 4. Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
-
-    // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // 6. Prepare object options for deletion
+    // Prepare object options for deletion
     let opts = SwiftObjectOptions::default();
 
-    // 7. Delete object from storage
+    // Delete object from storage
     // Swift DELETE is idempotent - returns success even if object doesn't exist
     match store.delete_object(&bucket, &s3_key, opts).await {
         Ok(deleted_info) => {
@@ -1186,25 +1099,12 @@ pub async fn update_object_metadata(
     credentials: &Credentials,
     headers: &HeaderMap,
 ) -> SwiftResult<()> {
-    // 1. Validate account access and get project_id
-    let project_id = validate_account_access(account, credentials)?;
+    let ObjectLocation { bucket, s3_key } = resolve_object_location(account, container, object, credentials)?;
 
-    // 2. Validate object name
-    ObjectKeyMapper::validate_object_name(object)?;
+    // Get storage layer
+    let store = require_object_store()?;
 
-    // 3. Get S3 key from object name
-    let s3_key = ObjectKeyMapper::swift_to_s3_key(object)?;
-
-    // 4. Map container to bucket using tenant prefixing
-    let mapper = ContainerMapper::default();
-    let bucket = mapper.swift_to_s3_bucket(container, &project_id);
-
-    // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-
-    // 6. First, get the existing object info to verify it exists
+    // First, get the existing object info to verify it exists
     let opts = SwiftObjectOptions::default();
     let existing_info = store.get_object_info(&bucket, &s3_key, &opts).await.map_err(|e| {
         let err_str = e.to_string();
@@ -1215,7 +1115,7 @@ pub async fn update_object_metadata(
         }
     })?;
 
-    // 7. Check if this is a delete marker
+    // Check if this is a delete marker
     if existing_info.delete_marker {
         return Err(SwiftError::NotFound(format!(
             "Object '{}' not found in container '{}'",
@@ -1223,10 +1123,10 @@ pub async fn update_object_metadata(
         )));
     }
 
-    // 8. Extract new metadata from X-Object-Meta-* headers
+    // Extract new metadata from X-Object-Meta-* headers
     let mut new_metadata = swift_user_metadata(headers).unwrap_or_default();
 
-    // 9. Also update Content-Type if provided
+    // Also update Content-Type if provided
     if let Some(content_type) = headers.get("content-type")
         && let Ok(ct_str) = content_type.to_str()
     {
@@ -1239,7 +1139,7 @@ pub async fn update_object_metadata(
         new_metadata.insert(SWIFT_DELETE_AT_METADATA.to_string(), delete_at.to_string());
     }
 
-    // 10. Validate metadata limits
+    // Validate metadata limits
     validate_metadata(&new_metadata)?;
 
     // ECStore applies metadata-only changes from eval_metadata under the object lock.
@@ -1255,7 +1155,7 @@ pub async fn update_object_metadata(
         ..Default::default()
     };
 
-    // 12. Update object metadata
+    // Update object metadata
     let _updated_info = store
         .put_object_metadata(&bucket, &s3_key, &update_opts)
         .await
@@ -1381,9 +1281,7 @@ async fn copy_object_internal(
     let dst_bucket = mapper.swift_to_s3_bucket(dst_container, &dst_project_id);
 
     // 6. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 7. Verify destination container exists BEFORE taking any object lock so
     // same-object copies whose key matches the bucket name cannot collide on lock keys.
@@ -1439,12 +1337,7 @@ async fn copy_object_internal(
 
     // 11. Enforce maximum object size from the locked source snapshot.
     let src_plaintext_size = logical_object_size_u64(locked_info);
-    if src_plaintext_size > MAX_OBJECT_SIZE_U64 {
-        return Err(SwiftError::RequestEntityTooLarge(format!(
-            "Object size {} bytes exceeds maximum of {} bytes",
-            src_plaintext_size, MAX_OBJECT_SIZE_U64
-        )));
-    }
+    checked_object_length(Some(src_plaintext_size), MAX_OBJECT_SIZE_U64)?;
 
     // 12. Prepare destination metadata from the locked source snapshot.
     let mut new_metadata = (*locked_info.user_defined).clone();

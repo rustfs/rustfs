@@ -7,6 +7,7 @@ use super::{
     reads_v5::{Field, defaults, invalid, missing, schema, section, selector, unavailable},
     *,
 };
+use crate::admin::handlers::mutation_v5::UpdateQuery as PatchQuery;
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body},
     cluster_v5::authorize_with_credentials,
@@ -18,7 +19,7 @@ use crate::admin::handlers::{
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::config::read_optional_admin_server_config;
 use crate::admin::utils::owned_json_response;
-use request::{Patch, PatchQuery, Reset};
+use request::{Patch, Reset};
 use rustfs_s3_types::s3_error;
 use serde::Deserialize;
 use serde_json::Value;

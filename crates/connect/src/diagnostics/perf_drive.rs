@@ -23,22 +23,18 @@
 //! observations are not evidence of an active read/write benchmark.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -64,57 +60,29 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
+#[cfg(unix)]
 const OUTPUT_MODE: u32 = 0o600;
 const SCRATCH_MODE: u32 = 0o700;
 const SCRATCH_PREFIX: &str = ".rustfs-connect-drive-";
 
-static DRIVE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub CollectorLease, DRIVE_COLLECTOR_ACTIVE, DrivePerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum DriveOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl DriveOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum DriveOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum DriveReasonCode {
-    Complete,
-    LimitExceeded,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl DriveReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::LimitExceeded => "LIMIT_EXCEEDED",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum DriveReasonCode {
+        Complete => "COMPLETE",
+        LimitExceeded => "LIMIT_EXCEEDED",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -156,77 +124,7 @@ pub struct DriveTargetUnits {
     pub io_count: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: DriveOsFamily,
-    architecture: DriveArchitecture,
-    build_features: Vec<String>,
-}
-
-impl DriveProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: DriveOsFamily::current(),
-            architecture: DriveArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum DriveOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl DriveOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum DriveArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl DriveArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(DriveProvenance, DriveOsFamily, DriveArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalDriveConsent {
@@ -267,40 +165,16 @@ pub struct DrivePerformanceData {
     pub error_count: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    provenance: DriveProvenance,
-    coverage: DriveCoverage,
-    data: Option<DrivePerformanceData>,
-}
-
-impl DriveDiagnosticResult {
-    pub fn outcome(&self) -> DriveOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> DriveReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&DrivePerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    DriveDiagnosticResult(request: &DrivePerformanceRequest) {
+        schema_version: DRIVE_SCHEMA_VERSION,
+        tool_id: DRIVE_TOOL_ID,
+        capability: DRIVE_CAPABILITY,
+        outcome: DriveOutcome,
+        reason_code: DriveReasonCode,
+        provenance: DriveProvenance,
+        coverage: pub DriveCoverage { requested_units: 1, unit: "WINDOW" },
+        data: DrivePerformanceData,
     }
 }
 
@@ -327,24 +201,9 @@ pub struct DriveMeasurement {
     pub target: DriveTargetResult,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedDriveExport {
-    pub artifact_uid: String,
-    pub outcome: DriveOutcome,
-    pub reason_code: DriveReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedDriveExport, DriveOutcome, DriveReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedDriveExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedDriveExport);
 
 #[derive(Debug, Error)]
 pub enum DrivePerformanceError {
@@ -377,6 +236,8 @@ pub enum DrivePerformanceError {
     #[error("drive_performance_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+artifact::impl_export_errors!(DrivePerformanceError);
 
 pub fn measure_drive<'a>(
     request: &'a DrivePerformanceRequest,
@@ -481,11 +342,7 @@ pub fn sign_drive_export(
     if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
         return Err(DrivePerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = DriveEnvelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -498,33 +355,14 @@ pub fn sign_drive_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: DrivePayload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_json.len() as u64,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| DrivePerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(DrivePerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(DrivePerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(DrivePerformanceError::LimitExceeded);
     }
@@ -559,44 +397,13 @@ pub fn save_signed_drive_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(DrivePerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(DrivePerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(DrivePerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(DrivePerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(DrivePerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(DrivePerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedDriveExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: export.archive_bytes.len() as u64,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 impl DrivePerformanceRequest {
@@ -607,23 +414,7 @@ impl DrivePerformanceRequest {
         if self.capability != DRIVE_CAPABILITY {
             return Err(DrivePerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(DrivePerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(DrivePerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(DrivePerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(DrivePerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, DrivePerformanceError)?;
         validate_drive_limits(self.duration, self.scratch_bytes, self.block_bytes)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
@@ -867,23 +658,6 @@ impl Drop for ScratchGuard {
     }
 }
 
-pub struct CollectorLease;
-
-impl CollectorLease {
-    pub fn acquire() -> Result<Self, DrivePerformanceError> {
-        DRIVE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| DrivePerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        DRIVE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
 fn success_measurement(request: &DrivePerformanceRequest, elapsed: Duration, sample: BenchmarkSample) -> DriveMeasurement {
     let duration_millis = elapsed_millis(elapsed);
     let data = DrivePerformanceData {
@@ -996,32 +770,6 @@ fn target_units() -> DriveTargetUnits {
     }
 }
 
-fn result(
-    request: &DrivePerformanceRequest,
-    outcome: DriveOutcome,
-    reason_code: DriveReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<DrivePerformanceData>,
-) -> DriveDiagnosticResult {
-    DriveDiagnosticResult {
-        schema_version: DRIVE_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: DRIVE_TOOL_ID,
-        capability: DRIVE_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: DriveCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
 pub fn classify_io(error: &std::io::Error) -> DriveTargetReasonCode {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => DriveTargetReasonCode::PermissionDenied,
@@ -1031,78 +779,6 @@ pub fn classify_io(error: &std::io::Error) -> DriveTargetReasonCode {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => DriveTargetReasonCode::SourceUnavailable,
         _ => DriveTargetReasonCode::IoFailure,
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DriveEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: DrivePayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DrivePayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DriveSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, DrivePerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| DrivePerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| DrivePerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&DriveSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| DrivePerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, DrivePerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| DrivePerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(DrivePerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| DrivePerformanceError::Encoding)
 }
 
 fn timestamp(unix: i64) -> Result<String, DrivePerformanceError> {
@@ -1139,29 +815,4 @@ fn elapsed_micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros())
         .unwrap_or(MAX_SAFE_INTEGER)
         .min(MAX_SAFE_INTEGER)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
-}
-
-fn map_create_error(error: std::io::Error) -> DrivePerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        DrivePerformanceError::AlreadyExists
-    } else {
-        DrivePerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> DrivePerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        DrivePerformanceError::AlreadyExists
-    } else {
-        DrivePerformanceError::Io(error)
-    }
 }

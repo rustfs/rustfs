@@ -102,7 +102,7 @@ Notes:
 - `RUSTFS_KMS_DEFAULT_KEY_ID` is the key used when a request asks for encryption without naming a key, and the key that wraps every SSE-S3 data key. The key ID and the ARN are both accepted.
 - Do **not** set `RUSTFS_SSE_S3_MASTER_KEY`. It configures local SSE-S3 wrapping for deployments without a running KMS default key. The AWS configuration shown here supplies that default.
 - `RUSTFS_KMS_AWS_ENDPOINT_URL` is only for emulators and non-default endpoints. A plain `http://` endpoint is refused unless `RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS=true`, which is for development only. With a VPC interface endpoint and private DNS enabled, the default regional name already resolves to the endpoint and nothing needs to be set.
-- The same configuration can be applied at runtime through the admin API (`POST /rustfs/admin/v3/kms/configure`, body `{"backend_type": "AWS", "region": "...", "default_key_id": "..."}`). Credentials still come from each node's own environment.
+- To apply the AWS configuration at runtime, check `rc admin kms configure --help` and run `rc admin kms configure local --config-file kms.json` with the region and an existing default key. Each node obtains credentials from its own environment.
 
 Startup is fail-closed. If the health check cannot reach AWS, or the endpoint is plain HTTP without the development switch, the RustFS process exits during startup instead of serving without encryption.
 
@@ -125,10 +125,10 @@ Then confirm the round trip in AWS, which proves RustFS really used the key rath
 Check the service state:
 
 ```bash
-GET /rustfs/admin/v3/kms/status
+rc admin kms status local --json
 ```
 
-`backend_status` should be `healthy`, and `capabilities` should report `rotate`, `enable_disable` and `schedule_deletion` true with `versioning`, `physical_delete` and `rewrap` false.
+Check for `backendStatus` of `healthy`. In `capabilities`, expect support for rotation, enable/disable and scheduled deletion. The AWS backend does not provide version management, physical deletion or rewrap.
 
 ## Behavior reference
 
@@ -141,7 +141,7 @@ Observed on the AWS backend. Status codes are what an S3 client receives.
 | Key named by ID or by ARN in `x-amz-server-side-encryption-aws-kms-key-id` | Accepted. The response and later `HEAD`/`GET` echo the same spelling the write used. |
 | Key that does not exist, or an ARN in another region | `400 KMS.NotFoundException`; no object is created. |
 | Create a key through RustFS with a chosen name (including the `mc`-compatible `create-key?key-id=`) | `501 NotImplemented`. AWS assigns key IDs; create without a name and use the returned ID. |
-| Describe a key by ARN through `GET /rustfs/admin/v3/kms/keys/{key_id}` | Works when the ARN is percent-encoded into the path segment; the `describe-key?keyId=` form takes it as a query value. |
+| Inspect a key by ARN | Pass the full ARN as a single argument to `rc admin kms key status local "$KEY_ARN"`. |
 
 ### Pairing with a Vault site under site replication
 

@@ -5,9 +5,10 @@
 
 use super::{DeleteGroupV5Handler, batch, can_delete_group, group_etag, standalone_write, write_error};
 use crate::admin::handlers::admin_v5::valid_etag;
-use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
+use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
 use crate::admin::handlers::iam_directory_v5::{authorize, group_action_id};
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
+use crate::admin::handlers::mutation_v5::DeleteQuery;
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
@@ -15,17 +16,8 @@ use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3Result, s3_error};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DeleteQuery {
-    etag: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
 
 fn target(req: &AdminRequest) -> S3Result<(String, DeleteQuery)> {
     if req.method() != Method::DELETE || !req.body_is_known_empty() {

@@ -257,6 +257,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
         ready_result?;
         startup_runtime_sources::publish_init_time_now().await;
         let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
+        let audit_reconciler = crate::startup_audit::start_persisted_audit_reconciler(shutdown_token.clone());
 
         let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
         let dynamic_store = store.dynamic_handle();
@@ -356,6 +357,17 @@ pub(crate) async fn run_startup_runtime_lifecycle(
                 state = "join_failed",
                 reason = if err.is_cancelled() { "task_cancelled" } else { "task_panicked" },
                 "Persisted notification runtime reconciler task failed to join"
+            );
+        }
+        if let Err(err) = audit_reconciler.await {
+            tracing::warn!(
+                target: "rustfs::main::run",
+                event = "audit_system_state",
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "join_failed",
+                reason = if err.is_cancelled() { "task_cancelled" } else { "task_panicked" },
+                "Persisted audit runtime reconciler task failed to join"
             );
         }
 

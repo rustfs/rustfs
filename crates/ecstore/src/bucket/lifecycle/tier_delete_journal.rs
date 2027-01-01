@@ -48,7 +48,7 @@ use crate::bucket::lifecycle::tier_sweeper::{
 };
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::{Error, Result, is_err_strict_volume_not_found};
-use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
+use crate::object_api::{ObjectInfo, ObjectOptions};
 use crate::services::notification_sys::{
     TierDeleteJournalFleetProofToken, acquire_tier_delete_journal_fleet_proof, tier_delete_journal_fleet_proof_matches,
     tier_delete_journal_topology_generation,
@@ -57,11 +57,9 @@ use crate::services::tier::tier::{TierConfigMgr, tier_destination_id_from_metada
 use crate::storage_api_contracts::{
     list::ListOperations as _,
     namespace::NamespaceLocking as _,
-    object::{DeletedObject, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete},
-    range::HTTPRangeSpec,
+    object::{EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions},
 };
 use crate::store::ECStore;
-use rustfs_filemeta::FileInfo;
 
 type DispatchManifestWithEtag = (TierDeleteDispatchManifest, String);
 type DispatchRecordWithEtag = (TierDeleteDispatchRecord, String);
@@ -1769,21 +1767,9 @@ fn save_config_if_none_fenced<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         ensure_durable_write_fence(fences_current, "before If-None-Match save")?;
-        let write = config_boundary::save_config_with_opts(
-            api.clone(),
-            name,
-            data.clone(),
-            &ObjectOptions {
-                max_parity: true,
-                write_completion: crate::object_api::WriteCompletion::TailDrained,
-                http_preconditions: Some(HTTPPreconditions {
-                    if_none_match: Some("*".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .await;
+        let write =
+            config_boundary::save_config_with_opts(api.clone(), name, data.clone(), &ObjectOptions::record_write_if_absent())
+                .await;
         ensure_durable_write_fence(fences_current, "during If-None-Match save")?;
         match write {
             Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
@@ -2010,15 +1996,7 @@ fn save_config_if_match_fenced<'a>(
             api.clone(),
             name,
             data.clone(),
-            &ObjectOptions {
-                max_parity: true,
-                write_completion: crate::object_api::WriteCompletion::TailDrained,
-                http_preconditions: Some(HTTPPreconditions {
-                    if_match: Some(etag.to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            &ObjectOptions::record_write_if_match(etag.to_string()),
         )
         .await;
         ensure_durable_write_fence(fences_current, "during If-Match save")?;
@@ -3904,17 +3882,7 @@ pub fn record_tier_delete_journal_backend_identity(
 
 pub fn persist_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = http::HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + Send
-        + Sync
-        + 'a,
+    S: EcstoreObjectIO + 'a,
 {
     Box::pin(async move {
         let data = encode_tier_delete_journal_entry(je).map_err(std::io::Error::other)?;
@@ -3925,15 +3893,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_none_match: Some("*".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_absent(),
                 )
                 .await
                 {
@@ -3975,17 +3935,7 @@ where
 )]
 pub fn commit_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = http::HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + Send
-        + Sync
-        + 'a,
+    S: EcstoreObjectIO + 'a,
 {
     Box::pin(async move {
         let name = tier_delete_journal_object_name(je);
@@ -4019,15 +3969,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_match: Some(etag),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_match(etag),
                 )
                 .await
                 {
@@ -4044,15 +3986,7 @@ where
                     api.clone(),
                     &name,
                     data.clone(),
-                    &ObjectOptions {
-                        max_parity: true,
-                        write_completion: crate::object_api::WriteCompletion::TailDrained,
-                        http_preconditions: Some(HTTPPreconditions {
-                            if_none_match: Some("*".to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    &ObjectOptions::record_write_if_absent(),
                 )
                 .await
                 {
@@ -4095,16 +4029,7 @@ fn same_tier_delete_authorization_identity(expected: &Jentry, candidate: &Jentry
 #[allow(dead_code, reason = "abort path for a pending tier delete (backlog#1823)")]
 pub fn abort_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
-    S: ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        > + Send
-        + Sync
-        + 'a,
+    S: EcstoreObjectOperations + 'a,
 {
     Box::pin(async move { remove_tier_delete_journal_entry(api, je).await })
 }
@@ -4155,16 +4080,7 @@ pub(crate) fn enqueue_committed_tier_delete_journal_entry(je: &Jentry) -> BoxFut
 
 pub fn remove_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
-    S: ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        > + Send
-        + Sync
-        + 'a,
+    S: EcstoreObjectOperations + 'a,
 {
     Box::pin(async move {
         match config_boundary::delete_config(api, &tier_delete_journal_object_name(je)).await {

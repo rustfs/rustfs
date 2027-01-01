@@ -505,7 +505,7 @@ impl DiskIoAdmission {
     }
 
     #[cfg(test)]
-    fn foreground_active_for_tests(&self) -> usize {
+    pub(crate) fn foreground_active_for_tests(&self) -> usize {
         self.foreground_active.load(Ordering::Acquire)
     }
 

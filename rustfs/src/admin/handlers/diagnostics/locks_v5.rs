@@ -4,9 +4,9 @@
 //! Conditional revocation of local, registered data-object lock holders.
 
 use super::super::admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body, single_node_deployment, valid_etag};
-use super::super::bucket_settings_v5::present_request_id;
 use super::super::cluster_v5::{authenticate, authorize_with_credentials, authorize_with_scope};
 use super::super::mutation_receipt_v5::{Admission, Request};
+use super::super::mutation_v5::present_request_id;
 use super::super::operation_claims_v5::credential_digest;
 use super::super::pagination_v5::{DirectoryPage, parse_query};
 use super::super::recovery_identity;
