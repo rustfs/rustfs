@@ -1361,7 +1361,8 @@ fn standard_rest_handlers_wire_strict_response_guards() {
     let drop_table = operation_block(&src, "RestDropTableHandler");
     assert!(drop_table.contains("rest_purge_requested_from_query(req.uri())?"));
     assert!(drop_table.contains("if purge_requested"));
-    assert!(drop_table.contains("StatusCode::NOT_ACCEPTABLE"));
+    assert!(drop_table.contains("purge_table_in_store(&store, &caller, &warehouse, &namespace, &table, target.as_deref())"));
+    assert!(drop_table.contains("caller.finish(result).await?;"));
 
     let load_table = operation_block(&src, "RestLoadTableHandler");
     assert!(load_table.contains("rest_table_snapshot_selection_from_query(req.uri())?"));
@@ -5042,6 +5043,48 @@ async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_adverti
         .await
         .expect_err("reusing DropTable key with different purgeRequested query must return 422");
         assert_eq!(purge_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        let staged = configured.load_table("warehouse", "analytics", "staged_ctas").await.unwrap().unwrap();
+        let staged_metadata = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &ecstore_backend,
+            "warehouse",
+            &staged.metadata_location,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        temp_env::async_with_vars(
+            [(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, Some("false"))],
+            async {
+                for _ in 0..2 {
+                    let unsupported = call_op(
+                        &DROP_TABLE_HANDLER,
+                        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+                        Method::DELETE,
+                        "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas?purgeRequested=true".to_string(),
+                        (admin_ak, admin_sk),
+                        vec!["550e8400-e29b-41d4-a716-000000000405"],
+                        None,
+                    )
+                    .await
+                    .expect_err("purge without fleet fencing must fail on the first call and replay");
+                    assert_eq!(unsupported.status_code(), Some(StatusCode::NOT_ACCEPTABLE));
+                    assert_eq!(unsupported.code(), &S3ErrorCode::Custom("UnsupportedOperationException".into()));
+                }
+            },
+        )
+        .await;
+        let retained = configured.load_table("warehouse", "analytics", "staged_ctas").await.unwrap().unwrap();
+        assert_eq!(retained.metadata_location, staged.metadata_location);
+        let retained_metadata = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &ecstore_backend,
+            "warehouse",
+            &retained.metadata_location,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained_metadata.data, staged_metadata.data);
 
         let k_purge = "550e8400-e29b-41d4-a716-000000000406";
         for _ in 0..2 {

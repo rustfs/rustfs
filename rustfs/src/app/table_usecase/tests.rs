@@ -7574,9 +7574,10 @@ async fn explicit_table_purge_resumes_only_the_authorized_snapshot_graph() {
         .await
         .expect_err("a pending idempotency receipt must never purge the new owner");
     let old = TableCommitObjectBackend::rolling_upgrade(backend.clone());
-    purge_table_in_store(&configured, &old, bucket, &namespace, "events", None)
+    let unsupported = purge_table_in_store(&configured, &old, bucket, &namespace, "events", None)
         .await
         .expect_err("fleet gate");
+    assert_eq!(unsupported.status_code(), Some(StatusCode::NOT_ACCEPTABLE));
     let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let restricted = TableCommitObjectBackend::test(backend.clone(), calls.clone(), Some(key.to_owned()));
     purge_table_in_store(&configured, &restricted, bucket, &namespace, "events", None)

@@ -241,9 +241,6 @@ pub struct TablePurgeInventory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableEntry {
-    /// Frozen object identities only while an explicit Iceberg purge is pending.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purge: Option<TablePurgeInventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_head_binding: Option<VectorHeadBindingV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,6 +264,9 @@ pub struct TableEntry {
     pub properties: BTreeMap<String, String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Frozen object identities only while an explicit Iceberg purge is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge: Option<TablePurgeInventory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2756,8 +2756,6 @@ impl<'de> Deserialize<'de> for TableEntry {
         struct Fields {
             #[serde(default)]
             vector_head_binding: Option<CatalogRecordRepresentation<VectorHeadBindingFields>>,
-            #[serde(default)]
-            purge: Option<TablePurgeInventory>,
             version: u16,
             table_bucket: String,
             namespace: String,
@@ -2779,6 +2777,8 @@ impl<'de> Deserialize<'de> for TableEntry {
             vector_index_definition: Option<VectorIndexDefinitionV1>,
             #[serde(default, deserialize_with = "deserialize_present_maintenance_binding")]
             vector_maintenance_binding: Option<VectorMaintenanceBindingV1>,
+            #[serde(default)]
+            purge: Option<TablePurgeInventory>,
         }
         impl Fields {
             fn finish<E: serde::de::Error>(self, object: bool) -> Result<TableEntry, E> {
