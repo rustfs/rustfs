@@ -28,13 +28,12 @@ pub fn plan_initial_manifest<'a>(
 ) -> BoxFuture<'a, Result<InitialManifestPlan, LanceManifestError>> {
     Box::pin(async move {
         index.search.validate_initial()?;
-        let id = Uuid::parse_str(create_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
-            reason: "initial manifest create ID must be a canonical non-nil UUID",
-        })?;
+        let id = Uuid::parse_str(create_id.as_str())
+            .map_err(|_| LanceManifestError::reference_mismatch("initial manifest create ID must be a canonical non-nil UUID"))?;
         if id.is_nil() || id.to_string() != create_id.as_str() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "initial manifest create ID must be a canonical non-nil UUID",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "initial manifest create ID must be a canonical non-nil UUID",
+            ));
         }
         let mut manifest = empty_manifest(index.dimension, 1, manifest_metadata(resource, index)?)?;
         let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path).await?;
@@ -60,9 +59,9 @@ impl InitialManifestPlan {
             || self.reference.content_length() != self.bytes.len() as u64
             || self.reference.content_sha256() != crate::table_catalog::CatalogContentSha256::digest(&self.bytes)
         {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "initial manifest bytes differ from the reserved creation plan",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "initial manifest bytes differ from the reserved creation plan",
+            ));
         }
         Ok(())
     }
@@ -99,13 +98,12 @@ pub fn decode_initialization_payload(
 ) -> Result<VectorIndexManifestSpec, LanceManifestError> {
     let payload: InitializationPayloadV1 = serde_json::from_slice(bytes)?;
     if payload.encoding_version != 1 || payload.data_type != "float32" {
-        return Err(LanceManifestError::UnsupportedFormat {
-            reason: "unsupported initialization payload version or data type",
-        });
+        return Err(LanceManifestError::unsupported_format(
+            "unsupported initialization payload version or data type",
+        ));
     }
-    let dimension = NonZeroU32::new(payload.dimension).ok_or(LanceManifestError::SchemaMismatch {
-        reason: "initial dimension must be positive",
-    })?;
+    let dimension =
+        NonZeroU32::new(payload.dimension).ok_or(LanceManifestError::schema_mismatch("initial dimension must be positive"))?;
     let non_filterable_metadata_keys = if payload.non_filterable_metadata_keys.is_empty() {
         std::collections::BTreeSet::new()
     } else {

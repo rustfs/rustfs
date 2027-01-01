@@ -654,9 +654,9 @@ pub(super) async fn text_build_batch(
         return Ok(chunks.pop());
     }
     let batch = tokio::task::spawn_blocking(move || {
-        let first = chunks.first().ok_or(LanceManifestError::CorruptManifest {
-            reason: "pending text fragments contain no live rows",
-        })?;
+        let first = chunks
+            .first()
+            .ok_or(LanceManifestError::corrupt_manifest("pending text fragments contain no live rows"))?;
         let batch = concat_batches(&first.schema(), &chunks)?;
         // Reject duplicate keys spanning chunks before the merge.
         let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
