@@ -339,6 +339,12 @@ pub(super) fn with_unsatisfied_range_size(mut error: S3Error, size: Option<i64>)
     error
 }
 
+/// A positive suffix of an empty representation returns the full empty object.
+/// Keep zero suffixes and ordinary byte ranges on the unsatisfiable path.
+pub(super) fn is_positive_suffix(range: Option<&HTTPRangeSpec>) -> bool {
+    range.is_some_and(|spec| spec.is_suffix_length && spec.start > 0)
+}
+
 /// Converts a native range to storage's signed range representation.
 /// Zero suffixes are unsatisfiable; suffixes larger than `i64::MAX` cover the whole object.
 pub(super) fn byte_range_to_http_range_spec(range: rustfs_gateway_types::ByteRange) -> rustfs_s3_types::S3Result<HTTPRangeSpec> {

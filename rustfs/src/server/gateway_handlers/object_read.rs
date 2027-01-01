@@ -229,8 +229,8 @@ fn attributes_output(output: GetObjectAttributesOutputFacts) -> S3Result<dto::Ge
                 })
                 .collect::<S3Result<_>>()?;
             Ok::<_, rustfs_s3_types::S3Error>(dto::GetObjectAttributesParts {
-                is_truncated: Some(parts.is_truncated),
-                max_parts: Some(parts.max_parts),
+                is_truncated: parts.is_truncated,
+                max_parts: parts.max_parts,
                 next_part_number_marker: parts.next_part_number_marker.map(|marker| marker.to_string()),
                 part_number_marker: parts.part_number_marker.map(|marker| marker.to_string()),
                 total_parts_count: parts.total_parts_count,
