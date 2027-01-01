@@ -136,7 +136,7 @@ pub struct SiteReplicationState {
 pub struct PendingInitialSync {
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
-    /// This site ran the add. It sends its users and bucket settings as well.
+    /// This site ran the add. It sends the final records of all sites and its users and bucket settings as well.
     #[serde(default)]
     pub ran_add: bool,
     /// How often it was taken up and could not be finished.
