@@ -23,7 +23,8 @@ use super::ObjectMetaUsecase;
 use super::tagging_proxy::{proxy_delete_object_tagging, proxy_get_object_tagging, proxy_put_object_tagging};
 use crate::app::RequestEnvelope;
 use crate::app::object::shared::{
-    local_replication_delete_code, reject_veeam_sosapi_mutation, s3_response_version_id, validate_table_catalog_object_mutation,
+    insert_pending_replication, local_replication_delete_code, reject_veeam_sosapi_mutation, s3_response_version_id,
+    validate_table_catalog_object_mutation,
 };
 use crate::app::storage_api::object_meta_usecase::contract::ObjectOperations as _;
 use crate::app::storage_api::object_meta_usecase::{
@@ -46,15 +47,12 @@ use rustfs_gateway_types::dto::{DeleteObjectTaggingInput, GetObjectTaggingInput}
 use rustfs_gateway_types::dto::{DeleteObjectTaggingOutput, GetObjectTaggingOutput, PutObjectTaggingOutput, Tag};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{EventName, S3Error, S3ErrorCode, S3Result};
-use rustfs_utils::http::{
-    SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, insert_str,
-};
+use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, insert_str};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tracing::{debug, error};
-use uuid::Uuid;
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
 const LOG_SUBSYSTEM_TAGGING: &str = "tagging";
@@ -259,13 +257,7 @@ impl ObjectMetaUsecase {
         .await;
         if decision.replicate_any() {
             let mut eval_metadata = HashMap::new();
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
-            insert_str(
-                &mut eval_metadata,
-                SUFFIX_REPLICATION_STATUS,
-                decision.pending_status().unwrap_or_default(),
-            );
+            insert_pending_replication(&mut eval_metadata, &decision);
             insert_str(
                 &mut eval_metadata,
                 SUFFIX_TAGGING_TIMESTAMP,
@@ -409,9 +401,7 @@ impl ObjectMetaUsecase {
         .await;
         if dsc.replicate_any() {
             let mut eval_metadata = HashMap::new();
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
+            insert_pending_replication(&mut eval_metadata, &dsc);
             insert_str(
                 &mut eval_metadata,
                 SUFFIX_TAGGING_TIMESTAMP,

@@ -1096,9 +1096,7 @@ impl DefaultObjectUsecase {
         })
         .await;
         if dsc.replicate_any() {
-            insert_str(&mut user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
-            insert_str(&mut user_defined, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
+            insert_pending_replication(&mut user_defined, &dsc);
         }
 
         src_info.user_defined = Arc::new(user_defined);

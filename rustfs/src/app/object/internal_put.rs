@@ -441,17 +441,7 @@ impl DefaultObjectUsecase {
         )
         .await;
         if dsc.replicate_any() {
-            insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_TIMESTAMP,
-                jiff::ZonedDateTime::now().to_string(),
-            );
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_STATUS,
-                dsc.pending_status().unwrap_or_default(),
-            );
+            insert_pending_replication(&mut opts.user_defined, &dsc);
         }
 
         let current_opts = get_opts(&ctx.bucket, &ctx.key, opts.version_id.clone(), None, &headers)
@@ -705,21 +695,7 @@ impl DefaultObjectUsecase {
             .await;
             let mut completion_replication_metadata = HashMap::new();
             if completion_replication_decision.replicate_any() {
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_GENERATION,
-                    Uuid::new_v4().to_string(),
-                );
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_TIMESTAMP,
-                    jiff::ZonedDateTime::now().to_string(),
-                );
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_STATUS,
-                    completion_replication_decision.pending_status().unwrap_or_default(),
-                );
+                insert_pending_replication(&mut completion_replication_metadata, &completion_replication_decision);
             }
             // `Some(empty)` clears a stale create-time admission when replication
             // was disabled or no rule matches at completion.

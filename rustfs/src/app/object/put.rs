@@ -2549,17 +2549,7 @@ impl DefaultObjectUsecase {
 
         if dsc.replicate_any() {
             opts.drop_lockless_cache_write();
-            insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_TIMESTAMP,
-                jiff::ZonedDateTime::now().to_string(),
-            );
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_STATUS,
-                dsc.pending_status().unwrap_or_default(),
-            );
+            insert_pending_replication(&mut opts.user_defined, &dsc);
         }
 
         let cache_invalidate_before_stage_start = put_stage_metrics_enabled.then(Instant::now);
