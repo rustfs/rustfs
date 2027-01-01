@@ -225,6 +225,16 @@ impl Cache {
         deletions.get(record).copied()
     }
 
+    /// [`Self::deletion_ahead`] of the user or group `name`. Its policy mapping went with it.
+    pub(crate) fn owner_deletion_ahead(&self, name: &str, is_group: bool) -> Option<OffsetDateTime> {
+        let record = if is_group {
+            DeletedRecord::Group(name.to_owned())
+        } else {
+            DeletedRecord::User(name.to_owned())
+        };
+        self.deletion_ahead(&record)
+    }
+
     pub(crate) fn sts_account_mutation_lock(&self, access_key: &str) -> Arc<AsyncMutex<MutationLockState>> {
         self.sts_account_mutation_locks.lock_for(access_key)
     }

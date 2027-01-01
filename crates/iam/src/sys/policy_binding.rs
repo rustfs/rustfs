@@ -67,7 +67,8 @@ impl IamSys<ObjectStore> {
     /// # Errors
     /// Returns missing, nonlocal, unreadable or unversioned records.
     pub async fn policy_binding_record(&self, name: &str, group: bool) -> Result<PolicyBindingRecord> {
-        self.store.api.binding_record(name, group, None, None).await
+        let deleted_at = self.store.cache.owner_deletion_ahead(name, group);
+        self.store.api.binding_record(name, group, None, None, deleted_at).await
     }
 
     /// Pin an assignment target before reading a legacy binding or checking
@@ -128,7 +129,13 @@ impl<'a> BindingTarget<'a> {
         let edit = store.api.lock_binding(name, group).await?;
         let current = store
             .api
-            .binding_record(name, group, Some(&edit), self.group.as_ref())
+            .binding_record(
+                name,
+                group,
+                Some(&edit),
+                self.group.as_ref(),
+                store.cache.owner_deletion_ahead(name, group),
+            )
             .await?;
         if !matches(&current) {
             return Err(Error::PolicyRevisionMismatch);
@@ -202,7 +209,10 @@ impl PreparedBindingChange<'_> {
             (true, false) => store.cache.add_or_update_group_policy(name, &mapping, now),
             (false, false) => store.cache.add_or_update_user_policy(name, &mapping, now),
         }
-        let result = store.api.binding_record(name, group, Some(&self.edit), transaction).await?;
+        let result = store
+            .api
+            .binding_record(name, group, Some(&self.edit), transaction, None)
+            .await?;
         self.edit.ensure_live()?;
         if result.principal_revision != self.current.principal_revision
             || result.mapping_revision == self.current.mapping_revision
@@ -249,7 +259,8 @@ impl IamSys<ObjectStore> {
         let _parent = self.store.cache.parent_mutation_lock(name).lock_owned().await;
         let _documents = self.store.cache.policy_edit.read().await;
         let edit = api.lock_binding(name, false).await?;
-        let direct = api.binding_record(name, false, Some(&edit), None).await?;
+        let deleted_at = self.store.cache.owner_deletion_ahead(name, false);
+        let direct = api.binding_record(name, false, Some(&edit), None, deleted_at).await?;
         let (status, groups) = self.locked_access_details(name, &edit).await?;
         Ok(UserAccessRecord { status, direct, groups })
     }

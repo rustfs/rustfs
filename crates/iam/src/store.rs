@@ -18,7 +18,7 @@ use crate::cache::Cache;
 use crate::error::Result;
 use crate::storage_api::local_edit_stamp;
 use rustfs_policy::{
-    auth::{ACCOUNT_ON, UserIdentity},
+    auth::{ACCOUNT_OFF, UserIdentity},
     policy::{Policy, PolicyDoc, canonical_policy_json},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -42,9 +42,13 @@ pub(crate) fn order_write(stored: Option<OffsetDateTime>, source: Option<OffsetD
     }
 }
 
-/// [`order_write`] for a write whose content is known. Two sites can give different edits of one record the same time, see
-/// [`local_edit_stamp`], and each of them receives the edit of the other one. Then `stored_wins` tells whether the stored
-/// content comes out ahead, by a rule that has the same result on every site. What takes rights away wins.
+/// [`order_write`] for a record that sites always send whole, like a policy. Two sites can give different edits of it the same
+/// time, see [`local_edit_stamp`], and each of them receives the edit of the other one. Then `stored_wins` tells whether the
+/// stored content comes out ahead, by a rule that has the same result on every site. What takes rights away wins.
+///
+/// This is not for the fields of a user or service account. A change can name some of them and dates the whole record, so a
+/// site that missed an earlier change has an old secret under the same time, and has to take the one that arrives. Their
+/// status is the exception: of two with the same time, disabled stays.
 pub(crate) fn order_edit(
     stored: Option<OffsetDateTime>,
     source: Option<OffsetDateTime>,
@@ -61,10 +65,11 @@ pub(crate) fn order_edit(
     order
 }
 
-/// What decides between two regular users that have the same time.
-pub(crate) fn user_rank(user: &UserIdentity) -> (bool, &str) {
-    let credentials = &user.credentials;
-    (credentials.status != ACCOUNT_ON, credentials.secret_key.as_str())
+/// The time of the groups that lose a member because a user was deleted at `deleted_at`. That is ahead of the clock if a record
+/// of the user came from a site whose clock is. The groups must not follow it, or the peers ignore what administrators remove
+/// from them until then. The second of leeway gives the groups the same time on sites whose clocks differ slightly.
+pub(crate) fn member_loss_stamp(deleted_at: OffsetDateTime) -> OffsetDateTime {
+    deleted_at.min(OffsetDateTime::now_utc() + time::Duration::SECOND)
 }
 
 /// What decides between two policy mappings that have the same time: the greater one stays. None at all wins.
@@ -211,15 +216,11 @@ pub trait Store: Clone + Send + Sync + 'static {
         source: Option<OffsetDateTime>,
         allow_status_change: bool,
     ) -> Result<RegularUserWrite> {
-        let current = self.regular_user_revision(name).await?;
-        self.replace_regular_user(name, item, source, allow_status_change, None, current)
-            .await
+        self.upsert_observed_user(name, item, source, allow_status_change, None).await
     }
 
     /// An observed absence permits creation only. A cached owner that has
     /// since been removed or replaced cannot authorize a stale legacy update.
-    ///
-    /// This is how the change of an administrator or a peer is written. Equal times are settled as in [`order_edit`].
     async fn upsert_observed_user(
         &self,
         name: &str,
@@ -229,33 +230,10 @@ pub trait Store: Clone + Send + Sync + 'static {
         observed: Option<Option<&UserIdentity>>,
     ) -> Result<RegularUserWrite> {
         let current = self.regular_user_revision(name).await?;
-        if let Some((user, _)) = &current
-            && let WriteOrder::Superseded(stored) = order_edit(user.update_at, source, || user_rank(user) > user_rank(item))
-        {
-            return Ok(RegularUserWrite::Superseded(stored));
-        }
-        self.replace_regular_user(name, item, source, allow_status_change, observed, current)
-            .await
-    }
-
-    /// The write of [`Self::upsert_observed_user`] over `current`, the record that is stored.
-    async fn replace_regular_user(
-        &self,
-        name: &str,
-        item: &mut UserIdentity,
-        source: Option<OffsetDateTime>,
-        allow_status_change: bool,
-        observed: Option<Option<&UserIdentity>>,
-        current: Option<(UserIdentity, String)>,
-    ) -> Result<RegularUserWrite> {
         let previous = current.as_ref().map(|(user, _)| user);
-        let replaced = previous.and_then(|user| user.update_at);
-        let replaced = if source.is_none() {
-            replaced.max(item.update_at)
-        } else {
-            replaced
-        };
-        let updated_at = match order_write(replaced, source) {
+        let stored_at = previous.and_then(|user| user.update_at);
+        let deleted_at = item.update_at.filter(|_| source.is_none());
+        let updated_at = match order_write(stored_at.max(deleted_at), source) {
             WriteOrder::Write(updated_at) => updated_at,
             WriteOrder::Superseded(stored) => return Ok(RegularUserWrite::Superseded(stored)),
         };
@@ -270,6 +248,10 @@ pub trait Store: Clone + Send + Sync + 'static {
         item.update_at = Some(updated_at);
         if previous.is_some_and(|user| !allow_status_change && user.credentials.status != item.credentials.status) {
             return Err(crate::error::Error::IAMActionNotAllowed);
+        }
+        // With equal times the record that arrives is taken, see `order_edit`. Only a disabled user stays disabled.
+        if source.is_some() && stored_at == source && previous.is_some_and(|user| user.credentials.status == ACCOUNT_OFF) {
+            item.credentials.status = ACCOUNT_OFF.to_owned();
         }
         let changed = previous.is_some_and(|user| user.credentials.secret_key != item.credentials.secret_key);
         item.sts_generation = match previous {
@@ -316,19 +298,20 @@ pub trait Store: Clone + Send + Sync + 'static {
         self.delete_shared_user_at(name, observed, None, None).await.map(|_| ())
     }
 
-    /// [`Self::delete_shared_user`] that returns the time of the deletion. The groups that lose the user get it as well.
+    /// [`Self::delete_shared_user`] that returns the time of the deletion, and the time that the groups got which lose the
+    /// user. A group with a later time keeps that.
     ///
-    /// For a replicated one that is `source`, the time at its source: the local clock would make the groups newer than
-    /// changes that the source made to them after the deletion and that arrive next. A deletion made here is later than all
+    /// For a replicated deletion the first is `source`, the time at its source. A deletion made here is later than all
     /// records that it removes, also than `removed_at`, the last change of those that the caller knows. A peer keeps what is
-    /// newer than the deletion.
+    /// newer than the deletion. The groups take the time of the deletion as far as [`member_loss_stamp`] lets them: the local
+    /// clock would make them newer than changes that the source made to them after the deletion and that arrive next.
     async fn delete_shared_user_at(
         &self,
         _name: &str,
         _observed: Option<Option<&UserIdentity>>,
         _source: Option<OffsetDateTime>,
         _removed_at: Option<OffsetDateTime>,
-    ) -> Result<OffsetDateTime> {
+    ) -> Result<(OffsetDateTime, OffsetDateTime)> {
         Err(crate::error::Error::IAMActionNotAllowed)
     }
 

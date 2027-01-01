@@ -16,7 +16,7 @@ use crate::cache::CacheState;
 use crate::error::is_err_undecodable;
 use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
 use crate::storage_api::local_edit_stamp;
-use crate::store::{CachedOwnerReferences, Store as _};
+use crate::store::{CachedOwnerReferences, Store as _, member_loss_stamp};
 use crate::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
@@ -370,16 +370,16 @@ impl ObjectStore {
         Ok(removed)
     }
 
-    // Without the user (`orphaned`) an account that is newer than the deletion
-    // belongs to a user that is made again, and stays. A mapping never does:
-    // it would keep the name in use.
+    // Without the user, `made_until` is the time of the deletion. An account that
+    // is newer belongs to a user that is made again, and stays. A mapping never
+    // does: it would keep the name in use.
     async fn retire_user_grants(
         &self,
         name: &str,
         owner: &UserEdit,
         transactions: super::initial_access::GroupTransactions,
-        deleted_at: time::OffsetDateTime,
-        orphaned: bool,
+        groups_at: time::OffsetDateTime,
+        made_until: Option<time::OffsetDateTime>,
     ) -> Result<()> {
         let parents = if distributed(&self.api()) {
             std::slice::from_ref(&owner.guard)
@@ -390,12 +390,12 @@ impl ObjectStore {
             let mut current = edit.lock_record(&group).await?.group;
             current.members.retain(|member| member != name);
             // Never backwards: a change older than the last one of the group must stay stale.
-            current.update_at = current.update_at.max(Some(deleted_at));
+            current.update_at = current.update_at.max(Some(groups_at));
             owner.ensure_live()?;
             edit.save_with_parents(&current, parents).await?;
         }
         for kind in [UserType::Svc, UserType::Sts] {
-            Box::pin(self.remove_children(name, kind, owner, None, orphaned.then_some(deleted_at))).await?;
+            Box::pin(self.remove_children(name, kind, owner, None, made_until)).await?;
         }
         // STS policies use the parent key, not the individual session key.
         for kind in [UserType::Reg, UserType::Sts] {
@@ -458,7 +458,7 @@ impl ObjectStore {
         observed: Option<Option<&UserIdentity>>,
         source: Option<time::OffsetDateTime>,
         removed_at: Option<time::OffsetDateTime>,
-    ) -> Result<time::OffsetDateTime> {
+    ) -> Result<(time::OffsetDateTime, time::OffsetDateTime)> {
         validate_iam_record_name(name)?;
         if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
             return Err(Error::IAMActionNotAllowed);
@@ -506,6 +506,7 @@ impl ObjectStore {
         };
         let removed_at = removed_at.max(changed_at).max(grouped_at).max(mapped_at);
         let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
+        let groups_at = member_loss_stamp(deleted_at);
         let path = record_path(name);
         let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
         let (_, current) = read_enrollment_with_opts(self.api(), name, &mfa_opts).await?;
@@ -531,7 +532,7 @@ impl ObjectStore {
             return Err(Error::UserRevisionMismatch);
         }
         if let Some(identity) = revision {
-            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at, false)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, groups_at, None)).await?;
             if let EnrollmentRevision::Stored(enrollment) = enrollment {
                 if intent_tag.is_none() {
                     let intent = MfaRemoval {
@@ -576,7 +577,7 @@ impl ObjectStore {
                 self.ensure_no_derived_user(name).await?;
             }
             // An older change that was under way can end after the deletion.
-            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at, true)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, groups_at, Some(deleted_at))).await?;
         }
         if let Some(tag) = intent_tag {
             // A successful identity delete commits revocation. Its readback
@@ -605,7 +606,7 @@ impl ObjectStore {
                 );
             }
         }
-        Ok(deleted_at)
+        Ok((deleted_at, groups_at))
     }
 
     async fn finish_mfa_removal(

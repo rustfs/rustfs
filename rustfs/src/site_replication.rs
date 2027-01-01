@@ -1244,8 +1244,9 @@ pub(crate) async fn lock_site_replication_for_iam(
     .await
 }
 
-/// Before a record is made by an administrator: one that is made again has to be later than its deletion, or the peers that
-/// know of the deletion ignore it. Only the site state tells of deletions made through other nodes or before a restart.
+/// Before an administrator makes a record or attaches a policy: what is made again has to be later than its deletion or that of
+/// its owner, or the peers that know of the deletion ignore it. Only the site state tells of deletions made through other nodes
+/// or before a restart.
 pub(crate) fn recall_iam_deletions() -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let Some(store) = current_object_store_handle() else {
@@ -1278,8 +1279,8 @@ fn tell_iam_of_deletions(state: &SiteReplicationState) {
     }
 }
 
-/// The record that a deletion mark of the site state stands for. The marks of mappings and group members are none: their
-/// changes are ordered by the record that they belong to.
+/// The record that a deletion mark of the site state stands for. The marks of mappings and group members are none: an empty
+/// mapping stays on record with its time, and members are ordered by their group.
 fn deleted_iam_record(entity: &str) -> Option<DeletedRecord> {
     let (kind, name) = entity.split_once(':')?;
     let name = name.to_owned();
