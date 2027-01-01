@@ -73,6 +73,13 @@ fn is_same_version(answered: &[Option<String>]) -> bool {
     }
 }
 
+/// The current version of `object` on a target whose tagging answer names none. MinIO names it there
+/// only if the request did.
+async fn current_version(target: &Arc<ProxyTargetClient>, object: &str) -> Option<String> {
+    let head = target.head_object_for_proxy(&target.bucket, object, None, None, None, HeaderMap::new());
+    proxied_request(target, head).await?.ok()?.version_id
+}
+
 /// A tag change that may be proxied: every one of the `targets` has the version to change.
 struct TagChange {
     targets: Vec<Arc<ProxyTargetClient>>,
@@ -92,6 +99,7 @@ async fn tag_change_for_miss(
     if targets.is_empty() {
         return Ok(None);
     }
+    let must_agree = opts.version_id.is_none() && targets.len() > 1;
     let mut answered = Vec::with_capacity(targets.len());
     for target in &targets {
         let answer = proxied_request(target, target.get_object_tagging(&target.bucket, object, opts.version_id.clone())).await;
@@ -99,13 +107,16 @@ async fn tag_change_for_miss(
             debug!(bucket, object, arn = %target.arn, "tagging proxy: not every target has the object");
             return Ok(None);
         };
-        answered.push(remote.version_id);
+        answered.push(match remote.version_id {
+            None if must_agree => current_version(target, object).await,
+            named => named,
+        });
     }
     let version_id = match &opts.version_id {
         Some(requested) => Some(requested.clone()),
         None if is_same_version(&answered) => answered.pop().flatten(),
         None => {
-            debug!(bucket, object, "tagging proxy: the targets have different current versions of the object");
+            debug!(bucket, object, "tagging proxy: the targets do not name one current version of the object");
             return Ok(None);
         }
     };

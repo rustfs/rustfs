@@ -11640,29 +11640,43 @@ async fn test_proxied_tag_change_without_an_answer_reaches_no_other_target() -> 
 
 /// Two targets can both have an object and still serve different versions of it, one of which may be
 /// deleted elsewhere. A tag change without a version goes to neither then. Once they agree, it goes
-/// to exactly the version they agreed on.
+/// to exactly the version they agreed on. None of this depends on how many of the targets leave the
+/// version out of their tagging answer.
 #[tokio::test]
 async fn test_proxied_tag_change_needs_one_version_on_all_targets() -> TestResult {
     init_logging();
     let lab = TagProxyLab::start("tag-proxy-versions-src").await?;
-    let (old, current) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
-    for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
-        lab.targets[0].seed(key, &old).await?;
-        lab.targets[1].seed(key, &old).await?;
-        lab.targets[1].seed(key, &current).await?;
-    }
+    for omitting in 0..=lab.targets.len() {
+        for (index, target) in lab.targets.iter().enumerate() {
+            target.fake.omit_unrequested_tagging_version(index < omitting);
+            target.fake.take_requests();
+        }
+        let (old, current) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
+            lab.targets[0].seed(key, &old).await?;
+            lab.targets[1].seed(key, &old).await?;
+            lab.targets[1].seed(key, &current).await?;
+        }
 
-    for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
-        assert_eq!(error.as_deref(), Some("NoSuchKey"), "{operation:?}");
-        assert!(lab.changed_versions(operation, key).is_empty(), "{operation:?} must reach no target");
-    }
+        for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+            assert_eq!(error.as_deref(), Some("NoSuchKey"), "{operation:?} with {omitting} omitting");
+            assert!(
+                lab.changed_versions(operation, key).is_empty(),
+                "{operation:?} must reach no target with {omitting} omitting"
+            );
+        }
 
-    for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
-        lab.targets[0].seed(key, &current).await?;
-    }
-    for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
-        assert_eq!(error, None, "{operation:?}");
-        assert_eq!(lab.changed_versions(operation, key), [Some(current.clone())], "{operation:?}");
+        for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
+            lab.targets[0].seed(key, &current).await?;
+        }
+        for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+            assert_eq!(error, None, "{operation:?} with {omitting} omitting");
+            assert_eq!(
+                lab.changed_versions(operation, key),
+                [Some(current.clone())],
+                "{operation:?} with {omitting} omitting"
+            );
+        }
     }
     Ok(())
 }
