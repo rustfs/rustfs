@@ -5169,11 +5169,13 @@ mod tests {
     use super::super::replication_filemeta_boundary::{ReplicateTargetDecision, ReplicationState, VersionPurgeStatusType};
     use super::super::replication_resync_boundary::{decode_mrf_file, encode_mrf_file, encode_resync_file};
     use super::super::replication_storage_boundary::{
-        DeletedObject, FileInfo, GetObjectReader, HTTPRangeSpec, ListOperations, ObjectIO, ObjectOperations, PutObjReader,
-        StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking, StorageObjectInfoOrErr, WalkOptions,
+        DeletedObject, FileInfo, GetObjectReader, HTTPRangeSpec, ListOperations, NamespaceLockFence, ObjectIO, ObjectOperations,
+        PutObjReader, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking, StorageObjectInfoOrErr,
+        WalkOptions,
     };
     use super::super::replication_target_boundary::TargetClient;
     use super::*;
+    use rustfs_lock::LockClient;
     use std::collections::{HashMap, VecDeque};
     use std::fmt::{Debug, Formatter};
     use std::io::{self, Cursor};
@@ -5225,6 +5227,69 @@ mod tests {
     struct LoadResyncNodeStore {
         owner: String,
         shared: Arc<LoadResyncSharedState>,
+        /// Grants the locks of this node as leases that can be lost. A node without one holds its locks for good.
+        leases: Option<Arc<LeaseClient>>,
+    }
+
+    /// A lock server that grants leases until it stops hearing from its node, and frees what it granted then.
+    #[derive(Debug)]
+    struct LeaseClient {
+        inner: rustfs_lock::LocalClient,
+        disconnected: AtomicBool,
+    }
+
+    impl LeaseClient {
+        const TTL: Duration = Duration::from_millis(1_500);
+
+        fn new(shared: &LoadResyncSharedState) -> Arc<Self> {
+            Arc::new(Self {
+                inner: rustfs_lock::LocalClient::with_manager(shared.lock_manager.clone()),
+                disconnected: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LockClient for LeaseClient {
+        async fn acquire_lock(&self, request: &rustfs_lock::LockRequest) -> rustfs_lock::Result<rustfs_lock::LockResponse> {
+            self.inner.acquire_lock(request).await
+        }
+
+        async fn release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            self.inner.release(lock_id).await
+        }
+
+        async fn refresh(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            if self.disconnected.load(Ordering::SeqCst) {
+                self.inner.release(lock_id).await?;
+                return Ok(false);
+            }
+            self.inner.refresh(lock_id).await
+        }
+
+        async fn force_release(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            self.inner.force_release(lock_id).await
+        }
+
+        async fn check_status(&self, lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<Option<rustfs_lock::LockInfo>> {
+            self.inner.check_status(lock_id).await
+        }
+
+        async fn get_stats(&self) -> rustfs_lock::Result<rustfs_lock::LockStats> {
+            self.inner.get_stats().await
+        }
+
+        async fn close(&self) -> rustfs_lock::Result<()> {
+            self.inner.close().await
+        }
+
+        async fn is_online(&self) -> bool {
+            self.inner.is_online().await
+        }
+
+        async fn is_local(&self) -> bool {
+            self.inner.is_local().await
+        }
     }
 
     struct CountingReader {
@@ -5251,6 +5316,14 @@ mod tests {
             Self {
                 owner: owner.to_string(),
                 shared,
+                leases: None,
+            }
+        }
+
+        fn with_leases(owner: &str, shared: Arc<LoadResyncSharedState>, leases: Arc<LeaseClient>) -> Self {
+            Self {
+                leases: Some(leases),
+                ..Self::new(owner, shared)
             }
         }
     }
@@ -5413,6 +5486,14 @@ mod tests {
             if self.shared.block_next_write.swap(false, Ordering::SeqCst) {
                 self.shared.write_started.notify_one();
                 self.shared.allow_write.notified().await;
+            }
+            // Storage asks the same before it commits.
+            if opts
+                .namespace_lock_fence
+                .as_ref()
+                .is_some_and(NamespaceLockFence::is_lock_lost)
+            {
+                return Err(EcstoreError::namespace_lock_unavailable("put_object_outer_lock", bucket, object));
             }
             let mut encoded = Vec::new();
             data.stream.read_to_end(&mut encoded).await.map_err(EcstoreError::from)?;
@@ -5656,8 +5737,13 @@ mod tests {
                     "replication lock unavailable".to_string(),
                 )));
             }
-            let lock =
-                rustfs_lock::NamespaceLock::with_local_manager("load-resync-test".to_string(), self.shared.lock_manager.clone());
+            let namespace = "load-resync-test".to_string();
+            let lock = match &self.leases {
+                Some(client) => {
+                    rustfs_lock::NamespaceLock::new(namespace, client.clone()).with_distributed_write_lease_ttl(LeaseClient::TTL)
+                }
+                None => rustfs_lock::NamespaceLock::with_local_manager(namespace, self.shared.lock_manager.clone()),
+            };
             Ok(rustfs_lock::NamespaceLockWrapper::new(
                 lock,
                 rustfs_lock::ObjectKey::new(bucket.to_string(), object.to_string()),
@@ -6383,6 +6469,123 @@ mod tests {
         })
         .await
         .expect("the search should not hold the pool between its passes");
+    }
+
+    /// Looking up the target can take longer than the lease of its node lasts. Another node goes on with the run then, and
+    /// the lookup that fails at last must not end it there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_lookup_that_fails_after_a_takeover_does_not_end_the_run() {
+        use super::super::replication_metadata_boundary::{
+            get_global_bucket_metadata_sys, init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks,
+        };
+
+        let bucket = "lookup-outlasts-lease";
+        let (_dirs, metadata_store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(metadata_store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(metadata_store).await;
+        let metadata = get_global_bucket_metadata_sys().expect("bucket metadata system");
+
+        let shared = empty_resync_shared_state();
+        let saved = saved_resync_run(bucket, ResyncStatusType::ResyncStarted, OffsetDateTime::now_utc());
+        *shared.data.lock().expect("test data lock") = saved.clone();
+        let leases = LeaseClient::new(&shared);
+        let node_a = Arc::new(LoadResyncNodeStore::with_leases("node-a", shared.clone(), leases.clone()));
+        let resyncer = Arc::new(ReplicationResyncer::new().await);
+        let known = decode_resync_file(&saved).expect("decode the saved run");
+        resyncer.status_map.write().await.insert(bucket.to_string(), known.clone());
+
+        let blocked_lookup = metadata.write().await;
+        let metadata_users = Arc::strong_count(&metadata);
+        let stopped = CancellationToken::new();
+        let run = tokio::spawn(resyncer.clone().resync_bucket(
+            stopped.clone(),
+            node_a,
+            true,
+            test_resync_opts(bucket, "arn:test", "run"),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&metadata) == metadata_users {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run should look up its target");
+
+        leases.disconnected.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), stopped.cancelled())
+            .await
+            .expect("node A should notice that its lease has ended");
+        let _node_b = hold_resync_runtime_lock(&shared, bucket, "arn:test").await;
+        drop(blocked_lookup);
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the run should end on node A")
+            .expect("the run should not panic");
+
+        assert_eq!(shared.write_count.load(Ordering::SeqCst), 0);
+        assert_eq!(*shared.data.lock().expect("test data lock"), saved, "the run goes on at node B");
+        assert_eq!(resyncer.status_map.read().await[bucket].targets_map, known.targets_map);
+    }
+
+    /// The lease can also end while a status is on its way to storage. Whatever the status is, it is not saved then, and
+    /// the node keeps to the saved one.
+    #[tokio::test]
+    async fn a_node_that_loses_the_lock_of_a_run_saves_no_status() {
+        #[derive(Debug)]
+        enum LostWhile {
+            Waiting,
+            Reading,
+            Writing,
+        }
+        let bucket = "status-without-the-lock";
+        for (status, lost_while) in [
+            (ResyncStatusType::ResyncStarted, LostWhile::Waiting),
+            (ResyncStatusType::ResyncFailed, LostWhile::Reading),
+            (ResyncStatusType::ResyncCompleted, LostWhile::Writing),
+        ] {
+            let shared = empty_resync_shared_state();
+            let saved = saved_resync_run(bucket, ResyncStatusType::ResyncPending, OffsetDateTime::now_utc());
+            *shared.data.lock().expect("test data lock") = saved.clone();
+            let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", shared.clone()))).await;
+            let known = decode_resync_file(&saved).expect("decode the saved run");
+            pool.resyncer
+                .status_map
+                .write()
+                .await
+                .insert(bucket.to_string(), known.clone());
+            let hold_read = matches!(lost_while, LostWhile::Reading);
+            shared.delay_first_read.store(hold_read, Ordering::SeqCst);
+            shared.hold_first_read.store(hold_read, Ordering::SeqCst);
+            shared
+                .block_next_write
+                .store(matches!(lost_while, LostWhile::Writing), Ordering::SeqCst);
+
+            let (leader, lost) = NamespaceLockFence::loss_handle_for_test();
+            let lose_the_lock = async {
+                match lost_while {
+                    LostWhile::Waiting => {}
+                    LostWhile::Reading => shared.first_read_started.notified().await,
+                    LostWhile::Writing => shared.write_started.notified().await,
+                }
+                lost.store(true, Ordering::SeqCst);
+                shared.allow_first_read.notify_one();
+                shared.allow_write.notify_one();
+            };
+            let mark =
+                pool.resyncer
+                    .mark_status(status, test_resync_opts(bucket, "arn:test", "run"), pool.storage.clone(), &leader);
+            // Polls the loss first, so that it is registered before the write begins.
+            let ((), marked) = tokio::time::timeout(Duration::from_secs(10), futures::future::join(lose_the_lock, mark))
+                .await
+                .expect("the status update should end");
+            marked.expect("an update without the lock should be skipped");
+
+            assert_eq!(shared.write_count.load(Ordering::SeqCst), 0, "{status} {lost_while:?}");
+            assert_eq!(*shared.data.lock().expect("test data lock"), saved, "{status} {lost_while:?}");
+            let cached = pool.resyncer.status_map.read().await[bucket].targets_map.clone();
+            assert_eq!(cached, known.targets_map, "{status} {lost_while:?}");
+        }
     }
 
     fn load_resync_test_metadata() -> Vec<u8> {
@@ -7162,7 +7365,12 @@ mod tests {
         assert!(first.clone().admit_bucket_resync(old.clone()).await.expect("admit old run"));
         first
             .resyncer
-            .mark_status(ResyncStatusType::ResyncCompleted, old.clone(), first.storage.clone())
+            .mark_status(
+                ResyncStatusType::ResyncCompleted,
+                old.clone(),
+                first.storage.clone(),
+                &NamespaceLockFence::new(),
+            )
             .await
             .expect("complete old run");
         let completed = peer
@@ -7369,6 +7577,7 @@ mod tests {
                 ResyncStatusType::ResyncStarted,
                 test_resync_opts(bucket, "arn:second", "run-b"),
                 node_b.storage.clone(),
+                &NamespaceLockFence::new(),
             )
             .await
             .expect("peer status write should succeed");
@@ -7390,6 +7599,7 @@ mod tests {
                 ResyncStatusType::ResyncStarted,
                 test_resync_opts(bucket, "arn:first", "run-a"),
                 node_b.storage.clone(),
+                &NamespaceLockFence::new(),
             )
             .await
             .expect("guarded status write should be skipped, not fail");
@@ -7554,7 +7764,12 @@ mod tests {
             .await
             .expect("admit old run");
         pool.resyncer
-            .mark_status(ResyncStatusType::ResyncCompleted, old_opts.clone(), pool.storage.clone())
+            .mark_status(
+                ResyncStatusType::ResyncCompleted,
+                old_opts.clone(),
+                pool.storage.clone(),
+                &NamespaceLockFence::new(),
+            )
             .await
             .expect("complete old run");
 
@@ -7568,7 +7783,12 @@ mod tests {
         let old_writer = tokio::spawn(async move {
             old_pool
                 .resyncer
-                .mark_status(ResyncStatusType::ResyncCompleted, old_opts, old_pool.storage.clone())
+                .mark_status(
+                    ResyncStatusType::ResyncCompleted,
+                    old_opts,
+                    old_pool.storage.clone(),
+                    &NamespaceLockFence::new(),
+                )
                 .await
         });
         tokio::time::timeout(Duration::from_secs(10), read_started)
