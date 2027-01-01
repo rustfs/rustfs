@@ -31,14 +31,27 @@ use crate::app::storage_api::object_usecase::bucket::replication::{
 };
 use crate::app::storage_api::object_usecase::options::get_opts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions as ObjectOptions};
+use aws_sdk_s3::error::SdkError;
 use http::HeaderMap;
 use rustfs_gateway_types::dto::{GetObjectTaggingOutput, Tag};
+use rustfs_s3_types::s3_error;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// A raw 404 covers NoSuchKey and NoSuchVersion alike; the caller then tries the next target.
-fn is_not_found<E>(err: &aws_sdk_s3::error::SdkError<E>) -> bool {
+fn is_not_found<E>(err: &SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
+}
+
+/// Whether a target may have applied the change that failed with `err`: no answer to it came back.
+fn is_unanswered<E>(err: &SdkError<E>) -> bool {
+    !matches!(err, SdkError::ConstructionFailure(_) | SdkError::ServiceError(_))
+}
+
+/// What the client gets for a change that a target may have applied. Sending it to another target
+/// could write it twice, and the 404 of this site could deny a change that replicates from there.
+fn unconfirmed_change() -> ReplicationProxyBlocked {
+    ReplicationProxyBlocked::Unconfirmed(s3_error!(ServiceUnavailable, "the tag change could not be confirmed, please retry"))
 }
 
 /// The targets to apply a tag change on, or none unless every target has the object: one that does
@@ -139,22 +152,23 @@ pub(crate) async fn proxy_put_object_tagging(
         return Ok(None);
     };
     for target in targets {
-        let Some(answer) = proxied_request(
-            &target,
-            target.put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone()),
-        )
-        .await
-        else {
-            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
-            continue;
-        };
-        match answer {
+        // Not given up when the target goes offline meanwhile, as a read is: it may have applied
+        // the change already.
+        match target
+            .put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone())
+            .await
+        {
             Ok(_) => {
                 record_replication_proxy(bucket, "PutObjectTagging", false).await;
                 return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
+            }
+            Err(err) if is_unanswered(&err) => {
+                warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm PutObjectTagging");
+                record_replication_proxy(bucket, "PutObjectTagging", true).await;
+                return Err(unconfirmed_change());
             }
             Err(err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: PutObjectTagging against replication target failed");
@@ -177,19 +191,22 @@ pub(crate) async fn proxy_delete_object_tagging(
         return Ok(None);
     }
     for target in targets {
-        let Some(answer) =
-            proxied_request(&target, target.delete_object_tagging(&target.bucket, object, opts.version_id.clone())).await
-        else {
-            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
-            continue;
-        };
-        match answer {
+        // Waited for like the answer to a tag write.
+        match target
+            .delete_object_tagging(&target.bucket, object, opts.version_id.clone())
+            .await
+        {
             Ok(_) => {
                 record_replication_proxy(bucket, "DeleteObjectTagging", false).await;
                 return Ok(Some(()));
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
+            }
+            Err(err) if is_unanswered(&err) => {
+                warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm DeleteObjectTagging");
+                record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
+                return Err(unconfirmed_change());
             }
             Err(err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: DeleteObjectTagging against replication target failed");

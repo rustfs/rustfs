@@ -1138,7 +1138,7 @@ pub(crate) mod bucket {
             Box::pin(async move { replication_contracts::get_proxy_targets(bucket, object, opts).await })
         }
 
-        /// Await a proxied request no longer than its target is online.
+        /// Await a proxied read no longer than its target is online.
         pub(crate) use replication_contracts::proxied_request;
 
         /// Replication targets for a proxied tag change; empty unless all of

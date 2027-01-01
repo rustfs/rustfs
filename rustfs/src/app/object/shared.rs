@@ -237,13 +237,15 @@ pub(super) fn is_local_purge_read_error(error: &S3Error) -> bool {
 pub(crate) enum ReplicationProxyBlocked {
     LocalDeletion(S3Error),
     LocalError(S3Error),
+    /// A change was sent to a target that did not answer, so it may have been applied.
+    Unconfirmed(S3Error),
     ObjectAppeared,
 }
 
 impl ReplicationProxyBlocked {
     pub(crate) fn into_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
         match self {
-            Self::LocalDeletion(error) | Self::LocalError(error) => error,
+            Self::LocalDeletion(error) | Self::LocalError(error) | Self::Unconfirmed(error) => error,
             Self::ObjectAppeared => original(),
         }
     }
