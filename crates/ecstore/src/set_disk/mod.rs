@@ -144,7 +144,6 @@ use rustfs_lock::LockClient;
 #[cfg(test)]
 use rustfs_lock::LockManager;
 use rustfs_lock::distributed_lock::same_write_voters;
-use rustfs_lock::fast_lock::types::LockResult;
 use rustfs_lock::{FastLockGuard, NamespaceLock, NamespaceLockGuard, NamespaceLockWrapper, ObjectKey};
 use rustfs_madmin::heal_commands::{HealDriveInfo, HealResultItem, Infos};
 use rustfs_object_capacity::capacity_scope::{
@@ -277,13 +276,11 @@ fn ensure_decommission_tier_free_version_commit_fence(bucket: &str, object: &str
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "decommission_tier_free_version_commit",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable(
+            "decommission_tier_free_version_commit",
+            bucket,
+            object,
+        ));
     }
 
     Ok(())
@@ -405,32 +402,24 @@ pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: usize = 512;
 
 const COMMIT_LOCK_WAIT_QUEUE_SHARDS: usize = 64;
 
+// Each setting has its own process-wide cache. Tests read through to see temporary environment overrides.
+#[inline]
+fn cached_setting<T: Copy>(cache: &OnceLock<T>, read: impl FnOnce() -> T) -> T {
+    if cfg!(test) { read() } else { *cache.get_or_init(read) }
+}
+
 fn is_commit_lock_local_queue_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
-        })
-    }
+    })
 }
 
 fn get_commit_lock_local_queue_max_waiters() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
-        })
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -795,6 +784,8 @@ fn release_materialized_read_lock(bucket: &str, object: &str, read_lock_guard: O
 const MULTIPART_GENERATED_VERSION_SUFFIX: &str = "multipart-generated-version-id";
 
 pub(crate) fn strip_internal_multipart_metadata(metadata: &mut HashMap<String, String>) {
+    rustfs_utils::http::metadata_compat::remove_str(metadata, crate::disk::local::admin_installation::LAYOUT);
+    rustfs_utils::http::metadata_compat::remove_str(metadata, crate::disk::local::admin_installation::EPOCH);
     metadata.remove(RUSTFS_MULTIPART_BUCKET_KEY);
     metadata.remove(RUSTFS_MULTIPART_OBJECT_KEY);
     rustfs_utils::http::metadata_compat::remove_str(metadata, MULTIPART_GENERATED_VERSION_SUFFIX);
@@ -1063,7 +1054,7 @@ const GET_OBJECT_METADATA_CACHE_FENCE_SHARDS: u16 = 16384;
 const ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE: &str = "RUSTFS_GET_CODEC_STREAMING_ENABLE";
 // Emergency kill-switch, not the primary enablement knob. The single switch that
 // turns codec streaming on/off is `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` (default
-// `off`). This flag defaults to `true` and only exists to force-disable the fast
+// `auto`). This flag defaults to `true` and only exists to force-disable the fast
 // path regardless of rollout (set to `false`). Body/header compatibility is
 // confirmed by the GET codec-streaming parity e2e net + bench A/B (backlog#1183),
 // so it no longer gates enablement. See `get_codec_streaming_reader_gate`.
@@ -1079,12 +1070,23 @@ const DEFAULT_RUSTFS_GET_CODEC_STREAMING_RUSTFS_MIN_SIZE: usize = DEFAULT_RUSTFS
 const ENV_RUSTFS_GET_CODEC_STREAMING_ENGINE: &str = "RUSTFS_GET_CODEC_STREAMING_ENGINE";
 const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ENGINE: &str = GET_CODEC_STREAMING_ENGINE_LEGACY;
 
-// Primary single switch for the codec-streaming GET fast path. `off` (default)
-// keeps GET on the legacy duplex path; `on` (aliases `full`/`production`, plus
-// the legacy `internal`/`benchmark`) opts it in. Combine with
-// `..._ROLLOUT_PCT` for a partial (percentage-based) rollout.
+// Primary single switch for the codec-streaming GET fast path. `auto` (default)
+// selects codec streaming only on the small-parity erasure layouts and large
+// objects where the legacy duplex reader is slower (see
+// `codec_streaming_auto_preferred`); `off` keeps GET on the legacy duplex path;
+// `on` (aliases `full`/`production`, plus the legacy `internal`/`benchmark`)
+// opts it in for every eligible object. Combine with `..._ROLLOUT_PCT` for a
+// partial (percentage-based) rollout.
 const ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "RUSTFS_GET_CODEC_STREAMING_ROLLOUT";
-const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "off";
+const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "auto";
+
+// Auto-rollout selection bounds. The codec reader's bounded verification path
+// targets large-object reads on small-parity layouts (1+1, 2+1 and 2+2): healthy
+// surplus stripes perform no speculative hashing or replay copies when the
+// prefix verifier is installed. Sets with three or more data shards and
+// parity-free EC:0 keep the legacy duplex reader.
+const CODEC_STREAMING_AUTO_MAX_DATA_SHARDS: usize = 2;
+const CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES: i64 = 64 * 1024 * 1024;
 
 const ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED: &str = "RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED";
 const ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED: &str = "RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED";
@@ -1253,6 +1255,8 @@ mod metadata;
 pub(crate) use metadata::KeyAbsence;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
+#[cfg(test)]
+pub(crate) use ops::delete_recovery::discover_scoped;
 pub use ops::delete_recovery::scoped::{
     HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction,
 };
@@ -1263,6 +1267,8 @@ pub(crate) use ops::heal::DanglingDeleteFailure;
 pub(crate) use ops::heal::HealedObjectAbsence;
 #[cfg(test)]
 pub(crate) use ops::heal::ReadRepairPauseScope;
+#[cfg(test)]
+pub(crate) use ops::multipart::STOP_AFTER_PREPARE;
 
 #[cfg(test)]
 pub(crate) use ops::hermetic_set_disks_isolated;
@@ -2132,6 +2138,641 @@ mod prepared_get_object_metadata_tests {
                     calls.total(disk_call_counters::KIND_READ_VERSION) < 4,
                     "non-inline quorum GET should retain a reconstruction reserve"
                 );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_auto_preserves_quorum_plan_for_excluded_requests() {
+        let (_dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-quorum-plan";
+        let object = object_with_initial_data_shards(bucket, "large");
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut upload = PutObjReader::from_vec(vec![0x5a; 64 * 1024 * 1024]);
+        set.put_object(bucket, &object, &mut upload, &opts)
+            .await
+            .expect("write large object");
+
+        for (pct, min_size, lock_optimization, with_sink, policy, expected_reads) in [
+            ("0", "1", "true", false, GetObjectReadPolicy::Default, 3),
+            ("100", "134217728", "true", false, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "false", false, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "true", true, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "true", false, GetObjectReadPolicy::CopySource, 3),
+            ("100", "1", "true", false, GetObjectReadPolicy::Default, 4),
+        ] {
+            temp_env::async_with_vars(
+                [
+                    (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("true")),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT_PCT, Some(pct)),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_MIN_SIZE, Some(min_size)),
+                    (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some(lock_optimization)),
+                ],
+                async {
+                    let reader_opts = ObjectOptions {
+                        get_object_sink: with_sink.then(|| {
+                            crate::object_api::GetObjectSink::new(crate::object_api::GetObjectSinkWriter::new(Box::new(
+                                tokio::io::sink(),
+                            )))
+                        }),
+                        ..opts.clone()
+                    };
+                    let _hedge = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER);
+                    let calls = disk_call_counters::observe(&object);
+                    let mut reader = with_get_object_read_policy(
+                        policy,
+                        set.get_object_reader(bucket, &object, None, HeaderMap::new(), &reader_opts),
+                    )
+                        .await
+                        .expect("open GET reader");
+                    let read_version_calls = calls.total(disk_call_counters::KIND_READ_VERSION);
+                    if with_sink {
+                        let mut completion = Vec::new();
+                        reader
+                            .stream
+                            .read_to_end(&mut completion)
+                            .await
+                            .expect("sink request should drain the legacy producer");
+                        assert!(completion.is_empty(), "sink pipe carries only completion");
+                    }
+                    assert_eq!(
+                        read_version_calls, expected_reads,
+                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}, with_sink={with_sink}, policy={policy:?}"
+                    );
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn full_get_does_not_split_away_legacy_part_verification() {
+        use crate::disk::DiskAPI;
+        use crate::object_api::{GetObjectSink, GetObjectSinkSegments, GetObjectSinkWriter, ShardIntegrityWriteMode};
+
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "full-part-verification";
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut payload = vec![0x5a; 4 * 1024 * 1024];
+        payload[1024 * 1024..].fill(0x6b);
+        let disks = set.get_disks_internal().await;
+        let local_md5 = rustfs_utils::hash::FastMd5::digest(&payload);
+        for object in ["quantum", "segments", "preserved", "xxh3"] {
+            let mut opts = ObjectOptions {
+                no_lock: true,
+                suppress_read_repair: true,
+                shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Legacy),
+                ..Default::default()
+            };
+            if object == "quantum" {
+                opts.user_defined
+                    .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), payload.len().to_string());
+            }
+            let opaque = "0123456789abcdef0123456789abcdef";
+            if object == "preserved" {
+                opts.preserve_etag = Some(opaque.to_owned());
+                rustfs_utils::http::metadata_compat::insert_str(
+                    &mut opts.user_defined,
+                    rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG,
+                    opaque.to_owned(),
+                );
+            }
+            temp_env::async_with_vars(
+                [
+                    (rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, Some("true")),
+                    (rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED, Some("true")),
+                ],
+                async {
+                    let mut upload = if object == "xxh3" {
+                        let size = i64::try_from(payload.len()).expect("payload length");
+                        PutObjReader::new(
+                            crate::io_support::rio::HashReader::from_stream_with_etag(
+                                std::io::Cursor::new(payload.clone()),
+                                size,
+                                size,
+                                None,
+                                None,
+                                false,
+                                rustfs_rio::EtagAlgorithm::Xxh3,
+                            )
+                            .expect("XXH3 reader"),
+                        )
+                    } else {
+                        PutObjReader::from_vec(payload.clone())
+                    };
+                    set.put_object(bucket, object, &mut upload, &opts)
+                        .await
+                        .expect("write fixture");
+                },
+            )
+            .await;
+            for (dir, disk) in dirs.iter().zip(&disks) {
+                let fi = disk
+                    .as_ref()
+                    .expect("fixture disk")
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read metadata");
+                let path = dir
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(fi.data_dir.expect("data directory").to_string())
+                    .join("part.1");
+                if fi.erasure.index > 2 {
+                    std::fs::remove_file(path).expect("remove parity");
+                } else if fi.erasure.index == 1 && object == "preserved" {
+                    // The public ETag stays the opaque preserved token; the
+                    // locally computed content digest lives in its own field.
+                    assert_eq!(fi.parts[0].etag, opaque);
+                    assert_eq!(
+                        parse_plain_part_digest(fi.parts[0].content_digest.as_deref().unwrap_or_default()),
+                        Some(local_md5)
+                    );
+                } else if fi.erasure.index == 1 && object == "xxh3" {
+                    let expected = xxhash_rust::xxh3::xxh3_128(&payload).to_be_bytes();
+                    assert_eq!(parse_plain_part_digest(&fi.parts[0].etag), Some(expected));
+                } else if fi.erasure.index == 1 {
+                    if object == "quantum" {
+                        assert_eq!(
+                            read::read_frame_size_for_file_info(&fi, &set.erasure_cache.get_for_file_info(&fi).expect("layout"))
+                                .expect("quantum"),
+                            1024 * 1024
+                        );
+                    }
+                    let mut shard = std::fs::read(&path).expect("read frames");
+                    let half = shard.len() / 2;
+                    shard.copy_within(..half, half);
+                    std::fs::write(path, shard).expect("install stale frames");
+                }
+            }
+            if object == "segments" {
+                opts.get_object_sink = Some(GetObjectSink::with_segments(
+                    GetObjectSinkWriter::new(Box::new(tokio::io::sink())),
+                    GetObjectSinkSegments {
+                        factory: Arc::new(|_, _| GetObjectSinkWriter::new(Box::new(tokio::io::sink()))),
+                        max_segments: 2,
+                        min_segment_bytes: 0,
+                    },
+                ));
+            }
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("open GET");
+            let mut body = Vec::new();
+            let result = reader.stream.read_to_end(&mut body).await;
+            if matches!(object, "preserved" | "xxh3") {
+                result.expect("valid content must survive non-MD5 object ETags");
+                if object == "preserved" {
+                    assert_eq!(reader.object_info.etag.as_deref(), Some(opaque));
+                }
+                assert!(body == payload);
+                let (healed, err) = set
+                    .heal_object(
+                        bucket,
+                        object,
+                        "",
+                        &HealOpts {
+                            no_lock: true,
+                            scan_mode: HealScanMode::Normal,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("repair legitimate content at exact quorum");
+                assert!(err.is_none(), "{err:?}");
+                assert_eq!(healed.drives_healed(), Some(2));
+            } else {
+                let err = result.expect_err("a full part must be verified before success");
+                assert!(err.to_string().contains("inconsistent read source shards"), "{object}: {err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_lockstep_requires_surplus_or_proof_before_emitting_reconstructed_data() {
+        use crate::disk::DiskAPI;
+        use crate::object_api::ShardIntegrityWriteMode;
+        for mode in [ShardIntegrityWriteMode::Legacy, ShardIntegrityWriteMode::Protected] {
+            let (dirs, set) = make_local_set_disks(4, 2).await;
+            let bucket = "codec-lockstep";
+            let object = "first-stripe";
+            let opts = ObjectOptions {
+                no_lock: true,
+                suppress_read_repair: true,
+                shard_integrity_write_mode: Some(mode),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            set.make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let payload = vec![0x5a; 64 * 1024 * 1024];
+            set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+                .await
+                .expect("write lockstep fixture");
+            let disks = set.get_disks_internal().await;
+            let mut shards = Vec::new();
+            for (dir, disk) in dirs.iter().zip(&disks) {
+                let fi = disk
+                    .as_ref()
+                    .expect("fixture disk")
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read committed shard metadata");
+                assert_eq!(fi.parts[0].integrity.is_some(), mode == ShardIntegrityWriteMode::Protected);
+                let path = dir
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(fi.data_dir.expect("data directory").to_string())
+                    .join("part.1");
+                shards.push((fi.erasure.index, path));
+            }
+            temp_env::async_with_vars(
+                [
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                    ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("true")),
+                ],
+                async {
+                    // Keep setup healthy. Lose a data frame, then its first parity reserve.
+                    for index in [1, 3] {
+                        let (_, path) = shards.iter().find(|(slot, _)| *slot == index).expect("shard index");
+                        let mut shard = std::fs::read(path).expect("read shard");
+                        shard[0] ^= 1;
+                        std::fs::write(path, shard).expect("damage first frame");
+                        let mut reader = set
+                            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                            .await
+                            .expect("open reader before first stripe");
+                        assert_eq!(test_get_object_reader_path_id(), 5, "must exercise codec streaming");
+                        let mut body = Vec::new();
+                        let result = reader.stream.read_to_end(&mut body).await;
+                        if index == 1 || mode == ShardIntegrityWriteMode::Protected {
+                            result.expect("surplus parity or independent proof should verify reconstruction");
+                            assert!(body == payload);
+                        } else {
+                            let error = result.expect_err("exact quorum cannot verify reconstruction");
+                            assert!(error.to_string().contains("insufficient source shards"), "{error}");
+                            assert!(body.is_empty(), "unverified first stripe reached the caller");
+                        }
+                    }
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_auto_rejects_stale_frames_at_late_exact_quorum() {
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-late-quorum";
+        let object = "two-halves";
+        let mut payload = vec![0x5a; 64 * 1024 * 1024];
+        payload[32 * 1024 * 1024..].fill(0x6b);
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write large object");
+        let disks = set.get_disks_internal().await;
+        let metadata = SetDisks::read_metadata_observed(&disks, "", bucket, object, "", true, false, false, false, 2)
+            .await
+            .expect("read committed metadata");
+        let (files, errors, _) = metadata.into_legacy();
+        assert!(errors.iter().all(Option::is_none));
+        assert!(files[0].parts[0].integrity.is_none());
+        assert_eq!(
+            parse_plain_part_digest(&files[0].parts[0].etag),
+            Some(rustfs_utils::hash::FastMd5::digest(&payload))
+        );
+        let read = async || {
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("open reader");
+            assert_eq!(test_get_object_reader_path_id(), 5, "GET should use codec streaming");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.map(|_| body)
+        };
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None),
+            ],
+            async {
+                assert!(read().await.expect("healthy GET") == payload);
+                for (dir, fi) in dirs.iter().zip(&files) {
+                    if fi.erasure.index == 2 {
+                        continue;
+                    }
+                    let path = dir
+                        .path()
+                        .join(bucket)
+                        .join(object)
+                        .join(fi.data_dir.expect("non-inline data directory").to_string())
+                        .join("part.1");
+                    let mut shard = std::fs::read(&path).expect("read shard");
+                    let half = shard.len() / 2;
+                    if fi.erasure.index == 1 {
+                        // Keep the stale data frames internally consistent, including their bitrot checksums.
+                        shard.copy_within(..half, half);
+                    } else {
+                        // Both parity readers open successfully and fail only halfway through the part.
+                        shard[half] ^= 1;
+                    }
+                    std::fs::write(path, shard).expect("install degraded shard");
+                }
+                let Err(error) = read().await else {
+                    panic!("a mismatched full part must not reach successful EOF");
+                };
+                assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            },
+        )
+        .await;
+
+        // A client may stop at Content-Length without polling for EOF again.
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, Some("off"))], async {
+            let reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("legacy reader");
+            let mut body = Vec::new();
+            let error = reader
+                .stream
+                .take(payload.len() as u64)
+                .read_to_end(&mut body)
+                .await
+                .expect_err("legacy GET must fail before satisfying Content-Length");
+            assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            assert!(body.len() < payload.len());
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_prefix_replay_uses_retained_fds_after_concurrent_overwrite() {
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-prefix-retained-fd";
+        let object = "retained-fd-object";
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let old_payload = vec![0x5a; 64 * 1024 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(old_payload.clone()), &opts)
+            .await
+            .expect("write old object");
+        let split = 32 * 1024 * 1024;
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None),
+            ],
+            async {
+                let replay_calls_before = crate::set_disk::read::test_prefix_replay_count(object);
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("open codec reader before overwrite");
+                assert_eq!(test_get_object_reader_path_id(), 5, "GET should use codec streaming");
+                let mut first = vec![0u8; split];
+                reader.stream.read_exact(&mut first).await.expect("read healthy prefix");
+                assert_eq!(first, old_payload[..split]);
+
+                let disks = set.get_disks_internal().await;
+                let mut old_data_dirs = Vec::new();
+                let mut parity_paths = Vec::new();
+                for (dir, disk) in dirs.iter().zip(&disks) {
+                    let fi = disk
+                        .as_ref()
+                        .expect("local fixture disk")
+                        .read_version("", bucket, object, "", &ReadOptions::default())
+                        .await
+                        .expect("read old shard metadata");
+                    let data_path = dir
+                        .path()
+                        .join(bucket)
+                        .join(object)
+                        .join(fi.data_dir.expect("old data directory").to_string());
+                    if fi.erasure.index > fi.erasure.data_blocks {
+                        parity_paths.push(data_path.join("part.1"));
+                    }
+                    old_data_dirs.push(data_path);
+                }
+                assert!(!parity_paths.is_empty(), "fixture must have parity shards");
+                for path in &parity_paths {
+                    let mut shard = std::fs::read(path).expect("read old parity shard");
+                    let last = shard.len() - 1;
+                    shard[last] ^= 1;
+                    std::fs::write(path, shard).expect("damage old parity tail in place");
+                }
+
+                // Replace the object while the old codec reader is open. The
+                // active streams must keep reading the old inodes, and the
+                // replay verifier must do the same instead of reopening paths.
+                let new_payload = vec![0x77; old_payload.len()];
+                set.put_object(bucket, object, &mut PutObjReader::from_vec(new_payload), &opts)
+                    .await
+                    .expect("overwrite object while old reader is open");
+                for old_dir in &old_data_dirs {
+                    if old_dir.exists() {
+                        std::fs::remove_dir_all(old_dir).expect("unlink old data directory");
+                    }
+                    assert!(!old_dir.exists(), "old shard paths must no longer exist");
+                }
+
+                let mut rest = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut rest)
+                    .await
+                    .expect("old open reader must finish from retained descriptors");
+                assert_eq!(rest.len(), old_payload.len() - split);
+                assert!(first.iter().chain(rest.iter()).copied().eq(old_payload.iter().copied()));
+                assert!(
+                    crate::set_disk::read::test_prefix_replay_count(object) > replay_calls_before,
+                    "late exact quorum must invoke the retained-descriptor prefix replay"
+                );
+            },
+        )
+        .await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_slow_snapshot_capture_falls_back_and_recovers() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use tokio::sync::oneshot;
+
+        let (_dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-snapshot-timeout";
+        let object = "snapshot-timeout-object";
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let payload = vec![0x5a; 64 * 1024 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write object");
+
+        let disks = set.get_disks_internal().await;
+        let fi = disks[0]
+            .as_ref()
+            .expect("fixture disk")
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read object metadata");
+        let shard_key = format!("{object}/{}/part.1", fi.data_dir.expect("data directory"));
+        let shard_path = disks[0]
+            .as_ref()
+            .expect("fixture disk")
+            .local_snapshot_path_for_tests(bucket, &shard_key)
+            .expect("local disk")
+            .expect("snapshot path");
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let _hook = install_at(Stage::SnapshotReadOpen, &shard_path, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        });
+
+        let captures_before = crate::set_disk::read::test_snapshot_replay_file_count();
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                (rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false")),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None::<&str>),
+            ],
+            async {
+                assert!(
+                    !crate::io_support::bitrot::object_mmap_read_enabled(),
+                    "mmap read env override must disable mmap reads"
+                );
+                let setup_started = Instant::now();
+                let mut reader = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    set.get_object_reader(bucket, object, None, HeaderMap::new(), &opts),
+                )
+                .await
+                .expect("snapshot capture budget must return before the outer GET deadline")
+                .expect("slow snapshot capture must fall back to bounded owned replay");
+                let setup_elapsed = setup_started.elapsed();
+                let path_id = test_get_object_reader_path_id();
+                let captures_after = crate::set_disk::read::test_snapshot_replay_file_count();
+                assert!(
+                    setup_elapsed >= Duration::from_millis(400),
+                    "the blocked snapshot open should hit the 500ms capture budget, got {setup_elapsed:?} path_id={path_id} captures_before={captures_before} captures_after={captures_after}"
+                );
+                assert_eq!(path_id, 5, "GET should use codec streaming");
+                tokio::time::timeout(Duration::from_secs(1), entered_rx)
+                    .await
+                    .expect("snapshot hook entry")
+                    .expect("snapshot hook signal");
+                release_tx.send(()).expect("release blocked snapshot open");
+
+                let mut body = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut body)
+                    .await
+                    .expect("fallback GET must complete");
+                assert_eq!(body, payload);
+                drop(reader);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let idle = disks.iter().all(|disk| {
+                        disk.as_ref().is_none_or(|disk| {
+                            disk.local_io_state_for_tests()
+                                .is_none_or(|(foreground, in_flight)| foreground == 0 && in_flight == 0)
+                        })
+                    });
+                    if idle {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed-out snapshot capture leaked disk admission or in-flight slots: {:?}",
+                        disks
+                            .iter()
+                            .map(|disk| disk.as_ref().and_then(|disk| disk.local_io_state_for_tests()))
+                            .collect::<Vec<_>>()
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            crate::set_disk::read::test_snapshot_replay_file_count(),
+            captures_before,
+            "timed-out capture must not install file replay snapshots"
+        );
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                (rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false")),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None::<&str>),
+            ],
+            async {
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("subsequent normal GET after capture timeout");
+                assert!(
+                    crate::set_disk::read::test_snapshot_replay_file_count() >= captures_before + 4,
+                    "subsequent normal GET must capture replay descriptors again"
+                );
+                let mut body = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut body)
+                    .await
+                    .expect("subsequent normal GET must finish");
+                assert_eq!(body, payload);
             },
         )
         .await;
@@ -3431,43 +4072,23 @@ impl SetDisks {
 /// lock acquisition and `std::env::var` takes a process-global lock. In test
 /// builds the env var is read directly so `temp_env` overrides take effect.
 pub fn get_lock_acquire_timeout() -> Duration {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    cached_setting(&CACHED, || {
         Duration::from_secs(rustfs_utils::get_env_u64(
             rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT,
             rustfs_config::DEFAULT_OBJECT_LOCK_ACQUIRE_TIMEOUT,
         ))
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<Duration> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            Duration::from_secs(rustfs_utils::get_env_u64(
-                rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT,
-                rustfs_config::DEFAULT_OBJECT_LOCK_ACQUIRE_TIMEOUT,
-            ))
-        })
-    }
+    })
 }
 
 fn get_put_object_commit_lock_acquire_timeout_override_ms() -> u64 {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<u64> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_u64(
             rustfs_config::ENV_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
             rustfs_config::DEFAULT_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<u64> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_u64(
-                rustfs_config::ENV_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
-                rustfs_config::DEFAULT_PUT_COMMIT_NAMESPACE_LOCK_ACQUIRE_TIMEOUT_MS,
-            )
-        })
-    }
+    })
 }
 
 fn get_put_object_commit_lock_acquire_timeout(op: &'static str) -> Duration {
@@ -3587,23 +4208,13 @@ pub fn get_object_lock_diag_slow_hold_threshold() -> Duration {
 /// process restart. In test builds the env var is read directly so that
 /// `temp_env` overrides take effect.
 pub fn is_lock_optimization_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE,
             rustfs_config::DEFAULT_OBJECT_LOCK_OPTIMIZATION_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE,
-                rustfs_config::DEFAULT_OBJECT_LOCK_OPTIMIZATION_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 /// Check if deadlock detection is enabled.
@@ -3632,43 +4243,23 @@ pub fn is_deadlock_detection_enabled() -> bool {
 /// When enabled, multipart objects use per-part codec streaming
 /// instead of falling back to the legacy duplex path.
 fn is_codec_streaming_multipart_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn get_codec_streaming_multipart_max_parts() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS,
-            )
-        })
-    }
+    })
 }
 
 /// Check if metadata early-stop is enabled (base flag).
@@ -3676,17 +4267,10 @@ fn get_codec_streaming_multipart_max_parts() -> usize {
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_get_metadata_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE)
-        })
-    }
+    })
 }
 
 /// Check if version-aware early-stop is enabled.
@@ -3697,83 +4281,43 @@ fn is_get_metadata_early_stop_enabled() -> bool {
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_version_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_data_read_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_non_inline_data_read_early_stop_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
             DEFAULT_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
-                DEFAULT_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn is_get_metadata_early_stop_bounded_fanout_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
             DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
-                DEFAULT_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT,
-            )
-        })
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -3871,23 +4415,13 @@ fn get_metadata_slowtail_fault_delay(bucket: &str, object: &str, disk_index: usi
 /// **Note**: Cached via `OnceLock` in production. In test builds the env var
 /// is read directly so that `temp_env` overrides take effect.
 fn is_multipart_reader_setup_prefetch_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
             DEFAULT_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
-                DEFAULT_RUSTFS_GET_MULTIPART_READER_SETUP_PREFETCH,
-            )
-        })
-    }
+    })
 }
 
 #[allow(
@@ -3932,13 +4466,67 @@ fn should_use_codec_streaming(config: GetCodecStreamingConfig, bucket: &str, obj
     is_optimization_enabled_for_request(config.enabled, config.rollout_pct, bucket, object)
 }
 
-pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object: &str) -> bool {
+pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object: &str, has_object_sink: bool) -> bool {
+    if has_object_sink {
+        // A caller-provided sink keeps the request on the legacy producer, so
+        // metadata planning must not treat it as codec streaming either.
+        return false;
+    }
     let config = get_codec_streaming_config();
     config.enabled
         && config.body_compat_confirmed
         && config.header_compat_confirmed
         && config.rollout.is_opted_in()
         && should_use_codec_streaming(config, bucket, object)
+}
+
+/// Whether the default `auto` rollout prefers codec streaming for this erasure
+/// layout and object size.
+///
+/// Auto targets erasure sets with at most two data shards and at least one
+/// parity shard (1+1, 2+1 and 2+2 layouts) serving objects of at least 64 MiB,
+/// where the codec streaming pipeline has been benchmarked faster than the
+/// legacy duplex reader. Sets with three or more data shards and parity-free
+/// EC:0 keep the legacy reader.
+fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
+    fi.erasure.data_blocks > 0
+        && fi.erasure.data_blocks <= CODEC_STREAMING_AUTO_MAX_DATA_SHARDS
+        && fi.erasure.parity_blocks > 0
+        && object_size >= CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES
+}
+
+/// Whether the default `auto` rollout selects codec streaming for a metadata
+/// candidate.
+///
+/// Data-read metadata early-stop must not short-circuit a GET that will be
+/// served by the codec streaming reader, so metadata read callers treat a true
+/// result like an explicit rollout opt-in. A request carrying a caller sink is
+/// served by the legacy producer (see `GetCodecStreamingFallbackReason::ObjectSink`)
+/// and therefore never counts as an auto candidate.
+pub(in crate::set_disk) fn codec_streaming_auto_candidate(
+    bucket: &str,
+    object: &str,
+    candidate: &FileInfo,
+    has_object_sink: bool,
+) -> bool {
+    let config = get_codec_streaming_config();
+    !has_object_sink
+        && matches!(config.rollout, GetCodecStreamingRollout::Auto)
+        && config.body_compat_confirmed
+        && config.header_compat_confirmed
+        && codec_streaming_auto_preferred(candidate, candidate.size)
+        && is_lock_optimization_enabled()
+        && get_object_read_policy() != GetObjectReadPolicy::CopySource
+        && should_use_codec_streaming(config, bucket, object)
+        && codec_streaming_size_fallback(config, candidate.size).is_none()
+}
+
+fn codec_streaming_size_fallback(config: GetCodecStreamingConfig, size: i64) -> Option<GetCodecStreamingFallbackReason> {
+    match i64::try_from(config.min_size) {
+        Err(_) => Some(GetCodecStreamingFallbackReason::InvalidMinSize),
+        Ok(min_size) if size < min_size => Some(GetCodecStreamingFallbackReason::BelowMinSize),
+        Ok(_) => None,
+    }
 }
 
 /// Should this specific request use metadata early-stop?
@@ -3953,65 +4541,34 @@ pub fn should_use_metadata_early_stop(bucket: &str, object: &str) -> bool {
 }
 
 fn is_get_codec_streaming_data_blocks_first_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(
             ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(
-                ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_ENABLE,
-            )
-        })
-    }
+    })
 }
 
 fn get_codec_streaming_data_blocks_first_max_size() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
             DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
-                DEFAULT_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_MAX_SIZE,
-            )
-        })
-    }
+    })
 }
 
 fn get_object_metadata_cache_max_entries() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
             DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
         )
         .max(1)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
-                DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES,
-            )
-            .max(1)
-        })
-    }
+    })
 }
 
 pub(crate) fn is_get_object_metadata_cache_distributed_proof_enabled() -> bool {
@@ -4029,37 +4586,20 @@ pub(crate) fn is_get_object_metadata_cache_distributed_proof_enabled() -> bool {
 }
 
 fn is_get_small_object_direct_memory_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY, DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY)
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<bool> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY, DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY)
-        })
-    }
+    })
 }
 
 fn get_small_object_direct_memory_threshold() -> usize {
-    #[cfg(test)]
-    {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    cached_setting(&CACHED, || {
         rustfs_utils::get_env_usize(
             ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
             DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
         )
-    }
-    #[cfg(not(test))]
-    {
-        static CACHED: OnceLock<usize> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            rustfs_utils::get_env_usize(
-                ENV_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
-                DEFAULT_RUSTFS_GET_SMALL_OBJECT_DIRECT_MEMORY_THRESHOLD,
-            )
-        })
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4089,8 +4629,11 @@ fn parse_get_codec_streaming_engine(engine: &str) -> GetCodecStreamingEngine {
 
 fn parse_get_codec_streaming_rollout(rollout: &str) -> GetCodecStreamingRollout {
     match rollout.trim() {
-        // Clean production token. `internal`/`benchmark` remain accepted aliases
-        // for backward compatibility; all three opt the fast path in.
+        // `auto` is the default and only selects the layouts and sizes where the
+        // legacy duplex reader is slower. `on`/`full`/`production` opt every
+        // eligible object in; `internal`/`benchmark` remain accepted aliases for
+        // backward compatibility. Anything else stays on the legacy reader.
+        value if value.eq_ignore_ascii_case("auto") => GetCodecStreamingRollout::Auto,
         value
             if value.eq_ignore_ascii_case("on")
                 || value.eq_ignore_ascii_case("full")
@@ -4188,7 +4731,10 @@ enum GetCodecStreamingDecision {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GetCodecStreamingRollout {
-    /// Default. Codec streaming disabled; GET uses the legacy duplex path.
+    /// Default. Codec streaming is used only where the legacy duplex reader is
+    /// slower: small-parity erasure layouts serving large objects.
+    Auto,
+    /// Explicit opt-out. GET uses the legacy duplex path.
     Off,
     /// Production enablement token (`on`/`full`/`production`).
     On,
@@ -4199,7 +4745,7 @@ enum GetCodecStreamingRollout {
 
 impl GetCodecStreamingRollout {
     const fn is_opted_in(self) -> bool {
-        !matches!(self, Self::Off)
+        matches!(self, Self::On | Self::Internal | Self::Benchmark)
     }
 }
 
@@ -4223,6 +4769,7 @@ enum GetCodecStreamingFallbackReason {
     MultipartPartLimit,
     CopySourceDemandBound,
     InvalidMetadataShape,
+    ObjectSink,
 }
 
 impl GetCodecStreamingFallbackReason {
@@ -4246,6 +4793,7 @@ impl GetCodecStreamingFallbackReason {
             Self::MultipartPartLimit => "multipart_part_limit",
             Self::CopySourceDemandBound => "copy_source_demand_bound",
             Self::InvalidMetadataShape => "invalid_metadata_shape",
+            Self::ObjectSink => "object_sink",
         }
     }
 }
@@ -4600,7 +5148,11 @@ fn should_prefer_codec_streaming_data_blocks_first_reader_setup(
     max_size > 0 && object_size <= max_size
 }
 
-#[allow(dead_code, reason = "asserted by this file's gate tests")]
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "asserted by this file's gate tests; keeps the hot-path gate inputs explicit"
+)]
 fn get_codec_streaming_reader_gate(
     bucket: &str,
     object: &str,
@@ -4609,6 +5161,7 @@ fn get_codec_streaming_reader_gate(
     object_info: &ObjectInfo,
     fi: &FileInfo,
     lock_optimization_enabled: bool,
+    has_object_sink: bool,
 ) -> GetCodecStreamingGate {
     get_codec_streaming_reader_gate_with_plan(
         bucket,
@@ -4618,6 +5171,7 @@ fn get_codec_streaming_reader_gate(
         object_info,
         fi,
         lock_optimization_enabled,
+        has_object_sink,
         ReadPathPlan::new(object_info, fi),
     )
 }
@@ -4631,6 +5185,7 @@ fn get_codec_streaming_reader_gate_with_plan(
     object_info: &ObjectInfo,
     fi: &FileInfo,
     lock_optimization_enabled: bool,
+    has_object_sink: bool,
     plan: ReadPathPlan,
 ) -> GetCodecStreamingGate {
     let config = get_codec_streaming_config();
@@ -4639,6 +5194,18 @@ fn get_codec_streaming_reader_gate_with_plan(
         return GetCodecStreamingGate {
             object_class,
             decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Disabled),
+            prefer_data_blocks_first_reader_setup: false,
+        };
+    }
+    if has_object_sink {
+        // A caller-provided GetObjectSink (for example the S3-over-RDMA
+        // staging sink) owns the destination bytes and its max_bytes limit is
+        // enforced by the legacy producer before any byte is written. The
+        // codec streaming reader has no sink wiring and would silently discard
+        // the caller's sink, so keep the legacy duplex reader for it.
+        return GetCodecStreamingGate {
+            object_class,
+            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::ObjectSink),
             prefer_data_blocks_first_reader_setup: false,
         };
     }
@@ -4653,7 +5220,9 @@ fn get_codec_streaming_reader_gate_with_plan(
             prefer_data_blocks_first_reader_setup: false,
         };
     }
-    if !config.rollout.is_opted_in() {
+    let auto_selected =
+        matches!(config.rollout, GetCodecStreamingRollout::Auto) && codec_streaming_auto_preferred(fi, object_info.size);
+    if !config.rollout.is_opted_in() && !auto_selected {
         return GetCodecStreamingGate {
             object_class,
             decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn),
@@ -4763,17 +5332,10 @@ fn get_codec_streaming_reader_gate_with_plan(
             };
         }
     }
-    let Ok(min_size) = i64::try_from(config.min_size) else {
+    if let Some(reason) = codec_streaming_size_fallback(config, object_info.size) {
         return GetCodecStreamingGate {
             object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::InvalidMinSize),
-            prefer_data_blocks_first_reader_setup: false,
-        };
-    };
-    if object_info.size < min_size {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::BelowMinSize),
+            decision: GetCodecStreamingDecision::Fallback(reason),
             prefer_data_blocks_first_reader_setup: false,
         };
     }
@@ -7166,32 +7728,8 @@ async fn build_inline_bitrot_readers_with_frame_size<'a>(
     Ok(readers)
 }
 
-#[allow(dead_code, reason = "compatibility wrapper for the legacy shard geometry")]
 #[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs(
-    files: &[&FileInfo],
-    bucket: &str,
-    object: &str,
-    read_length: usize,
-    shard_size: usize,
-    checksum_algo: &HashAlgorithm,
-    skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    build_inline_bitrot_readers_from_refs_with_frame_size(
-        files,
-        bucket,
-        object,
-        read_length,
-        shard_size,
-        shard_size,
-        checksum_algo,
-        skip_verify_bitrot,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_inline_bitrot_readers_from_refs_with_frame_size(
+fn build_inline_bitrot_readers_from_refs_with_frame_size(
     files: &[&FileInfo],
     bucket: &str,
     object: &str,
@@ -7200,31 +7738,18 @@ async fn build_inline_bitrot_readers_from_refs_with_frame_size(
     frame_size: usize,
     checksum_algo: &HashAlgorithm,
     skip_verify_bitrot: bool,
-) -> disk::error::Result<Vec<Option<InlineBitrotReader>>> {
-    let mut readers = Vec::with_capacity(files.len());
-    for file in files {
-        let reader = if let Some(data) = &file.data {
-            crate::io_support::bitrot::create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-                Some(data.clone()),
-                None,
-                bucket,
-                object,
-                0,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo.clone(),
-                skip_verify_bitrot,
-                false,
-                None,
-            )
-            .await?
-        } else {
-            None
-        };
-        readers.push(reader);
-    }
-    Ok(readers)
+) -> impl std::future::Future<Output = disk::error::Result<Vec<Option<InlineBitrotReader>>>> {
+    build_inline_bitrot_readers_with_frame_size(
+        files.iter().copied(),
+        files.len(),
+        bucket,
+        object,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+    )
 }
 
 /// Resolve the bitrot checksum algorithm for one part, honoring the legacy
@@ -7946,13 +8471,7 @@ fn ensure_delete_commit_locks_held(
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
     {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "delete_object_commit",
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            required: 1,
-            achieved: 0,
-        });
+        return Err(StorageError::namespace_lock_unavailable("delete_object_commit", bucket, object));
     }
 
     Ok(())
@@ -8321,13 +8840,11 @@ impl SetDisks {
                 .is_some_and(NamespaceLockFence::is_lock_lost)
             || bucket_lifecycle_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "decommission_tiered_object_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "decommission_tiered_object_commit",
+                bucket,
+                object,
+            ));
         }
         // Rebuilt tiered metadata starts with index zero, but shuffling validates
         // each source slot before assigning the shuffled index below.
@@ -8680,7 +9197,12 @@ async fn disks_with_all_parts(
         }
 
         if disk_op.is_none() {
-            meta_errs[index] = Some(DiskError::DiskNotFound);
+            // A successful metadata read can be excluded by the normal quorum filter.
+            meta_errs[index] = Some(if scan_mode == HealScanMode::Normal {
+                DiskError::FileCorrupt
+            } else {
+                DiskError::DiskNotFound
+            });
             continue;
         }
 
@@ -8910,13 +9432,26 @@ async fn disks_with_all_parts(
     Ok((data_errs_by_disk, data_errs_by_part))
 }
 
-fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
+fn parse_plain_part_digest(etag: &str) -> Option<[u8; 16]> {
     let trimmed = etag.trim().trim_matches('"');
     if trimmed.len() != 32 || trimmed.contains('-') {
         return None;
     }
-    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
-    decoded.try_into().ok()
+    let mut digest = [0; 16];
+    hex_simd::decode(trimmed.as_bytes(), hex_simd::Out::from_slice(&mut digest)).ok()?;
+    Some(digest)
+}
+
+#[cfg(feature = "test-util")]
+pub static HEAL_READ_TIMEOUT: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-util")]
+pub(crate) fn force_shard_timeout(bucket: &str, slot: usize) -> bool {
+    HEAL_READ_TIMEOUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(target, count)| target == bucket && slot < *count)
 }
 
 async fn verify_deep_unsealed_erasure_parts(
@@ -9029,8 +9564,14 @@ async fn verify_deep_unsealed_erasure_parts(
             }
         }
 
-        let expected_md5 = plain_untransformed.then(|| parse_plain_part_md5_hex(&part.etag)).flatten();
-        let mut md5_hasher = expected_md5.map(|_| Md5::new());
+        let expected_digest = plain_untransformed
+            .then(|| match part.content_digest.as_deref() {
+                Some(local_digest) => parse_plain_part_digest(local_digest),
+                None if read::has_legacy_preserved_etag_marker(latest_meta) => None,
+                None => parse_plain_part_digest(&part.etag),
+            })
+            .flatten();
+        let mut part_hasher = expected_digest.map(|_| coding::erasure::LegacyPartDigest::default());
         let mut saw_exact_quorum = false;
         let mut remaining_shard = shard_file_len;
         let mut remaining_logical = part.size;
@@ -9061,15 +9602,22 @@ async fn verify_deep_unsealed_erasure_parts(
 
             let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
             for (coding_idx, res) in read_results.into_iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                let res =
+                    if matches!(res, Ok(Some(_))) && coding_to_disk[coding_idx].is_some_and(|i| force_shard_timeout(bucket, i)) {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    } else {
+                        res
+                    };
                 match res {
                     Ok(Some(buf)) => {
                         stripe_shards[coding_idx] = Some(buf);
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(error) => {
                         readers[coding_idx] = None;
                         if let Some(disk_idx) = coding_to_disk[coding_idx] {
-                            part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            part_status[disk_idx] = crate::io_support::shard_integrity::deep_read_status(&error);
                         }
                     }
                 }
@@ -9091,11 +9639,11 @@ async fn verify_deep_unsealed_erasure_parts(
                         }
                     }
                     Err(_) => {
-                        // Single-stripe s = k + 1 MD5 tie-breaker when m - 1 drives are offline and 1 shard is swapped.
-                        let mut resolved_via_md5 = None;
+                        // Single-stripe s = k + 1 ETag tie-breaker when m - 1 drives are offline and 1 shard is swapped.
+                        let mut resolved_via_digest = None;
                         if present_count == erasure.data_shards + 1
                             && shard_file_len == want
-                            && let Some(expected_digest) = expected_md5
+                            && let Some(expected_digest) = expected_digest
                         {
                             let present_indices: Vec<usize> = stripe_shards
                                 .iter()
@@ -9106,7 +9654,7 @@ async fn verify_deep_unsealed_erasure_parts(
                                 let mut candidate = stripe_shards.clone();
                                 candidate[drop_idx] = None;
                                 if erasure.decode_data(&mut candidate).is_ok() {
-                                    let mut hasher = Md5::new();
+                                    let mut hasher = coding::erasure::LegacyPartDigest::default();
                                     let mut left = part.size;
                                     for shard in candidate.iter().take(erasure.data_shards).flatten() {
                                         let take = shard.len().min(left);
@@ -9116,18 +9664,17 @@ async fn verify_deep_unsealed_erasure_parts(
                                             break;
                                         }
                                     }
-                                    let digest: [u8; 16] = hasher.finalize().into();
-                                    if digest == expected_digest {
-                                        if resolved_via_md5.is_some() {
-                                            resolved_via_md5 = None;
+                                    if hasher.matches(expected_digest) {
+                                        if resolved_via_digest.is_some() {
+                                            resolved_via_digest = None;
                                             break;
                                         }
-                                        resolved_via_md5 = Some(drop_idx);
+                                        resolved_via_digest = Some(drop_idx);
                                     }
                                 }
                             }
                         }
-                        if let Some(bad_coding_idx) = resolved_via_md5 {
+                        if let Some(bad_coding_idx) = resolved_via_digest {
                             readers[bad_coding_idx] = None;
                             stripe_shards[bad_coding_idx] = None;
                             if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
@@ -9143,7 +9690,7 @@ async fn verify_deep_unsealed_erasure_parts(
                 saw_exact_quorum = true;
             }
 
-            if let Some(hasher) = md5_hasher.as_mut() {
+            if let Some(hasher) = part_hasher.as_mut() {
                 if stripe_shards.iter().take(erasure.data_shards).any(Option::is_none)
                     && erasure.decode_data(&mut stripe_shards).is_err()
                 {
@@ -9176,12 +9723,9 @@ async fn verify_deep_unsealed_erasure_parts(
         if !unrecoverable_corruption
             && remaining_shard == 0
             && saw_exact_quorum
-            && let (Some(hasher), Some(expected_digest)) = (md5_hasher, expected_md5)
+            && let (Some(hasher), Some(expected_digest)) = (part_hasher, expected_digest)
         {
-            let actual_digest: [u8; 16] = hasher.finalize().into();
-            if actual_digest != expected_digest {
-                unrecoverable_corruption = true;
-            }
+            unrecoverable_corruption = !hasher.matches(expected_digest);
         }
 
         if unrecoverable_corruption {

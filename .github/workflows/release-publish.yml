@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       version: ${{ steps.verify.outputs.version }}
+      source_sha: ${{ steps.verify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -235,3 +236,12 @@ jobs:
           path: publication.json
           if-no-files-found: error
           retention-days: 90
+  release-test-reports:
+    needs: [verify, version]
+    if: needs.version.result == 'success' && !contains(needs.verify.outputs.version, '-')
+    uses: ./.github/workflows/release-test-reports.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
+      source_sha: ${{ needs.verify.outputs.source_sha }}
+      manifest_sha256: ${{ inputs.manifest_sha256 }}
+    secrets: inherit

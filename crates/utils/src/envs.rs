@@ -21,60 +21,6 @@ use std::{
 };
 use tracing::warn;
 
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 8-bit type: signed i8
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing fails.
-///
-/// #Returns
-/// - `i8`: The parsed value as i8 if successful, otherwise the default value.
-///
-pub fn get_env_i8(key: &str, default: i8) -> i8 {
-    parse_env_value(key).unwrap_or(default)
-}
-
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 8-bit type: signed i8
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<i8>`: The parsed value as i8 if successful, otherwise None
-///
-pub fn get_env_opt_i8(key: &str) -> Option<i8> {
-    parse_env_value(key)
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 8-bit type: unsigned u8
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing fails.
-///
-/// #Returns
-/// - `u8`: The parsed value as u8 if successful, otherwise the default value.
-///
-pub fn get_env_u8(key: &str, default: u8) -> u8 {
-    parse_env_value(key).unwrap_or(default)
-}
-
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 8-bit type: unsigned u8
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<u8>`: The parsed value as u8 if successful, otherwise None
-///
-pub fn get_env_opt_u8(key: &str) -> Option<u8> {
-    parse_env_value(key)
-}
-
 static WARNED_ENV_MESSAGES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn log_once(key: &str, message: impl FnOnce() -> String) {
@@ -260,21 +206,6 @@ pub fn build_external_env_compat_report() -> ExternalEnvCompatReport {
     build_external_env_compat_report_from_entries(env::vars())
 }
 
-fn parse_env_value<T>(key: &str) -> Option<T>
-where
-    T: std::str::FromStr,
-{
-    let (used_key, value) = resolve_env_with_aliases(key, &[])?;
-    value
-        .parse::<T>()
-        .map_err(|_| {
-            log_once(&format!("env_invalid_value:{used_key}"), || {
-                format!("Invalid {} value for {used_key}. Treating as unset.", type_name::<T>())
-            });
-        })
-        .ok()
-}
-
 pub fn get_env_str_with_aliases(key: &str, deprecated: &[&str], default: &str) -> String {
     resolve_env_with_aliases(key, deprecated).map_or_else(|| default.to_string(), |(_, value)| value)
 }
@@ -297,83 +228,6 @@ pub fn get_env_bool_with_aliases(key: &str, deprecated: &[&str], default: bool) 
     })
 }
 
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 16-bit type: signed i16
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing fails.
-///
-/// #Returns
-/// - `i16`: The parsed value as i16 if successful, otherwise the default value.
-///
-pub fn get_env_i16(key: &str, default: i16) -> i16 {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 16-bit type: signed i16
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<i16>`: The parsed value as i16 if successful, otherwise None
-///
-pub fn get_env_opt_i16(key: &str) -> Option<i16> {
-    parse_env_value(key)
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 16-bit type: unsigned u16
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing fails.
-///
-/// #Returns
-/// - `u16`: The parsed value as u16 if successful, otherwise the default value.
-///
-pub fn get_env_u16(key: &str, default: u16) -> u16 {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 16-bit type: unsigned u16
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<u16>`: The parsed value as u16 if successful, otherwise None
-///
-pub fn get_env_u16_opt(key: &str) -> Option<u16> {
-    parse_env_value(key)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 16-bit type: unsigned u16
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<u16>`: The parsed value as u16 if successful, otherwise None
-///
-pub fn get_env_opt_u16(key: &str) -> Option<u16> {
-    get_env_u16_opt(key)
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 32-bit type: signed i32
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `i32`: The parsed value as i32 if successful, otherwise the default value.
-///
-pub fn get_env_i32(key: &str, default: i32) -> i32 {
-    parse_env_value(key).unwrap_or(default)
-}
-
 /// Retrieve an i32 environment variable with deprecated aliases and a default fallback.
 ///
 /// Canonical `key` takes precedence over deprecated aliases when both are present.
@@ -390,92 +244,6 @@ pub fn get_env_i32_with_aliases(key: &str, deprecated: &[&str], default: i32) ->
     })
 }
 
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 32-bit type: signed i32
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<i32>`: The parsed value as i32 if successful, otherwise None
-///
-pub fn get_env_opt_i32(key: &str) -> Option<i32> {
-    parse_env_value(key)
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-/// 32-bit type: unsigned u32
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing fails.
-///
-/// #Returns
-/// - `u32`: The parsed value as u32 if successful, otherwise the default value.
-///
-pub fn get_env_u32(key: &str, default: u32) -> u32 {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-/// 32-bit type: unsigned u32
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<u32>`: The parsed value as u32 if successful, otherwise None
-///
-pub fn get_env_opt_u32(key: &str) -> Option<u32> {
-    parse_env_value(key)
-}
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing
-///
-/// #Returns
-/// - `f32`: The parsed value as f32 if successful, otherwise the default value
-///
-pub fn get_env_f32(key: &str, default: f32) -> f32 {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<f32>`: The parsed value as f32 if successful, otherwise None
-///
-pub fn get_env_opt_f32(key: &str) -> Option<f32> {
-    parse_env_value(key)
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing
-///
-/// #Returns
-/// - `i64`: The parsed value as i64 if successful, otherwise the default value
-///
-pub fn get_env_i64(key: &str, default: i64) -> i64 {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<i64>`: The parsed value as i64 if successful, otherwise None
-///
-pub fn get_env_opt_i64(key: &str) -> Option<i64> {
-    parse_env_value(key)
-}
-
 /// Retrieve an environment variable as a specific type, returning Option<Option<i64>> if not set or parsing fails.
 ///
 /// #Parameters
@@ -486,19 +254,6 @@ pub fn get_env_opt_i64(key: &str) -> Option<i64> {
 ///
 pub fn get_env_opt_opt_i64(key: &str) -> Option<Option<i64>> {
     resolve_env_with_aliases(key, &[]).map(|(_, value)| value.parse().ok())
-}
-
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing
-///
-/// #Returns
-/// - `u64`: The parsed value as u64 if successful, otherwise the default value.
-///
-pub fn get_env_u64(key: &str, default: u64) -> u64 {
-    parse_env_value(key).unwrap_or(default)
 }
 
 /// Retrieve an environment variable as an unsigned 64-bit integer, returning `None` if not set or parsing fails.
@@ -521,18 +276,6 @@ pub fn get_env_opt_u64_with_aliases(key: &str, deprecated: &[&str]) -> Option<u6
             });
         })
         .ok()
-}
-
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<u64>`: The parsed value as u64 if successful, otherwise None
-///
-pub fn get_env_opt_u64(key: &str) -> Option<u64> {
-    parse_env_value(key)
 }
 
 /// Outcome of reading and parsing an environment variable.
@@ -578,65 +321,43 @@ where
     }
 }
 
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing
-///
-/// #Returns
-/// - `f64`: The parsed value as f64 if successful, otherwise the default value.
-///
-pub fn get_env_f64(key: &str, default: f64) -> f64 {
-    parse_env_value(key).unwrap_or(default)
+fn parse_env_value<T: std::str::FromStr>(key: &str) -> Option<T> {
+    match get_env_parse_outcome(key) {
+        EnvParseOutcome::Parsed(value) => Some(value),
+        EnvParseOutcome::Absent | EnvParseOutcome::Invalid => None,
+    }
 }
 
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<f64>`: The parsed value as f64 if successful, otherwise None
-///
-pub fn get_env_opt_f64(key: &str) -> Option<f64> {
-    parse_env_value(key)
+macro_rules! numeric_env_getters {
+    ($($number:ty => $get:ident, $($optional:ident),+;)+) => {
+        $(
+            #[doc = concat!("Read `key` as `", stringify!($number), "`, returning `default` if missing or invalid.")]
+            pub fn $get(key: &str, default: $number) -> $number {
+                parse_env_value(key).unwrap_or(default)
+            }
+
+            $(
+                #[doc = concat!("Read `key` as `", stringify!($number), "`, returning `None` if missing or invalid.")]
+                pub fn $optional(key: &str) -> Option<$number> {
+                    parse_env_value(key)
+                }
+            )+
+        )+
+    };
 }
 
-/// Retrieve an environment variable as a specific type, with a default value if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-/// - `default`: The default value to return if the environment variable is not set or parsing
-///
-/// #Returns
-/// - `usize`: The parsed value as usize if successful, otherwise the default value.
-///
-pub fn get_env_usize(key: &str, default: usize) -> usize {
-    parse_env_value(key).unwrap_or(default)
-}
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<usize>`: The parsed value as usize if successful, otherwise None
-///
-pub fn get_env_usize_opt(key: &str) -> Option<usize> {
-    parse_env_value(key)
-}
-
-/// Retrieve an environment variable as a specific type, returning None if not set or parsing fails.
-///
-/// #Parameters
-/// - `key`: The environment variable key to look up.
-///
-/// #Returns
-/// - `Option<usize>`: The parsed value as usize if successful, otherwise None
-///
-pub fn get_env_opt_usize(key: &str) -> Option<usize> {
-    get_env_usize_opt(key)
+numeric_env_getters! {
+    i8 => get_env_i8, get_env_opt_i8;
+    u8 => get_env_u8, get_env_opt_u8;
+    i16 => get_env_i16, get_env_opt_i16;
+    u16 => get_env_u16, get_env_opt_u16, get_env_u16_opt;
+    i32 => get_env_i32, get_env_opt_i32;
+    u32 => get_env_u32, get_env_opt_u32;
+    i64 => get_env_i64, get_env_opt_i64;
+    u64 => get_env_u64, get_env_opt_u64;
+    f32 => get_env_f32, get_env_opt_f32;
+    f64 => get_env_f64, get_env_opt_f64;
+    usize => get_env_usize, get_env_opt_usize, get_env_usize_opt;
 }
 
 /// Retrieve an environment variable as a String, with a default value if not set.

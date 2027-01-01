@@ -33,6 +33,7 @@ use rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities;
 use std::borrow::Borrow;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
 #[derive(Default)]
@@ -87,6 +88,7 @@ struct KmsReloadPeer {
 /// Late-bound, per-server handle to the application context.
 pub struct ServerContextSlot {
     pub(crate) text_build_requests: Arc<rustfs_table_catalog::VectorTextBuildRequests>,
+    vector_worker: ArcSwapOption<VectorWorker>,
     // Prove Send and Sync for the storage graph once at construction. Otherwise
     // rustc repeats that work for each handler future carrying a request.
     bindings: Box<dyn Borrow<ServerBindings> + Send + Sync>,
@@ -131,7 +133,44 @@ impl rustfs_table_catalog::CatalogServerContext for ServerContextSlot {
     }
 }
 
+struct VectorWorker {
+    stopping: CancellationToken,
+    finished: CancellationToken,
+}
+
 impl ServerContextSlot {
+    pub(crate) const VECTOR_WORKER_HEADER: &'static str = "x-rustfs-vector-worker";
+
+    /// Keep reporting this server's worker until its owner has joined all claimed work.
+    pub(crate) fn track_vector_worker(&self, stopping: &CancellationToken) -> DropGuard {
+        let finished = CancellationToken::new();
+        self.vector_worker.store(Some(Arc::new(VectorWorker {
+            stopping: stopping.clone(),
+            finished: finished.clone(),
+        })));
+        finished.drop_guard()
+    }
+
+    pub(crate) fn vector_worker_status(&self) -> Option<&'static str> {
+        let worker = self.vector_worker.load();
+        let worker = worker.as_ref()?;
+        if worker.finished.is_cancelled() {
+            None
+        } else if worker.stopping.is_cancelled() {
+            Some("draining")
+        } else {
+            Some("running")
+        }
+    }
+
+    pub(crate) async fn wait_for_stopping_vector_worker(&self) {
+        if let Some(worker) = self.vector_worker.load_full()
+            && worker.stopping.is_cancelled()
+        {
+            worker.finished.cancelled().await;
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::default()
     }
@@ -139,6 +178,7 @@ impl ServerContextSlot {
     fn with_bindings(bindings: ServerBindings) -> Self {
         Self {
             text_build_requests: Arc::default(),
+            vector_worker: ArcSwapOption::empty(),
             bindings: Box::new(bindings),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
             admin_v5_peer_capabilities: OnceLock::new(),

@@ -15,17 +15,17 @@
 //! Startup / configuration / TLS rules.
 
 use super::super::model::{Rule, Severity::*};
-use super::{all, any, base, contains, field, prefix, strings};
+use super::{Category, all, any, contains, field, prefix, strings};
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("startup");
     vec![
         Rule {
             evidence_fields: strings(["host"]),
             anchors: strings(["startup_endpoint_dns_failed", "Startup endpoint DNS resolution failed"]),
-            ..base(
+            ..category.rule(
                 "endpoint-resolve-failed",
                 P1Unavailable,
-                "startup",
                 "启动期端点主机名解析失败",
                 any([
                     field("event", "startup_endpoint_dns_failed"),
@@ -38,10 +38,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["Console and endpoint should use different ports"]),
-            ..base(
+            ..category.rule(
                 "listen-config-invalid",
                 P1Unavailable,
-                "startup",
                 "监听地址/端口配置错误",
                 any([
                     contains("Invalid endpoint port"),
@@ -60,10 +59,9 @@ pub(super) fn rules() -> Vec<Rule> {
                 "server_config_decrypt_failed",
                 "server config is corrupt after heal",
             ]),
-            ..base(
+            ..category.rule(
                 "server-config-corrupt",
                 P1Unavailable,
-                "startup",
                 "持久化服务配置损坏或解密失败",
                 any([
                     field("event", "server_config_decode_failed"),
@@ -79,10 +77,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["unable to load the certificate for"]),
-            ..base(
+            ..category.rule(
                 "tls-cert-load-failed",
                 P1Unavailable,
-                "startup",
                 "TLS 证书加载失败",
                 any([
                     prefix("unable to load the certificate for"),
@@ -94,10 +91,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["client_cert and client_key must be specified as a pair"]),
-            ..base(
+            ..category.rule(
                 "tls-config-invalid",
                 P2Degraded,
-                "startup",
                 "TLS 目标配置组合非法",
                 any([
                     contains("client_cert and client_key must be specified as a pair"),
@@ -110,10 +106,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["Global server configuration not loaded"]),
-            ..base(
+            ..category.rule(
                 "subsystem-init-order",
                 P1Unavailable,
-                "startup",
                 "全局配置未加载导致子系统初始化失败",
                 any([
                     contains("Global server configuration not loaded"),
@@ -125,10 +120,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["[FATAL] "]),
-            ..base(
+            ..category.rule(
                 "startup-fatal",
                 P1Unavailable,
-                "startup",
                 "进程启动期致命错误",
                 prefix("[FATAL]"),
                 "进程启动期致命错误(observability/预检失败),进程未能起来。",
@@ -138,10 +132,9 @@ pub(super) fn rules() -> Vec<Rule> {
         Rule {
             evidence_fields: strings(["error"]),
             anchors: strings(["server_runtime_failed"]),
-            ..base(
+            ..category.rule(
                 "runtime-failed",
                 P1Unavailable,
-                "startup",
                 "服务运行时整体退出",
                 any([field("event", "server_runtime_failed"), contains("Server runtime failed")]),
                 "服务运行时整体退出。",

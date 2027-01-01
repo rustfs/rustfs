@@ -128,6 +128,10 @@ pub const ENV_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: &str =
 pub const DEFAULT_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 86_400;
 pub const ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED: &str = "RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED";
+/// Set once every serving node runs a release whose table-bucket enablement drains node-local
+/// ordinary-bucket write gates. Until then, ordinary-bucket writes keep taking the table-bucket
+/// publication fence, because an older node's enablement waits only for writes holding it.
+pub const ENV_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED: &str = "RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED";
 pub const TABLE_CATALOG_BACKING_OBJECT: &str = "object";
 pub const TABLE_RESERVED_PREFIX: &str = BUCKET_TABLE_RESERVED_PREFIX;
 const WAREHOUSE_ROOT: &str = "warehouses";
@@ -335,9 +339,7 @@ fn catalog_list_cursor<'a>(cursor: Option<&'a str>, prefix: &str) -> TableCatalo
             cursor
                 .strip_prefix(prefix)
                 .filter(|cursor| !cursor.is_empty())
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("page cursor does not match the active table catalog backing".to_string())
-                })
+                .ok_or_else(|| error::invalid("page cursor does not match the active table catalog backing"))
         })
         .transpose()
 }

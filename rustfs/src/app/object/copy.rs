@@ -693,6 +693,30 @@ impl DefaultObjectUsecase {
             dst_opts.write_completion = crate::app::storage_api::object_usecase::WriteCompletion::TailDrained;
         }
         dst_opts.expected_current_version_id = expected_current_version_id.clone();
+        if let Some(expected) = envelope.transfer_destination_revision {
+            // Historical restores may replace a delete marker or a suspended
+            // bucket's null head. Check the actual head under the same write
+            // lock that remains held through the destination commit.
+            if src_bucket != bucket || src_key != key || version_id.is_none() || dest_version_id.is_some() {
+                return Err(s3_error!(InvalidRequest));
+            }
+            let guard = _self_copy_lock_guard.as_ref().ok_or_else(|| s3_error!(InvalidRequest))?;
+            let mut head_opts = ObjectOptions {
+                expected_bucket_incarnation_id: Some(current_destination_incarnation_id),
+                versioned: dst_opts.versioned,
+                version_suspended: dst_opts.version_suspended,
+                ..Default::default()
+            };
+            head_opts.add_write_commit_guard(guard);
+            let head = match store.get_object_info_for_delete(&bucket, &key, &head_opts).await {
+                Ok(head) => head,
+                Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => return Err(s3_error!(PreconditionFailed)),
+                Err(err) => return Err(ApiError::from(err).into()),
+            };
+            if head.deletion_revision(current_destination_incarnation_id) != Some(expected) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+        }
 
         let copy_prelookup_required = self_copy_lock
             || expected_current_version_id.is_some()
@@ -865,6 +889,7 @@ impl DefaultObjectUsecase {
         let rewrites_preserved_version =
             !dst_opts.versioned && !same_explicit_version && src_info.version_id.is_some_and(|version_id| !version_id.is_nil());
         if cp_src_dst_same
+            && envelope.transfer_destination_revision.is_none()
             && src_info.transitioned_object.tier.is_empty()
             && !copy_changes_encryption
             && !rewrites_preserved_version
@@ -945,6 +970,8 @@ impl DefaultObjectUsecase {
             user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), effective_tags.clone());
         }
         src_info.user_tags = Arc::new(effective_tags);
+        envelope.apply_admin_publication(&mut user_defined);
+        dst_opts.admin_publication_id = envelope.admin_publication_id;
         if replaces_tags {
             src_info.explicit_tag_clear = false;
             dst_opts.replace_object_tags = true;

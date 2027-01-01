@@ -54,9 +54,9 @@
 use super::account::validate_account_access;
 use super::container::ContainerMapper;
 use super::object::{ObjectKeyMapper, head_object};
-use super::resolve_swift_object_store_handle;
 use super::storage_api::container::{BucketOperations as _, BucketOptions};
 use super::storage_api::error::is_swift_bucket_not_found;
+use super::storage_api::require_object_store;
 use super::storage_api::versioning::ListOperations as _;
 use super::{SwiftError, SwiftResult};
 use rustfs_credentials::Credentials;
@@ -477,9 +477,7 @@ pub async fn list_object_versions(
     let archive_bucket = mapper.swift_to_s3_bucket(archive_container, &project_id);
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify the archive container exists before listing. List backends may
     // collapse an absent bucket into an empty page, which would make restore

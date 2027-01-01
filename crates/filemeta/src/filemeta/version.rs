@@ -634,6 +634,15 @@ impl FileMetaShallowVersion {
     pub fn into_fileinfo(&self, volume: &str, path: &str, all_parts: bool) -> Result<FileInfo> {
         FileMetaVersion::decode_fileinfo_from_slice(self.meta.as_slice(), volume, path, all_parts, true)
     }
+
+    /// Decode all parts as for an ordinary GET. A malformed optional checksum
+    /// sidecar does not make the underlying object unreadable.
+    ///
+    /// # Errors
+    /// Returns a decoding error if the required version metadata is corrupt.
+    pub fn file_info_for_read(&self, volume: &str, path: &str) -> Result<FileInfo> {
+        FileMetaVersion::decode_fileinfo_from_slice(&self.meta, volume, path, true, false)
+    }
 }
 
 impl TryFrom<FileMetaVersion> for FileMetaShallowVersion {
@@ -1370,6 +1379,7 @@ impl<'a> BorrowedMetaObject<'a> {
                             error: None,
                             integrity: None,
                             encrypted_etag: false,
+                            content_digest: None,
                         });
                     }
                 }
@@ -2682,6 +2692,7 @@ impl From<MetaObjectV1Part> for ObjectPartInfo {
             error: value.error,
             integrity: None,
             encrypted_etag: false,
+            content_digest: None,
         }
     }
 }
@@ -3520,6 +3531,9 @@ impl MetaObject {
                     file_info.parts[i].integrity = Some(commitment);
                 }
             }
+        }
+        if !file_info.parts.is_empty() {
+            file_info.hydrate_part_content_digest()?;
         }
         Ok(file_info)
     }

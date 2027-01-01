@@ -19,209 +19,24 @@ use crate::storage::storage_api::rpc_consumer::node_service::{get_local_server_p
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use rustfs_madmin::health::{
-    get_cpus, get_mem_info, get_os_info, get_partitions, get_proc_info, get_sys_config, get_sys_errors, get_sys_services,
-};
-use rustfs_madmin::net::get_net_info;
 use rustfs_protos::proto_gen::node_service::*;
+use serde::Serialize;
 use tonic::{Request, Response, Status};
 
+// A serialization failure is part of the RPC payload. The transport still returns a response.
+pub(super) fn encode_info(info: &impl Serialize) -> (bool, Bytes, Option<String>) {
+    match encode_msgpack_map(info) {
+        Ok(bytes) => (true, bytes.into(), None),
+        Err(error) => (false, Bytes::new(), Some(error.to_string())),
+    }
+}
+
+pub(super) async fn collect_local_info<T: Serialize>(collect: impl FnOnce(&str) -> T) -> (bool, Bytes, Option<String>) {
+    let addr = runtime_sources::current_local_node_name().await;
+    encode_info(&collect(&addr))
+}
+
 impl NodeService {
-    pub(super) fn handle_get_proc_info<'a>(
-        &'a self,
-        _request: Request<GetProcInfoRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetProcInfoResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_proc_info(&addr);
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetProcInfoResponse {
-                    success: true,
-                    proc_info: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetProcInfoResponse {
-                    success: false,
-                    proc_info: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_mem_info<'a>(
-        &'a self,
-        _request: Request<GetMemInfoRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetMemInfoResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_mem_info(&addr);
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetMemInfoResponse {
-                    success: true,
-                    mem_info: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetMemInfoResponse {
-                    success: false,
-                    mem_info: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_sys_errors<'a>(
-        &'a self,
-        _request: Request<GetSysErrorsRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetSysErrorsResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_sys_errors(&addr);
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetSysErrorsResponse {
-                    success: true,
-                    sys_errors: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetSysErrorsResponse {
-                    success: false,
-                    sys_errors: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_sys_config<'a>(
-        &'a self,
-        _request: Request<GetSysConfigRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetSysConfigResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_sys_config(&addr);
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetSysConfigResponse {
-                    success: true,
-                    sys_config: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetSysConfigResponse {
-                    success: false,
-                    sys_config: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_se_linux_info<'a>(
-        &'a self,
-        _request: Request<GetSeLinuxInfoRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetSeLinuxInfoResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_sys_services(&addr);
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetSeLinuxInfoResponse {
-                    success: true,
-                    sys_services: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetSeLinuxInfoResponse {
-                    success: false,
-                    sys_services: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_os_info<'a>(
-        &'a self,
-        _request: Request<GetOsInfoRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetOsInfoResponse>, Status>> {
-        Box::pin(async move {
-            let os_info = get_os_info();
-            match encode_msgpack_map(&os_info) {
-                Ok(buf) => Ok(Response::new(GetOsInfoResponse {
-                    success: true,
-                    os_info: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetOsInfoResponse {
-                    success: false,
-                    os_info: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_partitions<'a>(
-        &'a self,
-        _request: Request<GetPartitionsRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetPartitionsResponse>, Status>> {
-        Box::pin(async move {
-            let partitions = get_partitions();
-            match encode_msgpack_map(&partitions) {
-                Ok(buf) => Ok(Response::new(GetPartitionsResponse {
-                    success: true,
-                    partitions: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetPartitionsResponse {
-                    success: false,
-                    partitions: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_net_info<'a>(
-        &'a self,
-        _request: Request<GetNetInfoRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetNetInfoResponse>, Status>> {
-        Box::pin(async move {
-            let addr = runtime_sources::current_local_node_name().await;
-            let info = get_net_info(&addr, "");
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetNetInfoResponse {
-                    success: true,
-                    net_info: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetNetInfoResponse {
-                    success: false,
-                    net_info: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
-    pub(super) fn handle_get_cpus<'a>(
-        &'a self,
-        _request: Request<GetCpusRequest>,
-    ) -> BoxFuture<'a, Result<Response<GetCpusResponse>, Status>> {
-        Box::pin(async move {
-            let info = get_cpus();
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(GetCpusResponse {
-                    success: true,
-                    cpus: buf.into(),
-                    error_info: None,
-                })),
-                Err(err) => Ok(Response::new(GetCpusResponse {
-                    success: false,
-                    cpus: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                })),
-            }
-        })
-    }
-
     pub(super) fn handle_server_info<'a>(
         &'a self,
         request: Request<ServerInfoRequest>,
@@ -246,20 +61,13 @@ impl NodeService {
                 }));
             }
             let info = get_local_server_property().await;
-            match encode_msgpack_map(&info) {
-                Ok(buf) => Ok(Response::new(ServerInfoResponse {
-                    success: true,
-                    server_properties: buf.into(),
-                    error_info: None,
-                    admin_v5_capabilities: None,
-                })),
-                Err(err) => Ok(Response::new(ServerInfoResponse {
-                    success: false,
-                    server_properties: Bytes::new(),
-                    error_info: Some(err.to_string()),
-                    admin_v5_capabilities: None,
-                })),
-            }
+            let (success, server_properties, error_info) = encode_info(&info);
+            Ok(Response::new(ServerInfoResponse {
+                success,
+                server_properties,
+                error_info,
+                admin_v5_capabilities: None,
+            }))
         })
     }
 
@@ -288,19 +96,12 @@ where
 {
     Box::pin(async move {
         let info = store.local_storage_info_with_metrics(request.metrics).await;
-        match encode_msgpack_map(&info) {
-            Ok(buf) => LocalStorageInfoResponse {
-                error_code: None,
-                success: true,
-                storage_info: buf.into(),
-                error_info: None,
-            },
-            Err(err) => LocalStorageInfoResponse {
-                error_code: None,
-                success: false,
-                storage_info: Bytes::new(),
-                error_info: Some(err.to_string()),
-            },
+        let (success, storage_info, error_info) = encode_info(&info);
+        LocalStorageInfoResponse {
+            error_code: None,
+            success,
+            storage_info,
+            error_info,
         }
     })
 }

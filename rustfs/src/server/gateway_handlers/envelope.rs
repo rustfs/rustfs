@@ -157,6 +157,13 @@ impl RequestEnvelope {
         if context.operation() == "PostObject" {
             envelope.mark_gateway_post();
         }
+        #[cfg(test)]
+        if let Some(hooks) = transport
+            .get::<crate::app::storage_api::test::sse::TestAuthorizationHooks>()
+            .cloned()
+        {
+            envelope.install_test_authorization_hooks(hooks);
+        }
         Ok(envelope)
     }
 }

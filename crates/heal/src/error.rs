@@ -297,6 +297,7 @@ pub(crate) fn classify_storage_error(error: &EcstoreError) -> HealErrorClass {
         EcstoreError::Timeout => HealErrorClass::LockContention,
         EcstoreError::DiskNotFound
         | EcstoreError::VolumeNotFound
+        | EcstoreError::DiskOngoingReq
         | EcstoreError::FaultyDisk
         | EcstoreError::FaultyRemoteDisk
         | EcstoreError::TooManyOpenFiles
@@ -324,6 +325,7 @@ pub(crate) fn classify_disk_error(error: &DiskError) -> HealErrorClass {
         DiskError::Timeout => HealErrorClass::LockContention,
         DiskError::DiskNotFound
         | DiskError::VolumeNotFound
+        | DiskError::DiskOngoingReq
         | DiskError::ErasureReadQuorum
         | DiskError::ErasureWriteQuorum
         | DiskError::SourceStalled
@@ -1149,6 +1151,19 @@ mod tests {
             "Failed to heal object bucket/Object not found: b/o: access denied",
         ] {
             assert_eq!(classify_error_display(message), None, "{message}");
+        }
+    }
+
+    #[test]
+    fn disk_ongoing_req_is_a_retryable_fence_loss() {
+        for error in [
+            Error::Storage(EcstoreError::DiskOngoingReq),
+            Error::Disk(DiskError::DiskOngoingReq),
+        ] {
+            assert!(
+                error.is_recoverable_object_heal(),
+                "lost commit fence and busy disk must stay retryable: {error:?}"
+            );
         }
     }
 

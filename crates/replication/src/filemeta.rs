@@ -1074,34 +1074,7 @@ impl ReplicationWorkerOperation for ReplicateObjectInfo {
     }
 
     fn to_mrf_entry(&self) -> MrfReplicateEntry {
-        MrfReplicateEntry {
-            bucket: self.bucket.clone(),
-            object: self.name.clone(),
-            version_id: self.version_id,
-            retry_count: retry_count_to_mrf(self.retry_count),
-            size: self.size,
-            op: match self.op_type {
-                ReplicationType::Metadata => MrfOpKind::Metadata,
-                ReplicationType::Heal => MrfOpKind::Heal,
-                ReplicationType::ExistingObject => MrfOpKind::ExistingObject,
-                _ => MrfOpKind::Object,
-            },
-            force_delete: false,
-            delete_marker_version_id: None,
-            delete_marker: false,
-            delete_marker_mtime: None,
-            target_arns: self.admitted_target_arns(),
-            carried_target_statuses: self.carried_target_statuses.clone(),
-            carried_target_version_ledger: self.carried_target_version_ledger.clone(),
-            carried_resync_stamps: self.carried_resync_stamps.clone(),
-            carried_expired_retention_rejections: self.carried_expired_retention_rejections.clone(),
-            carried_expected_target_statuses: self.carried_expected_target_statuses.clone(),
-            carried_expected_resync_stamps: self.carried_expected_resync_stamps.clone(),
-            carried_expected_target_version_ledger: self.carried_expected_target_version_ledger.clone(),
-            carried_expected_expired_retention_rejections: self.carried_expected_expired_retention_rejections.clone(),
-            carried_replication_generation: self.has_carried_writeback().then(|| self.replication_generation.clone()),
-            ..Default::default()
-        }
+        ReplicateObjectInfo::to_mrf_entry(self)
     }
 
     fn get_bucket(&self) -> &str {

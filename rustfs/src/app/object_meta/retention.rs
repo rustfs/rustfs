@@ -64,6 +64,21 @@ impl ObjectMetaUsecase {
         version_id: Option<String>,
         retention: Option<RequestedObjectLockRetention>,
     ) -> S3Result<PutObjectRetentionOutput> {
+        self.commit_object_retention(envelope, bucket, key, version_id, retention)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    /// Return the committed metadata as well as the S3 response. A separate
+    /// HEAD could observe a different version before the caller records it.
+    pub(crate) async fn commit_object_retention(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: &str,
+        key: &str,
+        version_id: Option<String>,
+        retention: Option<RequestedObjectLockRetention>,
+    ) -> S3Result<(PutObjectRetentionOutput, super::ObjectInfo)> {
         let helper = OperationHelper::from_view(
             &envelope.audit_view(),
             EventName::ObjectCreatedPutRetention,
@@ -152,11 +167,16 @@ impl ObjectMetaUsecase {
         };
 
         let mut eval_metadata = parse_object_lock_retention_native(retention)?;
+        if let Some(attempt) = envelope.admin_publication_id.filter(|id| !id.is_nil()) {
+            insert_str(&mut eval_metadata, "admin-protection-id", attempt.to_string());
+        }
         if dsc.replicate_any() {
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
         }
+        opts.expected_protection_revision = envelope.admin_protection_revision;
+        opts.admin_publication_id = envelope.admin_publication_id;
         opts.eval_metadata = Some(eval_metadata);
 
         let commit = store.put_object_metadata(bucket, key, &opts);
@@ -187,7 +207,7 @@ impl ObjectMetaUsecase {
         };
 
         let version_id = version_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let helper = helper.object(object_info).version_id(version_id);
+        let helper = helper.object(object_info.clone()).version_id(version_id);
 
         let result = Ok(output);
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
@@ -196,7 +216,7 @@ impl ObjectMetaUsecase {
             key,
             rustfs_scanner::SegmentInvalidationProducerIdentity::ObjectMetadata,
         );
-        result
+        result.map(|output| (output, object_info))
     }
 
     /// The retention of the object `input` names.

@@ -290,6 +290,34 @@ impl InlineData {
         Ok(fallback)
     }
 
+    /// Find a recoverable slice even when a later inline entry is truncated.
+    /// A complete entry parsed before the damage still proves an intact sibling.
+    pub(crate) fn recoverable_slice_in_raw<'a>(raw: &'a [u8], key: &str, fallback_key: Option<&str>) -> Option<&'a [u8]> {
+        if raw.is_empty() || raw[0] == 0 || raw[0] > INLINE_DATA_VER {
+            return None;
+        }
+
+        let buf = &raw[1..];
+        let mut cur = Cursor::new(buf);
+        let mut fields_len = rmp::decode::read_map_len(&mut cur).ok()?;
+        let mut fallback = None;
+
+        while fields_len > 0 {
+            fields_len -= 1;
+            let Ok((field, value)) = Self::read_entry_slice(buf, &mut cur, false) else {
+                break;
+            };
+            if field == key {
+                return Some(value);
+            }
+            if fallback.is_none() && fallback_key == Some(field) {
+                fallback = Some(value);
+            }
+        }
+
+        fallback
+    }
+
     pub(crate) fn find_in_slice(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>> {
         Ok(Self::find_slice_in_raw(raw, key, None)?.map(<[u8]>::to_vec))
     }

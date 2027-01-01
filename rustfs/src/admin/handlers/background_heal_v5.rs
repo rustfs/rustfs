@@ -37,6 +37,8 @@ struct BackgroundHeal {
     #[serde(skip_serializing_if = "Option::is_none")]
     active_tasks: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    active_admin_tasks: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     retrying_tasks: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     read_repair_count: Option<String>,
@@ -99,6 +101,7 @@ impl From<ClusterHealStatusSnapshot> for BackgroundHeal {
             },
             queue_length: counts_known.then(|| ops.queue_length.to_string()),
             active_tasks: counts_known.then(|| ops.active_tasks.to_string()),
+            active_admin_tasks: counts_known.then(|| ops.active_by_source.admin.to_string()),
             retrying_tasks: counts_known.then(|| ops.retrying_tasks.to_string()),
             read_repair_count: read_repair_count.filter(|_| counts_known).map(|count| count.to_string()),
             healed_items,
@@ -215,6 +218,11 @@ mod tests {
 
     #[test]
     fn partial_coverage_preserves_observed_activity_without_claiming_cluster_totals() {
+        let mut active = idle();
+        active.operations.active_tasks = 2;
+        active.operations.active_by_source.admin = 1;
+        active.operations.active_by_source.read_repair = 1;
+        assert_eq!(complete(vec![active])["activeAdminTasks"], "1");
         for (active_tasks, state) in [(0, "DEGRADED"), (1, "ACTIVE")] {
             let mut local = idle().with_completed_healed_objects(5);
             local.operations.active_tasks = active_tasks;
@@ -250,6 +258,7 @@ mod tests {
                 for absent in [
                     "queueLength",
                     "activeTasks",
+                    "activeAdminTasks",
                     "retryingTasks",
                     "readRepairCount",
                     "healedItems",

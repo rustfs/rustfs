@@ -15,17 +15,16 @@
 //! Self-heal rules.
 
 use super::super::model::{Rule, Severity::*};
-use super::{all, any, base, contains, field, prefix, strings};
+use super::{Category, all, any, contains, field, prefix, strings};
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("heal");
     vec![
         Rule {
             evidence_fields: strings(["bucket", "object"]),
-            anchors: strings(["has no data_dir, cannot heal object data"]),
-            ..base(
+            ..category.rule(
                 "heal-no-datadir",
                 P0DataRisk,
-                "heal",
                 "元数据缺 data_dir,对象数据无法自愈",
                 contains("has no data_dir, cannot heal object data"),
                 "最新元数据缺 data_dir,对象数据无法自愈,存在数据不可恢复风险。",
@@ -42,10 +41,9 @@ pub(super) fn rules() -> Vec<Rule> {
                 "error",
             ]),
             anchors: strings(["Set disk object heal writer failures"]),
-            ..base(
+            ..category.rule(
                 "heal-all-writes-failed",
                 P0DataRisk,
-                "heal",
                 "所有自愈目标不可写",
                 any([
                     contains("all drives had write errors, unable to heal"),
@@ -59,37 +57,27 @@ pub(super) fn rules() -> Vec<Rule> {
                 "先解决容量/盘故障 finding,再重跑 heal。",
             )
         },
+        category.rule(
+            "heal-rename-failed",
+            P1Unavailable,
+            "heal 数据落位失败",
+            contains("heal rename incomplete"),
+            "heal 数据落位(rename)未在全部目标盘完成。",
+            "检查失败目标盘的写权限与空间,修复后重跑 heal。",
+        ),
+        category.rule(
+            "heal-xlmeta-regen-failed",
+            P1Unavailable,
+            "可恢复 xl.meta 重建失败",
+            contains("failed to regenerate recoverable xl.meta"),
+            "可恢复 xl.meta 重建失败。",
+            "收集对象路径上报;检查该盘可写性。",
+        ),
         Rule {
-            anchors: strings(["heal rename incomplete"]),
-            ..base(
-                "heal-rename-failed",
-                P1Unavailable,
-                "heal",
-                "heal 数据落位失败",
-                contains("heal rename incomplete"),
-                "heal 数据落位(rename)未在全部目标盘完成。",
-                "检查失败目标盘的写权限与空间,修复后重跑 heal。",
-            )
-        },
-        Rule {
-            anchors: strings(["failed to regenerate recoverable xl.meta"]),
-            ..base(
-                "heal-xlmeta-regen-failed",
-                P1Unavailable,
-                "heal",
-                "可恢复 xl.meta 重建失败",
-                contains("failed to regenerate recoverable xl.meta"),
-                "可恢复 xl.meta 重建失败。",
-                "收集对象路径上报;检查该盘可写性。",
-            )
-        },
-        Rule {
-            anchors: strings(["create_bitrot_writer"]),
             min_count: 3,
-            ..base(
+            ..category.rule(
                 "heal-writer-create-failed",
                 P2Degraded,
-                "heal",
                 "heal 写入器创建失败",
                 contains("create_bitrot_writer"),
                 "heal 写入器创建失败并跳过部分盘。",
@@ -98,10 +86,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["orphan data-dir reclaim failed"]),
-            ..base(
+            ..category.rule(
                 "heal-orphan-reclaim-failed",
                 P3ClientSide,
-                "heal",
                 "孤儿数据目录清理失败",
                 any([
                     contains("orphan data-dir reclaim failed"),
@@ -114,10 +101,9 @@ pub(super) fn rules() -> Vec<Rule> {
         Rule {
             evidence_fields: strings(["task_id", "heal_type", "set", "bucket", "object", "version_id", "error"]),
             anchors: strings(["Heal scheduler task failed", "heal_scheduler_state"]),
-            ..base(
+            ..category.rule(
                 "heal-task-failure",
                 P2Degraded,
-                "heal",
                 "heal 任务调度/执行失败",
                 any([
                     prefix("Heal task timeout"),
@@ -134,10 +120,9 @@ pub(super) fn rules() -> Vec<Rule> {
                 "blocked_delete_generation_conflict",
                 "Committed delete conflicts with the live object generation",
             ]),
-            ..base(
+            ..category.rule(
                 "heal-delete-generation-conflict",
                 P2Degraded,
-                "heal",
                 "heal 对象与已提交删除的代际冲突",
                 any([
                     all([
@@ -156,10 +141,9 @@ pub(super) fn rules() -> Vec<Rule> {
                 "blocked_delete_legacy_ambiguous",
                 "delete recovery found an ambiguous legacy residue",
             ]),
-            ..base(
+            ..category.rule(
                 "heal-delete-legacy-ambiguous",
                 P2Degraded,
-                "heal",
                 "heal 检测到冲突或遗留删除残留需要人工核查",
                 any([
                     all([
@@ -178,10 +162,9 @@ pub(super) fn rules() -> Vec<Rule> {
                 "verification_unavailable",
                 "Heal attempt completed without independent verification",
             ]),
-            ..base(
+            ..category.rule(
                 "heal-verification-unavailable",
                 P2Degraded,
-                "heal",
                 "heal 完成但缺少独立校验",
                 any([
                     all([

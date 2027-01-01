@@ -22,7 +22,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::chaos::{DiskFaultHarness, VersionShardCensus, signed_admin_post};
+    use crate::chaos::{DiskFaultHarness, VersionShardCensus, start_heal_job};
     use crate::common::init_logging;
     use aws_sdk_s3::Client;
     use aws_sdk_s3::primitives::ByteStream;
@@ -301,8 +301,16 @@ mod tests {
         harness.restart_server().await?;
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.management_url()?, bucket);
-        signed_admin_post(&heal_url, Some(heal_body), &harness.env.access_key, &harness.env.secret_key).await?;
+        start_heal_job(
+            &harness.env.management_url()?,
+            Some(bucket),
+            None,
+            heal_body,
+            true,
+            &harness.env.access_key,
+            &harness.env.secret_key,
+        )
+        .await?;
 
         let client = harness.env.create_s3_client();
         let mut remaining: HashSet<String> = manifest_keys.iter().cloned().collect();

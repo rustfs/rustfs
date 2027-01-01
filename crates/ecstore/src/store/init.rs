@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::core::pools::{
-    PoolMetaReplicaState, PoolMetaWriteState, local_decommission_queue_prefix, persist_pool_meta_identity_for_attested_pools,
+    PoolMetaReplicaState, PoolMetaWriteState, establish_startup_pool_identity, local_decommission_queue_prefix,
     persist_pool_meta_identity_for_startup, pool_meta_decommission_recovery_snapshot_changed, pool_meta_has_active_decommission,
 };
 use crate::erasure::coding::encode::init_encode_queue_budget;
@@ -170,6 +170,7 @@ where
     Ok((meta, replica_state))
 }
 
+#[cfg(test)]
 async fn establish_pool_meta_bootstrap_identity_if_proven<S>(
     pools: Vec<Arc<S>>,
     write_state: &mut PoolMetaWriteState,
@@ -178,21 +179,7 @@ async fn establish_pool_meta_bootstrap_identity_if_proven<S>(
 where
     S: EcstoreObjectIO,
 {
-    if elected_writer && write_state.bootstrap_identity_proven() {
-        return persist_pool_meta_identity_for_startup(pools, write_state, false).await;
-    }
-    if write_state.bootstrap_identity_proven() {
-        return Ok(());
-    }
-    // Multi-pool bootstrap whose pools were formatted by different nodes: no
-    // single process can prove the whole deployment fresh in memory, so each
-    // creator attests the pools it formatted first-hand with the shared nonce
-    // and the elected writer waits for a complete, agreeing pending set.
-    let attested = write_state.attested_pool_indices();
-    if attested.is_empty() {
-        return Ok(());
-    }
-    persist_pool_meta_identity_for_attested_pools(pools, write_state, &attested).await
+    establish_startup_pool_identity(pools, write_state, elected_writer, None, Ok(())).await
 }
 
 async fn save_validated_pool_meta_for_startup<S>(
@@ -597,6 +584,29 @@ fn validate_uniform_pool_stripe_and_parity(endpoint_pools: &EndpointServerPools,
         .map(|pool| (pool.cmd_line.as_str(), pool.drives_per_set))
         .collect();
     validate_uniform_pool_stripe_and_parity_raw(&raw, config)
+}
+
+struct StartupWriteReadiness {
+    metadata: bool,
+    identity: bool,
+}
+
+impl StartupWriteReadiness {
+    fn require(&self, metadata: bool, identity: bool) -> Result<()> {
+        if metadata && !self.metadata {
+            return Err(Error::InsufficientWriteQuorum(
+                crate::disk::RUSTFS_META_BUCKET.to_owned(),
+                crate::core::pools::POOL_META_NAME.to_owned(),
+            ));
+        }
+        if identity && !self.identity {
+            return Err(Error::InsufficientWriteQuorum(
+                crate::disk::RUSTFS_META_BUCKET.to_owned(),
+                crate::core::pools::POOL_META_IDENTITY_NAME.to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ECStore {
@@ -1240,6 +1250,50 @@ impl ECStore {
         Ok(ec)
     }
 
+    async fn prepare_startup_pool_writes(&self, elected: bool, state: &PoolMetaWriteState) -> Result<StartupWriteReadiness> {
+        use crate::core::pools::{POOL_META_IDENTITY_NAME, POOL_META_NAME};
+
+        // Refresh before the fenced reads, but only require a quorum for
+        // objects that the resulting write plan will actually modify.
+        let mut targets = Vec::new();
+        if elected {
+            for pool in &self.pools {
+                let metadata = pool.get_disks_by_key(POOL_META_NAME);
+                let identity = pool.get_disks_by_key(POOL_META_IDENTITY_NAME);
+                let shared = Arc::ptr_eq(&metadata, &identity);
+                if !shared {
+                    targets.push((metadata, POOL_META_NAME, false));
+                }
+                targets.push((identity, POOL_META_IDENTITY_NAME, shared));
+            }
+        } else if !state.bootstrap_identity_proven() {
+            for index in state.attested_pool_indices() {
+                let pool = self
+                    .pools
+                    .get(index)
+                    .ok_or_else(|| Error::other("startup attestation pool is missing"))?;
+                targets.push((pool.get_disks_by_key(POOL_META_IDENTITY_NAME), POOL_META_IDENTITY_NAME, false));
+            }
+        }
+        let mut readiness = StartupWriteReadiness {
+            metadata: true,
+            identity: true,
+        };
+        let checks = targets
+            .into_iter()
+            .map(|(set, object, shared)| async move { (object, shared, set.startup_write_quorum_available().await) });
+        for (object, shared, result) in futures::future::join_all(checks).await {
+            let available = result?;
+            if shared || object == POOL_META_NAME {
+                readiness.metadata &= available;
+            }
+            if object == POOL_META_IDENTITY_NAME {
+                readiness.identity &= available;
+            }
+        }
+        Ok(readiness)
+    }
+
     pub(super) async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
         async move {
             let should_persist_pool_meta = self
@@ -1317,30 +1371,32 @@ impl ECStore {
             } else {
                 None
             };
+            // A drive may finish formatting while the writer waits for its
+            // fence. Keep the shared read-only fast path above probe-free.
+            let readiness = self
+                .prepare_startup_pool_writes(should_persist_pool_meta, &startup_write_state)
+                .await?;
+            if startup_pool_meta_guard
+                .as_ref()
+                .is_some_and(|guard| guard.is_lock_lost() || guard.is_released())
+            {
+                return Err(Error::other("startup pool metadata fence was lost during disk refresh"));
+            }
             #[cfg(feature = "e2e-test-hooks")]
             let startup_attempt = uuid::Uuid::new_v4();
             let (meta, pool_meta_replica_state) = {
                 let write_state = &mut *startup_write_state;
-                let establish = async {
-                    if should_persist_pool_meta && write_state.bootstrap_identity_proven() {
-                        persist_startup_identity_with_guard(
-                            self.pools.clone(),
-                            write_state,
-                            false,
-                            startup_pool_meta_guard.as_ref(),
-                        )
-                        .await
-                    } else {
-                        establish_pool_meta_bootstrap_identity_if_proven(
-                            self.pools.clone(),
-                            write_state,
-                            should_persist_pool_meta,
-                        )
-                        .await
-                    }
-                };
-                establish.await.map_err(|err| {
-                    Error::other(format!("store init failed during establish_pool_meta_bootstrap_identity: {err}"))
+                establish_startup_pool_identity(
+                    self.pools.clone(),
+                    write_state,
+                    should_persist_pool_meta,
+                    startup_pool_meta_guard.clone(),
+                    readiness.require(false, true),
+                )
+                .await
+                .map_err(|err| match err {
+                    Error::InsufficientWriteQuorum(_, _) => err,
+                    _ => Error::other(format!("store init failed during establish_pool_meta_bootstrap_identity: {err}")),
                 })?;
                 let load = load_pool_meta_for_startup(self.pools.clone(), write_state);
                 #[cfg(feature = "e2e-test-hooks")]
@@ -1368,6 +1424,12 @@ impl ECStore {
                 }
             };
             let update = meta.validate(self.pools.clone())?;
+            if should_persist_pool_meta {
+                readiness.require(
+                    update || (pool_meta_replica_state.needs_repair && pool_meta_replica_state.repair_write_safe),
+                    startup_write_state.identity_requires_repair(),
+                )?;
+            }
             #[cfg(feature = "e2e-test-hooks")]
             crate::core::pools::startup_cas_test_observe(serde_json::json!({
                 "kind": "startup-classifier", "attempt": startup_attempt,

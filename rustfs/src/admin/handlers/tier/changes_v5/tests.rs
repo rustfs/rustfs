@@ -117,3 +117,20 @@ proptest::proptest! {
         proptest::prop_assert!(serde_json::from_value::<Create>(input).is_err());
     }
 }
+
+#[test]
+fn tier_delete_force_is_explicit_and_bound_to_the_request_receipt() {
+    let refs = vec![Reference {
+        name: "tiers/WARM".to_owned(),
+        etag: "tag".to_owned(),
+    }];
+    let ordinary = parse_query::<DeleteQuery>(Some("etag=tag")).unwrap();
+    let forced = parse_query::<DeleteQuery>(Some("etag=tag&force=true")).unwrap();
+    assert!(!ordinary.force);
+    assert!(forced.force);
+    assert_eq!(removal_digest(&refs, false).unwrap(), digest(&refs).unwrap());
+    assert_ne!(removal_digest(&refs, true).unwrap(), digest(&refs).unwrap());
+    for query in ["etag=tag&force=1", "etag=tag&force=maybe", "etag=tag&force=false&force=true"] {
+        assert!(parse_query::<DeleteQuery>(Some(query)).is_err());
+    }
+}

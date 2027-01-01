@@ -930,6 +930,7 @@ message RefreshIamCacheRequest {
     USER_ABSENT = 3;
     USER_ACCESS = 4;
     USER_ACCESS_ABSENT = 5;
+    POLICY_ABSENT = 6;
   }
   Target target = 7;
   bytes generation = 8;

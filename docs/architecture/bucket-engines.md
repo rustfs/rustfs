@@ -38,6 +38,19 @@ An engine declares and implements the following. The contract types live in `cra
 - Every bucket metadata install path publishes the entry to the engine registry, keyed by bucket and incarnation, and peers reload it through the existing bucket metadata notification. Application-owned bucket config entries reach their consumers through a named subscriber registry (`register_bucket_config_subscriber` in `crates/ecstore/src/bucket/metadata_sys.rs`), so engines and on-demand migration observe bucket config changes side by side.
 - A cluster accepts engine buckets only after every node reports engine support; an older node that dropped the unknown metadata field would otherwise serve the bucket as an empty object bucket.
 
+### Discovering a bucket's engine
+
+Admin API v5 provides two read-only methods. Check `apiCapabilities.methods` for each method independently. A cluster advertises a method when all management nodes share the API revision and enable that method. Settings and summaries retain their existing availability and views.
+
+- `GetBucketEngine` reads a known bucket with `GET /rustfs/admin/v5/buckets/my-cache/engine`. It requires `s3:GetBucketLocation` on that bucket. Check the returned `engine` after S3 CreateBucket because a successful duplicate create in the default region can leave an existing bucket on `object`.
+- `ListBucketEngines` lists matching buckets with `GET /rustfs/admin/v5/bucketEngines?engine=kv-cache&prefix=my-&pageSize=50`. An explicit denial of `s3:ListAllMyBuckets` rejects discovery. A grant covers all user buckets. Otherwise each returned bucket requires `s3:ListBucket` or `s3:GetBucketLocation`. The server applies the optional case-sensitive prefix and exact engine selector in ascending bucket name order.
+
+Both methods return resources with `name` (for example `buckets/my-cache/engine`), `bucket` and `engine`. The persisted engine name identifies the binding even when the engine is offline. Ordinary buckets report `object`. Engine configuration and cache data remain private.
+
+The list response carries an array named `bucketEngines`. Pass `nextPageToken` as `pageToken` on the same endpoint with the same identity, engine and prefix until the token is absent. Page size defaults to 50 and can change between pages up to 500. Each request reads the current name inventory and checks at most 500 candidates including any permission recheck. The server can end a page early to allow time for a slow policy provider. Follow the token even on a short or empty page.
+
+While the server is still looking for a first grant, HTTP 202 returns only `nextPageToken`. A completed search without permission returns HTTP 403. Each continuation rechecks access before returning data. If the bucket used to establish access disappears or its grant is revoked, restart discovery with the current permissions. The listing skips internal vector volumes, deleted or uncommitted identities and buckets with unreadable tags required by OPA. A missing bucket on an authorized lookup returns HTTP 404. A failed storage read, invalid visible binding, unavailable OPA decision during listing or 10-second listing timeout returns HTTP 503. Retry a transient failure with the same page token.
+
 ### Request dispatch
 
 - **S3 operations:** the gateway handlers in `rustfs/src/server/gateway_handlers/` route by bucket before a use case runs. The served sequence (`GatewayBackend::serve` in `rustfs/src/server/gateway_handlers/mod.rs`) passes every operation through the engine gate (`admit` in `rustfs/src/server/gateway_handlers/bucket_engine.rs`), and the operations engines serve (GetObject, HeadObject, PutObject, DeleteObject, ListObjects, ListObjectsV2) hand the request to `rustfs/src/bucket_engine/dispatch.rs` from their `Served::execute`. Requests for buckets bound to an engine go to that engine; everything else reaches the object use cases unchanged. Operations an engine does not declare fail with one stable error instead of falling through to the object layer. The protocol gateways (FTP, SFTP, WebDAV) call the object use cases directly, so `authorize_protocol_request` in `rustfs/src/protocols/client.rs` refuses an engine-bound bucket with the same error.
@@ -66,7 +79,7 @@ The framework exposes a placement view built from the cluster topology: the orde
 
 ### Observability
 
-Each engine has its own metrics namespace and logging component constants, and appears in the extension catalog (`/rustfs/admin/v4/extensions/catalog`, `rustfs/src/admin/handlers/extensions.rs`) with its name, version, and capabilities.
+Each engine has its own metrics namespace and logging component constants, and appears in the extension catalog (`rc admin diagnostics extensions local`, `rustfs/src/admin/handlers/extensions.rs`) with its name, version, and capabilities.
 
 ## Relationship to existing per-bucket features
 

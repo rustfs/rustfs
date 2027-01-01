@@ -146,6 +146,17 @@ impl TierProofStatus {
         }
     }
 
+    /// The intent and observed counters are diagnostic only, not a decision revision.
+    pub fn scan_progress(&self) -> (&'static str, u64, u64) {
+        let kind = match self.kind {
+            TierMutationIntentKind::Add => "ADD",
+            TierMutationIntentKind::Edit => "EDIT",
+            TierMutationIntentKind::Remove => "REMOVE",
+            TierMutationIntentKind::Clear => "CLEAR",
+        };
+        (kind, self.progress_seq, self.idle_millis)
+    }
+
     /// Returns whether cancellation has been accepted and is still being processed.
     pub fn is_cancelling(&self) -> bool {
         matches!(self.state, ProofState::Cancelling | ProofState::CancelCleanupPending)

@@ -30,7 +30,7 @@ use crate::encryption::{
     envelope_aad_write_enabled, envelope_wrap_aad, generate_key_material,
 };
 use crate::error::{KmsError, Result};
-use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
+use crate::persisted_observability::UnknownFieldSummary;
 use crate::policy::{self, AttemptError, OpClass, OwnWrite, OwnWrites, RetryPolicy};
 use crate::types::*;
 use async_trait::async_trait;
@@ -231,171 +231,25 @@ impl UnknownFieldSummary {
     }
 }
 
-impl<'de> Deserialize<'de> for VaultKeyData {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::{self, IgnoredAny, MapAccess, Visitor};
-        use std::fmt;
-
-        enum Field {
-            Algorithm,
-            Usage,
-            CreatedAt,
-            Status,
-            Version,
-            Description,
-            Metadata,
-            Tags,
-            DeletionDate,
-            RotatedAt,
-            EncryptedKeyMaterial,
-            BaselineVersion,
-            WrapBudgetReserved,
-            Unknown(BoundedUnknownFieldName),
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a Vault KV2 key record field name")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match value {
-                            "algorithm" => Field::Algorithm,
-                            "usage" => Field::Usage,
-                            "created_at" => Field::CreatedAt,
-                            "status" => Field::Status,
-                            "version" => Field::Version,
-                            "description" => Field::Description,
-                            "metadata" => Field::Metadata,
-                            "tags" => Field::Tags,
-                            "deletion_date" => Field::DeletionDate,
-                            "rotated_at" => Field::RotatedAt,
-                            "encrypted_key_material" => Field::EncryptedKeyMaterial,
-                            "baseline_version" => Field::BaselineVersion,
-                            "wrap_budget_reserved" => Field::WrapBudgetReserved,
-                            _ => Field::Unknown(BoundedUnknownFieldName::new(value)),
-                        })
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        struct VaultKeyDataVisitor;
-
-        impl<'de> Visitor<'de> for VaultKeyDataVisitor {
-            type Value = VaultKeyData;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a Vault KV2 key record")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                macro_rules! read_field {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                let mut algorithm = None;
-                let mut usage = None;
-                let mut created_at = None;
-                let mut status = None;
-                let mut version = None;
-                let mut description = None;
-                let mut metadata = None;
-                let mut tags = None;
-                let mut deletion_date = None;
-                let mut rotated_at = None;
-                let mut encrypted_key_material = None;
-                let mut baseline_version = None;
-                let mut wrap_budget_reserved = None;
-                let mut unknown_fields = UnknownFieldSummary::default();
-
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::Algorithm => read_field!(algorithm, "algorithm"),
-                        Field::Usage => read_field!(usage, "usage"),
-                        Field::CreatedAt => read_field!(created_at, "created_at"),
-                        Field::Status => read_field!(status, "status"),
-                        Field::Version => read_field!(version, "version"),
-                        Field::Description => read_field!(description, "description"),
-                        Field::Metadata => read_field!(metadata, "metadata"),
-                        Field::Tags => read_field!(tags, "tags"),
-                        Field::DeletionDate => read_field!(deletion_date, "deletion_date"),
-                        Field::RotatedAt => read_field!(rotated_at, "rotated_at"),
-                        Field::EncryptedKeyMaterial => read_field!(encrypted_key_material, "encrypted_key_material"),
-                        Field::BaselineVersion => read_field!(baseline_version, "baseline_version"),
-                        Field::WrapBudgetReserved => read_field!(wrap_budget_reserved, "wrap_budget_reserved"),
-                        Field::Unknown(field) => {
-                            let _: IgnoredAny = map.next_value()?;
-                            unknown_fields.observe(field);
-                        }
-                    }
-                }
-
-                let key_data = VaultKeyData {
-                    algorithm: algorithm.ok_or_else(|| de::Error::missing_field("algorithm"))?,
-                    usage: usage.ok_or_else(|| de::Error::missing_field("usage"))?,
-                    created_at: created_at.ok_or_else(|| de::Error::missing_field("created_at"))?,
-                    status: status.ok_or_else(|| de::Error::missing_field("status"))?,
-                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
-                    description: description.unwrap_or(None),
-                    metadata: metadata.ok_or_else(|| de::Error::missing_field("metadata"))?,
-                    tags: tags.ok_or_else(|| de::Error::missing_field("tags"))?,
-                    deletion_date: deletion_date.unwrap_or(None),
-                    rotated_at: rotated_at.unwrap_or(None),
-                    encrypted_key_material: encrypted_key_material
-                        .ok_or_else(|| de::Error::missing_field("encrypted_key_material"))?,
-                    baseline_version: baseline_version.unwrap_or(None),
-                    // Absent on records written before wrap accounting existed, and
-                    // on records an older build rewrote; zero restarts the
-                    // reservation rather than blocking a wrap.
-                    wrap_budget_reserved: wrap_budget_reserved.unwrap_or(0),
-                };
-                unknown_fields.record_for_vault_kv2_key();
-                Ok(key_data)
-            }
-        }
-
-        const FIELDS: &[&str] = &[
-            "algorithm",
-            "usage",
-            "created_at",
-            "status",
-            "version",
-            "description",
-            "metadata",
-            "tags",
-            "deletion_date",
-            "rotated_at",
-            "encrypted_key_material",
-            "baseline_version",
-            "wrap_budget_reserved",
-        ];
-        deserializer.deserialize_struct("VaultKeyData", FIELDS, VaultKeyDataVisitor)
+crate::persisted_record::deserialize_record! {
+    VaultKeyData,
+    "a Vault KV2 key record",
+    "a Vault KV2 key record field name",
+    record_for_vault_kv2_key {
+        Algorithm => algorithm,
+        Usage => usage,
+        CreatedAt => created_at,
+        Status => status,
+        Version => version,
+        Description => description = None,
+        Metadata => metadata,
+        Tags => tags,
+        DeletionDate => deletion_date = None,
+        RotatedAt => rotated_at = None,
+        EncryptedKeyMaterial => encrypted_key_material,
+        BaselineVersion => baseline_version = None,
+        // Older writers omit this field. Start a new reservation at zero.
+        WrapBudgetReserved => wrap_budget_reserved = 0,
     }
 }
 

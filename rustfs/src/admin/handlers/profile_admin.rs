@@ -49,40 +49,17 @@ struct ProfileStatus {
 }
 
 pub fn register_profiling_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/debug/pprof/profile").as_str(),
-        AdminOperation(&ProfileHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/debug/pprof/status").as_str(),
-        AdminOperation(&ProfileStatusHandler {}),
-    )?;
-
-    // MinIO-compatible profiling / trace family (#606).
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/profiling/start").as_str(),
-        AdminOperation(&ProfilingStartHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/profiling/download").as_str(),
-        AdminOperation(&ProfilingDownloadHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/profile").as_str(),
-        AdminOperation(&ProfileControlHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/trace").as_str(),
-        AdminOperation(&TraceHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/debug/pprof/profile", AdminOperation(&ProfileHandler {})),
+        (Method::GET, "/debug/pprof/status", AdminOperation(&ProfileStatusHandler {})),
+        // MinIO-compatible profiling / trace family (#606).
+        (Method::POST, "/v3/profiling/start", AdminOperation(&ProfilingStartHandler {})),
+        (Method::GET, "/v3/profiling/download", AdminOperation(&ProfilingDownloadHandler {})),
+        (Method::POST, "/v3/profile", AdminOperation(&ProfileControlHandler {})),
+        (Method::GET, "/v3/trace", AdminOperation(&TraceHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 
