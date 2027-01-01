@@ -1034,7 +1034,9 @@ impl IamKeyLookup for ServerIam {
                 return Err(IamError::IamSysNotInitialized);
             };
             let iam = context.iam().handle();
-            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
+            // `credential_guard` leaves it to IAM to remember the keys that it does not have.
+            let lookup = iam.check_request_key(access_key);
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), lookup).await
         })
     }
 }

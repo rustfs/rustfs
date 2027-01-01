@@ -196,9 +196,10 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
 
 /// A cold node, newly created bucket, recreated bucket (new `bucket_instance_id` causing an AAD
 /// `InvalidToken` mismatch on stale state), or expired local lease may need one authoritative
-/// refresh. Pre-authentication amplification is bounded by `has_valid_wire_envelope`, gateway
-/// `GuardedCredentialProvider` negative caching per `(access_key_id, bucket, session_token)`, and
-/// per-bucket refresh throttling inside the sync hook.
+/// refresh. Pre-authentication amplification is bounded by `has_valid_wire_envelope` and by the sync
+/// hook, which refreshes a bucket again only after a cooldown and limits the rate over all buckets.
+/// Nothing remembers a refused token: [`credential_guard`] turns the gateway's negative cache off, so
+/// every request with a forged one is verified again and may ask the hook for a refresh.
 async fn verify_with_express_refresh<T>(
     verify: impl Fn() -> Result<T, ExpressError>,
     refresh: impl Future<Output = Result<(), ExpressError>>,
