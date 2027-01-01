@@ -1079,6 +1079,55 @@ fn peer_revision_a_deletion_is_later_than_what_it_removes() {
     });
 }
 
+/// The other nodes hear which user was deleted, but not which time its groups got. A replicated change that one of them
+/// applies next must not give a group an earlier time: the peers have the later one and would ignore the next change made here.
+#[test]
+#[serial]
+fn peer_revision_a_replicated_group_change_keeps_the_later_time_of_another_node() {
+    use rustfs_madmin::AccountStatus;
+
+    run_cascade_test(async || {
+        let (_temp, store) = initialized_user_store().await;
+        let writer = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let start = time::OffsetDateTime::now_utc();
+        let at = |minutes| start + time::Duration::minutes(minutes);
+        let (owner, member, group) = ("dated-owner", "dated-member", "dated-group");
+        for user in [owner, member] {
+            create_local_user(&writer, user).await;
+        }
+        writer
+            .set_user_status_at(owner, AccountStatus::Enabled, at(60))
+            .await
+            .expect("status from a site whose clock is ahead");
+        writer
+            .add_users_to_group_at(group, vec![owner.to_owned()], at(-60))
+            .await
+            .expect("group");
+        let node = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let deleted_at = writer.delete_user(owner, false).await.expect("delete user");
+        assert!(deleted_at > at(60), "{deleted_at}");
+        node.refresh_user_revision(owner, None).await.expect("hear of the deletion");
+
+        let stored = async || store.group_record(group).await.expect("read group").group;
+        let members = || vec![member.to_owned()];
+        let added_at = node.add_users_to_group_at(group, members(), at(1)).await;
+        assert_eq!(added_at.expect("add member"), deleted_at);
+        let info = stored().await;
+        assert_eq!((info.members, info.update_at), (members(), Some(deleted_at)));
+        let disabled_at = node.set_group_status_at(group, false, at(2)).await;
+        assert_eq!(disabled_at.expect("disable group"), deleted_at);
+        let info = stored().await;
+        assert_eq!((info.status.as_str(), info.update_at), ("disabled", Some(deleted_at)));
+        let removed_at = node.remove_users_from_group_at(group, members(), at(3)).await;
+        assert_eq!(removed_at.expect("remove member"), deleted_at);
+        let info = stored().await;
+        assert_eq!((info.members, info.update_at), (Vec::new(), Some(deleted_at)));
+
+        let changed_at = node.set_group_status(group, true).await.expect("enable group here");
+        assert!(changed_at > deleted_at, "{changed_at}");
+    });
+}
+
 /// On shared storage the cache of the node that deletes a user can lack the last change of another node.
 #[test]
 #[serial]

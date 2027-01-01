@@ -2695,6 +2695,7 @@ where
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at`
     /// instead of the local clock; see [`Self::set_policy_at`] (backlog#2291).
+    /// A group with a later time keeps that.
     pub async fn add_users_to_group_at(
         &self,
         group: &str,
@@ -2704,9 +2705,9 @@ where
         self.write_group_members(group, members, Some(updated_at)).await
     }
 
-    /// `source` is the time of a replicated edit, `None` for an edit made here. That one is later than the group that it
-    /// changes, read under the lock of the group, also if that came from a site whose clock is ahead. It is also later than
-    /// the deletion of an earlier user with the name of an added one, which took the memberships along.
+    /// `source` is the time of a replicated edit, see [`group_edit_stamp`], and `None` for an edit made here. That one is later
+    /// than the group that it changes, read under the lock of the group, also if that came from a site whose clock is ahead.
+    /// It is also later than the deletion of an earlier user with the name of an added one, which took the memberships along.
     pub(crate) async fn write_group_members(
         &self,
         group: &str,
@@ -2744,13 +2745,14 @@ where
         // otherwise never reach the cache.
         drop(cache);
         let (edit, current) = self.api.begin_group_edit(group).await?;
-        let updated_at = source.unwrap_or_else(|| {
-            let replaced = current.as_ref().and_then(|group| group.update_at);
+        let mut replaced = current.as_ref().and_then(|group| group.update_at);
+        if source.is_none() {
             let deleted_at = self.cache.deletion_ahead(&DeletedRecord::Group(group.to_owned()));
             let users = members.iter().map(|member| DeletedRecord::User(member.clone()));
             let users_deleted_at = users.filter_map(|user| self.cache.deletion_ahead(&user)).max();
-            local_edit_stamp(replaced.max(deleted_at).max(users_deleted_at))
-        });
+            replaced = replaced.max(deleted_at).max(users_deleted_at);
+        }
+        let updated_at = group_edit_stamp(replaced, source);
         let gi = match current {
             Some(mut gi) => {
                 let mut uniq_set: HashSet<String, std::collections::hash_map::RandomState> =
@@ -2777,7 +2779,8 @@ where
     }
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` instead
-    /// of the local clock; see [`Self::set_policy_at`] (backlog#2291).
+    /// of the local clock; see [`Self::set_policy_at`] (backlog#2291). A group
+    /// with a later time keeps that.
     pub async fn set_group_status_at(&self, name: &str, enable: bool, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
         self.write_group_status(name, enable, Some(updated_at)).await
     }
@@ -2800,7 +2803,7 @@ where
         } else {
             gi.status = STATUS_DISABLED.to_owned();
         }
-        let updated_at = source.unwrap_or_else(|| local_edit_stamp(gi.update_at));
+        let updated_at = group_edit_stamp(gi.update_at, source);
         gi.update_at = Some(updated_at);
 
         self.save_group_and_publish(name, &*edit, gi).await?;
@@ -2904,7 +2907,7 @@ where
 
     /// [`Self::remove_members_from_group`] stamping the group with
     /// `updated_at` instead of the local clock; see [`Self::set_policy_at`]
-    /// (backlog#2291).
+    /// (backlog#2291). A group with a later time keeps that.
     pub async fn remove_members_from_group_at(
         &self,
         name: &str,
@@ -2925,7 +2928,7 @@ where
     ) -> Result<OffsetDateTime> {
         let removed: HashSet<_> = members.into_iter().collect();
         let remove = |mut gi: GroupInfo| {
-            let updated_at = source.unwrap_or_else(|| local_edit_stamp(gi.update_at));
+            let updated_at = group_edit_stamp(gi.update_at, source);
             gi.members.retain(|m| !removed.contains(m));
             gi.update_at = Some(updated_at);
             (gi, updated_at)
@@ -2955,8 +2958,9 @@ where
     }
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
-    /// instead of the local clock; a group delete (no members) leaves no
-    /// record and returns the stamp unchanged (backlog#2291).
+    /// instead of the local clock. A group with a later time keeps that; a
+    /// group delete (no members) leaves no record and returns the stamp
+    /// unchanged (backlog#2291).
     pub async fn remove_users_from_group_at(
         &self,
         group: &str,
@@ -3684,6 +3688,16 @@ fn last_change_of_user(cache: &CacheState, name: &str) -> Option<OffsetDateTime>
     let accounts = cache.users.values().filter(|user| user.credentials.parent_user == name);
     let accounts = accounts.filter_map(|account| account.update_at).max();
     user.max(mapping).max(groups).max(accounts)
+}
+
+/// The time of a change of a group whose record has the time `stored`. A change made here (no `source`) is later than that. A
+/// replicated one has the time of its source but never moves the group back: another node may have stored a later time than
+/// the one that the change was judged by.
+fn group_edit_stamp(stored: Option<OffsetDateTime>, source: Option<OffsetDateTime>) -> OffsetDateTime {
+    match source {
+        Some(source) => stored.map_or(source, |stored| stored.max(source)),
+        None => local_edit_stamp(stored),
+    }
 }
 
 fn filter_policies(cache: &Cache, policy_name: &str, bucket_name: &str) -> (String, Policy) {
