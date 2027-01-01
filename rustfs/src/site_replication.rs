@@ -1041,6 +1041,36 @@ pub(crate) fn acquire_site_removal_read_admission(
     })
 }
 
+/// Enough for the delivery of one bucket to a peer that does not answer. Such a peer could not be
+/// removed otherwise while buckets are sent to it one after the other.
+const BUCKET_MUTATION_FENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keep every node of this site from creating and deleting buckets while the guard lives. A
+/// transaction in which members leave the group commits under it: a node that deletes a bucket sends
+/// the deletion to the members it has read before, and a peer that does not check the origin of a
+/// deletion would still carry it out. Take it before [`SITE_REPLICATION_BUCKET_OP_LOCK`].
+///
+/// A delivery that outlasts the wait fails the removal, which can be repeated.
+pub(crate) fn acquire_bucket_mutation_fence() -> BoxFuture<'static, S3Result<rustfs_lock::NamespaceLockGuard>> {
+    Box::pin(async move {
+        let store = current_object_store_handle()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is unavailable"))?;
+        let lock = store
+            .new_ns_lock(
+                RUSTFS_META_BUCKET,
+                rustfs_site_replication::SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        lock.get_write_lock(BUCKET_MUTATION_FENCE_TIMEOUT).await.map_err(|error| {
+            S3Error::with_message(
+                S3ErrorCode::SlowDown,
+                format!("a bucket is being created or deleted on this site, try the removal again: {error}"),
+            )
+        })
+    })
+}
+
 pub(crate) fn with_site_replication_bucket_mutation_lock<F, Fut, T>(
     store: Arc<ECStore>,
     bucket: &str,
