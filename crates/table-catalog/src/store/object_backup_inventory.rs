@@ -47,23 +47,17 @@ pub fn validate_object_catalog_backup_reference_shape(
     references: &[ObjectCatalogBackupReference],
 ) -> TableCatalogStoreResult<()> {
     if references.len() > OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup reference count exceeds its limit".to_string(),
-        ));
+        return Err(error::invalid("catalog backup reference count exceeds its limit"));
     }
     if references
         .windows(2)
         .any(|pair| (&pair[0].bucket, &pair[0].object) >= (&pair[1].bucket, &pair[1].object))
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup references must be sorted and unique".to_string(),
-        ));
+        return Err(error::invalid("catalog backup references must be sorted and unique"));
     }
     for reference in references {
         if reference.bucket != table_bucket || !safe_object_key(&reference.object) {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup reference is outside its table bucket".to_string(),
-            ));
+            return Err(error::invalid("catalog backup reference is outside its table bucket"));
         }
         if reference.size_bytes <= OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE {
             if reference.sha256.as_deref().is_none_or(|digest| {
@@ -72,13 +66,11 @@ pub fn validate_object_catalog_backup_reference_shape(
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             }) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "small catalog backup reference requires a SHA-256 watermark".to_string(),
-                ));
+                return Err(error::invalid("small catalog backup reference requires a SHA-256 watermark"));
             }
         } else if reference.sha256.is_some() || reference.etag.as_deref().is_none_or(str::is_empty) {
-            return Err(TableCatalogStoreError::Invalid(
-                "large catalog backup reference requires an ETag watermark and no inline digest".to_string(),
+            return Err(error::invalid(
+                "large catalog backup reference requires an ETag watermark and no inline digest",
             ));
         }
     }
@@ -95,20 +87,17 @@ where
         objects: &[ObjectCatalogBackupObject],
     ) -> TableCatalogStoreResult<Vec<ViewEntry>> {
         if objects.is_empty() || objects.len() > OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS {
-            return Err(TableCatalogStoreError::Invalid("catalog backup object count is invalid".to_string()));
+            return Err(error::invalid("catalog backup object count is invalid"));
         }
         let mut paths = BTreeSet::new();
         let mut views = Vec::new();
         for object in objects.iter().filter(|object| object.bucket == self.catalog_bucket()) {
             if object.object.ends_with(TABLE_ENTRY_FILE) {
-                let entry: TableEntry = serde_json::from_slice(&object.data).map_err(|_| {
-                    TableCatalogStoreError::Invalid("invalid table entry in catalog backup references".to_string())
-                })?;
+                let entry: TableEntry = serde_json::from_slice(&object.data)
+                    .map_err(|_| error::invalid("invalid table entry in catalog backup references"))?;
                 validate_table_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.table_bucket != table_bucket || !paths.insert(object.object.as_str()) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup table identity is invalid or duplicated".to_string(),
-                    ));
+                    return Err(error::invalid("catalog backup table identity is invalid or duplicated"));
                 }
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                     return Err(TableCatalogStoreError::Conflict(
@@ -116,14 +105,11 @@ where
                     ));
                 }
             } else if object.object.ends_with(VIEW_ENTRY_FILE) {
-                let entry: ViewEntry = serde_json::from_slice(&object.data).map_err(|_| {
-                    TableCatalogStoreError::Invalid("invalid view entry in catalog backup references".to_string())
-                })?;
+                let entry: ViewEntry = serde_json::from_slice(&object.data)
+                    .map_err(|_| error::invalid("invalid view entry in catalog backup references"))?;
                 validate_view_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.table_bucket != table_bucket || !paths.insert(object.object.as_str()) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup view identity is invalid or duplicated".to_string(),
-                    ));
+                    return Err(error::invalid("catalog backup view identity is invalid or duplicated"));
                 }
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
                     return Err(TableCatalogStoreError::Conflict(

@@ -495,78 +495,22 @@ fn has_duplicate_indices(indices: &[usize]) -> bool {
 }
 
 pub fn register_pool_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/list").as_str(),
-        AdminOperation(&ListPools {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/status").as_str(),
-        AdminOperation(&StatusPool {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/decommission/status").as_str(),
-        AdminOperation(&StatusDecommission {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/decommission").as_str(),
-        AdminOperation(&StartDecommission {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/cancel").as_str(),
-        AdminOperation(&CancelDecommission {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/clear").as_str(),
-        AdminOperation(&ClearDecommission {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/status").as_str(),
-        AdminOperation(&MaintenanceStatusPool {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/enter").as_str(),
-        AdminOperation(&EnterPoolMaintenance {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/exit").as_str(),
-        AdminOperation(&ExitPoolMaintenance {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/config/check").as_str(),
-        AdminOperation(&CheckPoolConfig {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/preflight").as_str(),
-        AdminOperation(&PreflightPoolReload {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/pools/reload").as_str(),
-        AdminOperation(&ReloadPools {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v3/pools/list", AdminOperation(&ListPools {})),
+        (Method::GET, "/v3/pools/status", AdminOperation(&StatusPool {})),
+        (Method::GET, "/v3/decommission/status", AdminOperation(&StatusDecommission {})),
+        (Method::POST, "/v3/pools/decommission", AdminOperation(&StartDecommission {})),
+        (Method::POST, "/v3/pools/cancel", AdminOperation(&CancelDecommission {})),
+        (Method::POST, "/v3/pools/clear", AdminOperation(&ClearDecommission {})),
+        (Method::GET, "/v3/pools/maintenance/status", AdminOperation(&MaintenanceStatusPool {})),
+        (Method::POST, "/v3/pools/maintenance/enter", AdminOperation(&EnterPoolMaintenance {})),
+        (Method::POST, "/v3/pools/maintenance/exit", AdminOperation(&ExitPoolMaintenance {})),
+        (Method::POST, "/v3/pools/config/check", AdminOperation(&CheckPoolConfig {})),
+        (Method::POST, "/v3/pools/preflight", AdminOperation(&PreflightPoolReload {})),
+        (Method::POST, "/v3/pools/reload", AdminOperation(&ReloadPools {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

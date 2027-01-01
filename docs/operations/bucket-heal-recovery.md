@@ -20,7 +20,7 @@ Mutating cluster and pool/set tasks persist their resolved bucket scope only aft
 For a bucket that is still intended to exist but has lost its directory on one drive:
 
 1. Check that the peer drives and authoritative bucket metadata remain available.
-2. Start an authenticated administrator heal with `recursive=true`. For the v3 API, use `POST /rustfs/admin/v3/heal/` for the cluster or `POST /rustfs/admin/v3/heal/<bucket>` for one bucket. A deep scan (`scanMode=2`) additionally checks data integrity. Retain the returned `clientToken` and poll the same endpoint with that query parameter.
+2. Start a bucket traversal with `rc admin heal start local --bucket "$BUCKET" --scan-mode deep`. The deep scan also checks data integrity. Save the token returned by `rc` and poll `rc admin heal status local --bucket "$BUCKET" --client-token "$HEAL_TOKEN"` on the same management alias.
 3. Inspect both execution and coverage in the terminal outcome. A readable object on a healthy peer alone does not establish that the missing copy was restored.
 4. Verify recovered object contents and lengths against known hashes. In an isolated recovery test, stop the original healthy source and read through the repaired target to demonstrate independent recovery. Do not take a production source offline merely to inspect a heal result.
 

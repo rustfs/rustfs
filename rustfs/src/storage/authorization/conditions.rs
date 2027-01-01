@@ -658,7 +658,14 @@ pub(crate) async fn existing_object_tag_conditions(
     version_id: Option<&str>,
 ) -> S3Result<HashMap<String, Vec<String>>> {
     let opts = StorageObjectOptions {
-        version_id: version_id.map(String::from),
+        version_id: version_id.map(|version| {
+            let trimmed = version.trim();
+            if trimmed.eq_ignore_ascii_case("null") {
+                uuid::Uuid::nil().to_string()
+            } else {
+                version.to_owned()
+            }
+        }),
         ..Default::default()
     };
     let tags = match store.get_object_tags(bucket, object, &opts).await {

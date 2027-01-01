@@ -56,14 +56,14 @@ use uuid::Uuid;
 
 use super::{DiskError, Endpoint, HealDiskExt as _, local_disk_map_read};
 
-// Four long-lived loops have fixed receipts; finished dynamic jobs leave the
+// Five long-lived loops have fixed receipts; finished dynamic jobs leave the
 // tracker immediately. No manager/cache lock is needed by a drain waiter.
 type HealWorkerJoin = Shared<BoxFuture<'static, std::result::Result<(), Arc<tokio::task::JoinError>>>>;
 
 struct HealWorkerRegistration {
     open: bool,
     stopping: usize,
-    fixed: [Option<HealWorkerJoin>; 4],
+    fixed: [Option<HealWorkerJoin>; 5],
 }
 
 #[derive(Clone)]
@@ -1396,7 +1396,7 @@ pub struct HealManager {
     /// Durable handoff of interrupted administrator root traversals.
     root_recovery: Arc<root_recovery::RootHealRecovery>,
     /// Serialize admin starts and forceStart replacement with shutdown.
-    admin_start_shutdown: Mutex<()>,
+    admin_start_shutdown: Arc<Mutex<()>>,
     /// Storage layer interface
     storage: Arc<dyn HealStorageAPI>,
     /// Cancel token
@@ -2072,6 +2072,105 @@ impl HealManager {
         Ok(())
     }
 
+    async fn start_root_recovery_retry(&self) -> Result<()> {
+        const ROOT_RECOVERY_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+        const ROOT_RECOVERY_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+        let cancel = self.cancel_token.clone();
+        let root_recovery = self.root_recovery.clone();
+        let storage = self.storage.clone();
+        let active_heals = self.active_heals.clone();
+        let heal_queue = self.heal_queue.clone();
+        let retrying_heals = self.retrying_heals.clone();
+        let completed_heals = self.completed_heals.clone();
+        let admin_start_shutdown = self.admin_start_shutdown.clone();
+        let notify = self.notify.clone();
+        let runtime = self.runtime.clone();
+        self.workers.spawn_fixed(4, move |_parent| async move {
+            let mut backoff = ROOT_RECOVERY_RETRY_INITIAL_BACKOFF;
+            let mut attempts: u32 = 0;
+            let mut last_error: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = runtime.sleep(backoff) => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                attempts = attempts.saturating_add(1);
+                // Disk/quorum inventory and bucket-incarnation checks run outside
+                // `admin_start_shutdown` so concurrent admin heals and `stop()` never stall.
+                let result = root_recovery::replay_root_heals_with_handles(
+                    &root_recovery,
+                    &storage,
+                    &active_heals,
+                    &heal_queue,
+                    &retrying_heals,
+                    &completed_heals,
+                    Some((&admin_start_shutdown, &cancel)),
+                )
+                .await;
+                match result {
+                    Ok(outcome) => {
+                        if outcome.restored > 0 {
+                            notify.notify_one();
+                        }
+                        if outcome.deferred > 0 {
+                            backoff = backoff.saturating_mul(2).min(ROOT_RECOVERY_RETRY_MAX_BACKOFF);
+                            continue;
+                        }
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "recovered").increment(1);
+                        info!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            state = "root_recovery_recovered",
+                            attempts,
+                            restored = outcome.restored,
+                            "Root heal restart recovery succeeded after retry"
+                        );
+                        break;
+                    }
+                    Err(error) if root_recovery::is_permanent_root_recovery_error(&error) => {
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "permanent_failure").increment(1);
+                        error!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            state = "root_recovery_permanent_failure",
+                            attempts,
+                            error = %error,
+                            "Root heal restart recovery stopped due to permanent error"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "failed").increment(1);
+                        let err_text = error.to_string();
+                        if last_error.as_deref() != Some(err_text.as_str()) {
+                            warn!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_MANAGER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "root_recovery_retry_failed",
+                                attempts,
+                                error = %error,
+                                "Root heal restart recovery retry failed"
+                            );
+                            last_error = Some(err_text);
+                        }
+                        backoff = backoff.saturating_mul(2).min(ROOT_RECOVERY_RETRY_MAX_BACKOFF);
+                    }
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     /// Create new HealManager
     pub fn new(storage: Arc<dyn HealStorageAPI>, config: Option<HealConfig>) -> Self {
         Self::new_with_workload_provider(storage, config, None)
@@ -2155,7 +2254,7 @@ impl HealManager {
             replacement_recovery_anchors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replacement_recovery_blocks: ReplacementRecoveryBlocks::default(),
             root_recovery,
-            admin_start_shutdown: Mutex::new(()),
+            admin_start_shutdown: Arc::new(Mutex::new(())),
             storage,
             cancel_token: CancellationToken::new(),
             statistics: Arc::new(RwLock::new(HealStatistics::new())),
@@ -2227,12 +2326,13 @@ impl HealManager {
         // repair can admit overlapping work. The same gate serializes admin
         // admission with this reconciliation, so a fresh forceStart cannot
         // race the durable-owner inventory.
-        {
+        let root_recovery_deferred = {
             let _admin_start_guard = self.admin_start_shutdown.lock().await;
             if let Err(error) = self.replay_root_heals().await {
-                // A missing owner or invalid root record must not block existing
-                // replacement recovery. Keep its file for a later restart after
-                // the owner is readable or the record has been repaired.
+                // A transient disk/quorum read error at startup must not block
+                // existing replacement recovery or permanently suspend durable
+                // root heals until restart. Keep its file and retry in the
+                // background with bounded exponential backoff.
                 warn!(
                     target: "rustfs::heal::manager",
                     event = EVENT_HEAL_MANAGER_STATE,
@@ -2240,10 +2340,13 @@ impl HealManager {
                     subsystem = LOG_SUBSYSTEM_MANAGER,
                     state = "root_recovery_deferred",
                     error = %error,
-                    "Root heal restart recovery deferred"
+                    "Root heal restart recovery deferred; scheduling background retry"
                 );
+                true
+            } else {
+                false
             }
-        }
+        };
 
         // start scheduler
         self.start_scheduler().await?;
@@ -2255,6 +2358,9 @@ impl HealManager {
         // Inspect resume artifacts in a bounded, fail-closed background task.
         self.start_resume_gc().await?;
         self.start_root_recovery_terminal_gc().await?;
+        if root_recovery_deferred {
+            self.start_root_recovery_retry().await?;
+        }
 
         // start auto disk scanner to heal unformatted disks
         if self.config.read().await.enable_auto_heal {
@@ -2412,7 +2518,7 @@ impl HealManager {
 
     /// Submit heal request
     pub async fn submit_heal_request_with_receipt(&self, request: HealRequest) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_and_alias(request, false).await
+        self.submit_heal_request_with_receipt_and_alias(request, false, false).await
     }
 
     pub(crate) async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
@@ -2431,8 +2537,9 @@ impl HealManager {
         &self,
         request: HealRequest,
         preserve_alias: bool,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None)
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None, require_new)
             .await
     }
 
@@ -2472,7 +2579,7 @@ impl HealManager {
         mrf_notice_target: MrfRepairNoticeTarget,
     ) -> Result<HealAdmissionReceipt> {
         let preserve_alias = !mrf_notice_target.kind.is_durable();
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target))
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target), false)
             .await
     }
 
@@ -2546,7 +2653,11 @@ impl HealManager {
         preserve_alias: bool,
         accept_same_request_id_replay: bool,
         mrf_notice_target: Option<MrfRepairNoticeTarget>,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
+        if require_new && (request.force_start || request.source != HealRequestSource::Admin) {
+            return Err(Error::Other("An exclusive heal requires a non-forced admin request".to_string()));
+        }
         let admission_start = self.runtime.now_instant();
         if request.id.is_empty() {
             request.id = self.runtime.gen_uuid_v4().to_string();
@@ -2591,6 +2702,13 @@ impl HealManager {
         }
 
         let config = self.config.read().await;
+        // Evaluate exclusive starts under the same ownership locks as normal
+        // duplicates. Reject before merging options or scheduling a rescan.
+        let overlap_policy = if require_new {
+            HealOverlapPolicy::MinioError
+        } else {
+            config.overlap_policy
+        };
         let dedup_key = PriorityHealQueue::make_dedup_key(&request);
 
         // Match the scheduler's active -> queue order and keep retry ownership
@@ -2747,8 +2865,7 @@ impl HealManager {
                     if let Some(ids) = &mut live_ids {
                         ids.insert(id);
                     }
-                    admin_overlap_rejection(&request, heal_type, options, owner_source, config.overlap_policy)
-                        .map(|reason| (reason, id))
+                    admin_overlap_rejection(&request, heal_type, options, owner_source, overlap_policy).map(|reason| (reason, id))
                 })
                 .min_by_key(|&(reason, id)| (reason != HealAdmissionDropReason::AlreadyRunning, id));
             let durable_rejections = durable_owners
@@ -2797,7 +2914,7 @@ impl HealManager {
                 _ => false,
             };
             let mut admission = if metadata_only_owner
-                || (request.source == HealRequestSource::Admin && config.overlap_policy == HealOverlapPolicy::MinioError)
+                || (request.source == HealRequestSource::Admin && overlap_policy == HealOverlapPolicy::MinioError)
                 || (duplicate_state != "queued" && mrf_notice_target.as_ref().is_some_and(|target| target.kind.is_durable()))
             {
                 // A metadata-only owner cannot certify an ordinary set sweep.
@@ -3113,7 +3230,19 @@ impl HealManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&request.id);
-        let admission_decision = Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement);
+        let admission_decision = if Self::mrf_standby_full(
+            &self.quorum_cooldowns,
+            &self.runtime,
+            &request,
+            &active_heals,
+            &queue,
+            config.queue_size,
+        ) {
+            Self::record_admission_metric(source, HealAdmissionResult::Full, "quorum_cooldown");
+            HealAdmissionDecision::new(HealAdmissionResult::Full)
+        } else {
+            Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement)
+        };
         let admission = admission_decision.result;
         if durable_handoff_required && !admission.is_admitted() {
             self.root_recovery
@@ -3192,7 +3321,7 @@ impl HealManager {
     /// Submit heal request.
     pub async fn submit_heal_request(&self, request: HealRequest) -> Result<HealAdmissionResult> {
         Ok(self
-            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None)
+            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None, false)
             .await?
             .result)
     }
@@ -3223,8 +3352,11 @@ impl HealManager {
     }
 
     async fn lookup_memory_task_state(&self, canonical_task_id: &str, heal_path: Option<&str>) -> TaskStateLookup {
-        let matches_path = |heal_type: &HealType| heal_path.is_none_or(|path| heal_type_matches_path(heal_type, path));
+        self.lookup_matching_task(canonical_task_id, |ty| heal_path.is_none_or(|path| heal_type_matches_path(ty, path)))
+            .await
+    }
 
+    async fn lookup_matching_task(&self, canonical_task_id: &str, matches_path: impl Fn(&HealType) -> bool) -> TaskStateLookup {
         {
             let active_heals = self.active_heals.lock().await;
             if let Some(task) = active_heals
@@ -3263,7 +3395,7 @@ impl HealManager {
 
         {
             let queue = self.heal_queue.lock().await;
-            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, heal_path) {
+            if let Some(request) = queue.request_matching_id_and_path(canonical_task_id, &matches_path) {
                 return TaskStateLookup::Queued(request.options.clone(), request.source);
             }
         }
@@ -3386,11 +3518,45 @@ impl HealManager {
         task_id: &str,
         since: Option<u64>,
     ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, since, |ty| heal_type_matches_path(ty, heal_path))
+            .await
+    }
+
+    /// V5 authorizes a single S3 object. Legacy traversal matching permits bucket
+    /// selectors and trims slashes, which would widen that authorization.
+    pub(super) async fn local_automatic_object_report(
+        &self,
+        task_id: &str,
+        bucket: &str,
+        object: &str,
+    ) -> Result<Option<HealTaskReport>> {
+        self.local_automatic_report(task_id, None, |ty| match ty {
+            HealType::Object {
+                bucket: b, object: o, ..
+            }
+            | HealType::Metadata { bucket: b, object: o }
+            | HealType::ECDecode {
+                bucket: b, object: o, ..
+            }
+            | HealType::DeleteMarkerPurge {
+                bucket: b, object: o, ..
+            } => b == bucket && o == object,
+            _ => false,
+        })
+        .await
+    }
+
+    async fn local_automatic_report(
+        &self,
+        task_id: &str,
+        since: Option<u64>,
+        matches_path: impl Fn(&HealType) -> bool,
+    ) -> Result<Option<HealTaskReport>> {
         let canonical_task_id = self.canonical_task_id(task_id).await;
         if canonical_task_id != task_id {
             return Ok(None);
         }
-        let state = self.lookup_memory_task_state(&canonical_task_id, Some(heal_path)).await;
+        let state = self.lookup_matching_task(&canonical_task_id, matches_path).await;
         let source = match &state {
             TaskStateLookup::Active(task) => task.source,
             TaskStateLookup::Retrying(_, _, source) | TaskStateLookup::Queued(_, source) => *source,
@@ -3946,6 +4112,8 @@ use unclean_shutdown::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::heal) use tests::process_manager_queue_once;
 
 #[cfg(test)]
 mod coalescing_rescan_tests {
@@ -4291,6 +4459,17 @@ mod coalescing_rescan_tests {
 
         let mut admin_req = admin_deep_bucket_request("queued-merge-bucket");
         admin_req.options.remove_corrupted = true;
+        let mut exclusive = admin_deep_bucket_request("queued-merge-bucket");
+        exclusive.options.remove_corrupted = true;
+        let rejected = manager
+            .submit_heal_request_with_receipt_and_alias(exclusive, false, true)
+            .await
+            .unwrap();
+        assert_eq!(rejected.result, HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning));
+        let unchanged = manager.get_task_report(&first.task_id).await.unwrap().options.unwrap();
+        assert_eq!(unchanged.scan_mode, HealScanMode::Normal);
+        assert!(!unchanged.recursive && !unchanged.remove_corrupted);
+
         let second = manager
             .submit_heal_request_with_receipt(admin_req)
             .await

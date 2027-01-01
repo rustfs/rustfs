@@ -106,6 +106,19 @@ def unused_version(version):
             raise ValueError("version already has a tag or release; resume its approved seal or choose a new version")
 
 
+def check_admin_dependencies(inputs):
+    """Only freeze published releases containing the verified V5 clients."""
+    cli_tag = next(iter(inputs["cli"].values()))["version"]
+    c.require(all(asset["version"] == cli_tag for asset in inputs["cli"].values()), "inconsistent CLI tags")
+    for repo, commit, tag in (
+        ("console", "538579d612a9a571fe61b7f1db37a9631207c474", inputs["console"]["tag"]),
+        ("cli", "f0da7847a9343aa2c1f9b7c859a9209c615c86d7", cli_tag),
+    ):
+        comparison = c.github(f"repos/rustfs/{repo}/compare/{commit}...{tag}?per_page=1")
+        c.require(comparison.get("status") in ("identical", "ahead"),
+                  f"rustfs/{repo} {tag} does not include the required Admin V5 client")
+
+
 def prepare(version, source, directory):
     run = current_run("release-candidate.yml")
     c.require(c.HEX40.fullmatch(source) and c.VERSION.fullmatch(version), "use a full source commit and exact version")
@@ -122,9 +135,10 @@ def prepare(version, source, directory):
         ci = source_ci(source, version)
         c.command(["rustup", "update", "stable", "--no-self-update"])
         toolchain = c.command(["rustc", "+stable", "--version"]).split()[1]
-        inputs = c.freeze(version, source, run["head_sha"], toolchain, c.github("repos/rustfs/console/releases/latest"),
-                          run["id"], int(os.environ["GITHUB_RUN_NUMBER"]), c.github("repos/rustfs/cli/releases/latest"),
+        inputs = c.freeze(version, source, run["head_sha"], toolchain, run["id"], int(os.environ["GITHUB_RUN_NUMBER"]),
+                          c.github("repos/rustfs/cli/releases/latest"),
                           c.github("repos/rustfs/rustfs/releases/latest"), ci)
+        check_admin_dependencies(inputs)
         c.write_json(directory / "inputs.json", inputs)
     output_inputs(inputs)
     c.emit_output("reused", str(exists).lower())

@@ -200,8 +200,14 @@ impl AuthZPlugin {
     }
 
     pub async fn is_allowed(&self, args: &PArgs<'_>) -> bool {
+        self.decision(args).await.unwrap_or(false)
+    }
+
+    /// Returns the policy decision, or `None` when OPA could not answer.
+    /// Discovery callers must distinguish a missing answer from a denial.
+    pub async fn decision(&self, args: &PArgs<'_>) -> Option<bool> {
         let Some(payload) = self.build_opa_input(args) else {
-            return false;
+            return Some(false);
         };
 
         let mut request = self.client.post(self.args.url.clone()).json(&payload);
@@ -220,14 +226,14 @@ impl AuthZPlugin {
                         status = %status,
                         "OPA request rejected"
                     );
-                    return false;
+                    return None;
                 }
 
                 match resp.json::<OpaResponseEnum>().await {
-                    Ok(response_enum) => match response_enum {
+                    Ok(response_enum) => Some(match response_enum {
                         OpaResponseEnum::SimpleResult(result) => result.result,
                         OpaResponseEnum::AllowResult(response) => response.result.allow,
-                    },
+                    }),
                     Err(err) => {
                         error!(
                             component = "policy",
@@ -236,7 +242,7 @@ impl AuthZPlugin {
                             error_kind = opa_request_error_kind(&err),
                             "OPA response decoding failed"
                         );
-                        false
+                        None
                     }
                 }
             }
@@ -248,7 +254,7 @@ impl AuthZPlugin {
                     error_kind = opa_request_error_kind(&err),
                     "OPA request failed"
                 );
-                false
+                None
             }
         }
     }

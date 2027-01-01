@@ -17,9 +17,7 @@ use futures::future::BoxFuture;
 
 fn validate_table_maintenance_config_version(version: u16) -> TableCatalogStoreResult<()> {
     if version != TABLE_MAINTENANCE_CONFIG_VERSION {
-        return Err(TableCatalogStoreError::Invalid(
-            "unsupported table maintenance config entry version".to_string(),
-        ));
+        return Err(error::invalid("unsupported table maintenance config entry version"));
     }
     Ok(())
 }
@@ -27,9 +25,7 @@ fn validate_table_maintenance_config_version(version: u16) -> TableCatalogStoreR
 pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> TableCatalogStoreResult<()> {
     validate_table_maintenance_config_version(config.version)?;
     if config.worker_lease_timeout_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "worker-lease-timeout-seconds must be greater than zero".to_string(),
-        ));
+        return Err(error::invalid("worker-lease-timeout-seconds must be greater than zero"));
     }
     if config.worker_lease_timeout_seconds > TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_MAX_SECONDS {
         return Err(TableCatalogStoreError::Invalid(format!(
@@ -37,11 +33,11 @@ pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> Tab
         )));
     }
     if config.max_retry_attempts > 10 {
-        return Err(TableCatalogStoreError::Invalid("max-retry-attempts cannot exceed 10".to_string()));
+        return Err(error::invalid("max-retry-attempts cannot exceed 10"));
     }
     if config.max_retry_attempts > 0 && config.retry_initial_backoff_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "retry-initial-backoff-seconds must be greater than zero when retry is enabled".to_string(),
+        return Err(error::invalid(
+            "retry-initial-backoff-seconds must be greater than zero when retry is enabled",
         ));
     }
     if config.max_retry_attempts > 0 && config.retry_initial_backoff_seconds > TABLE_MAINTENANCE_RETRY_BACKOFF_MAX_SECONDS {
@@ -55,13 +51,13 @@ pub fn validate_table_maintenance_config(config: &TableMaintenanceConfig) -> Tab
         )));
     }
     if config.max_retry_attempts > 0 && config.retry_max_backoff_seconds < config.retry_initial_backoff_seconds {
-        return Err(TableCatalogStoreError::Invalid(
-            "retry-max-backoff-seconds must be greater than or equal to retry-initial-backoff-seconds".to_string(),
+        return Err(error::invalid(
+            "retry-max-backoff-seconds must be greater than or equal to retry-initial-backoff-seconds",
         ));
     }
     if config.quarantine_enabled && config.quarantine_retention_seconds == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "quarantine-retention-seconds must be greater than zero when quarantine is enabled".to_string(),
+        return Err(error::invalid(
+            "quarantine-retention-seconds must be greater than zero when quarantine is enabled",
         ));
     }
     Ok(())
@@ -319,6 +315,23 @@ impl VectorMaintenanceDiscoveryBudget {
                 .remaining_calls
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| remaining.checked_sub(1))
                 .is_ok()
+    }
+
+    /// Charge one catalog read. Only existing jobs can interrupt preparation.
+    /// Resolve a completed error outside the cancellation window.
+    pub(super) async fn read_target_input<T>(
+        &self,
+        existing_job: bool,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<Option<T>>>,
+    ) -> TableCatalogStoreResult<Option<T>> {
+        if !self.try_start_call() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            result = read => result,
+            _ = self.cancellation.cancelled(), if existing_job => Ok(None),
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -837,7 +850,7 @@ impl VectorMaintenanceControl {
     pub fn dispatch_guard(&self) -> TableCatalogStoreResult<&VectorMaintenanceDispatchGuard> {
         self.dispatch
             .as_deref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance dispatch owner is missing".into()))
+            .ok_or_else(|| error::invalid("maintenance dispatch owner is missing"))
     }
 
     pub fn check_admission(&self) -> Result<(), VectorMaintenanceBudgetError> {
@@ -851,6 +864,31 @@ impl VectorMaintenanceControl {
             return Err(VectorMaintenanceBudgetError::Stopped);
         }
         Ok(())
+    }
+
+    /// Only interrupt a pending read before a claim. A finished catalog error
+    /// must still go through the bounded bucket retirement check.
+    pub(super) async fn read_catalog_input<T>(
+        &self,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<T>>,
+    ) -> Result<TableCatalogStoreResult<T>, VectorMaintenanceBudgetError> {
+        self.check_admission()?;
+        let value = tokio::select! {
+            biased;
+            result = read => result,
+            _ = self.stop_new_work.cancelled() => return Err(VectorMaintenanceBudgetError::Stopped),
+        };
+        if value.is_ok() {
+            self.check_admission()?;
+        }
+        Ok(value)
+    }
+
+    pub(super) async fn read_for_admission<T>(
+        &self,
+        read: impl std::future::Future<Output = TableCatalogStoreResult<T>>,
+    ) -> Result<T, VectorMaintenanceExecutionError> {
+        Ok(self.read_catalog_input(read).await??)
     }
 
     pub fn reserve_memory(&self, bytes: u64) -> Result<Arc<VectorMaintenanceMemoryReservation>, VectorMaintenanceBudgetError> {

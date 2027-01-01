@@ -22,7 +22,6 @@
 
 use crate::metrics::report::PrometheusMetric;
 use crate::metrics::schema::audit::*;
-use std::borrow::Cow;
 
 /// Audit target statistics for metrics collection.
 #[derive(Debug, Clone, Default)]
@@ -46,71 +45,49 @@ pub(crate) struct AuditTargetRuntimeStats {
     pub(crate) target: AuditTargetStats,
 }
 
+impl AuditTargetStats {
+    fn append_metrics(&self, metrics: &mut Vec<PrometheusMetric>, server: Option<&str>) {
+        for (value, aggregate, by_server) in [
+            (self.failed_messages, &AUDIT_FAILED_MESSAGES_MD, &AUDIT_FAILED_MESSAGES_BY_SERVER_MD),
+            (
+                self.failed_store_length,
+                &AUDIT_FAILED_STORE_LENGTH_MD,
+                &AUDIT_FAILED_STORE_LENGTH_BY_SERVER_MD,
+            ),
+            (self.queue_length, &AUDIT_TARGET_QUEUE_LENGTH_MD, &AUDIT_TARGET_QUEUE_LENGTH_BY_SERVER_MD),
+            (self.total_messages, &AUDIT_TOTAL_MESSAGES_MD, &AUDIT_TOTAL_MESSAGES_BY_SERVER_MD),
+        ] {
+            let metric = match server {
+                Some(server) => {
+                    PrometheusMetric::from_descriptor(by_server, value as f64).with_label_owned(SERVER, server.to_owned())
+                }
+                None => PrometheusMetric::from_descriptor(aggregate, value as f64),
+            };
+            metrics.push(metric.with_label_owned(TARGET_ID, self.target_id.clone()));
+        }
+    }
+}
+
 /// Collects audit metrics from the provided audit target statistics.
 ///
 /// Uses the metric descriptors from `metrics_type::audit` module.
 /// Returns a vector of Prometheus metrics for audit statistics.
 pub fn collect_audit_metrics(stats: &[AuditTargetStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
-    }
-
     let mut metrics = Vec::with_capacity(stats.len() * 4);
     for stat in stats {
-        let target_id_label: Cow<'static, str> = Cow::Owned(stat.target_id.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_MESSAGES_MD, stat.failed_messages as f64)
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_STORE_LENGTH_MD, stat.failed_store_length as f64)
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TARGET_QUEUE_LENGTH_MD, stat.queue_length as f64)
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TOTAL_MESSAGES_MD, stat.total_messages as f64)
-                .with_label(TARGET_ID, target_id_label),
-        );
+        stat.append_metrics(&mut metrics, None);
     }
-
     metrics
 }
 
 pub(crate) fn collect_audit_runtime_metrics(stats: &[AuditTargetRuntimeStats]) -> Vec<PrometheusMetric> {
-    let legacy_stats = stats.iter().map(|stat| stat.target.clone()).collect::<Vec<_>>();
-    let mut metrics = collect_audit_metrics(&legacy_stats);
-    metrics.reserve(stats.len() * 4);
-
-    for stat in stats.iter().filter(|stat| !stat.server.is_empty()) {
-        let server_label: Cow<'static, str> = Cow::Owned(stat.server.clone());
-        let target_id_label: Cow<'static, str> = Cow::Owned(stat.target.target_id.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_MESSAGES_BY_SERVER_MD, stat.target.failed_messages as f64)
-                .with_label(SERVER, server_label.clone())
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_STORE_LENGTH_BY_SERVER_MD, stat.target.failed_store_length as f64)
-                .with_label(SERVER, server_label.clone())
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TARGET_QUEUE_LENGTH_BY_SERVER_MD, stat.target.queue_length as f64)
-                .with_label(SERVER, server_label.clone())
-                .with_label(TARGET_ID, target_id_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TOTAL_MESSAGES_BY_SERVER_MD, stat.target.total_messages as f64)
-                .with_label(SERVER, server_label)
-                .with_label(TARGET_ID, target_id_label),
-        );
+    let mut metrics = Vec::with_capacity(stats.len() * 8);
+    for stat in stats {
+        stat.target.append_metrics(&mut metrics, None);
     }
-
+    for stat in stats.iter().filter(|stat| !stat.server.is_empty()) {
+        stat.target.append_metrics(&mut metrics, Some(&stat.server));
+    }
     metrics
 }
 

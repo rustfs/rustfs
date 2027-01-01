@@ -488,21 +488,7 @@ where
     intent.validate_initial().map_err(tier_probe_intent_store_error)?;
     let object = tier_probe_intent_record_object_name(intent.probe_id).map_err(tier_probe_intent_store_error)?;
     let data = intent.encode().map_err(tier_probe_intent_store_error)?;
-    com::save_config_with_opts(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
+    com::save_config_with_opts(api, &object, data, &ObjectOptions::record_write_if_absent()).await
 }
 
 pub(crate) async fn load_tier_probe_intent_record<S>(api: Arc<S>, probe_id: Uuid) -> EcstoreResult<ObservedTierProbeIntent>
@@ -544,21 +530,7 @@ where
     }
     let object = tier_probe_intent_record_object_name(current.intent.probe_id).map_err(tier_probe_intent_store_error)?;
     let data = successor.encode().map_err(tier_probe_intent_store_error)?;
-    com::save_config_with_opts(
-        api,
-        &object,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(current.record_etag.clone()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
+    com::save_config_with_opts(api, &object, data, &ObjectOptions::record_write_if_match(current.record_etag.clone())).await
 }
 
 #[allow(

@@ -205,6 +205,7 @@ mod delete_batch_types;
 pub(crate) use delete_batch_types::*;
 mod extract;
 mod get;
+pub(crate) use get::BoundObjectRead;
 mod get_response;
 pub(crate) use get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts};
 mod head;

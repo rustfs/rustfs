@@ -32,39 +32,29 @@ pub use recovery::*;
 
 pub fn validate_table_snapshot_expiration_config(config: &TableSnapshotExpirationConfig) -> TableCatalogStoreResult<()> {
     if config.min_snapshots_to_keep == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "min-snapshots-to-keep must be greater than zero".to_string(),
-        ));
+        return Err(invalid("min-snapshots-to-keep must be greater than zero"));
     }
     if config.max_snapshot_age_ms < 0 {
-        return Err(TableCatalogStoreError::Invalid("max-snapshot-age-ms cannot be negative".to_string()));
+        return Err(invalid("max-snapshot-age-ms cannot be negative"));
     }
     Ok(())
 }
 
 pub fn validate_table_compaction_planning_config(config: &TableCompactionPlanningConfig) -> TableCatalogStoreResult<()> {
     if config.target_file_size_bytes == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "target-file-size-bytes must be greater than zero".to_string(),
-        ));
+        return Err(invalid("target-file-size-bytes must be greater than zero"));
     }
     if config.small_file_threshold_bytes == 0 {
-        return Err(TableCatalogStoreError::Invalid(
-            "small-file-threshold-bytes must be greater than zero".to_string(),
-        ));
+        return Err(invalid("small-file-threshold-bytes must be greater than zero"));
     }
     if config.small_file_threshold_bytes > config.target_file_size_bytes {
-        return Err(TableCatalogStoreError::Invalid(
-            "small-file-threshold-bytes cannot exceed target-file-size-bytes".to_string(),
-        ));
+        return Err(invalid("small-file-threshold-bytes cannot exceed target-file-size-bytes"));
     }
     if config.min_input_files < 2 {
-        return Err(TableCatalogStoreError::Invalid("min-input-files must be at least two".to_string()));
+        return Err(invalid("min-input-files must be at least two"));
     }
     if config.max_rewrite_bytes_per_job < config.target_file_size_bytes {
-        return Err(TableCatalogStoreError::Invalid(
-            "max-rewrite-bytes-per-job must be at least target-file-size-bytes".to_string(),
-        ));
+        return Err(invalid("max-rewrite-bytes-per-job must be at least target-file-size-bytes"));
     }
     Ok(())
 }

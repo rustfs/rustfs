@@ -426,15 +426,17 @@ async fn console_code_exchange_enforces_group_allowlist() {
 
 #[tokio::test]
 async fn complete_provider_console_login_preserves_hidden_and_issuer_modes() {
-    assert_complete_console_login(false).await;
+    for issued_at in [time::OffsetDateTime::now_utc().unix_timestamp() as f64 + 0.5, -0.5] {
+        assert_complete_console_login(false, issued_at).await;
+    }
 }
 
 #[tokio::test]
 async fn console_login_recovers_startup_discovery_with_authorization_rules() {
-    assert_complete_console_login(true).await;
+    assert_complete_console_login(true, time::OffsetDateTime::now_utc().unix_timestamp() as f64 + 0.5).await;
 }
 
-async fn assert_complete_console_login(initially_unavailable: bool) {
+async fn assert_complete_console_login(initially_unavailable: bool, issued_at: f64) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     for hidden in [false, true] {
@@ -543,7 +545,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
                                 &header,
                                 &serde_json::json!({
                                     "iss": issuer, "sub": "existing-user", "aud": server_config.client_id, "sid": "browser-session",
-                                    "iat": now as f64 + 0.5, "exp": now + 300, "nonce": auth["nonce"],
+                                    "iat": issued_at, "exp": now + 300, "nonce": auth["nonce"],
                                     "email": "user@example.com", "groups": ["readwrite"]
                                 }),
                                 &key,
@@ -618,6 +620,7 @@ async fn assert_complete_console_login(initially_unavailable: bool) {
             let (identity, redirect_after, continuation, console) = exchange.into_parts();
             assert_eq!(console.client_id, "rustfs-oidc-test");
             assert_eq!(console.sid.as_deref(), Some("browser-session"));
+            assert_eq!(console.issued_at as f64, issued_at.floor());
             assert_eq!(console.issued_at as f64 + 0.5, identity.attributes()["iat"].as_f64().unwrap());
             let logout_token = adapter.create_logout_token(continuation).await.expect("logout token");
             let logout = adapter

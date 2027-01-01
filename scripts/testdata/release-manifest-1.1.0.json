@@ -1,0 +1,975 @@
+{
+  "acceptance": {
+    "linux_manifest_sha256": "807f56468a4cdb9b4edfe9150d5841968db07d8a974b9ca865af1bf8519d23b9",
+    "report": "https://github.com/rustfs/backlog/issues/3513#issuecomment-7848102707"
+  },
+  "aliases": {
+    "rustfs-linux-aarch64-gnu-latest.zip": "rustfs-linux-aarch64-gnu-v1.1.0.zip",
+    "rustfs-linux-aarch64-musl-latest.zip": "rustfs-linux-aarch64-musl-v1.1.0.zip",
+    "rustfs-linux-x86_64-gnu-latest.zip": "rustfs-linux-x86_64-gnu-v1.1.0.zip",
+    "rustfs-linux-x86_64-musl-latest.zip": "rustfs-linux-x86_64-musl-v1.1.0.zip",
+    "rustfs-macos-aarch64-latest.zip": "rustfs-macos-aarch64-v1.1.0.zip",
+    "rustfs-windows-x86_64-latest.zip": "rustfs-windows-x86_64-v1.1.0.zip"
+  },
+  "candidate": {
+    "deliverables": [
+      {
+        "binary_sha256": "2ecfd96c0b1e5394f9f0843342277ef4b7b4997260660055c0366ed6c8c0065f",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-67833de34dfd5c33f88e852c57fc50749e553b6c4efb4d2f324f7ed44592eb5e",
+        "name": "rustfs-linux-aarch64-gnu-v1.1.0.zip",
+        "sha256": "67833de34dfd5c33f88e852c57fc50749e553b6c4efb4d2f324f7ed44592eb5e",
+        "size": 234101225
+      },
+      {
+        "binary_sha256": "8ac269b450fa8a40b08c313a4ceeca61f4a60bfe176ac7049b4da37f1fa50601",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-5677ac0ffcfbdf25a43242194afbe9d0f5f36a3f9d834deb75f3571b60cde1c5",
+        "name": "rustfs-linux-aarch64-musl-v1.1.0.zip",
+        "sha256": "5677ac0ffcfbdf25a43242194afbe9d0f5f36a3f9d834deb75f3571b60cde1c5",
+        "size": 227168757
+      },
+      {
+        "binary_sha256": "591c3fbc2a98debaf71b2a6f23bd3b43cbc923a657549271ec9b1ec5a119a5fc",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-09ff3c593fea638645f071605716335203fc10c4fa6ee7b3855dc3be14819068",
+        "name": "rustfs-linux-x86_64-gnu-v1.1.0.zip",
+        "sha256": "09ff3c593fea638645f071605716335203fc10c4fa6ee7b3855dc3be14819068",
+        "size": 239850164
+      },
+      {
+        "binary_sha256": "22306d0f838c6eba208fc9f9b959d456fa0ae9f1a2cda1186bf1ffac744fe8dd",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018",
+        "name": "rustfs-linux-x86_64-musl-v1.1.0.zip",
+        "sha256": "13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018",
+        "size": 256709128
+      },
+      {
+        "binary_sha256": "279aaef07730a454d127480e1718ba1bd358a92a3e561c9f28aa2066925eba7b",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-952482d9a68feab924efd9e42ca6c7eecca3235c53f424a1b97a12c63662efb4",
+        "name": "rustfs-macos-aarch64-v1.1.0.zip",
+        "sha256": "952482d9a68feab924efd9e42ca6c7eecca3235c53f424a1b97a12c63662efb4",
+        "size": 215761589
+      },
+      {
+        "binary_sha256": "87cd4f56c01c9ba8352f68f24dc1569e193666ab11edb98fc46c09654d8d9bc7",
+        "kind": "zip",
+        "location": "https://github.com/rustfs/rustfs/actions/runs/50316370906#artifact-4252b25f06682cd08de9b4a97ed5aed95dad3fa0c8cb0cf46b7f08a7276ac664",
+        "name": "rustfs-windows-x86_64-v1.1.0.zip",
+        "sha256": "4252b25f06682cd08de9b4a97ed5aed95dad3fa0c8cb0cf46b7f08a7276ac664",
+        "size": 222638299
+      }
+    ],
+    "features": [
+      "pyroscope"
+    ],
+    "plan_sha256": "b14e935523ef7573edcf4f11f488828a9847f512542dd85c3ab0d8b231b67c40",
+    "product_commit": "6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+    "release_profile": "stable",
+    "schema_version": 1,
+    "validation_batch": {
+      "run_attempt": 1,
+      "run_id": "1.1.0-preview.23"
+    },
+    "version": "1.1.0",
+    "workflow_sha": "6171763976780d214e115e67ce19b6bb1c0ebf50"
+  },
+  "complete_run_id": 50349244278,
+  "files": [
+    {
+      "name": "SHA256SUMS",
+      "sha256": "d0e4061aa685a09245710bbc0df1ca9ac76e771b2b5ca50cb24d50c60117ea1e",
+      "size": 2384
+    },
+    {
+      "name": "SHA512SUMS",
+      "sha256": "446ffef9a5eb9df63563aa700619e5401fd548bf1ed57416582cad9083e5ff50",
+      "size": 3920
+    },
+    {
+      "name": "chart.json",
+      "sha256": "65374afdbb02afbcb672a868764b762d02e6618eb03ef451d57ceb6c2a25b244",
+      "size": 239
+    },
+    {
+      "name": "identity-linux-aarch64-gnu-artifact-identity.json",
+      "sha256": "043cbaeab2e53629f79435bf46d1817ab4d1eddbab5f6aab6d50bc7392a1485d",
+      "size": 1389
+    },
+    {
+      "name": "identity-linux-aarch64-gnu-startup.json",
+      "sha256": "2946887b5bcaffff7dd9885c890c058fcb32d27ff80afb7887c96124f67bb9e6",
+      "size": 1378
+    },
+    {
+      "name": "identity-linux-aarch64-gnu.log",
+      "sha256": "1b01d12b2c61aafae54e4e2c65045d54bd4def998eec66ce5c0810f170898389",
+      "size": 356
+    },
+    {
+      "name": "identity-linux-aarch64-musl-artifact-identity.json",
+      "sha256": "cb31622a26c0e9221359cfca1dcff39a3570d1817a885bcd2d83fa691c26d2d8",
+      "size": 1391
+    },
+    {
+      "name": "identity-linux-aarch64-musl-startup.json",
+      "sha256": "bd54aaafdd5b1f0ff9ae2cd6f46fa5e1ef80b0713add6ea9c6d7883e8e32de60",
+      "size": 1380
+    },
+    {
+      "name": "identity-linux-aarch64-musl.log",
+      "sha256": "6a71ae4eb0cee2e16f95857f989930f581b8e40116bdef973d60c491c30d6d40",
+      "size": 434
+    },
+    {
+      "name": "identity-linux-x86_64-gnu-artifact-identity.json",
+      "sha256": "af8a960048fb1cdbc92a627a09aee5e64bae6d3c4c945961b498206fd252c21a",
+      "size": 1387
+    },
+    {
+      "name": "identity-linux-x86_64-gnu-startup.json",
+      "sha256": "23ebd92a4405a6ea8c9d794e0a8797896ce47bed70635f92b15ce0844be097d5",
+      "size": 1376
+    },
+    {
+      "name": "identity-linux-x86_64-gnu.log",
+      "sha256": "49b1926181ac6bef940285ef8d14785fc6a89d758fb0c21d58f1ca73635005a6",
+      "size": 353
+    },
+    {
+      "name": "identity-linux-x86_64-musl-artifact-identity.json",
+      "sha256": "5017d6eca13755585623f98095be18185cccc7fc0c05ba51f95cbbbcae8a9a4f",
+      "size": 1390
+    },
+    {
+      "name": "identity-linux-x86_64-musl-startup.json",
+      "sha256": "a9085403cd2428b252f082802dd59f5ff3786ff97e1c3b0624ddc2be89a0c2b9",
+      "size": 1378
+    },
+    {
+      "name": "identity-linux-x86_64-musl.log",
+      "sha256": "2346088dc13d20e8ee8a376a0ddc2c1dce08d99c44caddfb8acba49d5040d857",
+      "size": 1507
+    },
+    {
+      "name": "identity-macos-aarch64-artifact-identity.json",
+      "sha256": "e373d7dc372011e924adf839ba8d9e0395ffc924e59a10fe3b2b62245b4de5cd",
+      "size": 1386
+    },
+    {
+      "name": "identity-macos-aarch64-startup.json",
+      "sha256": "14a11a49dcdf53cd1569c5ec184aa10cb61a8197a1fdbd622e3ba61bd47a1bee",
+      "size": 1374
+    },
+    {
+      "name": "identity-macos-aarch64.log",
+      "sha256": "18ba26981efc047f7da38d0af2e09a78b1a92edcd6e87b0326909ae574896a19",
+      "size": 1220
+    },
+    {
+      "name": "identity-windows-x86_64-artifact-identity.json",
+      "sha256": "7e5afa6f3e7d2cfc2066a4016f74a7dffeafa1b8192cd5609609ed9aba168456",
+      "size": 1429
+    },
+    {
+      "name": "identity-windows-x86_64-startup.json",
+      "sha256": "0d28ee2541c460d2f091c0a10d3829e824a029489526f70f490aee1751368899",
+      "size": 1418
+    },
+    {
+      "name": "identity-windows-x86_64.log",
+      "sha256": "4407db85954a526215b1c7554a5701b3b0df4d0c81332c03bf880c60cf3b26fc",
+      "size": 363
+    },
+    {
+      "name": "image-gnu-amd64.log",
+      "sha256": "9ddf27b08a3866cd2c001f4d145ed0c20eb448924fc532d77e351be94fe7eb0e",
+      "size": 182
+    },
+    {
+      "name": "image-gnu-arm64.log",
+      "sha256": "9ddf27b08a3866cd2c001f4d145ed0c20eb448924fc532d77e351be94fe7eb0e",
+      "size": 182
+    },
+    {
+      "name": "image-gnu-inputs.json",
+      "sha256": "7ef71858853c17f325cb435bc96760b6dfe565aa695285dd98d396f0667ec906",
+      "size": 275
+    },
+    {
+      "name": "image-gnu-smoke.json",
+      "sha256": "74e76ea14576083542983d93dcd6100e86a65b7ff7a81c3831e6184cf3414cf7",
+      "size": 667
+    },
+    {
+      "name": "image-gnu.json",
+      "sha256": "ff8a851cb3e5a1f56d205e92d9d5413dda8718bbd062c7645906b183beca2e7a",
+      "size": 690
+    },
+    {
+      "name": "image-gnu.tar",
+      "sha256": "f447f94592f82fe52437b28a128fc9cf673425ce6e9f47288eba5c87b6b3d0da",
+      "size": 650125312
+    },
+    {
+      "name": "image-musl-amd64.log",
+      "sha256": "9ddf27b08a3866cd2c001f4d145ed0c20eb448924fc532d77e351be94fe7eb0e",
+      "size": 182
+    },
+    {
+      "name": "image-musl-arm64.log",
+      "sha256": "9ddf27b08a3866cd2c001f4d145ed0c20eb448924fc532d77e351be94fe7eb0e",
+      "size": 182
+    },
+    {
+      "name": "image-musl-inputs.json",
+      "sha256": "baed1a007a6302418138b6f8dae94e3d70e44ca62fbee3f0ef59289879b7198e",
+      "size": 275
+    },
+    {
+      "name": "image-musl-smoke.json",
+      "sha256": "8a49d3c0fb7816219d30ddd66f2942ed8ceb7c16974fbfce5e41575bd68af1fd",
+      "size": 667
+    },
+    {
+      "name": "image-musl.json",
+      "sha256": "2fd326be22378952619a2a21df3d2a34876935d7805731c4ecf3f235bf508445",
+      "size": 690
+    },
+    {
+      "name": "image-musl.tar",
+      "sha256": "6633649ee892ae7c3665c5cc37671b8da0e4fd8e4b06be9c0b687fa64cc4c224",
+      "size": 547892736
+    },
+    {
+      "name": "inputs.json",
+      "sha256": "501b80aaad88c1025f7359e5456eb1bf207c98cf46e866793b35dee59dc8f25c",
+      "size": 2424
+    },
+    {
+      "name": "packages-linux-aarch64-gnu.json",
+      "sha256": "81be440329f60c96c9c974bc928bd622a63d1d5c0dedf6f639a6e0970539f7be",
+      "size": 542
+    },
+    {
+      "name": "packages-linux-aarch64-musl.json",
+      "sha256": "16f6b8b798ee7315bef44ad5d31733d836d213a64b45e9bd4a95649f2036387b",
+      "size": 544
+    },
+    {
+      "name": "packages-linux-x86_64-gnu.json",
+      "sha256": "bbcf3aa5b06d9228eda93542166f989728d89623d4055dff43996198ea83e27b",
+      "size": 540
+    },
+    {
+      "name": "packages-linux-x86_64-musl.json",
+      "sha256": "716e091461449545f677b2ffdc4c576e6d252653cf11bd11e55a20847aabfd5c",
+      "size": 542
+    },
+    {
+      "name": "record-linux-aarch64-gnu.json",
+      "sha256": "ad65f49e578204eec17a34d89968161bfaa482ec2756bdb579aca496c6d104f3",
+      "size": 377
+    },
+    {
+      "name": "record-linux-aarch64-musl.json",
+      "sha256": "5dbdc3f6a256bb2484738cb9022abe80b936ac049cc8a18d6ec55a3744e68870",
+      "size": 379
+    },
+    {
+      "name": "record-linux-x86_64-gnu.json",
+      "sha256": "de563f3f9fd00c2b66f38324659dece516956ce16d216f517445f71a256e420f",
+      "size": 375
+    },
+    {
+      "name": "record-linux-x86_64-musl.json",
+      "sha256": "e1302fbd1e808e6f51c431df4c6e56009fcbda3690438ae8c833ade4b468543e",
+      "size": 377
+    },
+    {
+      "name": "record-macos-aarch64.json",
+      "sha256": "f5fd46ce0d80767cdbbf138ac84ddda52edc31ceceebb5b9ed56dfb093f8ad78",
+      "size": 369
+    },
+    {
+      "name": "record-windows-x86_64.json",
+      "sha256": "60e2a8239c6c8c08f43b70dcb2ee98865dcd89db50923eaa5d54b8d047efc73b",
+      "size": 380
+    },
+    {
+      "name": "release-evidence.zip",
+      "sha256": "0b9dc593b3a2ea2b5f584a0a7f6721d4f214c0ebaf06b2ba18fffee14f0696b5",
+      "size": 142426
+    },
+    {
+      "name": "rustfs-1.1.0.provenance.json",
+      "sha256": "a145df9f6578992d4158f1f5b82c596b5b5619d8bd18da6a1c2a9c4e36ce8fbc",
+      "size": 6779
+    },
+    {
+      "name": "rustfs-1.1.0.sbom.cdx.json",
+      "sha256": "c9688156ca22d5451f3e0f3b1a4f29fb7fbbc8a3edfec541f9dde10713331c23",
+      "size": 382305
+    },
+    {
+      "name": "rustfs-1.1.0.tgz",
+      "sha256": "5d476dd8327d0a2d25d1c4483c512fd54f1aa766040f617a80933930146196db",
+      "size": 34532
+    },
+    {
+      "name": "rustfs-linux-aarch64-gnu-v1.1.0.deb",
+      "sha256": "bd4e0e18980d0b152b63cf3b0fcf132589ebd2639110fa7be77b21513ee4e8ba",
+      "size": 153126454
+    },
+    {
+      "name": "rustfs-linux-aarch64-gnu-v1.1.0.rpm",
+      "sha256": "7a82ddb13cc2f51412a0209b842dde9d09f16920c383123ad6e1f6c6cd4f671f",
+      "size": 227619754
+    },
+    {
+      "name": "rustfs-linux-aarch64-gnu-v1.1.0.zip",
+      "sha256": "67833de34dfd5c33f88e852c57fc50749e553b6c4efb4d2f324f7ed44592eb5e",
+      "size": 234101225
+    },
+    {
+      "name": "rustfs-linux-aarch64-musl-v1.1.0.deb",
+      "sha256": "05dd3d1c553d474b181028961bd1ec0a01d8aedc42a6dd1fdedf885ec35ac053",
+      "size": 152289798
+    },
+    {
+      "name": "rustfs-linux-aarch64-musl-v1.1.0.rpm",
+      "sha256": "8ec6ebb6974a6f323d581e22198355aa67d0188d170d56044dba70df78a0ca1f",
+      "size": 226159981
+    },
+    {
+      "name": "rustfs-linux-aarch64-musl-v1.1.0.zip",
+      "sha256": "5677ac0ffcfbdf25a43242194afbe9d0f5f36a3f9d834deb75f3571b60cde1c5",
+      "size": 227168757
+    },
+    {
+      "name": "rustfs-linux-x86_64-gnu-v1.1.0.deb",
+      "sha256": "a8a36ec76297b852d129b32558c61209c8beec77ec23e64d59c331b876471e02",
+      "size": 155880298
+    },
+    {
+      "name": "rustfs-linux-x86_64-gnu-v1.1.0.rpm",
+      "sha256": "1b82d56d7dc149714958e4d8a96e43476dcc622ac0b1d4c4e29816052c7a4a7c",
+      "size": 232866987
+    },
+    {
+      "name": "rustfs-linux-x86_64-gnu-v1.1.0.zip",
+      "sha256": "09ff3c593fea638645f071605716335203fc10c4fa6ee7b3855dc3be14819068",
+      "size": 239850164
+    },
+    {
+      "name": "rustfs-linux-x86_64-musl-v1.1.0.deb",
+      "sha256": "0d3c6e8e63d0fa39120d33473deced94ad471240e8d22206ef2f4088f37e489b",
+      "size": 160704414
+    },
+    {
+      "name": "rustfs-linux-x86_64-musl-v1.1.0.rpm",
+      "sha256": "1424481f1f7358f34a29d4950c9b9618eff4f215d01f6a2656b9d139087eca77",
+      "size": 254516099
+    },
+    {
+      "name": "rustfs-linux-x86_64-musl-v1.1.0.zip",
+      "sha256": "13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018",
+      "size": 256709128
+    },
+    {
+      "name": "rustfs-macos-aarch64-v1.1.0.zip",
+      "sha256": "952482d9a68feab924efd9e42ca6c7eecca3235c53f424a1b97a12c63662efb4",
+      "size": 215761589
+    },
+    {
+      "name": "rustfs-windows-x86_64-v1.1.0.zip",
+      "sha256": "4252b25f06682cd08de9b4a97ed5aed95dad3fa0c8cb0cf46b7f08a7276ac664",
+      "size": 222638299
+    },
+    {
+      "name": "scan-gnu-amd64.sarif",
+      "sha256": "94117ad49bec6fcaa67897b377c7379cb30ba8360fac59acfe79a256bd33d522",
+      "size": 169088
+    },
+    {
+      "name": "scan-gnu-arm64.sarif",
+      "sha256": "e37e651dcf59b27f3f5ab58b628d6900da20678b42daecf0b5c31d915e741523",
+      "size": 169088
+    },
+    {
+      "name": "scan-musl-amd64.sarif",
+      "sha256": "8aa4acdd9cd4f372e2032d29f538717a23bdf957183a1f7ff757e090d7ec032b",
+      "size": 771
+    },
+    {
+      "name": "scan-musl-arm64.sarif",
+      "sha256": "0731aa08733adb32734b522cf02178260018f074aca09cfd75dbd1db1556d474",
+      "size": 25632
+    },
+    {
+      "name": "startup-linux-aarch64-gnu.log",
+      "sha256": "21fc07f4d3dc23e324f46ff01d2677388a64176c1007196cdf20da426e28396e",
+      "size": 304
+    },
+    {
+      "name": "startup-linux-aarch64-musl.log",
+      "sha256": "21fc07f4d3dc23e324f46ff01d2677388a64176c1007196cdf20da426e28396e",
+      "size": 304
+    },
+    {
+      "name": "startup-linux-x86_64-gnu.log",
+      "sha256": "21fc07f4d3dc23e324f46ff01d2677388a64176c1007196cdf20da426e28396e",
+      "size": 304
+    },
+    {
+      "name": "startup-linux-x86_64-musl.log",
+      "sha256": "21fc07f4d3dc23e324f46ff01d2677388a64176c1007196cdf20da426e28396e",
+      "size": 304
+    },
+    {
+      "name": "startup-macos-aarch64.log",
+      "sha256": "21fc07f4d3dc23e324f46ff01d2677388a64176c1007196cdf20da426e28396e",
+      "size": 304
+    },
+    {
+      "name": "startup-windows-x86_64.log",
+      "sha256": "a3f834a4ac765185089041da930b4030bbde1439d66bb0324c8f983409aac2d8",
+      "size": 306
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-bucket-config-rollback.log",
+      "sha256": "f02c20168ff3afcb1263144b94898988971c352eec06754d1c21c09b7d5566ce",
+      "size": 11161
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-bucket-config-upgrade.log",
+      "sha256": "4468a5628ad23f4316c7f30420ed15f2ee6e3270fdf150748691395c7279a5bb",
+      "size": 6696
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-direct-upgrade.log",
+      "sha256": "713919dce8cfa9677a32e87f8adce9ab3b2ae393fc00e245609c3a0143d637d8",
+      "size": 2596
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-mixed-version-upgrade.log",
+      "sha256": "1a32a49ba596a03678b4f2b0cf69750b63127a91ce4b127898cefed3c2f0e5a0",
+      "size": 11991
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-multipart-layout-baseline.log",
+      "sha256": "3188cce21debb8770e54d430912f21b871c24df409831ddbad715eb478ac7efb",
+      "size": 16703
+    },
+    {
+      "name": "upgrade-1.0.0-beta.11-multipart-layout-upgrade.log",
+      "sha256": "fbb3e4e958c40fffb5845b55e75a0ae40ac57e03c28f31491ab8b54eb4fde3e6",
+      "size": 48012
+    },
+    {
+      "name": "upgrade-1.0.1-bucket-config-rollback.log",
+      "sha256": "b2bb19efb2de6f4591fa4f1a77922ee5c51e1a26e750345ece662208961e3472",
+      "size": 9854
+    },
+    {
+      "name": "upgrade-1.0.1-bucket-config-upgrade.log",
+      "sha256": "871029d3d06ed350ffb8521761b34308bb39a794d002456c31f1a82168a20e31",
+      "size": 6696
+    },
+    {
+      "name": "upgrade-1.0.1-direct-upgrade.log",
+      "sha256": "c86a27de3b79c58a9dc668d2c58873fc532eb563eb60881abb13d6014c8c964f",
+      "size": 2596
+    },
+    {
+      "name": "upgrade-1.0.1-mixed-version-upgrade.log",
+      "sha256": "4ad5c36813bc13c0d2f4cd628f318ca8bbb7ba7a15a466efc91be016daa676fc",
+      "size": 11862
+    },
+    {
+      "name": "upgrade-1.0.1-multipart-layout-baseline.log",
+      "sha256": "693d87dd573e31579cba26110fa4c8ae645e80ec0aeeb8d597a9e48ca626ce29",
+      "size": 44653
+    },
+    {
+      "name": "upgrade-1.0.1-multipart-layout-upgrade.log",
+      "sha256": "886f047d5a77ffd058dc1c1923198e05d31ac878c6cd6c2944de3b8e46d6c43a",
+      "size": 48006
+    },
+    {
+      "name": "upgrade-1.0.5-bucket-config-rollback.log",
+      "sha256": "99cd68fd111d449158b1d8055bf035eed19acdc98b3d7ffffe8c394453d4d615",
+      "size": 9983
+    },
+    {
+      "name": "upgrade-1.0.5-bucket-config-upgrade.log",
+      "sha256": "7c95f006fdb76214f883f704cd4f1ab92d7558cf3ed8643193bb02e704dee2e3",
+      "size": 6696
+    },
+    {
+      "name": "upgrade-1.0.5-direct-upgrade.log",
+      "sha256": "23a2857786443bb9240fff1649b5f652699baeb1ff7023a0e86108703a66df27",
+      "size": 52386
+    },
+    {
+      "name": "upgrade-1.0.5-mixed-version-upgrade.log",
+      "sha256": "22e25771042d5b0e6c3383806f65fb435ca57cb1b73666f1e2eb0dde84e5ea60",
+      "size": 11956
+    },
+    {
+      "name": "upgrade-1.0.5-multipart-layout-baseline.log",
+      "sha256": "6b17d0d0b76422412ed8b10b1da77fb3138905589fd594793b2d2bd830d73282",
+      "size": 44646
+    },
+    {
+      "name": "upgrade-1.0.5-multipart-layout-upgrade.log",
+      "sha256": "98c3be5338c7f20b875ec6d8683850b63bc66c1a1aca71afcfff727ce33dde40",
+      "size": 48007
+    },
+    {
+      "name": "upgrade-1.0.7-bucket-config-rollback.log",
+      "sha256": "411d667b01e5e1c0c163d313f43191f98cbec6cf7579216d6eb84b49cecd3b74",
+      "size": 9854
+    },
+    {
+      "name": "upgrade-1.0.7-bucket-config-upgrade.log",
+      "sha256": "909c74ae69653761feb28547c7a95303a326329c4a25f0f31b03d52ca2efeb70",
+      "size": 6696
+    },
+    {
+      "name": "upgrade-1.0.7-direct-upgrade.log",
+      "sha256": "54eba1af421e79023f4ca9bbf42542cc3066d3857947d3da5775796d3eb8c31e",
+      "size": 2596
+    },
+    {
+      "name": "upgrade-1.0.7-mixed-version-upgrade.log",
+      "sha256": "34dad6f6bf72b2d159ca8099940f3119b51e0ad5362b8d53f6532eb5e3432853",
+      "size": 11862
+    },
+    {
+      "name": "upgrade-1.0.7-multipart-layout-baseline.log",
+      "sha256": "8cfcb30165d1710a98292b4842b910cb110caa412f1840506b0338813209c7d9",
+      "size": 44648
+    },
+    {
+      "name": "upgrade-1.0.7-multipart-layout-upgrade.log",
+      "sha256": "a79462cf60a0a97d53cffaa6b140d2418058540fc6fbaef6b1ef8800c11b415c",
+      "size": 48002
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-bucket-config-rollback.json",
+      "sha256": "ceda634856366002c0c83d619a5f814fc99473c1b47843452ac3bd19ef39ef5b",
+      "size": 1934
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-bucket-config-upgrade.json",
+      "sha256": "2bbefc15f771279b0a2dd8cf059689c7b661d6d2b806963d928fb7c7891d89b4",
+      "size": 1928
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-direct-upgrade.json",
+      "sha256": "62335bc23fa34ef2831d07c11ff50a49c588d80f3294047c0112ea08109fbfb0",
+      "size": 1894
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-mixed-version-upgrade.json",
+      "sha256": "239c443c0dd4c3b95c896bf66ae5a117b1b06ed3f56d4ac1c753a592b4d75d66",
+      "size": 1932
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-multipart-layout-baseline.json",
+      "sha256": "98c97410c0dfa9211c94fa760fca0562b5975dd31ab14b8381e0731b997e988c",
+      "size": 1952
+    },
+    {
+      "name": "upgrade-linux-x86_64-gnu-multipart-layout-upgrade.json",
+      "sha256": "96c7b6fa945f00bc8e531f5409ebdc2d072290a4506c8cee9e0ee6f2ab3d5950",
+      "size": 1947
+    }
+  ],
+  "inputs_sha256": "528116dac3a1fae2c5ed0faa28c9c75959256e48d3ee939c9d24388b0b820dfb",
+  "schema": 1,
+  "stage": "complete",
+  "summary": {
+    "candidate_sha256": "61fa070d1fc5be1ea049f0dc43d79bff3d87d7e6184d0d4f6913b9f32d0fe075",
+    "findings": [],
+    "observed": [
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "aarch64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "aarch64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "aarch64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "aarch64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "none",
+          "arch": "aarch64",
+          "os": "macos"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "none",
+          "arch": "aarch64",
+          "os": "macos"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "msvc",
+          "arch": "x86_64",
+          "os": "windows"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "msvc",
+          "arch": "x86_64",
+          "os": "windows"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "bucket-config-rollback",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "bucket-config-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "direct-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "mixed-version-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "multipart-layout-baseline",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      },
+      {
+        "case_id": "multipart-layout-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        },
+        "reason_code": "CHECK_PASSED",
+        "state": "pass"
+      }
+    ],
+    "plan_sha256": "b14e935523ef7573edcf4f11f488828a9847f512542dd85c3ab0d8b231b67c40",
+    "product_commit": "6fcef9a75995e4e97ac5c65b07c06ab853b0b8af",
+    "publish_allowed": true,
+    "release_profile": "stable",
+    "required_cases": [
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "aarch64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "musl",
+          "arch": "aarch64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "aarch64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "gnu",
+          "arch": "aarch64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "none",
+          "arch": "aarch64",
+          "os": "macos"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "none",
+          "arch": "aarch64",
+          "os": "macos"
+        }
+      },
+      {
+        "case_id": "artifact-identity",
+        "lane": "identity",
+        "platform": {
+          "abi": "msvc",
+          "arch": "x86_64",
+          "os": "windows"
+        }
+      },
+      {
+        "case_id": "startup",
+        "lane": "identity",
+        "platform": {
+          "abi": "msvc",
+          "arch": "x86_64",
+          "os": "windows"
+        }
+      },
+      {
+        "case_id": "direct-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "mixed-version-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "bucket-config-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "bucket-config-rollback",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "multipart-layout-upgrade",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      },
+      {
+        "case_id": "multipart-layout-baseline",
+        "lane": "upgrade",
+        "platform": {
+          "abi": "gnu",
+          "arch": "x86_64",
+          "os": "linux"
+        }
+      }
+    ],
+    "schema_version": 1,
+    "scope": "full",
+    "state": "pass",
+    "validation_batch": {
+      "run_attempt": 1,
+      "run_id": "1.1.0-preview.23"
+    },
+    "version": "1.1.0"
+  }
+}

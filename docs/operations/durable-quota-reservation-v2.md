@@ -122,23 +122,9 @@ Each migration trigger uses the same guarded save:
 
 - Lazily, when a quota query through the instance's registered bucket metadata system finds a legacy quota. The query returns the configuration it found and schedules the re-save in the background. If a peer changed the quota, a successful metadata reload lets the next request use it immediately. An attempt that fails to migrate or refresh the cache can be retried after five minutes.
 - At object write ingress after the fleet capability is confirmed. The request retains its established legacy quota decision if activation or the subsequent metadata lookup fails with a storage error. A denied write keeps its refusal and can queue a background migration for the next request. If migration discovers a concurrent quota change, the ingress reloads the persisted metadata before using the current quota. The storage commit checks the persisted configuration under its metadata guard.
-- In bulk, with `POST /rustfs/admin/v3/quota-migration`
-  (`admin:SetBucketQuota`). The sweep visits every bucket and answers with a
-  per-bucket report:
+- In bulk, use the V5 bucket quota migration with `admin:SetBucketQuota`. Specify the exact buckets and target protocol. Validate the selection first, then track the approved operation by name. Re-read the quota of every selected bucket before declaring convergence.
 
-```json
-{
-  "target_reservation_protocol": 2,
-  "migrated": 1, "already_durable": 3, "no_quota": 10, "skipped": 0, "failed": 0,
-  "buckets": [
-    {"bucket": "photos", "outcome": "migrated", "reservation_protocol": 2, "updated_at": "2026-10-19T02:14:07Z"},
-    {"bucket": "logs", "outcome": "already_durable", "reservation_protocol": 1},
-    {"bucket": "tmp", "outcome": "no_quota"}
-  ]
-}
-```
-
-`outcome` is one of `migrated`, `already_durable`, `no_quota`, `skipped`
+For historical sweep reports, `outcome` is one of `migrated`, `already_durable`, `no_quota`, `skipped`
 (`reason`: `unsupported_reservation_protocol`, `quota_revision_changed`,
 `bucket_incarnation_changed`) or `failed` (`reason` carries the error). A
 failed bucket does not stop the sweep; run the command again after fixing the
@@ -156,58 +142,21 @@ Each attempt logs one `quota_reservation_protocol_migration` event and increment
 
 ## Quota changes and peer reload reports
 
-For both reservation protocols v1 and v2, native `PUT /rustfs/admin/v3/quota/{bucket}` and `DELETE /rustfs/admin/v3/quota/{bucket}` include `metadata_reload` in the existing JSON response. The configuration is committed before peer reloads begin. A failed or unavailable reload report preserves HTTP `200` and the committed configuration; it does not turn the save or clear into a failure. The [quota handlers](../../rustfs/src/admin/handlers/quota.rs), including `notify_quota_metadata_reload`, own this response contract.
+Use `rc quota info local/photos` to inspect the current limit. `rc quota set` updates the limit and `rc quota clear` removes it. A V5 write uses the current revision. Treat the saved configuration and peer reload as separate results. Read `reloadState` before retrying.
 
-For example, a successful save with one unconfirmed peer returns:
+| V5 reload result | Interpretation |
+| --- | --- |
+| `COMPLETE` | The reload was confirmed. |
+| `INCOMPLETE` | At least one peer could not confirm the reload. Check peer health and read the configuration again. |
+| `UNKNOWN` | Convergence could not be verified. Do not repeat a write solely to obtain a different report. |
 
-```json
-{
-  "bucket": "photos",
-  "quota": 8192,
-  "size": null,
-  "quota_type": "HARD",
-  "metadata_reload": {
-    "status": "incomplete",
-    "unconfirmed_peers": ["node-b:9000"]
-  }
-}
-```
-
-| `metadata_reload.status` | `metadata_reload.unconfirmed_peers` | Meaning |
-| --- | --- | --- |
-| `complete` | `[]` | Every targeted peer acknowledged this reload request. |
-| `incomplete` | A nonempty array, such as `["node-b:9000"]` | The report is complete, and the array names every peer whose reload was not confirmed; this can include all targeted peers. |
-| `unknown` | `null` | A complete report could not be obtained; no complete list of unconfirmed peers is available. |
-
-Peer identifiers are configured cluster host identifiers, not guaranteed client-accessible URLs. The report describes acknowledgements collected for this request, without binding them to a particular quota revision or bucket incarnation. A peer may have completed its reload before a timeout prevented confirmation. Concurrent quota changes can supersede the saved value. The report does not describe current quota enforcement or site-replication outcomes.
-
-Reloads retain the existing parallel RPCs and per-peer timeout and retry budget in `PeerRestClient::load_bucket_metadata` in the [peer RPC client](../../crates/ecstore/src/cluster/rpc/peer_rest_client.rs). Reporting adds no new retry loop and does not change object PUT admission. Unconfirmed peers can converge through `refresh_buckets_metadata_loop` in the [bucket metadata service](../../crates/ecstore/src/bucket/metadata_sys.rs); its 15-minute refresh interval is a scheduling period, not an upper bound on convergence when reloads continue to fail.
-
-Read-only quota GET responses and the MinIO-compatible quota endpoints retain their existing formats, including the empty body from compatible SET. A response from an older server without `metadata_reload` means that no report was provided; clients must not interpret the missing field as confirmation from all peers. The existing Console and rc quota flows ignore the added field and require client support to display it. Clients consuming the report should keep save or clear success separate from a warning about unconfirmed or unknown reload outcomes.
+Older evidence may include a `metadata_reload` object and a list of unconfirmed peers. The V5 status is a summary. Preserve the original reports when comparing a rolling upgrade.
 
 ## Usage reporting for durable quotas
 
-For a bucket on protocol v1 or v2 the request-path quota check and the admin
-quota endpoints read scanner usage for reporting only. When no usage is
-available, `GET /rustfs/admin/v3/quota-stats/{bucket}` and
-`POST /rustfs/admin/v3/quota-check/{bucket}` answer `200` with
-`current_usage: null` and `remaining_quota: null` instead of `503`;
-quota statistics also return `usage_percentage: null`. Object writes are
-admitted by the ledger alone. Each such
-lookup logs a `quota_usage_report` event at debug level and increments
-`rustfs_quota_usage_report_unavailable_total`. A bucket without
-`reservation_protocol` keeps the previous admission behaviour until it is migrated.
+For durable protocols v1 and v2 the ledger decides write admission. Scanner usage is a reporting input. The V5 quota and quota statistics resources distinguish `usageState` from optional `usedBytes`. A missing sample is unknown, even if the configured limit is available. An explicit zero is a measurement. A quota check evaluates a proposed operation size and reports its decision separately.
 
-Read-only `GET /rustfs/admin/v3/quota/{bucket}` and
-`GET /rustfs/admin/v3/quota-stats/{bucket}` use optional usage reporting for
-all buckets, including buckets without a quota and snapshot-protocol quotas.
-They return the configured limit while a full scan is still pending:
-`size: null` on the quota response, or `current_usage: null`,
-`remaining_quota: null` and `usage_percentage: null` on statistics when no
-usage is available. Known usage, including zero, remains numeric. Missing
-buckets and configuration errors remain errors. The MinIO-compatible
-`GET /rustfs/admin/v3/get-bucket-quota?bucket=...` continues returning the
-configured quota in its existing format.
+A bucket without a reservation protocol retains the original admission behavior until migration. Historical quota clients keep their compatibility response. Do not map missing usage or an error to zero when comparing current and historical results.
 
 These reads do not force an early scanner reload or consult a degraded floor;
 the shared usage lookup retains its normal cache/backend refresh behavior.

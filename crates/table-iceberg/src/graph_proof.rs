@@ -64,10 +64,10 @@ impl IcebergGraphObjectObservation {
         max_size: Option<usize>,
     ) -> TableCatalogStoreResult<Self> {
         if bucket.is_empty() || object.is_empty() || max_size.is_some_and(|limit| content_size > limit) {
-            return Err(TableCatalogStoreError::Invalid("invalid graph object observation or read budget".into()));
+            return Err(invalid("invalid graph object observation or read budget"));
         }
         if matches!(identity, IcebergGraphObjectIdentity::Missing) && (body_revision.is_some() || content_size != 0) {
-            return Err(TableCatalogStoreError::Invalid("missing graph object carries content identity".into()));
+            return Err(invalid("missing graph object carries content identity"));
         }
         if let IcebergGraphObjectIdentity::Metadata {
             body_revision: identity_revision,
@@ -76,7 +76,7 @@ impl IcebergGraphObjectObservation {
             && body_revision.is_some()
             && *identity_revision != body_revision
         {
-            return Err(TableCatalogStoreError::Invalid("graph metadata revisions disagree".into()));
+            return Err(invalid("graph metadata revisions disagree"));
         }
         Ok(Self {
             bucket,
@@ -156,7 +156,7 @@ impl IcebergGraphReadSet {
     ) -> TableCatalogStoreResult<Self> {
         objects.sort_by(|a, b| a.location().cmp(&b.location()));
         if objects.windows(2).any(|pair| pair[0].location() == pair[1].location()) {
-            return Err(TableCatalogStoreError::Invalid("duplicate graph object observation".into()));
+            return Err(invalid("duplicate graph object observation"));
         }
         Ok(Self { observer, objects })
     }
@@ -268,7 +268,7 @@ impl ValidatedIcebergSnapshotGraph {
 fn metadata_sha256(metadata: &serde_json::Value) -> TableCatalogStoreResult<CatalogContentSha256> {
     serde_json::to_vec(metadata)
         .map(|bytes| CatalogContentSha256::digest(&bytes))
-        .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to encode graph metadata: {err}")))
+        .map_err(|err| invalid(format!("failed to encode graph metadata: {err}")))
 }
 
 fn retry_equivalent_metadata_sha256(metadata: &serde_json::Value) -> TableCatalogStoreResult<CatalogContentSha256> {

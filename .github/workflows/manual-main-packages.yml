@@ -59,7 +59,6 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       packaging: ${{ steps.source.outputs.packaging }}
       tool_sha: ${{ steps.source.outputs.tool_sha }}
-      confirm_from: ${{ steps.source.outputs.confirm_from }}
       toolchain: ${{ steps.inputs.outputs.toolchain }}
       console: ${{ steps.inputs.outputs.console }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -95,22 +94,42 @@ jobs:
         id: inputs
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
           toolchain=$(rustc --version | awk '{print $2}')
           [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api repos/rustfs/console/releases/latest > console-release.json
           TOOLCHAIN="$toolchain" python3 - <<'PY'
           import json, os, sys
           sys.path.insert(0, "scripts/release")
           import candidate
-          console = candidate.console_asset(candidate.read_json("console-release.json"))
+          console = candidate.pinned_console(os.environ["SOURCE_SHA"])
           candidate.emit_output("console", json.dumps(console, separators=(",", ":")))
           candidate.emit_output("toolchain", os.environ["TOOLCHAIN"])
           print(f"toolchain={os.environ['TOOLCHAIN']}")
-          print(f"console={console['tag']} {console['name']}")
+          print(f"console={console}")
           PY
+
+      - name: Set up Node for the pinned Console
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build the Console for the selected source
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: python3 scripts/release/console_assets.py --source-sha "$SOURCE_SHA"
+      - name: Share the verified Console with all target builds
+        if: fromJSON(steps.inputs.outputs.console).commit != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: admin-v5-console
+          path: rustfs/static/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 2
 
       - name: Select Linux targets
         id: matrix
@@ -150,11 +169,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Tags cut before the manual packaging script still compile from their
-      # own tree. The official zip/deb/rpm recipe, and confirm-source when the
-      # tagged script does not implement it, come from the prepare checkout.
+      # Always use the pinned tooling to verify Console releases. Older source
+      # trees may also need its packaging recipe or confirm-source helper.
       - name: Checkout packaging recipe
-        if: ${{ needs.prepare.outputs.packaging == 'tool' || needs.prepare.outputs.confirm_from == 'tool' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tool_sha }}
@@ -195,7 +212,15 @@ jobs:
           install-build-packaging-tools: 'true'
           install-test-tools: 'false'
 
+      - name: Install verified Console assets
+        if: fromJSON(needs.prepare.outputs.console).commit != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: admin-v5-console
+          path: rustfs/static
+
       - name: Download static console assets
+        if: fromJSON(needs.prepare.outputs.console).commit == ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -205,7 +230,7 @@ jobs:
           python3 - <<'PYCONSOLE'
           import json, os, pathlib, subprocess, zipfile
           value = json.loads(os.environ["CONSOLE_IDENTITY"])
-          subprocess.run(["python3", ".github/actions/setup/download_release_asset.py",
+          subprocess.run(["python3", "packaging-tools/.github/actions/setup/download_release_asset.py",
               "--repository", "rustfs/console", "--tag", value["tag"], "--asset", value["name"],
               "--sha256", value["sha256"], "--output", "console.zip"], check=True)
           destination = pathlib.Path("rustfs/static")
@@ -220,6 +245,9 @@ jobs:
               raise SystemExit("Console archive has no index.html")
           PYCONSOLE
           rm -f console.zip
+
+      - name: Check the Console contract for this server
+        run: python3 packaging-tools/scripts/release/console_assets.py --check --destination rustfs/static --source-sha "$(git rev-parse HEAD)"
 
       - name: Build RustFS
         shell: bash
@@ -437,6 +465,7 @@ jobs:
           api_port=$(find_free_port)
           console_port=$(find_free_port)
           console_url="http://127.0.0.1:${console_port}/rustfs/console/"
+          export RUSTFS_ADMIN_LEGACY_ON_S3=false
 
           "$package_dir/rustfs" server \
             --address "127.0.0.1:${api_port}" \
@@ -450,6 +479,7 @@ jobs:
           for _ in {1..40}; do
             response=$(curl --silent --output /dev/null --write-out '%{http_code} %{content_type}' "$console_url" || true)
             if [[ "$response" == 200\ text/html* ]]; then
+              python3 packaging-tools/scripts/release/console_assets.py --verify-endpoint "http://127.0.0.1:${console_port}" --source-sha "$(git rev-parse HEAD)"
               exit 0
             fi
             sleep 0.25

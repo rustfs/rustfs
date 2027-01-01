@@ -52,6 +52,13 @@ pub(super) struct ObjectReceipt {
     pub set: usize,
 }
 
+pub(super) enum PeerRead {
+    ClusterScanner,
+    Scanner,
+    Storage,
+    Usage,
+}
+
 pub(super) struct PeerBucketRun {
     pub dist: DistCluster,
     pub buckets: [String; 3],
@@ -253,7 +260,7 @@ impl PeerBucketRun {
                 if expected_process["pid"].as_u64() != Some(u64::from(pid))
                     || expected_process["start_time_ticks"].as_u64() != Some(proc_start_time(pid)?)
                     || std::fs::read_link(format!("/proc/{pid}/exe"))?
-                        != PathBuf::from(expected_process["path"].as_str().ok_or("retained process omitted path")?)
+                        != Path::new(expected_process["path"].as_str().ok_or("retained process omitted path")?)
                 {
                     return Err("mixed requalification replaced the retained N process".into());
                 }
@@ -262,7 +269,7 @@ impl PeerBucketRun {
                 let mut held = false;
                 let mut publication_available = false;
                 for node in 0..4 {
-                    let status = self.admin_json(node, "/rustfs/admin/v3/scanner/status").await?;
+                    let status = self.admin_json(node, PeerRead::Scanner).await?;
                     record(json!({"event": "status", "attempt": attempts, "node": node,
                         "elapsed_ms": started.elapsed().as_millis(), "status": status}))?;
                     let active = status["metrics"]["leader_lock_held_by_this_process"]
@@ -309,8 +316,7 @@ impl PeerBucketRun {
                 {
                     return Err("mixed requalification changed the retained authenticated N identity".into());
                 }
-                let usage: DataUsageInfo =
-                    serde_json::from_value(self.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
+                let usage: DataUsageInfo = serde_json::from_value(self.admin_json(leader, PeerRead::Usage).await?)?;
                 record(json!({"event": "baseline", "attempt": attempts, "baseline": usage}))?;
                 let publication = &statuses[leader]["metrics"]["usage_publication"];
                 let names = self.buckets.iter().map(String::as_str).collect::<Vec<_>>();
@@ -450,7 +456,7 @@ impl PeerBucketRun {
                 return Err("mixed-version window changed an authenticated peer identity".into());
             }
             snapshots.push(peer);
-            let status = self.admin_json(node, "/rustfs/admin/v3/scanner/status").await?;
+            let status = self.admin_json(node, PeerRead::Scanner).await?;
             if status["enabled"].as_bool() != Some(node == leader || old_scanner_enabled)
                 || status["metrics"]["leader_lock_held_by_this_process"].as_bool() != Some(node == leader)
             {
@@ -613,7 +619,7 @@ impl PeerBucketRun {
     }
 
     async fn verify_topology(&mut self) -> TestResult {
-        let storage = self.admin_json(0, "/rustfs/admin/v3/storageinfo").await?;
+        let storage = self.admin_json(0, PeerRead::Storage).await?;
         let disks = storage["info"]["disks"].as_array().ok_or("storageinfo omitted disks")?;
         if disks.len() != 16 {
             return Err(format!("expected sixteen actual disks, got {}", disks.len()).into());
@@ -851,9 +857,19 @@ impl PeerBucketRun {
         Ok(())
     }
 
-    pub async fn admin_json(&self, node: usize, path: &str) -> TestResult<Value> {
+    pub async fn admin_json(&self, node: usize, read: PeerRead) -> TestResult<Value> {
+        let peer = &self.dist.cluster.nodes[node];
+        let path = match read {
+            PeerRead::ClusterScanner => peer.admin_path(
+                "/rustfs/admin/media/v5/realtime?n=1&types=1&scope=cluster",
+                "/rustfs/admin/v3/realtime?n=1&types=1&scope=cluster",
+            ),
+            PeerRead::Scanner => peer.admin_path("/rustfs/admin/v5/scanner?view=DETAIL", "/rustfs/admin/v3/scanner/status"),
+            PeerRead::Storage => peer.admin_path("/rustfs/admin/v5/storage?view=DETAIL", "/rustfs/admin/v3/storageinfo"),
+            PeerRead::Usage => peer.admin_path("/rustfs/admin/v5/dataUsage?view=DETAIL", "/rustfs/admin/v3/datausageinfo"),
+        };
         let (status, body) = admin_request(
-            &self.dist.cluster.nodes[node].admin_url(),
+            &peer.admin_url(),
             Method::GET,
             path,
             None,
@@ -870,7 +886,7 @@ impl PeerBucketRun {
     pub async fn leader(&self) -> TestResult<usize> {
         let mut leaders = Vec::new();
         for node in 0..self.dist.cluster.nodes.len() {
-            let status = self.admin_json(node, "/rustfs/admin/v3/scanner/status").await?;
+            let status = self.admin_json(node, PeerRead::Scanner).await?;
             if status["metrics"]["leader_lock_held_by_this_process"].as_bool() == Some(true) {
                 leaders.push(node);
             }
@@ -884,7 +900,7 @@ impl PeerBucketRun {
     pub async fn assert_default_cadence(&self) -> TestResult<Vec<Value>> {
         let mut configs = Vec::new();
         for node in 0..self.dist.cluster.nodes.len() {
-            let status = self.admin_json(node, "/rustfs/admin/v3/scanner/status").await?;
+            let status = self.admin_json(node, PeerRead::Scanner).await?;
             let config = &status["runtime_config"];
             if config["cycle_interval_seconds"]["source"].as_str() != Some("default")
                 || config["start_delay_seconds"]["source"].as_str() != Some("default")
@@ -1197,8 +1213,7 @@ impl PeerBucketRun {
             CYCLE_TIMEOUT,
             || async {
                 let Ok(leader) = self.leader().await else { return Ok(false) };
-                let usage: DataUsageInfo =
-                    serde_json::from_value(self.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
+                let usage: DataUsageInfo = serde_json::from_value(self.admin_json(leader, PeerRead::Usage).await?)?;
                 Ok(usage.is_complete_bucket_usage_snapshot()
                     && usage.usage_snapshot_converged == Some(true)
                     && usage.usage_snapshot_pending_buckets.is_empty()
@@ -1210,7 +1225,7 @@ impl PeerBucketRun {
         )
         .await?;
         let leader = self.leader().await?;
-        Ok(serde_json::from_value(self.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?)
+        Ok(serde_json::from_value(self.admin_json(leader, PeerRead::Usage).await?)?)
     }
 
     pub fn write_evidence(&self, name: &str, evidence: &Value) -> TestResult {

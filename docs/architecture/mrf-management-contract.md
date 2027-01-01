@@ -12,7 +12,7 @@ An integrity audit verifies the explicitly selected object version against eligi
 
 ## Cluster observation contract
 
-The authenticated `/rustfs/admin/v4/heal/mrf/cluster` family requires `admin:Heal` for summary, listing, single-responsibility lookup, and actions. The older node-local routes remain supported. Route selection resolves a node ID from the current configured topology; clients cannot supply an arbitrary peer URL or an actor identity.
+Use [`rc admin heal mrf`](../operations/mrf-responsibilities.md) on a V5 management alias. Cluster observations and actions retain the authorization boundary of the V4 cluster routes. RustFS requires `admin:Heal` for summary, listing, single-responsibility lookup, and actions. The older node-local routes remain supported. Route selection resolves a node ID from the current configured topology; clients cannot supply an arbitrary peer URL or an actor identity.
 
 Each response carries the topology fingerprint, observation start/end times, expected node count, individual node outcomes, `pageComplete`, and an optional `nextCursor`. Summary replies include the consumer's `sampledAtMs`. These are independently timed observations, not a frozen cluster snapshot. `pageComplete` requires at least one observed node and success for every node in that page; it does not mean every configured node has been observed. Consumers must follow `nextCursor` and retain partial failures.
 

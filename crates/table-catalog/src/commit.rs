@@ -418,24 +418,24 @@ pub fn record_table_commit_cas_result<T>(operation: &str, started: Instant, resu
     .record(elapsed.as_secs_f64());
 }
 
-fn record_table_commit_result(
+pub fn table_commit_result(
     table_bucket: &str,
     namespace: &str,
     table: &str,
     commit_id: &str,
     operation: &str,
     started: Instant,
-    result: &TableCatalogStoreResult<TableCommitResult>,
-) {
+    result: TableCatalogStoreResult<TableCommitResult>,
+) -> TableCatalogStoreResult<TableCommitResult> {
     let elapsed = started.elapsed();
-    let result_label = table_catalog_store_result_label(result);
+    let result_label = table_catalog_store_result_label(&result);
     counter!(
         "rustfs_table_catalog_commit_results_total",
         "operation" => operation.to_string(),
         "result" => result_label.to_string()
     )
     .increment(1);
-    if matches!(result, Err(TableCatalogStoreError::Conflict(_))) {
+    if matches!(&result, Err(TableCatalogStoreError::Conflict(_))) {
         counter!("rustfs_table_catalog_commit_conflicts_total", "operation" => operation.to_string()).increment(1);
     }
     histogram!(
@@ -445,7 +445,7 @@ fn record_table_commit_result(
     )
     .record(elapsed.as_secs_f64());
 
-    match result {
+    match &result {
         Ok(commit) if elapsed >= TABLE_COMMIT_SLOW_LOG_THRESHOLD => {
             tracing::warn!(
                 table_bucket,
@@ -484,18 +484,6 @@ fn record_table_commit_result(
             );
         }
     }
-}
-
-pub fn table_commit_result(
-    table_bucket: &str,
-    namespace: &str,
-    table: &str,
-    commit_id: &str,
-    operation: &str,
-    started: Instant,
-    result: TableCatalogStoreResult<TableCommitResult>,
-) -> TableCatalogStoreResult<TableCommitResult> {
-    record_table_commit_result(table_bucket, namespace, table, commit_id, operation, started, &result);
     result
 }
 
@@ -513,7 +501,7 @@ impl CatalogDigestEncoder {
         self.0.update([1]);
         self.0.update(
             u64::try_from(value.len())
-                .map_err(|_| TableCatalogStoreError::Invalid("catalog digest input too large".to_string()))?
+                .map_err(|_| error::invalid("catalog digest input too large"))?
                 .to_be_bytes(),
         );
         self.0.update(value);
@@ -576,8 +564,7 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
     encoding.text(resource.table_id().as_str())?;
     encoding.text(resource.format().as_str())?;
     encoding.number(
-        u64::try_from(prepared.namespace().segments().len())
-            .map_err(|_| TableCatalogStoreError::Invalid("namespace segment count overflow".to_string()))?,
+        u64::try_from(prepared.namespace().segments().len()).map_err(|_| error::invalid("namespace segment count overflow"))?,
     );
     for segment in prepared.namespace().segments() {
         encoding.text(segment.as_str())?;
@@ -676,6 +663,22 @@ impl CatalogCommitFields {
             writer: prepared.writer().map(str::to_string),
         }
     }
+
+    pub(crate) fn record_result(
+        &self,
+        started: Instant,
+        result: TableCatalogStoreResult<TableCommitResult>,
+    ) -> TableCatalogStoreResult<TableCommitResult> {
+        table_commit_result(
+            &self.table_bucket,
+            &self.namespace,
+            &self.table,
+            &self.commit_id,
+            &self.operation,
+            started,
+            result,
+        )
+    }
 }
 
 // Maintenance starts with an Enroll receipt. A v4 chain must reach its active v3 predecessor.
@@ -724,7 +727,7 @@ pub(crate) fn vector_committed_history_versions(
     let mut versions = Vec::new();
     loop {
         if !seen_tokens.insert(token.clone()) {
-            return Err(TableCatalogStoreError::Invalid("Vector history reuses a version token".to_string()));
+            return Err(error::invalid("Vector history reuses a version token"));
         }
         let Some(candidate) = by_state.get(&(token.as_str(), metadata.object_key().as_str())) else {
             let initial = match record_version {
@@ -732,22 +735,19 @@ pub(crate) fn vector_committed_history_versions(
                 _ => is_initial_vector_history_state(record_version, generation, maintenance, state, &token),
             };
             if !initial {
-                return Err(TableCatalogStoreError::Invalid("Vector history is incomplete".to_string()));
+                return Err(error::invalid("Vector history is incomplete"));
             }
             versions.push(CatalogCommittedVersion::new(metadata, descriptor, None)?);
             break;
         };
-        let log =
-            candidate.ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has ambiguous predecessors".to_string()))?;
+        let log = candidate.ok_or_else(|| error::invalid("Vector history has ambiguous predecessors"))?;
         if !history_index.proves_committed(log) {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector history cannot prove committed ancestry".to_string(),
-            ));
+            return Err(error::invalid("Vector history cannot prove committed ancestry"));
         }
         let binding = log
             .vector_commit_binding
             .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history record has no binding".to_string()))?;
+            .ok_or_else(|| error::invalid("Vector history record has no binding"))?;
         binding.validate_log(log, &entry.table_bucket, &entry.table_id)?;
         match (record_version, log.version, definition, log.vector_resource_mutation.as_ref()) {
             (3 | 4, 3 | 4, Some(current), Some(mutation))
@@ -766,9 +766,7 @@ pub(crate) fn vector_committed_history_versions(
             }
             (2, 2, None, None) => {}
             _ => {
-                return Err(TableCatalogStoreError::Invalid(
-                    "Vector history resource mutation contradicts its successor".into(),
-                ));
+                return Err(error::invalid("Vector history resource mutation contradicts its successor"));
             }
         }
         if head.resource_identity().vector_bucket() != Some(&binding.bucket.to_handle()?)
@@ -776,9 +774,7 @@ pub(crate) fn vector_committed_history_versions(
             || CatalogMetadataRef::try_from(&binding.candidate_metadata)? != metadata
             || CatalogFormatDescriptor::try_from(&binding.descriptor)? != descriptor
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector history binding contradicts its successor".to_string(),
-            ));
+            return Err(error::invalid("Vector history binding contradicts its successor"));
         }
         versions.push(CatalogCommittedVersion::new(
             metadata,
@@ -789,13 +785,13 @@ pub(crate) fn vector_committed_history_versions(
             binding
                 .expected_metadata
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has no initial metadata".to_string()))?,
+                .ok_or_else(|| error::invalid("Vector history has no initial metadata"))?,
         )?;
         descriptor = CatalogFormatDescriptor::try_from(
             binding
                 .expected_descriptor
                 .as_ref()
-                .ok_or_else(|| TableCatalogStoreError::Invalid("Vector history has no initial descriptor".to_string()))?,
+                .ok_or_else(|| error::invalid("Vector history has no initial descriptor"))?,
         )?;
         token.clone_from(&log.expected_version_token);
         generation = binding.expected_generation;
@@ -880,9 +876,7 @@ impl<'a> CatalogCommitInput<'a> {
                     if CatalogCommitFields::from_prepared(&prepared) != *fields
                         || prepared.compatibility_json_array()? != compatibility
                     {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "catalog preparation changed its request identity".to_string(),
-                        ));
+                        return Err(error::invalid("catalog preparation changed its request identity"));
                     }
                     Ok(prepared)
                 }

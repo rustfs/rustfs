@@ -26,6 +26,8 @@ categories = ["web-programming", "development-tools", "cryptography"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true, features = ["client", "http-1x"] }
+aws-smithy-types = { workspace = true, optional = true, features = ["http-body-1-x"] }
 base64-simd = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
@@ -37,6 +39,7 @@ hex-simd = { workspace = true, optional = true }
 highway = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["http2", "http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["client-proxy", "client-proxy-system"] }
 local-ip-address = { workspace = true, optional = true }
@@ -52,6 +55,7 @@ convert_case = { workspace = true, optional = true }
 siphasher = { workspace = true, optional = true }
 snap = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util", "net", "time"] }
+tower = { workspace = true, optional = true }
 tracing = { workspace = true }
 transform-stream = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -86,6 +90,16 @@ hotpath-alloc = ["hotpath"]
 hotpath-cpu = ["hotpath"]
 ip = ["dep:local-ip-address"]  # ip characteristics and their dependencies
 net = ["ip", "dep:url", "dep:netif", "dep:futures", "dep:transform-stream", "dep:bytes", "dep:hyper", "dep:tokio"]  # network features with DNS resolver
+smithy = [
+    "egress",
+    "http",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "dep:http-body-util",
+    "dep:hyper",
+    "hyper-util/client-legacy",
+    "dep:tower",
+]
 egress = ["ip", "dep:http", "dep:hyper-util", "dep:reqwest", "dep:tokio", "dep:url"]
 io = ["dep:tokio"]
 path = []  # path manipulation features

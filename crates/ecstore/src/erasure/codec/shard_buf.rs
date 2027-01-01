@@ -526,6 +526,17 @@ impl ShardBuf {
         }
     }
 
+    /// Return a zero-copy view of the verified shard payload when this buffer
+    /// is backed by a shared `Bytes` frame (for example a batch-pread shard).
+    /// Heap vectors and registered arena blocks require a copy, so they
+    /// return `None`.
+    pub(crate) fn shared_bytes(&self) -> Option<Bytes> {
+        match &self.storage {
+            Storage::Heap(heap) => heap.frame.clone(),
+            Storage::Arena { .. } => None,
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         match &self.storage {
             Storage::Heap(heap) => heap.data(),

@@ -214,7 +214,6 @@ where
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn inner_ref(&self) -> &R {
         &self.inner
     }

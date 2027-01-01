@@ -13,7 +13,7 @@ The bulk rekey job re-wraps stored data-key envelopes under the current key-encr
 
 ## Implementation Status (v1 Sweep)
 
-The shipped sweep (`POST /rustfs/admin/v3/kms/keys/rekey` plus `/status` and `/cancel`, gated on the cluster-scoped `kms:Rekey` action) narrows the contract as follows:
+The shipped sweep (`rc admin kms rekey start`, `status` and `cancel` on a V5 management alias, gated on the cluster-scoped `kms:Rekey` action) narrows the contract as follows:
 
 | Contract item | v1 behavior |
 |---|---|

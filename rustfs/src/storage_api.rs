@@ -234,6 +234,9 @@ pub(crate) mod server {
             RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
             RpcReplayCacheAdmissionError,
         };
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::{
+            TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client,
+        };
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
@@ -455,9 +458,16 @@ pub(crate) mod startup {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::{
+            metadata::BUCKET_TARGETS_FILE,
+            metadata_sys::update as update_bucket_metadata_config,
+            replication::{ResyncOpts, ResyncStatusType},
+            target::{BucketTarget, BucketTargets},
+        };
         pub(crate) use crate::storage::storage_api::{
             ECStore, Error, Result, get_global_replication_pool, init_background_replication, init_bucket_metadata_sys,
-            reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
+            reconcile_bucket_resync_target_intents_partial, try_migrate_bucket_metadata, try_migrate_iam_config,
         };
     }
 
@@ -514,6 +524,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        pub(crate) use crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
         #[cfg(test)]
@@ -616,9 +627,9 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use super::storage_contracts::NamespaceLocking;
-    pub(crate) use crate::storage::storage_api::ecstore_config::com::{
-        read_config, read_config_limited_preserve_empty_with_metadata_opts,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::read_config_limited_preserve_empty_with_metadata_opts;
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
     pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{

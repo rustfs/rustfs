@@ -14,19 +14,8 @@
 
 $ErrorActionPreference = "Stop"
 
-# Check if ./rustfs/static/index.html exists
-if (-not (Test-Path "./rustfs/static/index.html"))
-{
-    Write-Host "Downloading rustfs-console-latest.zip"
-    # Download rustfs-console-latest.zip
-    Invoke-WebRequest -Uri "https://dl.rustfs.com/artifacts/console/rustfs-console-latest.zip" -OutFile "tempfile.zip"
-
-    # Unzip
-    Expand-Archive -Path "tempfile.zip" -DestinationPath "./rustfs/static" -Force
-
-    # Remove temp file
-    Remove-Item "tempfile.zip"
-}
+python scripts/release/console_assets.py --reuse
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $current_dir = Get-Location
 Write-Host "Current directory: $current_dir"
@@ -48,6 +37,7 @@ if (-not $env:RUST_LOG)
 $env:RUSTFS_VOLUMES = "./target/volume/test{1...4}"
 # $env:RUSTFS_VOLUMES = "./target/volume/test"
 $env:RUSTFS_ADDRESS = ":9000"
+if (-not $env:RUSTFS_ADMIN_LEGACY_ON_S3) { $env:RUSTFS_ADMIN_LEGACY_ON_S3 = "false" }
 $env:RUSTFS_CONSOLE_ENABLE = "true"
 $env:RUSTFS_CONSOLE_ADDRESS = ":9001"
 # $env:RUSTFS_SERVER_DOMAINS = "localhost:9000"

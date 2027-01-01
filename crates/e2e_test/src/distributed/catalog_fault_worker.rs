@@ -1173,9 +1173,9 @@ impl CatalogCluster {
     }
 
     pub(crate) async fn wait_for_repaired_objects(&self, read: &Value) -> TestResult {
-        let url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", self.cluster.nodes[0].admin_url());
-        let response=crate::chaos::start_root_heal_when_control_ready(&url,r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#,&self.cluster.access_key,&self.cluster.secret_key).await?;
-        self.evidence.record("root-heal-response", &json!({"response":response}))?;
+        let response = crate::chaos::start_heal_job(&self.cluster.nodes[0].admin_url(), None, None, r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#, true,&self.cluster.access_key,&self.cluster.secret_key).await?;
+        self.evidence
+            .record("root-heal-response", &json!({"response":response.to_string()}))?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let (head, head_complete) = self.object_census(&read["head"]["raw"])?;

@@ -7,7 +7,6 @@
 use super::confirm_iam_change;
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, deployment_methods, single_node_deployment, supports_revisioned_writes},
-    groups_v5::standalone_write,
     mutation_receipt_v5::{IamReplay, Permit, Request},
     site_replication::SiteReplicationLifecycleGuard,
 };
@@ -36,6 +35,9 @@ struct Fleet {
 pub(in crate::admin::handlers) struct IamWrite {
     // Release the shared lock before unpinning the topology and lifecycle.
     fleet: Option<Fleet>,
+    local_site: Option<WriteCommitGuard>,
+    replicate: bool,
+    removal: bool,
     _topology: tokio::sync::OwnedRwLockReadGuard<()>,
     _lifecycle: SiteReplicationLifecycleGuard,
     store: Arc<ECStore>,
@@ -48,13 +50,28 @@ impl IamWrite {
         method: &'static str,
         distributed_shape: bool,
     ) -> S3Result<Self> {
+        let replicated = super::super::admin_v5::replicated_iam_write(method) && distributed_shape;
         if single_node_deployment(store) {
             if !can_write_local_settings(store) {
                 return Err(unavailable());
             }
-            let (lifecycle, topology) = standalone_write(store.clone()).await?;
+            let lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
+            let topology = store.try_pin_topology().ok_or_else(unavailable)?;
+            if !can_write_local_settings(store) {
+                return Err(unavailable());
+            }
+            let local_site = if crate::site_replication::site_replication_inactive_on(store.clone()).await? {
+                None
+            } else if replicated {
+                Some(crate::site_replication::lock_site_replication_for_iam(store.clone(), true, false).await?)
+            } else {
+                return Err(unavailable());
+            };
             return Ok(Self {
                 fleet: None,
+                local_site,
+                replicate: false,
+                removal: false,
                 _topology: topology,
                 _lifecycle: lifecycle,
                 store: store.clone(),
@@ -71,10 +88,13 @@ impl IamWrite {
             return Err(unavailable());
         }
         let fingerprint = heal_topology_fingerprint(&endpoints).map_err(|_| unavailable())?;
-        let site = crate::site_replication::lock_inactive_site_replication(store.clone())
+        let site = crate::site_replication::lock_site_replication_for_iam(store.clone(), replicated, true)
             .await
             .map_err(|_| unavailable())?;
         let guard = Self {
+            local_site: None,
+            replicate: false,
+            removal: false,
             fleet: Some(Fleet {
                 endpoints,
                 fingerprint,
@@ -92,6 +112,25 @@ impl IamWrite {
         self.fleet.as_ref().map(|fleet| &fleet.site)
     }
 
+    // A local namespace lock has no lease signal. It still serializes the
+    // snapshot with removal, but only a distributed commit uses a lease fence.
+    pub(in crate::admin::handlers) fn publication_lock(&self) -> Option<&WriteCommitGuard> {
+        self.site().or(self.local_site.as_ref())
+    }
+
+    // Hold the site state lock until the new generation and all cache
+    // publications are confirmed. An aborted edit leaves a redundant snapshot.
+    pub(in crate::admin::handlers) async fn prepare_replication(
+        &mut self,
+        removal: Option<rustfs_site_replication::PendingIamRemoval>,
+    ) -> S3Result<()> {
+        self.removal = removal.is_some();
+        if let Some(site) = self.publication_lock() {
+            self.replicate = crate::site_replication::prepare_site_iam_snapshot(self.store.clone(), site, removal).await?;
+        }
+        Ok(())
+    }
+
     pub(in crate::admin::handlers) fn check(&self, current: &Arc<ECStore>) -> S3Result<()> {
         if !Arc::ptr_eq(&self.store, current) || !supports_revisioned_writes(current) {
             return Err(unavailable());
@@ -105,7 +144,9 @@ impl IamWrite {
             {
                 Ok(())
             }
-            None if can_write_local_settings(current) => Ok(()),
+            None if can_write_local_settings(current) && !self.publication_lock().is_some_and(WriteCommitGuard::is_lock_lost) => {
+                Ok(())
+            }
             _ => Err(unavailable()),
         }
     }
@@ -144,20 +185,37 @@ impl IamWrite {
     }
 
     pub(in crate::admin::handlers) async fn finish(
-        &self,
+        self,
         mut permit: Permit,
         app: &AppContext,
         id: &str,
         revision: IamCacheRevision,
         value: &Value,
     ) -> S3Result<()> {
+        let deletion = if self.replicate && self.removal {
+            let site = self.publication_lock().ok_or_else(unavailable)?;
+            crate::site_replication::resolve_site_iam_removal(self.store.clone(), site).await
+        } else {
+            Ok(())
+        };
+        // Never skip cache invalidation when a tombstone or checkpoint fails.
         if self.fleet.is_some() {
-            let saved = permit.stage_iam(revision, value).await;
-            // A failure writing the checkpoint must not skip cache invalidation.
+            let saved = match deletion {
+                Ok(()) => permit.stage_iam(revision, value).await,
+                Err(error) => Err(error),
+            };
             self.publish(app, id, revision).await?;
             saved?;
+        } else {
+            deletion?;
         }
-        permit.finish(value).await
+        let result = permit.finish(value).await;
+        let replicate = self.replicate;
+        drop(self);
+        if replicate {
+            crate::site_replication::deliver_site_iam_snapshot().await;
+        }
+        result
     }
 
     async fn publish(&self, app: &AppContext, id: &str, revision: IamCacheRevision) -> S3Result<()> {
@@ -165,6 +223,7 @@ impl IamWrite {
         let iam = app.iam().handle();
         let local = async {
             match revision {
+                IamCacheRevision::PolicyAbsent => iam.refresh_policy_absence(id).await,
                 IamCacheRevision::Policy(expected) => iam.refresh_policy_revision(id, expected).await,
                 IamCacheRevision::User(expected) => iam.refresh_user_revision(id, expected).await,
                 IamCacheRevision::UserAccess { principal, mapping } => {
@@ -185,7 +244,9 @@ impl IamWrite {
         // Revoke after publication so a stale cached policy cannot mint a
         // replacement session between revocation and the refresh.
         match revision {
-            IamCacheRevision::Policy(_) => revoke_express_iam_policy_cluster_wide(Some(app)).await?,
+            IamCacheRevision::Policy(_) | IamCacheRevision::PolicyAbsent => {
+                revoke_express_iam_policy_cluster_wide(Some(app)).await?
+            }
             _ => revoke_express_principal_cluster_wide(Some(app), [id]).await?,
         }
         local_result?;

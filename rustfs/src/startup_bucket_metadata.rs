@@ -17,7 +17,8 @@ use crate::module_switches::{on_demand_migration_enabled_from_env, set_on_demand
 use crate::on_demand_migration::OnDemandMigrationSys;
 use crate::storage_api::startup::bucket_metadata::{
     ECStore, Error as StorageError, Result as StorageResult, get_global_replication_pool, init_background_replication,
-    init_bucket_metadata_sys, reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
+    init_bucket_metadata_sys, reconcile_bucket_resync_target_intents_partial, try_migrate_bucket_metadata,
+    try_migrate_iam_config,
 };
 use std::{
     future::Future,
@@ -41,6 +42,8 @@ const LOG_SUBSYSTEM_REPLICATION: &str = "replication";
 const LOG_SUBSYSTEM_METADATA_STARTUP: &str = "metadata_startup";
 const METADATA_STARTUP_MAX_RETRIES: usize = 15;
 const METADATA_STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const BUCKET_RESYNC_STARTUP_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const BUCKET_RESYNC_STARTUP_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const METRIC_REPLICATION_RESYNC_STARTUP_BACKGROUND_DURATION_SECONDS: &str =
     "rustfs_replication_resync_startup_background_duration_seconds";
 const METRIC_REPLICATION_RESYNC_STARTUP_BACKGROUND_EVENTS_TOTAL: &str =
@@ -363,31 +366,129 @@ fn record_bucket_resync_startup_background_finished(mode: &'static str, outcome:
 }
 
 async fn run_bucket_resync_startup_reconcile(
-    mut buckets: Vec<String>,
+    buckets: Vec<String>,
     ctx: CancellationToken,
     init_resync_after_reconcile: bool,
 ) -> StorageResult<()> {
-    for (bucket, error) in reconcile_bucket_resync_target_intents(&buckets, &ctx).await? {
-        tracing::error!(
-            event = EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_FAILED,
-            component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            result = "bucket_skipped",
-            bucket,
-            error = %error,
-            "Bucket resync state could not be reconciled, its resync is not resumed"
-        );
-        buckets.retain(|name| *name != bucket);
+    if init_resync_after_reconcile && let Some(pool) = get_global_replication_pool() {
+        // A node without ready buckets also has to go on with the runs of nodes that stop later.
+        pool.init_resync(ctx.clone(), Vec::new()).await?;
     }
+    run_bucket_resync_startup_reconcile_with_retry(
+        buckets,
+        ctx,
+        init_resync_after_reconcile,
+        BUCKET_RESYNC_STARTUP_RETRY_INITIAL_BACKOFF,
+        BUCKET_RESYNC_STARTUP_RETRY_MAX_BACKOFF,
+        |pending, cancel| async move { reconcile_bucket_resync_target_intents_partial(&pending, &cancel).await },
+        |cancel, ready_buckets| async move {
+            let Some(pool) = get_global_replication_pool() else {
+                return Err(StorageError::other("replication pool is not initialized"));
+            };
+            pool.init_resync(cancel, ready_buckets).await
+        },
+    )
+    .await
+}
 
-    if init_resync_after_reconcile {
-        let Some(pool) = get_global_replication_pool() else {
-            return Err(StorageError::other("replication pool is not initialized"));
-        };
-        pool.init_resync(ctx, buckets).await?;
+async fn run_bucket_resync_startup_reconcile_with_retry<ReconcileFn, ReconcileFut, InitFn, InitFut>(
+    buckets: Vec<String>,
+    ctx: CancellationToken,
+    init_resync_after_reconcile: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut reconcile: ReconcileFn,
+    mut init_resync: InitFn,
+) -> StorageResult<()>
+where
+    ReconcileFn: FnMut(Vec<String>, CancellationToken) -> ReconcileFut,
+    ReconcileFut: Future<Output = StorageResult<(Vec<String>, Vec<(String, StorageError)>)>>,
+    InitFn: FnMut(CancellationToken, Vec<String>) -> InitFut,
+    InitFut: Future<Output = StorageResult<()>>,
+{
+    let mut pending_reconcile = buckets;
+    let mut pending_init_resync: Vec<String> = Vec::new();
+    let mut backoff = initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = max_backoff.max(backoff);
+    let mut attempts: u32 = 0;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        if ctx.is_cancelled() {
+            return Err(StorageError::OperationCanceled);
+        }
+
+        let mut step_error: Option<String> = None;
+        if !pending_reconcile.is_empty() {
+            match reconcile(pending_reconcile.clone(), ctx.clone()).await {
+                Ok((reconciled, failed)) => {
+                    if init_resync_after_reconcile && !reconciled.is_empty() {
+                        pending_init_resync.extend(reconciled);
+                    }
+                    if failed.is_empty() {
+                        pending_reconcile.clear();
+                    } else {
+                        let summary = failed
+                            .iter()
+                            .map(|(bucket, err)| format!("{bucket}: {err}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        pending_reconcile = failed.into_iter().map(|(bucket, _)| bucket).collect();
+                        step_error = Some(format!("bucket resync target intent reconciliation deferred: {summary}"));
+                    }
+                }
+                Err(StorageError::OperationCanceled) => return Err(StorageError::OperationCanceled),
+                Err(err) => {
+                    step_error = Some(err.to_string());
+                }
+            }
+        }
+
+        if init_resync_after_reconcile && !pending_init_resync.is_empty() {
+            match init_resync(ctx.clone(), pending_init_resync.clone()).await {
+                Ok(()) => pending_init_resync.clear(),
+                Err(StorageError::OperationCanceled) => return Err(StorageError::OperationCanceled),
+                Err(err) => {
+                    step_error = Some(err.to_string());
+                }
+            }
+        }
+
+        if pending_reconcile.is_empty() && (!init_resync_after_reconcile || pending_init_resync.is_empty()) {
+            if attempts > 0 {
+                tracing::info!(
+                    event = EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_COMPLETED,
+                    component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    attempts,
+                    "Bucket metadata startup resync reconcile recovered after transient errors"
+                );
+            }
+            return Ok(());
+        }
+
+        attempts = attempts.saturating_add(1);
+        let err_text = step_error.unwrap_or_else(|| "transient startup resync reconciliation failure".to_string());
+        if last_error.as_deref() != Some(err_text.as_str()) {
+            tracing::warn!(
+                event = EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_FAILED,
+                component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                attempts,
+                remaining_reconcile = pending_reconcile.len(),
+                remaining_init_resync = pending_init_resync.len(),
+                error = %err_text,
+                "Bucket metadata startup resync reconcile deferred; retrying with backoff"
+            );
+            last_error = Some(err_text);
+        }
+
+        tokio::select! {
+            _ = ctx.cancelled() => return Err(StorageError::OperationCanceled),
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
-
-    Ok(())
 }
 
 fn report_bucket_resync_startup_background_error(error: &StorageError) -> bool {
@@ -573,5 +674,138 @@ mod tests {
         )
         .await
         .expect("healthy migration must not be aborted by a fleet readiness deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_resync_reconcile_isolates_failing_bucket_and_retries_until_recovered() {
+        let ctx = CancellationToken::new();
+        let mut reconcile_attempts = 0usize;
+        let mut initialized_batches: Vec<Vec<String>> = Vec::new();
+
+        run_bucket_resync_startup_reconcile_with_retry(
+            vec!["healthy-a".to_string(), "transient-b".to_string()],
+            ctx,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            |pending, _| {
+                reconcile_attempts += 1;
+                let attempt = reconcile_attempts;
+                async move {
+                    if attempt == 1 {
+                        assert_eq!(pending, vec!["healthy-a".to_string(), "transient-b".to_string()]);
+                        Ok((vec!["healthy-a".to_string()], vec![("transient-b".to_string(), StorageError::Timeout)]))
+                    } else {
+                        assert_eq!(pending, vec!["transient-b".to_string()]);
+                        Ok((vec!["transient-b".to_string()], Vec::new()))
+                    }
+                }
+            },
+            |_, ready| {
+                initialized_batches.push(ready);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("transient per-bucket reconcile failure must retry and recover");
+
+        assert_eq!(reconcile_attempts, 2);
+        assert_eq!(
+            initialized_batches,
+            vec![vec!["healthy-a".to_string()], vec!["transient-b".to_string()]],
+            "healthy buckets must initialize resync immediately while failed bucket retries and recovers"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_resync_reconcile_retry_stops_cleanly_on_shutdown() {
+        let ctx = CancellationToken::new();
+        let cancel = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+
+        let err = run_bucket_resync_startup_reconcile_with_retry(
+            vec!["stuck-bucket".to_string()],
+            ctx,
+            true,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            |pending, _| async move { Ok((Vec::new(), vec![(pending[0].clone(), StorageError::Timeout)])) },
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .expect_err("shutdown must cancel startup resync reconcile retry");
+
+        assert!(matches!(err, StorageError::OperationCanceled));
+    }
+
+    /// A node can start before the first bucket is made. It has nothing to reconcile then, but it still has to go on with
+    /// a run whose node stops later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn server_startup_without_buckets_takes_over_later_runs() {
+        use crate::storage_api::startup::bucket_metadata::{
+            BUCKET_TARGETS_FILE, BucketTarget, BucketTargets, ResyncOpts, ResyncStatusType, update_bucket_metadata_config,
+        };
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("resync_takeover_startup")
+            .disk_count(1)
+            .build()
+            .await;
+        init_background_replication(env.ecstore.clone()).await;
+        temp_env::async_with_vars([("RUSTFS_REPL_RESYNC_POLL_MAX_MS", Some("50"))], async {
+            run_bucket_resync_startup_reconcile(Vec::new(), CancellationToken::new(), true)
+                .await
+                .expect("startup without buckets");
+        })
+        .await;
+
+        let bucket = "bucket-made-after-the-start";
+        let arn = "arn:rustfs:replication::remote:bucket-made-after-the-start";
+        env.make_bucket(bucket, true).await;
+        let targets = BucketTargets {
+            targets: vec![BucketTarget {
+                arn: arn.to_string(),
+                reset_id: "run".to_string(),
+                ..Default::default()
+            }],
+        };
+        let encoded = serde_json::to_vec(&targets).expect("encode targets");
+        update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, encoded)
+            .await
+            .expect("write the targets");
+        let pool = get_global_replication_pool().expect("replication pool");
+        // Admitted but never activated, as if its node had stopped.
+        pool.admit_bucket_resync(ResyncOpts {
+            bucket: bucket.to_string(),
+            arn: arn.to_string(),
+            resync_id: "run".to_string(),
+            resync_before: None,
+        })
+        .await
+        .expect("admit the run");
+
+        let status = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let saved = pool
+                    .read_durable_bucket_resync_status(bucket)
+                    .await
+                    .expect("read the saved run");
+                let status = saved.targets_map[arn].resync_status;
+                if status != ResyncStatusType::ResyncPending {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run should be taken over");
+        assert_eq!(
+            status,
+            ResyncStatusType::ResyncFailed,
+            "the bucket has no replication rule for the target"
+        );
     }
 }

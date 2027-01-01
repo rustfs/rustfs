@@ -1,0 +1,4784 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "RustFS Admin object operations",
+    "version": "distributed-v2",
+    "description": "Use the management origin and the original caller’s signed session for every request, including media. Treat names as opaque and never use a media reference as a credential."
+  },
+  "security": [
+    {
+      "SigV4": []
+    }
+  ],
+  "paths": {
+    "/rustfs/admin/buckets/{bucket}/objects:updateProtection": {
+      "post": {
+        "operationId": "UpdateObjectProtection",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectProtection"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateObjectProtectionRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objects:createEmpty": {
+      "post": {
+        "operationId": "CreateEmptyObject",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedObject"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEmptyObjectRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objects:restoreVersion": {
+      "post": {
+        "operationId": "RestoreObjectVersion",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedObject"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreObjectVersionRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objectDownloads": {
+      "post": {
+        "operationId": "CreateObjectDownload",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectDownload"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectDownloadRequest"
+              }
+            }
+          }
+        },
+        "description": "Create an idempotent session-bound read. SHARE requires migrated delegation and is disabled until it is available."
+      }
+    },
+    "/rustfs/admin/media/objectDownloads/{download}": {
+      "get": {
+        "operationId": "ReadObjectDownload",
+        "parameters": [
+          {
+            "name": "download",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Authorized object bytes.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/vnd.apple.mpegurl": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/mp4": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "*/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Requested byte range.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "*/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          }
+        },
+        "description": "Resolve a private reference on the management listener. Each request, including an HLS resource or byte range, requires the original caller and current read access."
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objectUploads": {
+      "post": {
+        "operationId": "CreateObjectUpload",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectUpload"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectUploadRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/objectUploads/{upload}": {
+      "get": {
+        "operationId": "GetObjectUpload",
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Features",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "RECOVERY_DETAILS",
+                "RECOVERY_DETAILS,UPLOAD_RECOVERY_REASON",
+                "UPLOAD_CANCEL_VIEW"
+              ]
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "partsRevision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "SESSION",
+                "CANCEL_CONDITION",
+                "CANCEL_RESULT"
+              ]
+            }
+          },
+          {
+            "name": "cancelRequestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectUpload"
+                }
+              }
+            }
+          }
+        },
+        "description": "SESSION returns authorized parts. Cancellation-only callers request CANCEL_CONDITION, then CANCEL_RESULT with the original cancelRequestId."
+      },
+      "delete": {
+        "operationId": "DeleteObjectUpload",
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Features",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectUpload"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/media/objectUploads/{upload}/parts/{partNumber}": {
+      "put": {
+        "operationId": "WriteObjectUploadPart",
+        "parameters": [
+          {
+            "name": "partNumber",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            }
+          },
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Content-Digest",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadPart"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/objectUploads/{upload}:complete": {
+      "post": {
+        "operationId": "CompleteObjectUpload",
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedObject"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteObjectUploadRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objectEntries": {
+      "get": {
+        "operationId": "ListObjectEntries",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "description": "Literal object key prefix. Encode a plus as %2B and a percent as %25.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "delimiter",
+            "in": "query",
+            "description": "Use / for directory navigation. Omit for recursive listing.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "deletedView",
+            "in": "query",
+            "description": "ONLY retains navigation prefixes and returns only current delete markers as objects.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "HIDE",
+                "SHOW",
+                "ONLY"
+              ],
+              "default": "HIDE"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Trimmed, case-insensitive substring of the name relative to prefix. Filtering happens before pagination.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Objects and prefixes share one limit. Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque cursor for this caller, bucket instance and listing parameters. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "in": "query",
+            "name": "includeActions",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of authorized object entries and common prefixes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListObjectEntriesResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objectDeletions": {
+      "post": {
+        "operationId": "CreateObjectDeletion",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectDeletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The original operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The admitted deletion.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/objectTransfers": {
+      "post": {
+        "operationId": "CreateObjectTransfer",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectTransferRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed transfer receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted transfer. Poll the returned operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/objectZipDownloads": {
+      "post": {
+        "operationId": "CreateObjectZipDownload",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectZipDownloadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized ZIP download reference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZipDownload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objects:modifyTags": {
+      "post": {
+        "operationId": "ModifyObjectTags",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyObjectTagsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Final tags and a fresh etag from the committed write.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectTags"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objectVersions:search": {
+      "post": {
+        "operationId": "SearchObjectVersions",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchObjectVersionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Versions and delete markers for one exact key in native newest-first order, with the storage order retained for ties.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchObjectVersionsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/rustfs/admin/buckets/{bucket}/objects:inspect": {
+      "post": {
+        "operationId": "InspectObject",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "X-RustFS-Admin-Contract",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "distributed-v2",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InspectObjectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized fields for the exact key and generation. A denied or unavailable section carries no value or revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectInspection"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "SigV4": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "Sign the final request with AWS Signature Version 4 for service s3. Include the session token for temporary credentials. Static tokens and query signatures are not accepted."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "HTTP error with a stable ErrorInfo reason",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "UploadPart": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "partNumber",
+          "sizeBytes",
+          "etag",
+          "sha256"
+        ],
+        "properties": {
+          "partNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      },
+      "ObjectUpload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "receivedBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "partSizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "partCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadPart"
+            }
+          },
+          "partsRevision": {
+            "type": "string"
+          },
+          "nextPageToken": {
+            "type": "string"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "recoveryReason": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/CommittedObject"
+          }
+        }
+      },
+      "CommittedObject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "lastModified": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "contentEtag": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        }
+      },
+      "ObjectDownload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "uri",
+          "expireTime",
+          "intent"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "fileName": {
+            "type": "string"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "intent": {
+            "type": "string",
+            "enum": [
+              "DOWNLOAD",
+              "PREVIEW",
+              "SHARE"
+            ]
+          }
+        }
+      },
+      "ObjectProtection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "legalHold": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "retention": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "retentionValue": {
+            "$ref": "#/components/schemas/ObjectRetention"
+          },
+          "legalHoldEnabled": {
+            "type": "boolean"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "updated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdateObjectProtectionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "requestId",
+          "change"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bindCurrent": {
+            "const": true
+          },
+          "change": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "legalHoldEnabled"
+                ],
+                "properties": {
+                  "legalHoldEnabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "clearRetention"
+                ],
+                "properties": {
+                  "clearRetention": {
+                    "const": true
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "retention"
+                ],
+                "properties": {
+                  "retention": {
+                    "$ref": "#/components/schemas/ObjectRetention"
+                  }
+                }
+              }
+            ]
+          },
+          "bypassGovernanceRetention": {
+            "const": true
+          }
+        }
+      },
+      "CreateEmptyObjectRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "kind",
+          "requestId"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "FILE",
+              "FOLDER"
+            ]
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bucketEtag": {
+            "type": "string"
+          },
+          "ifNoneMatch": {
+            "const": "*"
+          },
+          "writePolicy": {
+            "type": "string",
+            "enum": [
+              "CREATE_ONLY",
+              "OVERWRITE"
+            ],
+            "default": "CREATE_ONLY"
+          }
+        }
+      },
+      "RestoreObjectVersionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "versionId",
+          "requestId"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "headRevision": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "CreateObjectDownloadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "intent",
+          "requestId"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "intent": {
+            "type": "string",
+            "enum": [
+              "DOWNLOAD",
+              "PREVIEW",
+              "SHARE"
+            ]
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expireDuration": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateObjectUploadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "requestId"
+        ],
+        "properties": {
+          "file": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "object",
+              "sizeBytes"
+            ],
+            "properties": {
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "sizeBytes": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "contentType": {
+                "type": "string"
+              },
+              "metadata": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "writePolicy": {
+                "type": "string",
+                "enum": [
+                  "CREATE_ONLY",
+                  "OVERWRITE"
+                ],
+                "default": "CREATE_ONLY"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "partSizeBytes": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "ifNoneMatch": {
+                "const": "*"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "retention": {
+                "$ref": "#/components/schemas/ObjectRetention"
+              },
+              "legalHoldEnabled": {
+                "type": "boolean"
+              },
+              "serverSideEncryption": {
+                "type": "string",
+                "enum": [
+                  "AES256",
+                  "aws:kms"
+                ]
+              },
+              "ssekmsKeyId": {
+                "type": "string"
+              }
+            }
+          },
+          "bucketEtag": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "CompleteObjectUploadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag",
+          "requestId"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      },
+      "CreateObjectDeletionRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "object",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "EXACT"
+              },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+              },
+              "allVersions": {
+                "type": "boolean"
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "object",
+              "versionId",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "EXACT"
+              },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+              },
+              "versionId": {
+                "type": "string",
+                "pattern": "^(?:null|(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              },
+              "allVersions": {
+                "const": false
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "prefix",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "PREFIX"
+              },
+              "prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "A non-root directory prefix ending in a slash.",
+                "pattern": "^.*[^/].*/$"
+              },
+              "allVersions": {
+                "type": "boolean"
+              },
+              "confirm": {
+                "const": true
+              },
+              "confirmForce": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "objects",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "SELECTION"
+              },
+              "objects": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1000,
+                "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "object"
+                  ],
+                  "properties": {
+                    "object": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+                    },
+                    "versionId": {
+                      "type": "string",
+                      "pattern": "^(?:null|(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+                    }
+                  }
+                }
+              },
+              "allVersions": {
+                "const": false
+              },
+              "confirm": {
+                "const": true
+              },
+              "bindingEtag": {
+                "$ref": "#/components/schemas/Etag",
+                "description": "Required only for a selection of exact, unversioned KV keys from this engine binding."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "items",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "BATCH"
+              },
+              "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1000,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "object"
+                      ],
+                      "properties": {
+                        "object": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 1024
+                        },
+                        "versionId": {
+                          "type": "string"
+                        },
+                        "revision": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "prefix"
+                      ],
+                      "properties": {
+                        "prefix": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "bucketEtag": {
+                "type": "string"
+              },
+              "allVersions": {
+                "type": "boolean"
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          }
+        ]
+      },
+      "CreateObjectTransferRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "destination",
+          "mode"
+        ],
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/DestinationRef"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "COPY",
+              "MOVE"
+            ]
+          },
+          "expectedSourceContentEtag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[!-~]+$",
+            "description": "The exact contentEtag from InspectObject. This is separate from the object settings revision."
+          },
+          "sourceRevision": {
+            "type": "string"
+          },
+          "destinationBucketEtag": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateObjectZipDownloadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "delivery"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "basePrefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Empty or a literal directory ending in /. All selections must be inside it."
+          },
+          "objects": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/SelectionItem"
+            }
+          },
+          "prefixes": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "/$"
+            },
+            "description": "Literal directory prefixes ending in /. Each requires ListBucket."
+          },
+          "fileName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "A file name of at most 255 UTF-8 bytes without path separators."
+          },
+          "delivery": {
+            "const": "ADMIN_MEDIA"
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "objects"
+            ],
+            "properties": {
+              "objects": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "prefixes"
+            ],
+            "properties": {
+              "prefixes": {
+                "minItems": 1
+              }
+            }
+          }
+        ],
+        "description": "Up to 1,000 combined explicit objects and directories. The expanded ZIP must contain 1 to 10,000 distinct entries and fit in 4 GiB. Conflicting versions or ambiguous archive paths are rejected."
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "status",
+              "message",
+              "details"
+            ],
+            "properties": {
+              "code": {
+                "type": "integer",
+                "minimum": 400,
+                "maximum": 599
+              },
+              "status": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "@type"
+                  ]
+                },
+                "contains": {
+                  "type": "object",
+                  "required": [
+                    "@type",
+                    "domain",
+                    "reason"
+                  ],
+                  "properties": {
+                    "@type": {
+                      "const": "type.googleapis.com/google.rpc.ErrorInfo"
+                    },
+                    "domain": {
+                      "const": "admin.rustfs.com"
+                    },
+                    "reason": {
+                      "type": "string",
+                      "pattern": "^[A-Z][A-Z0-9_]+$"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "InspectObjectRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          },
+          "includeActions": {
+            "type": "boolean"
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "metadata",
+                "tags",
+                "retention",
+                "legalHold"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true
+          }
+        }
+      },
+      "ListObjectEntriesResponse": {
+        "type": "object",
+        "required": [
+          "objectEntries",
+          "commonPrefixes",
+          "versioning"
+        ],
+        "properties": {
+          "objectEntries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObjectEntry"
+            },
+            "maxItems": 500
+          },
+          "commonPrefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500
+          },
+          "versioning": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "versioningMode": {
+            "type": "string",
+            "enum": [
+              "ENABLED",
+              "SUSPENDED"
+            ],
+            "description": "Present only when the versioning state is AVAILABLE."
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Continue while present, even after an empty page."
+          },
+          "bucketEtag": {
+            "type": "string"
+          },
+          "actionsStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "prefixActions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "prefix": {
+                  "type": "string"
+                },
+                "allowedActions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ModifyObjectTagsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "etag"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "upsert": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "required": [
+                "key",
+                "value"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "remove": {
+            "type": "array",
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "upsert"
+            ],
+            "properties": {
+              "upsert": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "remove"
+            ],
+            "properties": {
+              "remove": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        ]
+      },
+      "ObjectInspection": {
+        "type": "object",
+        "required": [
+          "object",
+          "revision"
+        ],
+        "properties": {
+          "object": {
+            "type": "string"
+          },
+          "versionId": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "description": "Opaque object generation, separate from the tag revision. On a single node, use tags.etag for authorized edits. A server restart invalidates that tag revision."
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "tags": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "retention": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "legalHold": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "info": {
+            "$ref": "#/components/schemas/ObjectMetadata"
+          },
+          "tagSet": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
+          },
+          "retentionValue": {
+            "$ref": "#/components/schemas/ObjectRetention"
+          },
+          "legalHoldEnabled": {
+            "type": "boolean"
+          },
+          "objectLockEnabled": {
+            "type": "boolean"
+          },
+          "allowedActions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "actionsStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          }
+        }
+      },
+      "ObjectRetention": {
+        "type": "object",
+        "required": [
+          "mode",
+          "retainUntilTime"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "GOVERNANCE",
+              "COMPLIANCE"
+            ]
+          },
+          "retainUntilTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ObjectTags": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "etag",
+          "tags"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
+          },
+          "revision": {
+            "type": "string"
+          }
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "required": [
+          "name",
+          "done",
+          "metadata"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^operations/[^/]+$"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/OperationMetadata"
+          },
+          "response": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BucketSetup"
+              },
+              {
+                "$ref": "#/components/schemas/SavedReplicationRule"
+              },
+              {
+                "$ref": "#/components/schemas/DeletionResult"
+              },
+              {
+                "$ref": "#/components/schemas/TransferResult"
+              },
+              {
+                "$ref": "#/components/schemas/BucketBackfill"
+              },
+              {
+                "$ref": "#/components/schemas/MigrationReport"
+              },
+              {
+                "$ref": "#/components/schemas/NetworkReport"
+              },
+              {
+                "$ref": "#/components/schemas/Rebalance"
+              },
+              {
+                "$ref": "#/components/schemas/Configuration"
+              },
+              {
+                "$ref": "#/components/schemas/KmsBackup"
+              },
+              {
+                "$ref": "#/components/schemas/KmsRestore"
+              },
+              {
+                "$ref": "#/components/schemas/RekeyStatus"
+              },
+              {
+                "$ref": "#/components/schemas/Artifact"
+              },
+              {
+                "$ref": "#/components/schemas/TierMutation"
+              },
+              {
+                "$ref": "#/components/schemas/ImportReport"
+              },
+              {
+                "$ref": "#/components/schemas/SiteStatus"
+              },
+              {
+                "$ref": "#/components/schemas/RecoveryResult"
+              },
+              {
+                "$ref": "#/components/schemas/SiteReplication"
+              },
+              {
+                "$ref": "#/components/schemas/Storage"
+              },
+              {
+                "$ref": "#/components/schemas/Scanner"
+              },
+              {
+                "$ref": "#/components/schemas/RecoveryIntent"
+              },
+              {
+                "$ref": "#/components/schemas/ScannerUsagePreview"
+              },
+              {
+                "$ref": "#/components/schemas/ObjectDataCache"
+              },
+              {
+                "$ref": "#/components/schemas/SpeedTest"
+              },
+              {
+                "$ref": "#/components/schemas/KmsKey"
+              },
+              {
+                "$ref": "#/components/schemas/Kms"
+              },
+              {
+                "$ref": "#/components/schemas/TlsCertificate"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false
+              }
+            ]
+          },
+          "error": {
+            "$ref": "#/components/schemas/RpcStatus"
+          }
+        },
+        "if": {
+          "properties": {
+            "done": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "oneOf": [
+            {
+              "required": [
+                "response"
+              ]
+            },
+            {
+              "required": [
+                "error"
+              ]
+            }
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "response"
+                ]
+              },
+              {
+                "required": [
+                  "error"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "SearchObjectVersionsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding."
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 50,
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500."
+          },
+          "pageToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Opaque cursor for the same caller, bucket instance, exact key and table scope. Page size may change. A removed or replaced marker invalidates the cursor."
+          },
+          "includeActions": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SearchObjectVersionsResponse": {
+        "type": "object",
+        "required": [
+          "objectVersions"
+        ],
+        "properties": {
+          "objectVersions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ObjectVersion"
+            },
+            "maxItems": 500
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omitted on the final page."
+          },
+          "headRevision": {
+            "type": "string"
+          },
+          "actionsStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          }
+        }
+      },
+      "SectionStatus": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "AVAILABLE",
+              "NOT_CONFIGURED",
+              "PERMISSION_DENIED",
+              "UNAVAILABLE",
+              "UNSUPPORTED",
+              "UNKNOWN"
+            ]
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "canEdit": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ZipDownload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "artifact",
+          "expireTime"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^objectZipDownloads/[0-9a-f-]{36}$"
+          },
+          "artifact": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "Short-lived, sensitive management-relative ZIP URL. Fetch it from the same trusted management origin. Do not log or cache it."
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Artifact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mediaType",
+          "sizeBytes",
+          "sha256",
+          "expireTime"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^artifacts/[^/]+$"
+          },
+          "mediaType": {
+            "type": "string",
+            "enum": [
+              "application/zip",
+              "application/json",
+              "application/vnd.rustfs.inspect-archive.v1"
+            ]
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs and KMS backups, 16777216 for inspection archives, 262144 for thread profiles, 16384 for diagnostic reports and 10485760 otherwise."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "BucketBackfill": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "bucketIncarnationId",
+          "job"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "bucketIncarnationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "job": {
+            "$ref": "#/components/schemas/MigrationBackfillJob"
+          }
+        }
+      },
+      "BucketSetup": {
+        "type": "object",
+        "required": [
+          "@type",
+          "name",
+          "bucket",
+          "state",
+          "steps",
+          "etag"
+        ],
+        "properties": {
+          "@type": {
+            "type": "string",
+            "const": "type.googleapis.com/rustfs.admin.v5.BucketSetup"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^bucketSetups/[0-9a-f-]{36}$"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCEEDED",
+              "PARTIAL"
+            ]
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/SetupStep"
+            }
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "Configuration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "sections",
+          "activeRevision",
+          "restartRequired",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "configuration"
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigSection"
+            }
+          },
+          "activeRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Opaque identity of the local applied settings. Not a history resource name."
+          },
+          "restartRequired": {
+            "type": "boolean",
+            "description": "One or more restart-only scopes differ from the active settings."
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          }
+        }
+      },
+      "DeletionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "@type",
+          "state",
+          "deletedCount",
+          "failedCount",
+          "skippedCount"
+        ],
+        "properties": {
+          "@type": {
+            "const": "type.googleapis.com/rustfs.admin.v5.DeletionResult"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCEEDED",
+              "PARTIAL"
+            ]
+          },
+          "deletedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "skippedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        }
+      },
+      "DestinationRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "object"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact file key up to 1024 UTF-8 bytes. Supply the literal key in JSON without URL encoding. Leading and trailing slashes are not accepted."
+          }
+        }
+      },
+      "Etag": {
+        "type": "string",
+        "pattern": "^\"[^\"]+\"$"
+      },
+      "ImportReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "applied",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "applied": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "skipped": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "unconfirmed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "artifact": {
+            "type": "string"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "Kms": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "provider",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "kms"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "NOT_CONFIGURED",
+              "CONFIGURED",
+              "RUNNING",
+              "ERROR"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/KmsProvider"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/KmsConfigurationSummary"
+          },
+          "configEtag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "defaultKey": {
+            "type": "string"
+          }
+        }
+      },
+      "KmsBackup": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "snapshotGeneration",
+          "deploymentIdentity",
+          "manifestDigest",
+          "artifactCount"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^kmsBackups/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+          },
+          "snapshotGeneration": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "deploymentIdentity": {
+            "type": "string",
+            "minLength": 1
+          },
+          "manifestDigest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "artifactCount": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 4095
+          },
+          "artifact": {
+            "$ref": "#/components/schemas/Artifact"
+          }
+        }
+      },
+      "KmsKey": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^kmsKeys/[^/]+$",
+            "description": "The key ID encoded as one URI path segment."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ENABLED",
+              "DISABLED",
+              "PENDING_DELETION",
+              "PENDING_IMPORT",
+              "DELETED",
+              "UNAVAILABLE"
+            ]
+          },
+          "keyUsage": {
+            "type": "string",
+            "enum": [
+              "ENCRYPT_DECRYPT",
+              "SIGN_VERIFY"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
+          },
+          "createTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "keyManager": {
+            "type": "string"
+          },
+          "deleteTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "impact": {
+            "$ref": "#/components/schemas/KmsKeyImpact"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          },
+          "defaultAssignment": {
+            "$ref": "#/components/schemas/DefaultAssignment"
+          }
+        }
+      },
+      "KmsRestore": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "progress",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^kmsRestores/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          }
+        }
+      },
+      "MigrationReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "completed",
+          "failed"
+        ],
+        "properties": {
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "artifact": {
+            "type": "string"
+          },
+          "planId": {
+            "type": "string"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteRepairResult"
+            },
+            "description": "Repair task counts for each selected remote deployment."
+          }
+        }
+      },
+      "NetworkReport": {
+        "type": "object",
+        "required": [
+          "samples"
+        ],
+        "properties": {
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NetworkSample"
+            },
+            "minItems": 1,
+            "maxItems": 4
+          }
+        },
+        "additionalProperties": false
+      },
+      "ObjectDataCache": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "node"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "objectDataCache"
+          },
+          "node": {
+            "type": "string",
+            "pattern": "^nodes/[0-9a-f]{64}$"
+          },
+          "entries": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        }
+      },
+      "ObjectEntry": {
+        "type": "object",
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "description": "Original full object key, including the requested prefix."
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "lastModified": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "contentEtag": {
+            "type": "string",
+            "description": "An object content tag. Never use it as a resource generation or a configuration precondition."
+          },
+          "versionId": {
+            "type": "string",
+            "description": "Available only for version-authorized listings with a known version ID."
+          },
+          "deleteMarker": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "allowedActions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ObjectMetadata": {
+        "type": "object",
+        "required": [
+          "sizeBytes"
+        ],
+        "properties": {
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "contentEtag": {
+            "type": "string",
+            "description": "The content ETag visible through S3, never an update precondition for tags."
+          },
+          "lastModified": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "userMetadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "storageClass": {
+            "type": "string"
+          },
+          "cacheControl": {
+            "type": "string"
+          },
+          "contentDisposition": {
+            "type": "string"
+          },
+          "contentEncoding": {
+            "type": "string"
+          },
+          "contentLanguage": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ObjectRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "object"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact file key up to 1024 UTF-8 bytes. Supply the literal key in JSON without URL encoding. Leading and trailing slashes are not accepted."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          }
+        }
+      },
+      "ObjectVersion": {
+        "type": "object",
+        "required": [
+          "object",
+          "versionId",
+          "latest",
+          "deleteMarker",
+          "lastModified"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "description": "The exact original key from the request."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "S3 version ID, including the literal string null for a null version."
+          },
+          "latest": {
+            "type": "boolean"
+          },
+          "deleteMarker": {
+            "type": "boolean"
+          },
+          "lastModified": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Decimal object size. Omitted for delete markers."
+          },
+          "contentEtag": {
+            "type": "string",
+            "description": "Content tag only. Omitted for delete markers or when only an encryption fingerprint is available."
+          },
+          "revision": {
+            "type": "string"
+          },
+          "allowedActions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OperationMetadata": {
+        "type": "object",
+        "required": [
+          "target",
+          "state",
+          "resultsAvailable",
+          "cancelable"
+        ],
+        "properties": {
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolProgress"
+            }
+          },
+          "pendingTerminalReload": {
+            "type": "boolean"
+          },
+          "validateOnly": {
+            "type": "boolean",
+            "description": "True for a preview. The requested changes were not applied."
+          },
+          "targetProtocol": {
+            "type": "integer",
+            "const": 2,
+            "description": "Target reservation protocol for a bucket quota migration."
+          },
+          "buckets": {
+            "type": "array",
+            "description": "Quota migration outcomes in request order.",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "object",
+              "required": [
+                "bucket",
+                "outcome"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "bucket": {
+                  "type": "string",
+                  "minLength": 3,
+                  "maxLength": 63,
+                  "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "WOULD_MIGRATE",
+                    "PENDING",
+                    "MIGRATED",
+                    "ALREADY_DURABLE",
+                    "NO_QUOTA",
+                    "NOT_FOUND",
+                    "UNSUPPORTED_BUCKET",
+                    "UNSUPPORTED_PROTOCOL",
+                    "ACCESS_DENIED",
+                    "QUOTA_CHANGED",
+                    "UNAVAILABLE",
+                    "COMMIT_UNCONFIRMED"
+                  ]
+                }
+              }
+            }
+          },
+          "target": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "RUNNING",
+              "STOPPING",
+              "SUCCEEDED",
+              "PARTIAL",
+              "FAILED",
+              "CANCELLED",
+              "UNKNOWN"
+            ]
+          },
+          "runId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The backfill run started by this operation."
+          },
+          "createTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updateTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resultsAvailable": {
+            "type": "boolean"
+          },
+          "cancelable": {
+            "type": "boolean"
+          },
+          "totalCount": {
+            "type": "integer",
+            "description": "Number of IAM archive entries or requests in a batch."
+          },
+          "succeededCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "failedRequests": {
+            "type": "object",
+            "description": "Zero-based input indices. An absent index does not imply success until the operation is done.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RpcStatus"
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "target": {
+              "const": "iamImports"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "totalCount": {
+              "minimum": 0,
+              "maximum": 4096
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "totalCount": {
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "Rebalance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "pools",
+          "pendingTerminalReload"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "rebalance"
+          },
+          "operation": {
+            "type": "string",
+            "pattern": "^operations/rebalance-[^/]+$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "NOT_STARTED",
+              "RUNNING",
+              "STOPPING",
+              "STOPPED",
+              "COMPLETED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "pendingTerminalReload": {
+            "type": "boolean"
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolProgress"
+            }
+          },
+          "poolBinding": {
+            "type": "string",
+            "enum": [
+              "CURRENT",
+              "HISTORICAL"
+            ]
+          },
+          "stopPropagation": {
+            "$ref": "#/components/schemas/StopPropagation"
+          }
+        }
+      },
+      "RecoveryIntent": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^usageRecoveryIntents/[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ACCEPTED",
+              "RUNNING",
+              "COMPLETED",
+              "FAILED"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "updateTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RecoveryResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "type": "string",
+            "minLength": 1
+          },
+          "receipt": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "planId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "RekeyStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "operation",
+          "progress"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "kms/rekeyStatus"
+          },
+          "operation": {
+            "type": "string",
+            "pattern": "^operations/kms-rekey-[^/]+$"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/RekeyProgress"
+          }
+        }
+      },
+      "RpcStatus": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "details"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "SavedReplicationRule": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReplicationChange"
+          },
+          {
+            "type": "object",
+            "required": [
+              "targetArn"
+            ],
+            "properties": {
+              "targetArn": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "Scanner": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "scanner"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "DISABLED",
+              "UNAVAILABLE",
+              "IDLE",
+              "RUNNING"
+            ]
+          },
+          "cycleId": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "ScannerUsagePreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^usageRecoveryIntents/[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "const": "VALIDATED"
+          }
+        },
+        "description": "Ephemeral validation only. The name is not a persisted recovery intent and cannot be used to retrieve or start a reset."
+      },
+      "SelectionItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          }
+        }
+      },
+      "SiteReplication": {
+        "type": "object",
+        "required": [
+          "name",
+          "sites",
+          "etag",
+          "enabled"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplicationSite"
+            }
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "replicateIlmExpiry": {
+            "type": "boolean"
+          },
+          "identityStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "localSite": {
+            "type": "string"
+          },
+          "healthStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "health": {
+            "$ref": "#/components/schemas/SiteStatus"
+          },
+          "sitesStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "propagationStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{43}$"
+          },
+          "removalProtocol": {
+            "type": "string",
+            "const": "DURABLE_ALL_PEERS_V2"
+          },
+          "addProgress": {
+            "type": "object",
+            "required": [
+              "remoteCount",
+              "serviceAccountReady",
+              "joinedCount",
+              "synchronizedCount",
+              "topologyCommitted"
+            ],
+            "properties": {
+              "remoteCount": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int32"
+              },
+              "serviceAccountReady": {
+                "type": "boolean"
+              },
+              "joinedCount": {
+                "type": "integer",
+                "minimum": 0,
+                "format": "int32"
+              },
+              "synchronizedCount": {
+                "type": "integer",
+                "minimum": 0,
+                "format": "int32"
+              },
+              "topologyCommitted": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "SiteStatus": {
+        "type": "object",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication/status"
+          },
+          "state": {
+            "type": "string"
+          },
+          "unreachable": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "peers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeerHealth"
+            }
+          },
+          "drift": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        }
+      },
+      "SpeedTest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^speedTests/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "DRIVE",
+              "NET"
+            ]
+          },
+          "duration": {
+            "type": "string",
+            "pattern": "^(?:0|[1-9]|[12][0-9]|30)(?:\\.[0-9]{1,9})?s$",
+            "description": "Positive duration of at most 30 seconds, with up to nine fractional digits."
+          },
+          "bytesPerSecond": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Measured bytes per second. Omitted when the drive observation has no throughput sample."
+          }
+        }
+      },
+      "Storage": {
+        "type": "object",
+        "required": [
+          "name",
+          "onlineDisks",
+          "offlineDisks",
+          "unknownDisks",
+          "totalCapacityStatus",
+          "usedFreeCapacityStatus",
+          "backendType",
+          "totalDrivesPerSet",
+          "totalSets"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "storage"
+          },
+          "totalBytes": {
+            "$ref": "#/components/schemas/StorageBytes"
+          },
+          "usedBytes": {
+            "$ref": "#/components/schemas/StorageBytes"
+          },
+          "freeBytes": {
+            "$ref": "#/components/schemas/StorageBytes"
+          },
+          "totalCapacityStatus": {
+            "$ref": "#/components/schemas/CapacityObservationStatus"
+          },
+          "usedFreeCapacityStatus": {
+            "$ref": "#/components/schemas/CapacityObservationStatus"
+          },
+          "onlineDisks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "offlineDisks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknownDisks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backendType": {
+            "type": "string",
+            "enum": [
+              "ERASURE",
+              "FS",
+              "UNKNOWN"
+            ]
+          },
+          "standardSCParity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rrSCParity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalDrivesPerSet": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "totalSets": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "Tag": {
+        "type": "object",
+        "required": [
+          "key",
+          "value"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "TierMutation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "progress",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^tiers/[^/]+/mutations/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "progress": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "SCANNING",
+                  "CANCELLING",
+                  "TIMING_OUT",
+                  "COMMITTING",
+                  "ABORTING",
+                  "CANCEL_CLEANUP_PENDING",
+                  "TIMEOUT_CLEANUP_PENDING",
+                  "CANCELLED",
+                  "TIMED_OUT",
+                  "COMMITTED",
+                  "ABORTED"
+                ]
+              }
+            }
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          }
+        }
+      },
+      "TlsCertificate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "fingerprint",
+          "expireTime",
+          "revision"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "tlsCertificate"
+          },
+          "fingerprint": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "SHA-256 of the leaf certificate in DER format."
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "TransferResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "@type",
+          "state",
+          "source",
+          "steps"
+        ],
+        "properties": {
+          "@type": {
+            "const": "type.googleapis.com/rustfs.admin.v5.TransferResult"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "COPIED",
+              "MOVED",
+              "COPIED_SOURCE_RETAINED",
+              "COPIED_DELETE_UNCONFIRMED"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupStep"
+            },
+            "minItems": 1,
+            "maxItems": 2
+          }
+        }
+      },
+      "CapacityObservationStatus": {
+        "type": "string",
+        "enum": [
+          "LIVE",
+          "CACHED",
+          "PARTIAL",
+          "UNKNOWN"
+        ]
+      },
+      "ConfigSection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "values",
+          "secretKeys",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^configSections/[^/]+$"
+          },
+          "values": {
+            "type": "object",
+            "description": "Public configuration values in their stored string representation.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "secretKeys": {
+            "type": "array",
+            "description": "Names of withheld nonempty settings. An absent secret is never replaced by a placeholder.",
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            }
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          }
+        }
+      },
+      "DefaultAssignment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "APPLIED",
+              "FAILED"
+            ]
+          },
+          "configEtag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "error": {
+            "$ref": "#/components/schemas/RpcStatus"
+          }
+        }
+      },
+      "Finding": {
+        "type": "object",
+        "required": [
+          "field",
+          "reason"
+        ],
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "KmsConfigurationSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "timeoutSeconds",
+          "retryAttempts",
+          "enableCache",
+          "maxCachedKeys",
+          "cacheTtlSeconds",
+          "backendSummary"
+        ],
+        "properties": {
+          "timeoutSeconds": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "retryAttempts": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "enableCache": {
+            "type": "boolean"
+          },
+          "maxCachedKeys": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "cacheTtlSeconds": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "cacheSummary": {
+            "$ref": "#/components/schemas/KmsCacheSummary"
+          },
+          "backendSummary": {
+            "$ref": "#/components/schemas/KmsBackendSummary"
+          }
+        }
+      },
+      "KmsKeyImpact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "completeness",
+          "coverage",
+          "references"
+        ],
+        "properties": {
+          "completeness": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "observed-only",
+              "unavailable"
+            ]
+          },
+          "coverage": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scanned",
+              "notScanned"
+            ],
+            "properties": {
+              "scanned": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "notScanned": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "bucket-default-encryption",
+                    "service-default-key",
+                    "unreadable-source",
+                    "unreadable-resource"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "KmsProvider": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "local",
+          "static",
+          "vault-kv2",
+          "vault-transit",
+          "aws"
+        ]
+      },
+      "MigrationBackfillJob": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "state",
+          "prefix",
+          "dryRun",
+          "listed",
+          "enqueued",
+          "pulled",
+          "skippedExisting",
+          "failed",
+          "bytes",
+          "startedAt",
+          "updatedAt",
+          "lastError"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "paused",
+              "cancelled",
+              "completed",
+              "completed_with_failures",
+              "failed"
+            ]
+          },
+          "prefix": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "listed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "enqueued": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "pulled": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "skippedExisting": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "class",
+                  "at"
+                ],
+                "properties": {
+                  "class": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "NetworkSample": {
+        "type": "object",
+        "required": [
+          "site",
+          "latency"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^replicationSites/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "latency": {
+            "type": "string",
+            "pattern": "^[0-5]\\.[0-9]{9}s$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PeerHealth": {
+        "type": "object",
+        "required": [
+          "site",
+          "state"
+        ],
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "queue": {
+            "$ref": "#/components/schemas/SiteQueue"
+          },
+          "resync": {
+            "type": "string"
+          }
+        }
+      },
+      "PoolProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pool",
+          "state"
+        ],
+        "properties": {
+          "pool": {
+            "type": "string",
+            "pattern": "^pools/(history-)?[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "NOT_PARTICIPATING",
+              "RUNNING",
+              "STOPPING",
+              "STOPPED",
+              "FAILED",
+              "COMPLETED",
+              "UNKNOWN"
+            ]
+          },
+          "movedBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          }
+        }
+      },
+      "Progress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "IDLE",
+              "WAITING_FOR_REPLACEMENT",
+              "RUNNING",
+              "INCOMPLETE",
+              "UNRECOVERABLE",
+              "TRANSFERRED",
+              "CLEANUP_PENDING",
+              "COMPLETED",
+              "MIXED",
+              "UNKNOWN",
+              "PENDING",
+              "CANCELED",
+              "FAILED"
+            ]
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "total": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "updateTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RekeyProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "completed"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "RUNNING",
+              "SUCCEEDED",
+              "PARTIAL",
+              "CANCELLED"
+            ]
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        }
+      },
+      "ReplicationChange": {
+        "type": "object",
+        "required": [
+          "state",
+          "steps",
+          "ruleId"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCEEDED",
+              "PARTIAL"
+            ]
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupStep"
+            }
+          },
+          "ruleId": {
+            "type": "string"
+          }
+        }
+      },
+      "ReplicationSite": {
+        "type": "object",
+        "required": [
+          "name",
+          "displayName",
+          "s3Endpoint",
+          "state",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "s3Endpoint": {
+            "type": "string"
+          },
+          "adminEndpoint": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "SetupStep": {
+        "type": "object",
+        "required": [
+          "step",
+          "state"
+        ],
+        "properties": {
+          "step": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCEEDED",
+              "FAILED"
+            ]
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "SiteRepairResult": {
+        "type": "object",
+        "required": [
+          "site",
+          "planned",
+          "completed",
+          "failed",
+          "state"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^replicationSites/[A-Za-z0-9._-]{1,255}$"
+          },
+          "planned": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "VALIDATED",
+              "PENDING",
+              "RUNNING",
+              "PARTIAL",
+              "SUCCEEDED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "StopPropagation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stopFailureCount",
+          "terminalReloadFailureCount"
+        ],
+        "properties": {
+          "stopFailureCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "terminalReloadFailureCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stopAttemptTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "terminalReloadAttemptTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "StorageBytes": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$"
+      },
+      "KmsBackendSummary": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/KmsLocalSummary"
+          },
+          {
+            "$ref": "#/components/schemas/KmsStaticSummary"
+          },
+          {
+            "$ref": "#/components/schemas/KmsVaultKv2Summary"
+          },
+          {
+            "$ref": "#/components/schemas/KmsVaultTransitSummary"
+          },
+          {
+            "$ref": "#/components/schemas/KmsAwsSummary"
+          }
+        ]
+      },
+      "KmsCacheSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "maxKeys",
+          "ttlSeconds",
+          "enableMetrics"
+        ],
+        "properties": {
+          "maxKeys": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "ttlSeconds": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "enableMetrics": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SiteQueue": {
+        "type": "object",
+        "required": [
+          "pendingCount"
+        ],
+        "properties": {
+          "pendingCount": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          },
+          "failedCount": {
+            "type": "string",
+            "pattern": "^[0-9]+$"
+          }
+        }
+      },
+      "KmsAwsSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backendType"
+        ],
+        "properties": {
+          "backendType": {
+            "type": "string",
+            "const": "aws"
+          },
+          "region": {
+            "type": "string"
+          },
+          "endpointUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "KmsLocalSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backendType",
+          "keyDir",
+          "hasMasterKey"
+        ],
+        "properties": {
+          "backendType": {
+            "type": "string",
+            "const": "local"
+          },
+          "keyDir": {
+            "type": "string"
+          },
+          "hasMasterKey": {
+            "type": "boolean"
+          },
+          "filePermissions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        }
+      },
+      "KmsStaticSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backendType",
+          "keyId"
+        ],
+        "properties": {
+          "backendType": {
+            "type": "string",
+            "const": "static"
+          },
+          "keyId": {
+            "type": "string"
+          }
+        }
+      },
+      "KmsVaultKv2Summary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backendType",
+          "address",
+          "authMethodType",
+          "hasStoredCredentials",
+          "mountPath",
+          "skipTlsVerify",
+          "hasCustomCa",
+          "hasClientIdentity",
+          "kvMount",
+          "keyPathPrefix"
+        ],
+        "properties": {
+          "backendType": {
+            "type": "string",
+            "const": "vault-kv2"
+          },
+          "address": {
+            "type": "string"
+          },
+          "authMethodType": {
+            "type": "string"
+          },
+          "hasStoredCredentials": {
+            "type": "boolean"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "mountPath": {
+            "type": "string"
+          },
+          "skipTlsVerify": {
+            "type": "boolean"
+          },
+          "hasCustomCa": {
+            "type": "boolean"
+          },
+          "hasClientIdentity": {
+            "type": "boolean"
+          },
+          "kvMount": {
+            "type": "string"
+          },
+          "keyPathPrefix": {
+            "type": "string"
+          }
+        }
+      },
+      "KmsVaultTransitSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "backendType",
+          "address",
+          "authMethodType",
+          "hasStoredCredentials",
+          "mountPath",
+          "skipTlsVerify",
+          "hasCustomCa",
+          "hasClientIdentity"
+        ],
+        "properties": {
+          "backendType": {
+            "type": "string",
+            "const": "vault-transit"
+          },
+          "address": {
+            "type": "string"
+          },
+          "authMethodType": {
+            "type": "string"
+          },
+          "hasStoredCredentials": {
+            "type": "boolean"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "mountPath": {
+            "type": "string"
+          },
+          "skipTlsVerify": {
+            "type": "boolean"
+          },
+          "hasCustomCa": {
+            "type": "boolean"
+          },
+          "hasClientIdentity": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

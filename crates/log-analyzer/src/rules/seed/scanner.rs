@@ -16,41 +16,33 @@
 //! structured fields, so the burst rule keys on the target prefix.
 
 use super::super::model::{Matcher, Rule, Severity::*};
-use super::{all, base, contains, prefix, strings};
+use super::{Category, all, contains, prefix};
 use crate::model::LogLevel;
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("scanner");
     vec![
-        Rule {
-            anchors: strings(["Scanner stopped with partial data usage cache"]),
-            ..base(
-                "scanner-partial-cache",
-                P3ClientSide,
-                "scanner",
-                "扫描中断,容量统计不完整",
-                contains("Scanner stopped with partial data usage cache"),
-                "扫描中断,容量统计不完整(显示值可能偏低,非数据问题)。",
-                "确认 scanner 是否被频繁重启打断。",
-            )
-        },
-        Rule {
-            anchors: strings(["invalid scanner config value for"]),
-            ..base(
-                "scanner-config-invalid",
-                P3ClientSide,
-                "scanner",
-                "scanner 运行时配置非法",
-                prefix("invalid scanner config value for"),
-                "scanner 运行时配置非法,回落默认值。",
-                "修正对应环境变量(见 docs/operations/scanner-runtime-controls.md)。",
-            )
-        },
+        category.rule(
+            "scanner-partial-cache",
+            P3ClientSide,
+            "扫描中断,容量统计不完整",
+            contains("Scanner stopped with partial data usage cache"),
+            "扫描中断,容量统计不完整(显示值可能偏低,非数据问题)。",
+            "确认 scanner 是否被频繁重启打断。",
+        ),
+        category.rule(
+            "scanner-config-invalid",
+            P3ClientSide,
+            "scanner 运行时配置非法",
+            prefix("invalid scanner config value for"),
+            "scanner 运行时配置非法,回落默认值。",
+            "修正对应环境变量(见 docs/operations/scanner-runtime-controls.md)。",
+        ),
         Rule {
             min_count: 10,
-            ..base(
+            ..category.rule(
                 "scanner-error-burst",
                 P4Info,
-                "scanner",
                 "scanner 持续报错",
                 all([
                     Matcher::TargetPrefix("rustfs::scanner".to_string()),

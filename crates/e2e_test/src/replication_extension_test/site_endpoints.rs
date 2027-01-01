@@ -15,11 +15,11 @@
 use super::TestResult;
 use crate::common::{RustFSTestEnvironment, admin_request};
 use http::{Method, StatusCode};
-use rustfs_madmin::{PeerInfo, PeerSite, ReplicateAddStatus};
+use rustfs_madmin::{PeerInfo, PeerSite};
 use serde_json::{Value, json};
 use std::error::Error;
 
-/// The legacy join body carries only the data origin. Every site must learn
+/// Every site must learn
 /// the verified management origin of every deployment, including its own.
 pub(crate) struct Site {
     pub(crate) data: PeerSite,
@@ -61,7 +61,7 @@ impl Site {
         });
         for owner in owners {
             let receipt = owner
-                .request(Method::PUT, "/rustfs/admin/v3/site-replication/admin-endpoint", Some(body.to_string()))
+                .request(Method::PUT, "/rustfs/admin/v5/siteReplication/adminEndpoint", Some(body.to_string()))
                 .await?;
             assert_eq!(receipt, json!({"deploymentId": deployment, "revision": revision + 1}));
         }
@@ -69,28 +69,47 @@ impl Site {
     }
 }
 
-pub(crate) async fn join(sites: &[Site]) -> Result<ReplicateAddStatus, Box<dyn Error + Send + Sync>> {
+pub(crate) async fn join(sites: &[Site]) -> TestResult {
+    let mut deployments = std::collections::BTreeSet::new();
     for target in sites {
-        let info = target
-            .request(Method::GET, "/rustfs/admin/v3/site-replication/metainfo?peer-state=true", None)
-            .await?;
-        let id = info["deploymentID"].as_str().ok_or("site did not report its deployment ID")?;
+        let info = target.request(Method::GET, "/rustfs/admin/v5/cluster", None).await?;
+        let id = info["deploymentId"].as_str().ok_or("site did not report its deployment ID")?;
+        let uuid = uuid::Uuid::parse_str(id)?;
+        assert!(!uuid.is_nil() && deployments.insert(uuid));
         target.register(sites, id, 0).await?;
     }
-    let peers: Vec<_> = sites.iter().map(|site| &site.data).collect();
-    let result = sites[0]
-        .request(
-            Method::PUT,
-            "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=false",
-            Some(serde_json::to_string(&peers)?),
-        )
+    let peers: Vec<_> = sites
+        .iter()
+        .map(|site| {
+            json!({
+                "displayName":site.data.name, "s3Endpoint":site.data.endpoint, "adminEndpoint":site.management,
+                "credentials":{"accessKey":site.data.access_key, "secretKey":site.data.secret_key}
+            })
+        })
+        .collect();
+    let topology = sites[0]
+        .request(Method::GET, "/rustfs/admin/v5/siteReplication", None)
         .await?;
-    Ok(serde_json::from_value(result)?)
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let body = json!({"sites":peers, "etag":topology["etag"], "requestId":request_id});
+    let receipt = sites[0]
+        .request(Method::POST, "/rustfs/admin/v5/siteReplication:addSites", Some(body.to_string()))
+        .await?;
+    assert_eq!(receipt["name"], format!("operations/add-replication-sites-{request_id}"));
+    assert_eq!(receipt["done"], true);
+    assert!(receipt.get("error").is_none(), "join operation failed: {receipt}");
+    assert_eq!(receipt["metadata"]["state"], "SUCCEEDED");
+    assert_eq!(receipt["response"]["enabled"], true);
+    let progress = &receipt["response"]["addProgress"];
+    assert_eq!(progress["serviceAccountReady"], true);
+    assert_eq!(progress["topologyCommitted"], true);
+    for field in ["remoteCount", "joinedCount", "synchronizedCount"] {
+        assert_eq!(progress[field], sites.len() - 1, "{field} in {progress}");
+    }
+    Ok(())
 }
 
-pub(super) async fn join_single_nodes(
-    named: &[(&str, &RustFSTestEnvironment)],
-) -> Result<ReplicateAddStatus, Box<dyn Error + Send + Sync>> {
+pub(super) async fn join_single_nodes(named: &[(&str, &RustFSTestEnvironment)]) -> TestResult {
     let sites = named
         .iter()
         .map(|(name, env)| Site::single(name, env))

@@ -26,6 +26,7 @@
 
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 /// Monotonic instant used internally across `rustfs-heal`.
@@ -274,7 +275,6 @@ fn prod_next_u64() -> u64 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProdHealClock;
 
-#[cfg(not(feature = "dst"))]
 impl HealClock for ProdHealClock {
     #[inline(always)]
     fn now_system(&self) -> SystemTime {
@@ -283,7 +283,14 @@ impl HealClock for ProdHealClock {
 
     #[inline(always)]
     fn now_instant(&self) -> HealInstant {
-        tokio::time::Instant::now()
+        #[cfg(not(feature = "dst"))]
+        {
+            tokio::time::Instant::now()
+        }
+        #[cfg(feature = "dst")]
+        {
+            HealInstant::Prod(tokio::time::Instant::now())
+        }
     }
 
     #[inline(always)]
@@ -291,55 +298,13 @@ impl HealClock for ProdHealClock {
         tokio::time::sleep(duration).await;
     }
 
+    #[cfg(not(feature = "dst"))]
     #[inline(always)]
     async fn sleep_until(&self, deadline: HealInstant) {
         tokio::time::sleep_until(deadline).await;
     }
 
-    #[inline(always)]
-    async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        tokio::time::timeout(duration, fut).await.map_err(|_| ())
-    }
-
-    #[inline(always)]
-    async fn timeout_at<F, T>(&self, deadline: HealInstant, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        tokio::time::timeout_at(deadline, fut).await.map_err(|_| ())
-    }
-
-    #[inline(always)]
-    fn gen_uuid_v4(&self) -> Uuid {
-        Uuid::new_v4()
-    }
-
-    #[inline(always)]
-    fn next_u64(&self) -> u64 {
-        prod_next_u64()
-    }
-}
-
-#[cfg(feature = "dst")]
-impl HealClock for ProdHealClock {
-    #[inline(always)]
-    fn now_system(&self) -> SystemTime {
-        SystemTime::now()
-    }
-
-    #[inline(always)]
-    fn now_instant(&self) -> HealInstant {
-        HealInstant::Prod(tokio::time::Instant::now())
-    }
-
-    #[inline(always)]
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-
+    #[cfg(feature = "dst")]
     #[inline(always)]
     async fn sleep_until(&self, deadline: HealInstant) {
         match deadline {
@@ -358,6 +323,16 @@ impl HealClock for ProdHealClock {
         tokio::time::timeout(duration, fut).await.map_err(|_| ())
     }
 
+    #[cfg(not(feature = "dst"))]
+    #[inline(always)]
+    async fn timeout_at<F, T>(&self, deadline: HealInstant, fut: F) -> std::result::Result<T, ()>
+    where
+        F: Future<Output = T> + Send,
+    {
+        tokio::time::timeout_at(deadline, fut).await.map_err(|_| ())
+    }
+
+    #[cfg(feature = "dst")]
     #[inline(always)]
     async fn timeout_at<F, T>(&self, deadline: HealInstant, fut: F) -> std::result::Result<T, ()>
     where
@@ -645,195 +620,112 @@ impl HealRuntime {
     /// Create a periodic timer whose first tick is immediate with default burst/delay behavior.
     #[inline(always)]
     pub(crate) fn interval(&self, period: Duration) -> HealInterval {
-        #[cfg(not(feature = "dst"))]
-        {
-            HealInterval(tokio::time::interval(period))
-        }
-        #[cfg(feature = "dst")]
-        {
-            match self {
-                Self::Prod => HealInterval::Prod(tokio::time::interval(period)),
-                Self::Dst(clock) => HealInterval::Dst {
-                    next_tick: clock.now_instant(),
-                    clock: clock.clone(),
-                    period,
-                    skip_missed: false,
-                },
-            }
-        }
+        self.interval_with_behavior(period, MissedTickBehavior::Burst)
     }
 
     /// Create a periodic timer whose first tick is immediate and missed ticks delay the next tick.
     #[inline(always)]
     pub(crate) fn interval_delay(&self, period: Duration) -> HealInterval {
-        #[cfg(not(feature = "dst"))]
-        {
-            let mut ticker = tokio::time::interval(period);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            HealInterval(ticker)
-        }
-        #[cfg(feature = "dst")]
-        {
-            match self {
-                Self::Prod => {
-                    let mut ticker = tokio::time::interval(period);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    HealInterval::Prod(ticker)
-                }
-                Self::Dst(clock) => HealInterval::Dst {
-                    next_tick: clock.now_instant(),
-                    clock: clock.clone(),
-                    period,
-                    skip_missed: false,
-                },
-            }
-        }
+        self.interval_with_behavior(period, MissedTickBehavior::Delay)
     }
 
     /// Create a periodic timer whose first tick is immediate and missed ticks are skipped.
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn interval_skip(&self, period: Duration) -> HealInterval {
+        self.interval_with_behavior(period, MissedTickBehavior::Skip)
+    }
+
+    #[inline(always)]
+    fn interval_with_behavior(&self, period: Duration, behavior: MissedTickBehavior) -> HealInterval {
+        #[cfg(feature = "dst")]
+        if let Some(clock) = self.dst_clock() {
+            // The simulator schedules both Burst and Delay from the observed tick.
+            return HealInterval::Dst {
+                next_tick: clock.now_instant(),
+                clock: clock.clone(),
+                period,
+                skip_missed: behavior == MissedTickBehavior::Skip,
+            };
+        }
+
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(behavior);
         #[cfg(not(feature = "dst"))]
         {
-            let mut ticker = tokio::time::interval(period);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             HealInterval(ticker)
         }
         #[cfg(feature = "dst")]
         {
-            match self {
-                Self::Prod => {
-                    let mut ticker = tokio::time::interval(period);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    HealInterval::Prod(ticker)
-                }
-                Self::Dst(clock) => HealInterval::Dst {
-                    next_tick: clock.now_instant(),
-                    clock: clock.clone(),
-                    period,
-                    skip_missed: true,
-                },
-            }
+            HealInterval::Prod(ticker)
         }
     }
 }
 
-#[cfg(not(feature = "dst"))]
-impl HealClock for HealRuntime {
-    #[inline(always)]
-    fn now_system(&self) -> SystemTime {
-        ProdHealClock.now_system()
-    }
-
-    #[inline(always)]
-    fn now_instant(&self) -> HealInstant {
-        ProdHealClock.now_instant()
-    }
-
-    #[inline(always)]
-    async fn sleep(&self, duration: Duration) {
-        ProdHealClock.sleep(duration).await;
-    }
-
-    #[inline(always)]
-    async fn sleep_until(&self, deadline: HealInstant) {
-        ProdHealClock.sleep_until(deadline).await;
-    }
-
-    #[inline(always)]
-    async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        ProdHealClock.timeout(duration, fut).await
-    }
-
-    #[inline(always)]
-    async fn timeout_at<F, T>(&self, deadline: HealInstant, fut: F) -> std::result::Result<T, ()>
-    where
-        F: Future<Output = T> + Send,
-    {
-        ProdHealClock.timeout_at(deadline, fut).await
-    }
-
-    #[inline(always)]
-    fn gen_uuid_v4(&self) -> Uuid {
-        ProdHealClock.gen_uuid_v4()
-    }
-
-    #[inline(always)]
-    fn next_u64(&self) -> u64 {
-        ProdHealClock.next_u64()
-    }
+// Keep both calls statically dispatched. Only simulation builds carry a clock choice.
+macro_rules! dispatch_heal_clock {
+    ($runtime:expr, $($call:tt)+) => {{
+        #[cfg(not(feature = "dst"))]
+        {
+            ProdHealClock.$($call)+
+        }
+        #[cfg(feature = "dst")]
+        match $runtime {
+            HealRuntime::Prod => ProdHealClock.$($call)+,
+            HealRuntime::Dst(clock) => clock.$($call)+,
+        }
+    }};
 }
 
-#[cfg(feature = "dst")]
 impl HealClock for HealRuntime {
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn now_system(&self) -> SystemTime {
-        match self {
-            Self::Prod => ProdHealClock.now_system(),
-            Self::Dst(clock) => clock.now_system(),
-        }
+        dispatch_heal_clock!(self, now_system())
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn now_instant(&self) -> HealInstant {
-        match self {
-            Self::Prod => ProdHealClock.now_instant(),
-            Self::Dst(clock) => clock.now_instant(),
-        }
+        dispatch_heal_clock!(self, now_instant())
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn sleep(&self, duration: Duration) {
-        match self {
-            Self::Prod => ProdHealClock.sleep(duration).await,
-            Self::Dst(clock) => clock.sleep(duration).await,
-        }
+        dispatch_heal_clock!(self, sleep(duration).await);
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn sleep_until(&self, deadline: HealInstant) {
-        match self {
-            Self::Prod => ProdHealClock.sleep_until(deadline).await,
-            Self::Dst(clock) => clock.sleep_until(deadline).await,
-        }
+        dispatch_heal_clock!(self, sleep_until(deadline).await);
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn timeout<F, T>(&self, duration: Duration, fut: F) -> std::result::Result<T, ()>
     where
         F: Future<Output = T> + Send,
     {
-        match self {
-            Self::Prod => ProdHealClock.timeout(duration, fut).await,
-            Self::Dst(clock) => clock.timeout(duration, fut).await,
-        }
+        dispatch_heal_clock!(self, timeout(duration, fut).await)
     }
 
+    #[cfg_attr(not(feature = "dst"), inline(always))]
     async fn timeout_at<F, T>(&self, deadline: HealInstant, fut: F) -> std::result::Result<T, ()>
     where
         F: Future<Output = T> + Send,
     {
-        match self {
-            Self::Prod => ProdHealClock.timeout_at(deadline, fut).await,
-            Self::Dst(clock) => clock.timeout_at(deadline, fut).await,
-        }
+        dispatch_heal_clock!(self, timeout_at(deadline, fut).await)
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn gen_uuid_v4(&self) -> Uuid {
-        match self {
-            Self::Prod => ProdHealClock.gen_uuid_v4(),
-            Self::Dst(clock) => clock.gen_uuid_v4(),
-        }
+        dispatch_heal_clock!(self, gen_uuid_v4())
     }
 
-    #[inline]
+    #[cfg_attr(not(feature = "dst"), inline(always))]
+    #[cfg_attr(feature = "dst", inline)]
     fn next_u64(&self) -> u64 {
-        match self {
-            Self::Prod => ProdHealClock.next_u64(),
-            Self::Dst(clock) => clock.next_u64(),
-        }
+        dispatch_heal_clock!(self, next_u64())
     }
 }
 

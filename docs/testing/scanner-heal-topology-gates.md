@@ -40,7 +40,7 @@ In the G-REB live-write case, the first external object is 16 MiB. The admission
 
 Physical placement comes from `xl.meta` on the pool drives (`pools_holding`, `capture_seed_pool_census`): expansion must leave every seed-pool shard byte-identical, and after any movement every version must be held by exactly one pool. The `.rustfs.sys/buckets/<bucket>/.bucket-incarnation` sidecar is censused per pool drive; expansion and restart must leave the seed-pool census unchanged and decommission must leave a sidecar on a target pool.
 
-Durability is read back, not assumed: the fixture starts every node with `RUSTFS_DURABILITY_MODE=strict` and `RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict`, confirms each bucket through `GET /rustfs/admin/v3/bucket-durability/<bucket>`, and parses the `disk_local_durability_mode` startup event from the captured node logs.
+Durability is read back, not assumed: the fixture starts every node with `RUSTFS_DURABILITY_MODE=strict` and `RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict`, confirms each bucket through the V5 bucket durability resource, and parses the `disk_local_durability_mode` startup event from the captured node logs.
 
 ## Fault windows
 

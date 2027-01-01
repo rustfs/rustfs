@@ -14,7 +14,7 @@
 
 use super::replication_error_boundary::Result;
 use super::replication_storage_boundary::{
-    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard, WriteCompletion,
+    HTTPPreconditions, NamespaceLockFence, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard,
 };
 use crate::config::{com, storageclass};
 use std::sync::Arc;
@@ -88,6 +88,20 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
+        Self::save_conditional_fenced(api, file, data, http_preconditions, None).await
+    }
+
+    /// Like [`Self::save_conditional`], but storage does not commit the write once the lock behind `fence` is lost.
+    pub(crate) async fn save_conditional_fenced<S>(
+        api: Arc<S>,
+        file: &str,
+        data: Vec<u8>,
+        http_preconditions: HTTPPreconditions,
+        fence: Option<&NamespaceLockFence>,
+    ) -> Result<()>
+    where
+        S: ReplicationObjectIO,
+    {
         com::save_config_with_opts_quiet(
             api,
             file,
@@ -95,6 +109,7 @@ impl ReplicationConfigStore {
             &ObjectOptions {
                 max_parity: true,
                 http_preconditions: Some(http_preconditions),
+                namespace_lock_fence: fence.cloned(),
                 ..Default::default()
             },
         )
@@ -105,21 +120,7 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
-        com::save_config_with_opts_quiet(
-            api,
-            file,
-            data,
-            &ObjectOptions {
-                http_preconditions: Some(HTTPPreconditions {
-                    if_none_match: Some("*".to_owned()),
-                    ..Default::default()
-                }),
-                max_parity: true,
-                write_completion: WriteCompletion::TailDrained,
-                ..Default::default()
-            },
-        )
-        .await
+        com::save_config_with_opts_quiet(api, file, data, &ObjectOptions::record_write_if_absent()).await
     }
 
     pub(crate) async fn delete<S>(api: Arc<S>, file: &str) -> Result<()>
@@ -139,12 +140,7 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
-        let mut opts = ObjectOptions {
-            max_parity: true,
-            http_preconditions: Some(http_preconditions),
-            write_completion: WriteCompletion::TailDrained,
-            ..Default::default()
-        };
+        let mut opts = ObjectOptions::conditional_record_write(http_preconditions);
         opts.add_write_commit_guard(guard);
         com::save_config_with_opts_quiet(api, file, data, &opts).await
     }

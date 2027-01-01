@@ -51,14 +51,14 @@ use super::replication_resync_boundary::{
 };
 #[cfg(test)]
 use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION, WIRE_ZERO_TIME_UNIX};
+#[cfg(test)]
+use super::replication_storage_boundary::NamespaceLockSignalTestFence;
 use super::replication_storage_boundary::{
-    EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, ObjectInfo, ObjectOptions, ObjectToDelete,
-    ReplicationDeletedObject, ReplicationObjectIO, ReplicationStamp, ReplicationStatusWritebackCondition,
+    EcstoreObjectOperations, GetObjectReader, HTTPPreconditions, HTTPRangeSpec, NamespaceLockFence, ObjectInfo, ObjectOptions,
+    ObjectToDelete, ReplicationDeletedObject, ReplicationObjectIO, ReplicationStamp, ReplicationStatusWritebackCondition,
     ReplicationStatusWritebackMode, ReplicationStorage, ReplicationTargetValue, ReplicationWritebackStateExpectation,
     StorageObjectInfoOrErr, WalkOptions, merge_replication_target_statuses, replication_result_superseded,
 };
-#[cfg(test)]
-use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSignalTestFence};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
     ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, ListObjectVersionsSdkError,
@@ -104,6 +104,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -1828,18 +1829,46 @@ impl ReplicationResyncer {
         })
     }
 
-    pub fn mark_status<S>(&self, status: ResyncStatusType, opts: ResyncOpts, obj_layer: Arc<S>) -> BoxFuture<'_, Result<()>>
+    /// Records the status of the run `opts` for the node that runs it. See [`Self::update_status`].
+    pub fn mark_status<'a, S>(
+        &'a self,
+        status: ResyncStatusType,
+        opts: ResyncOpts,
+        obj_layer: Arc<S>,
+        leader: &'a NamespaceLockFence,
+    ) -> BoxFuture<'a, Result<()>>
     where
         S: ReplicationObjectIO,
     {
-        self.update_status(ResyncStatusUpdate::Explicit(status), opts, obj_layer)
+        self.update_status(ResyncStatusUpdate::Explicit(status), opts, obj_layer, leader)
     }
 
-    fn update_status<S>(&self, update: ResyncStatusUpdate, opts: ResyncOpts, obj_layer: Arc<S>) -> BoxFuture<'_, Result<()>>
+    /// Updates the cached and the saved status of a run. Does nothing once `leader`, the lock of the run, is lost: the
+    /// node that has it now goes on with the same run, and a status from here would end it there.
+    fn update_status<'a, S>(
+        &'a self,
+        update: ResyncStatusUpdate,
+        opts: ResyncOpts,
+        obj_layer: Arc<S>,
+        leader: &'a NamespaceLockFence,
+    ) -> BoxFuture<'a, Result<()>>
     where
         S: ReplicationObjectIO,
     {
         Box::pin(async move {
+            if leader.is_lock_lost() {
+                debug!(
+                    event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %opts.bucket,
+                    arn = %opts.arn,
+                    incoming_resync_id = %opts.resync_id,
+                    reason = "leader_lock_lost",
+                    "Skipped resync status update without the leader lock"
+                );
+                return Ok(());
+            }
             let (updated_target, status_duration) = {
                 let mut status_map = self.status_map.write().await;
                 let now = OffsetDateTime::now_utc();
@@ -1929,7 +1958,7 @@ impl ReplicationResyncer {
             // and canceled-is-terminal guards against the freshest persisted entry.
             let status = updated_target.resync_status;
             let updated_last_update = updated_target.last_update;
-            let (final_map, saved) = update_resync_status_cas(&opts.bucket, obj_layer, |persisted| {
+            let (final_map, saved) = update_led_resync_status_cas(&opts.bucket, obj_layer, Some(leader), |persisted| {
                 if let Some(current) = persisted.targets_map.get(&opts.arn) {
                     if !resync_state_accepts_update(current, &opts) {
                         debug!(
@@ -2168,14 +2197,15 @@ impl ReplicationResyncer {
         })
     }
 
-    fn resync_bucket_mark_status<S: ReplicationObjectIO>(
-        &self,
+    fn resync_bucket_mark_status<'a, S: ReplicationObjectIO>(
+        &'a self,
         update: ResyncStatusUpdate,
         opts: ResyncOpts,
         storage: Arc<S>,
-    ) -> BoxFuture<'_, ()> {
+        leader: &'a NamespaceLockFence,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Err(err) = self.update_status(update, opts.clone(), storage).await {
+            if let Err(err) = self.update_status(update, opts.clone(), storage, leader).await {
                 error!(
                     event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -2237,13 +2267,9 @@ impl ReplicationResyncer {
     }
 
     /// Resolve and validate the replication config plus the single remote target
-    /// client this resync run replicates to, marking the resync failed (and
-    /// returning `None`) when any lookup or validation step does not hold.
-    fn resolve_resync_target<'a, S: ReplicationObjectIO>(
-        &'a self,
-        opts: &'a ResyncOpts,
-        storage: &'a Arc<S>,
-    ) -> BoxFuture<'a, Option<(ReplicationConfig, Arc<TargetClient>)>> {
+    /// client this resync run replicates to. `None` when any lookup or validation
+    /// step does not hold, in which case the run has failed.
+    fn resolve_resync_target(opts: &ResyncOpts) -> BoxFuture<'_, Option<(ReplicationConfig, Arc<TargetClient>)>> {
         Box::pin(async move {
             let cfg = match get_replication_config(&opts.bucket).await {
                 Ok(cfg) => cfg,
@@ -2258,12 +2284,6 @@ impl ReplicationResyncer {
                         error = %err,
                         "Failed to look up replication config during resync"
                     );
-                    self.resync_bucket_mark_status(
-                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
-                        opts.clone(),
-                        storage.clone(),
-                    )
-                    .await;
                     return None;
                 }
             };
@@ -2280,12 +2300,6 @@ impl ReplicationResyncer {
                         reason = "target_list_failed",
                         "Failed to list bucket targets during resync"
                     );
-                    self.resync_bucket_mark_status(
-                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
-                        opts.clone(),
-                        storage.clone(),
-                    )
-                    .await;
                     return None;
                 }
             };
@@ -2302,12 +2316,6 @@ impl ReplicationResyncer {
                     reason = "replication_config_invalid",
                     "Replication resync config is invalid"
                 );
-                self.resync_bucket_mark_status(
-                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
-                    opts.clone(),
-                    storage.clone(),
-                )
-                .await;
                 return None;
             }
 
@@ -2331,12 +2339,6 @@ impl ReplicationResyncer {
                     reason = "target_arn_missing_from_replication_config",
                     "Replication resync target ARN missing from replication config"
                 );
-                self.resync_bucket_mark_status(
-                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
-                    opts.clone(),
-                    storage.clone(),
-                )
-                .await;
                 return None;
             }
 
@@ -2350,12 +2352,6 @@ impl ReplicationResyncer {
                     reason = "target_client_missing",
                     "Replication resync target client missing from bucket targets"
                 );
-                self.resync_bucket_mark_status(
-                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
-                    opts.clone(),
-                    storage.clone(),
-                )
-                .await;
                 return None;
             };
 
@@ -2370,11 +2366,12 @@ impl ReplicationResyncer {
         heal: bool,
         opts: &'a ResyncOpts,
         storage: &'a Arc<S>,
+        leader: &'a NamespaceLockFence,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if !heal
                 && let Err(e) = self
-                    .mark_status(ResyncStatusType::ResyncStarted, opts.clone(), storage.clone())
+                    .mark_status(ResyncStatusType::ResyncStarted, opts.clone(), storage.clone(), leader)
                     .await
             {
                 error!(
@@ -2441,34 +2438,37 @@ impl ReplicationResyncer {
                     return;
                 };
 
+                // Without its lock the run belongs to the node that has it now. Every status write of this one asks the
+                // signal itself: the task below may not have run yet when the lease ends.
+                let mut leader = NamespaceLockFence::new();
+                if let Some(signal) = resync_leader_guard.lock_lost_signal() {
+                    leader.add_signal(signal);
+                }
+
                 let Some(_resync_admission_permit) = self.acquire_resync_admission(&cancellation_token).await else {
                     return;
                 };
 
                 // The wait can be long with many buckets.
-                if resync_leader_guard.is_lock_lost() || !resync_is_still_due(&storage, &opts, heal).await {
+                if !resync_is_still_due(&storage, &opts, heal).await || leader.is_lock_lost() {
                     return;
                 }
                 // An operator can cancel or replace the run through any node. This one learns it from the saved state.
-                // Without its lock the run belongs to the node that has it now.
-                let lock_lost = Arc::new(AtomicBool::new(false));
                 let mut watch = JoinSet::new();
                 watch.spawn({
                     let (storage, opts, cancellation_token) = (storage.clone(), opts.clone(), cancellation_token.clone());
-                    let lock_lost = lock_lost.clone();
                     async move {
-                        loop {
-                            tokio::select! {
-                                () = resync_leader_guard.lock_lost_notified() => {
-                                    lock_lost.store(true, Ordering::Release);
+                        let withdrawn = async {
+                            loop {
+                                tokio::time::sleep(RESYNC_WITHDRAWAL_CHECK_INTERVAL).await;
+                                if resync_was_withdrawn(&storage, &opts).await {
                                     break;
                                 }
-                                () = tokio::time::sleep(RESYNC_WITHDRAWAL_CHECK_INTERVAL) => {
-                                    if resync_was_withdrawn(&storage, &opts).await {
-                                        break;
-                                    }
-                                }
                             }
+                        };
+                        tokio::select! {
+                            () = resync_leader_guard.lock_lost_notified() => {}
+                            () = withdrawn => {}
                         }
                         cancellation_token.cancel();
                         // The guard has to live as long as the run, not only until it is told to stop.
@@ -2476,14 +2476,17 @@ impl ReplicationResyncer {
                     }
                 });
 
-                let Some((rcfg, target_client)) = self.resolve_resync_target(&opts, &storage).await else {
+                let Some((rcfg, target_client)) = Self::resolve_resync_target(&opts).await else {
+                    let update = ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed);
+                    self.resync_bucket_mark_status(update, opts.clone(), storage.clone(), &leader)
+                        .await;
                     return;
                 };
 
                 if heal && !self.reset_recovered_scan_progress(&opts).await {
                     return;
                 }
-                self.mark_resync_started(heal, &opts, &storage).await;
+                self.mark_resync_started(heal, &opts, &storage, &leader).await;
 
                 let work_cancellation = cancellation_token.child_token();
                 let (rx, walk_task) = spawn_resync_walk_task(&storage, &work_cancellation, &opts);
@@ -2514,7 +2517,7 @@ impl ReplicationResyncer {
                         walk_task,
                         target_client,
                         deferred_rx,
-                        lock_lost,
+                        leader,
                     },
                     &opts,
                     &storage,
@@ -2550,7 +2553,7 @@ impl ReplicationResyncer {
                 mut walk_task,
                 target_client,
                 mut deferred_rx,
-                lock_lost,
+                leader,
             } = state;
 
             let completion_stamp_suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
@@ -2671,10 +2674,6 @@ impl ReplicationResyncer {
                     .await;
             }
 
-            if lock_lost.load(Ordering::Acquire) {
-                // Any result would end the run for the node that goes on with it.
-                return;
-            }
             let update = if cancellation_token.is_cancelled() {
                 ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncCanceled)
             } else if scan_failed {
@@ -2683,7 +2682,8 @@ impl ReplicationResyncer {
                 ResyncStatusUpdate::ScanComplete
             };
 
-            self.resync_bucket_mark_status(update, opts.clone(), storage.clone()).await;
+            self.resync_bucket_mark_status(update, opts.clone(), storage.clone(), &leader)
+                .await;
         })
     }
 }
@@ -2705,7 +2705,8 @@ struct ResyncRunState {
     walk_task: JoinHandle<bool>,
     target_client: Arc<TargetClient>,
     deferred_rx: tokio::sync::mpsc::Receiver<ReplicateObjectInfo>,
-    lock_lost: Arc<AtomicBool>,
+    /// The lock of the run. Another node may go on with the run once it is lost.
+    leader: NamespaceLockFence,
 }
 
 /// Walk options for the resync bucket walk.
@@ -3327,6 +3328,21 @@ where
     S: ReplicationObjectIO,
     F: FnMut(&mut BucketReplicationResyncStatus) -> Result<bool> + Send + 'a,
 {
+    update_led_resync_status_cas(bucket, api, None, apply)
+}
+
+/// [`update_resync_status_cas`] for the node that runs a resync. Once `leader`, the lock of the run, is lost, nothing is
+/// written, and the result is the saved map.
+fn update_led_resync_status_cas<'a, S, F>(
+    bucket: &'a str,
+    api: Arc<S>,
+    leader: Option<&'a NamespaceLockFence>,
+    apply: F,
+) -> BoxFuture<'a, Result<(BucketReplicationResyncStatus, bool)>>
+where
+    S: ReplicationObjectIO,
+    F: FnMut(&mut BucketReplicationResyncStatus) -> Result<bool> + Send + 'a,
+{
     Box::pin(async move {
         let mut apply = apply;
 
@@ -3361,14 +3377,22 @@ where
                     ),
                     Err(err) => return Err(err),
                 };
-            if !apply(&mut status)? {
+            if leader.is_some_and(NamespaceLockFence::is_lock_lost) || !apply(&mut status)? {
                 return Ok((status, false));
             }
-            match ReplicationConfigStore::save_conditional(api.clone(), &config_file, encode_resync_file(&status)?, preconditions)
-                .await
+            match ReplicationConfigStore::save_conditional_fenced(
+                api.clone(),
+                &config_file,
+                encode_resync_file(&status)?,
+                preconditions,
+                leader,
+            )
+            .await
             {
                 Ok(()) => return Ok((status, true)),
                 Err(Error::PreconditionFailed) => continue,
+                // Refused for the lost lock. The next round reads the map that counts now and stops.
+                Err(_) if leader.is_some_and(NamespaceLockFence::is_lock_lost) => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -3473,6 +3497,16 @@ struct DeleteReplayContext<'a> {
     history: &'a [ObjectInfo],
 }
 
+fn delete_event_object(dobj: &DeletedObjectReplicationInfo, version_id: Option<Uuid>) -> ObjectInfo {
+    ObjectInfo {
+        bucket: dobj.bucket.clone(),
+        name: dobj.delete_object.object_name.clone(),
+        version_id,
+        delete_marker: dobj.delete_object.delete_marker,
+        ..Default::default()
+    }
+}
+
 fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
     dobj: &'a DeletedObjectReplicationInfo,
     storage: Arc<S>,
@@ -3494,20 +3528,12 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             };
 
             let notify_untracked = || {
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: dobj.delete_object.object_name.clone(),
-                        version_id,
-                        delete_marker: dobj.delete_object.delete_marker,
-                        ..Default::default()
-                    },
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(
+                    EventName::ObjectReplicationNotTracked,
+                    &bucket,
+                    dobj.notification_bucket_incarnation,
+                    delete_event_object(dobj, version_id),
+                );
             };
 
             let legacy_decision = || {
@@ -3974,13 +4000,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                             bucket_incarnation_id: dobj.notification_bucket_incarnation,
                             event_name: EventName::ObjectReplicationNotTracked.to_string(),
                             bucket_name: bucket.clone(),
-                            object: ObjectInfo {
-                                bucket: bucket.clone(),
-                                name: dobj.delete_object.object_name.clone(),
-                                version_id,
-                                delete_marker: dobj.delete_object.delete_marker,
-                                ..Default::default()
-                            },
+                            object: delete_event_object(dobj, version_id),
                             ..Default::default()
                         });
                     }
@@ -4183,13 +4203,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         bucket_incarnation_id: dobj.notification_bucket_incarnation,
                         event_name,
                         bucket_name: bucket.clone(),
-                        object: ObjectInfo {
-                            bucket: bucket.clone(),
-                            name: dobj.delete_object.object_name.clone(),
-                            version_id,
-                            delete_marker: dobj.delete_object.delete_marker,
-                            ..Default::default()
-                        },
+                        object: delete_event_object(dobj, version_id),
                         ..Default::default()
                     });
                     source_already_purged
@@ -4599,6 +4613,15 @@ fn purge_stale_delete_marker_targets<'a>(
     })
 }
 
+fn notify_force_delete(event: EventName, bucket: &str, object_name: &str, incarnation_id: Option<Uuid>) {
+    let object = ObjectInfo {
+        bucket: bucket.to_owned(),
+        name: object_name.to_owned(),
+        ..Default::default()
+    };
+    send_local_event(event, bucket, incarnation_id, object);
+}
+
 fn replicate_force_delete_to_targets<S: ReplicationStorage>(
     dobj: &DeletedObjectReplicationInfo,
     storage: Arc<S>,
@@ -4625,18 +4648,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                             reason = "replication_config_missing",
                             "Skipping replication force-delete because replication config is missing"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: incarnation_id,
-                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: ObjectInfo {
-                                bucket: bucket.clone(),
-                                name: object_name.clone(),
-                                ..Default::default()
-                            },
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
                         Vec::new()
                     }
                     Err(err) => {
@@ -4649,18 +4661,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                             reason = "replication_config_lookup_failed",
                             "Skipping replication force-delete because replication config lookup failed"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: incarnation_id,
-                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: ObjectInfo {
-                                bucket: bucket.clone(),
-                                name: object_name.clone(),
-                                ..Default::default()
-                            },
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
                         Vec::new()
                     }
                 }
@@ -4682,18 +4683,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                         error = %e,
                         "Skipping replication force-delete"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: incarnation_id,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: ObjectInfo {
-                            bucket: bucket.clone(),
-                            name: object_name.clone(),
-                            ..Default::default()
-                        },
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
                     return false;
                 }
             };
@@ -4711,18 +4701,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                         error = %e,
                         "Skipping replication force-delete"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: incarnation_id,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: ObjectInfo {
-                            bucket: bucket.clone(),
-                            name: object_name.clone(),
-                            ..Default::default()
-                        },
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
                     return false;
                 }
             };
@@ -4759,18 +4738,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                         reason = "target_client_missing",
                         "Skipping replication force-delete because target client is unavailable"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: incarnation_id,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: ObjectInfo {
-                            bucket: bucket.clone(),
-                            name: object_name.clone(),
-                            ..Default::default()
-                        },
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    notify_force_delete(EventName::ObjectReplicationNotTracked, bucket, object_name, incarnation_id);
                     continue;
                 };
 
@@ -4790,18 +4758,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                             endpoint = %tgt_client.to_url(),
                             "Skipping replication force-delete"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: incarnation_id,
-                            event_name: EventName::ObjectReplicationFailed.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: ObjectInfo {
-                                bucket: bucket.clone(),
-                                name: object_name.clone(),
-                                ..Default::default()
-                            },
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        notify_force_delete(EventName::ObjectReplicationFailed, &bucket, &object_name, incarnation_id);
                         return force_delete_target_info(
                             op_type,
                             &tgt_client.arn,
@@ -4827,18 +4784,7 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                             error = %e,
                             "Replication target operation failed"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: incarnation_id,
-                            event_name: EventName::ObjectReplicationFailed.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: ObjectInfo {
-                                bucket: bucket.clone(),
-                                name: object_name.clone(),
-                                ..Default::default()
-                            },
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        notify_force_delete(EventName::ObjectReplicationFailed, &bucket, &object_name, incarnation_id);
                         return force_delete_target_info(
                             op_type,
                             &tgt_client.arn,
@@ -6410,18 +6356,11 @@ pub(crate) fn persist_pending_replication_status_writeback<'a, S: ReplicationSto
                     return ReplicationAttemptDisposition::Retry;
                 }
                 let event_name = if stored_state.composite_replication_status() == ReplicationStatusType::Completed {
-                    EventName::ObjectReplicationComplete.to_string()
+                    EventName::ObjectReplicationComplete
                 } else {
-                    EventName::ObjectReplicationFailed.to_string()
+                    EventName::ObjectReplicationFailed
                 };
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: None,
-                    event_name,
-                    bucket_name: bucket.to_owned(),
-                    object: updated_info,
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(event_name, bucket, None, updated_info);
                 ReplicationAttemptDisposition::Persisted
             }
             Ok(ReplicationStatePersistOutcome::Superseded) => {
@@ -6740,14 +6679,12 @@ pub(crate) fn replicate_object_with_claims<S: ReplicationStorage>(
                         reason = "ns_lock_create_failed",
                         "Skipping replication object"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: roi.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: roi.to_object_info(),
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    send_local_event(
+                        EventName::ObjectReplicationNotTracked,
+                        &bucket,
+                        roi.notification_bucket_incarnation,
+                        roi.to_object_info(),
+                    );
                     return (
                         roi.replication_state.clone().unwrap_or_default(),
                         ReplicationAttemptDisposition::Retry,
@@ -6771,14 +6708,12 @@ pub(crate) fn replicate_object_with_claims<S: ReplicationStorage>(
                         reason = "ns_lock_write_lock_failed",
                         "Skipping replication object"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: roi.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: roi.to_object_info(),
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    send_local_event(
+                        EventName::ObjectReplicationNotTracked,
+                        &bucket,
+                        roi.notification_bucket_incarnation,
+                        roi.to_object_info(),
+                    );
                     let disposition = if resync_existing && matches!(e, rustfs_lock::LockError::Timeout { .. }) {
                         ReplicationAttemptDisposition::LockBusy
                     } else {
@@ -6894,14 +6829,12 @@ pub(crate) fn replicate_object_with_claims<S: ReplicationStorage>(
                             error = %e,
                             "Replication resync task failed"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: roi.notification_bucket_incarnation,
-                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: roi.to_object_info(),
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        send_local_event(
+                            EventName::ObjectReplicationNotTracked,
+                            &bucket,
+                            roi.notification_bucket_incarnation,
+                            roi.to_object_info(),
+                        );
                     }
                 }
             }
@@ -7210,20 +7143,13 @@ pub(crate) fn replicate_object_with_claims<S: ReplicationStorage>(
             }
 
             let event_name = if replication_status == ReplicationStatusType::Completed {
-                EventName::ObjectReplicationComplete.to_string()
+                EventName::ObjectReplicationComplete
             } else {
-                EventName::ObjectReplicationFailed.to_string()
+                EventName::ObjectReplicationFailed
             };
 
             if publication.emit_event {
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: roi.notification_bucket_incarnation,
-                    event_name,
-                    bucket_name: bucket.clone(),
-                    object: object_info,
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(event_name, &bucket, roi.notification_bucket_incarnation, object_info);
             }
 
             if publication.update_same_state_failure_stats
@@ -7375,14 +7301,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                     endpoint = %tgt_client.to_url(),
                     "Skipping replication object target"
                 );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: self.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: self.to_object_info(),
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(
+                    EventName::ObjectReplicationNotTracked,
+                    &bucket,
+                    self.notification_bucket_incarnation,
+                    self.to_object_info(),
+                );
                 return rinfo;
             }
 
@@ -7391,14 +7315,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             // against such a target — a previous broken replica matches by ETag.
             let Some(ssec_audit_required) = resolve_ssec_passthrough_gate(self.ssec, &tgt_client, &bucket, &object, &mut rinfo)
             else {
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: self.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: self.to_object_info(),
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(
+                    EventName::ObjectReplicationNotTracked,
+                    &bucket,
+                    self.notification_bucket_incarnation,
+                    self.to_object_info(),
+                );
                 return rinfo;
             };
 
@@ -7433,14 +7355,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                             "Skipping replication object target"
                         );
 
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: self.notification_bucket_incarnation,
-                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                            bucket_name: bucket.clone(),
-                            object: self.to_object_info(),
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        send_local_event(
+                            EventName::ObjectReplicationNotTracked,
+                            &bucket,
+                            self.notification_bucket_incarnation,
+                            self.to_object_info(),
+                        );
                     }
 
                     return rinfo;
@@ -7467,14 +7387,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         reason = "actual_size_unavailable",
                         "Skipping replication object target"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: self.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: object_info,
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    send_local_event(
+                        EventName::ObjectReplicationNotTracked,
+                        &bucket,
+                        self.notification_bucket_incarnation,
+                        object_info,
+                    );
                     return rinfo;
                 }
             };
@@ -7493,14 +7411,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                     reason = "target_bucket_empty",
                     "Skipping replication object target"
                 );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: self.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: object_info,
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(
+                    EventName::ObjectReplicationNotTracked,
+                    &bucket,
+                    self.notification_bucket_incarnation,
+                    object_info,
+                );
                 return rinfo;
             }
 
@@ -7665,14 +7581,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         error = %e,
                         "Replication target operation failed"
                     );
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: self.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.clone(),
-                        object: object_info,
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    send_local_event(
+                        EventName::ObjectReplicationNotTracked,
+                        &bucket,
+                        self.notification_bucket_incarnation,
+                        object_info,
+                    );
                     return rinfo;
                 }
             };
@@ -7694,14 +7608,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                     error = %reason,
                     "Replication target operation failed"
                 );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: self.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: object_info,
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                send_local_event(
+                    EventName::ObjectReplicationNotTracked,
+                    &bucket,
+                    self.notification_bucket_incarnation,
+                    object_info,
+                );
                 return rinfo;
             }
 
@@ -7794,14 +7706,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         // applies to the metadata/existing-object transport.
         let Some(ssec_audit_required) = resolve_ssec_passthrough_gate(self.ssec, &tgt_client, &bucket, &object, &mut rinfo)
         else {
-            send_local_event(EventArgs {
-                bucket_incarnation_id: self.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: self.to_object_info(),
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
+            send_local_event(
+                EventName::ObjectReplicationNotTracked,
+                &bucket,
+                self.notification_bucket_incarnation,
+                self.to_object_info(),
+            );
             rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
             return rinfo;
         };
@@ -8016,14 +7926,12 @@ fn note_replicate_all_target_offline(roi: &ReplicateObjectInfo, bucket: &str, tg
         reason = "target_offline",
         "Skipped replication because target is offline"
     );
-    send_local_event(EventArgs {
-        bucket_incarnation_id: roi.notification_bucket_incarnation,
-        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-        bucket_name: bucket.to_string(),
-        object: roi.to_object_info(),
-        user_agent: "Internal: [Replication]".to_string(),
-        ..Default::default()
-    });
+    send_local_event(
+        EventName::ObjectReplicationNotTracked,
+        bucket,
+        roi.notification_bucket_incarnation,
+        roi.to_object_info(),
+    );
 }
 
 /// Build the source-side read options for `replicate_all`.
@@ -8055,14 +7963,12 @@ fn note_replicate_all_reader_unavailable(roi: &ReplicateObjectInfo, bucket: &str
             reason = "object_reader_unavailable",
             "Skipped replication because object reader is unavailable"
         );
-        send_local_event(EventArgs {
-            bucket_incarnation_id: roi.notification_bucket_incarnation,
-            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-            bucket_name: bucket.to_string(),
-            object: roi.to_object_info(),
-            user_agent: "Internal: [Replication]".to_string(),
-            ..Default::default()
-        });
+        send_local_event(
+            EventName::ObjectReplicationNotTracked,
+            bucket,
+            roi.notification_bucket_incarnation,
+            roi.to_object_info(),
+        );
     }
 }
 
@@ -8086,14 +7992,7 @@ fn note_replicate_all_size_unavailable(
         reason = "actual_size_unavailable",
         "Skipped replication because actual object size is unavailable"
     );
-    send_local_event(EventArgs {
-        bucket_incarnation_id: incarnation_id,
-        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-        bucket_name: bucket.to_string(),
-        object: object_info,
-        user_agent: "Internal: [Replication]".to_string(),
-        ..Default::default()
-    });
+    send_local_event(EventName::ObjectReplicationNotTracked, bucket, incarnation_id, object_info);
 }
 
 /// Log and notify that replication was skipped because the target bucket is
@@ -8114,14 +8013,7 @@ fn note_replicate_all_target_bucket_empty(
         reason = "target_bucket_empty",
         "Skipped replication because target bucket is empty"
     );
-    send_local_event(EventArgs {
-        bucket_incarnation_id: incarnation_id,
-        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-        bucket_name: bucket.to_string(),
-        object: object_info,
-        user_agent: "Internal: [Replication]".to_string(),
-        ..Default::default()
-    });
+    send_local_event(EventName::ObjectReplicationNotTracked, bucket, incarnation_id, object_info);
 }
 
 /// Record a failed payload transfer: mark the outcome FAILED, log the target
@@ -8234,14 +8126,12 @@ fn resolve_replicate_all_action<'a>(
                             reason = "target_newer_than_source_null_version",
                             "Skipping replication because newer target version exists"
                         );
-                        send_local_event(EventArgs {
-                            bucket_incarnation_id: roi.notification_bucket_incarnation,
-                            event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                            bucket_name: bucket.to_string(),
-                            object: object_info.clone(),
-                            user_agent: "Internal: [Replication]".to_string(),
-                            ..Default::default()
-                        });
+                        send_local_event(
+                            EventName::ObjectReplicationNotTracked,
+                            bucket,
+                            roi.notification_bucket_incarnation,
+                            object_info.clone(),
+                        );
                     }
 
                     if object_info.target_replication_status(&tgt_client.arn) == ReplicationStatusType::Pending
@@ -8382,14 +8272,12 @@ fn resolve_replicate_all_action<'a>(
                                 reason = "head_object_fallback_failed",
                                 "Failed replication head-object fallback"
                             );
-                            send_local_event(EventArgs {
-                                bucket_incarnation_id: roi.notification_bucket_incarnation,
-                                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                                bucket_name: bucket.to_string(),
-                                object: object_info,
-                                user_agent: "Internal: [Replication]".to_string(),
-                                ..Default::default()
-                            });
+                            send_local_event(
+                                EventName::ObjectReplicationNotTracked,
+                                bucket,
+                                roi.notification_bucket_incarnation,
+                                object_info,
+                            );
                             rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
                             return None;
                         }
@@ -8416,14 +8304,12 @@ fn resolve_replicate_all_action<'a>(
                         "Skipped replication because head-object failed"
                     );
 
-                    send_local_event(EventArgs {
-                        bucket_incarnation_id: roi.notification_bucket_incarnation,
-                        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                        bucket_name: bucket.to_string(),
-                        object: object_info,
-                        user_agent: "Internal: [Replication]".to_string(),
-                        ..Default::default()
-                    });
+                    send_local_event(
+                        EventName::ObjectReplicationNotTracked,
+                        bucket,
+                        roi.notification_bucket_incarnation,
+                        object_info,
+                    );
 
                     rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
                     return None;
@@ -8462,14 +8348,7 @@ fn fail_replicate_all_put_options(
         error = %e,
         "Replication target operation failed"
     );
-    send_local_event(EventArgs {
-        bucket_incarnation_id: incarnation_id,
-        event_name: EventName::ObjectReplicationNotTracked.to_string(),
-        bucket_name: bucket.to_string(),
-        object: object_info,
-        user_agent: "Internal: [Replication]".to_string(),
-        ..Default::default()
-    });
+    send_local_event(EventName::ObjectReplicationNotTracked, bucket, incarnation_id, object_info);
 
     rinfo.duration = (OffsetDateTime::now_utc() - start_time).unsigned_abs();
 }
@@ -19737,7 +19616,7 @@ mod tests {
                     walk_task: walk,
                     target_client: client.clone(),
                     deferred_rx,
-                    lock_lost: Arc::new(AtomicBool::new(false)),
+                    leader: NamespaceLockFence::new(),
                 },
                 &opts,
                 &store,
@@ -19825,7 +19704,7 @@ mod tests {
                     walk_task: tokio::spawn(async { false }),
                     target_client: target_client.clone(),
                     deferred_rx,
-                    lock_lost: Arc::new(AtomicBool::new(false)),
+                    leader: NamespaceLockFence::new(),
                 },
                 &opts,
                 &store,
@@ -19905,7 +19784,7 @@ mod tests {
                 walk_task: tokio::spawn(async { false }),
                 target_client,
                 deferred_rx,
-                lock_lost: Arc::new(AtomicBool::new(false)),
+                leader: NamespaceLockFence::new(),
             },
             &opts,
             &store,

@@ -3273,6 +3273,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/accessKeys:revokeSessions",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/accessKeys:search",
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
@@ -3315,6 +3320,12 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         HttpMethod::Post,
         "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
         DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(HttpMethod::Get, "/rustfs/admin/v5/bucketEngines", DeferredRoutePolicyReason::S3Action),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/engine",
+        DeferredRoutePolicyReason::S3Action,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v5/bucketSummaries", DeferredRoutePolicyReason::S3Action),
     deferred(

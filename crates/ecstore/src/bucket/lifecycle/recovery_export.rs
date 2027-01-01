@@ -27,12 +27,12 @@ use super::tier_delete_journal::{
 };
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::{Error, Result};
-use crate::object_api::{ObjectOptions, WriteCompletion};
+use crate::object_api::ObjectOptions;
 use crate::services::notification_sys::{
     acquire_ilm_recovery_export_fleet_proof, ilm_recovery_export_fleet_proof_matches, ilm_recovery_export_member_epochs_sha256,
     ilm_recovery_export_topology_generation,
 };
-use crate::storage_api_contracts::{list::ListOperations as _, namespace::NamespaceLocking as _, object::HTTPPreconditions};
+use crate::storage_api_contracts::{list::ListOperations as _, namespace::NamespaceLocking as _};
 use crate::store::ECStore;
 
 pub const ILM_RECOVERY_EXPORT_SCHEMA: &str = "rustfs-ilm-recovery-export-v1";
@@ -316,15 +316,7 @@ pub async fn create_recovery_export(
     let encoded = export.encode()?;
     inventory.check(creator_sha256, encoded.len(), created_at_unix_nanos)?;
 
-    let mut write_options = ObjectOptions {
-        max_parity: true,
-        write_completion: WriteCompletion::TailDrained,
-        http_preconditions: Some(HTTPPreconditions {
-            if_none_match: Some("*".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut write_options = ObjectOptions::record_write_if_absent();
     write_options.add_namespace_lock_guard(&admission_guard);
     write_options.add_namespace_lock_guard(&control_guard);
     write_options.add_namespace_lock_guard(&source_guard);

@@ -18,19 +18,14 @@
 //! generated object, and removes the namespace before returning. It never
 //! accepts customer bucket or object names and keeps credentials local.
 
-use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Cursor, Read, Write as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -38,8 +33,8 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -51,80 +46,41 @@ pub const MAX_OBJECT_TRAFFIC_BYTES: u64 = 1_048_576;
 pub const MAX_OBJECT_BANDWIDTH_BYTES_PER_SECOND: u64 = 1_048_576;
 pub const MAX_OBJECT_RESULT_BYTES: usize = 262_144;
 
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
-const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const MAX_OBJECT_RESPONSE_BYTES: usize = 16_384;
 const CLEANUP_RESERVE_MAX: Duration = Duration::from_millis(250);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-const OUTPUT_MODE: u32 = 0o600;
 const LOG_COMPONENT_CONNECT: &str = "connect";
 const LOG_SUBSYSTEM_PERFORMANCE_OBJECT: &str = "performance_object";
 const EVENT_OBJECT_CLEANUP_FAILED: &str = "connect_object_cleanup_failed";
 
-static OBJECT_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(ActiveGuard, OBJECT_COLLECTOR_ACTIVE, ObjectPerformanceError);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectOperation {
-    GetObject,
-    PutObject,
-}
-
-impl ObjectOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetObject => "GET_OBJECT",
-            Self::PutObject => "PUT_OBJECT",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectOperation {
+        GetObject => "GET_OBJECT",
+        PutObject => "PUT_OBJECT",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectOutcome {
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-
-impl ObjectOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectOutcome {
+        Succeeded => "SUCCEEDED",
+        Failed => "FAILED",
+        Cancelled => "CANCELLED",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ObjectReasonCode {
-    Complete,
-    SourceUnavailable,
-    PermissionDenied,
-    Cancelled,
-    CollectionFailed,
-}
-
-impl ObjectReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "COMPLETE",
-            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::Cancelled => "CANCELLED",
-            Self::CollectionFailed => "COLLECTION_FAILED",
-        }
+define_diagnostic_codes! {
+    pub enum ObjectReasonCode {
+        Complete => "COMPLETE",
+        SourceUnavailable => "SOURCE_UNAVAILABLE",
+        PermissionDenied => "PERMISSION_DENIED",
+        Cancelled => "CANCELLED",
+        CollectionFailed => "COLLECTION_FAILED",
     }
 }
 
@@ -142,95 +98,7 @@ pub enum ObjectTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetParameters {
-    pub operation: ObjectOperation,
-    pub requested_bytes: u64,
-    pub duration_millis: u64,
-    pub concurrency: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetUnits {
-    pub bytes: &'static str,
-    pub duration: &'static str,
-    pub latency: &'static str,
-    pub operation_count: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ObjectOsFamily,
-    architecture: ObjectArchitecture,
-    build_features: Vec<String>,
-}
-
-impl ObjectProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ObjectOsFamily::current(),
-            architecture: ObjectArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum ObjectOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ObjectOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ObjectArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ObjectArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(ObjectProvenance, ObjectOsFamily, ObjectArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalObjectConsent {
@@ -260,78 +128,32 @@ pub struct ObjectPerformanceRequest {
     pub provenance: ObjectProvenance,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectPerformanceData {
-    pub operation: ObjectOperation,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub duration_millis: u64,
-    pub error_count: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectCoverage {
-    requested_units: u32,
-    completed_units: u32,
-    unit: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectDiagnosticResult {
-    schema_version: u16,
-    run_uid: String,
-    tool_id: &'static str,
-    capability: &'static str,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    duration_millis: u64,
-    provenance: ObjectProvenance,
-    coverage: ObjectCoverage,
-    data: Option<ObjectPerformanceData>,
-}
-
-impl ObjectDiagnosticResult {
-    pub fn outcome(&self) -> ObjectOutcome {
-        self.outcome
-    }
-
-    pub fn reason_code(&self) -> ObjectReasonCode {
-        self.reason_code
-    }
-
-    pub fn data(&self) -> Option<&ObjectPerformanceData> {
-        self.data.as_ref()
+super::performance::define_result! {
+    ObjectDiagnosticResult(request: &ObjectPerformanceRequest) {
+        schema_version: OBJECT_SCHEMA_VERSION,
+        tool_id: OBJECT_TOOL_ID,
+        capability: OBJECT_CAPABILITY,
+        outcome: ObjectOutcome,
+        reason_code: ObjectReasonCode,
+        provenance: ObjectProvenance,
+        coverage: ObjectCoverage { requested_units: 1, unit: "WINDOW" },
+        data: ObjectPerformanceData,
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectTargetResult {
-    pub target_alias: String,
-    pub outcome: ObjectOutcome,
-    pub reason_code: ObjectTargetReasonCode,
-    pub parameters: ObjectTargetParameters,
-    pub units: ObjectTargetUnits,
-    pub transferred_bytes: u64,
-    pub completed_operations: u64,
-    pub latency_micros: Option<u64>,
-    pub duration_millis: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObjectMeasurement {
-    pub result: ObjectDiagnosticResult,
-    pub target: ObjectTargetResult,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObjectProbeMeasurement {
-    pub transferred_bytes: u64,
-    pub duration: Duration,
-    pub latency: Duration,
+super::performance::define_transfer_measurement! {
+    ObjectMeasurement(ObjectPerformanceRequest, ObjectProbeMeasurement) {
+        result: ObjectDiagnosticResult,
+        data: ObjectPerformanceData,
+        operation: ObjectOperation,
+        outcome: ObjectOutcome,
+        reason_code: ObjectReasonCode,
+        target: ObjectTargetResult {
+            reason_code: ObjectTargetReasonCode,
+            parameters: ObjectTargetParameters,
+            units: ObjectTargetUnits,
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,7 +193,7 @@ impl S3ObjectProbe {
         session_token: Zeroizing<String>,
         timeout: Duration,
     ) -> Result<Self, ObjectPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(ObjectPerformanceError::InvalidEndpoint)?;
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(ObjectPerformanceError::InvalidCredential);
         }
@@ -385,7 +207,7 @@ impl S3ObjectProbe {
             builder = builder.add_root_certificate(certificate);
         }
         if let Some(proxy) = proxy {
-            let proxy_url = proxy_url(proxy)?;
+            let proxy_url = super::performance::http_url(proxy).ok_or(ObjectPerformanceError::InvalidProxy)?;
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|_| ObjectPerformanceError::InvalidProxy)?);
         }
         let client = builder.build().map_err(|_| ObjectPerformanceError::TransportConfiguration)?;
@@ -680,24 +502,9 @@ impl ObjectProbe for S3ObjectProbe {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedObjectExport {
-    pub artifact_uid: String,
-    pub outcome: ObjectOutcome,
-    pub reason_code: ObjectReasonCode,
-    pub envelope_json: Vec<u8>,
-    pub envelope_signature: Vec<u8>,
-    pub result_json: Vec<u8>,
-    pub archive_bytes: Vec<u8>,
-    pub archive_sha256: String,
-}
+super::artifact::define_signed_export!(SignedObjectExport, ObjectOutcome, ObjectReasonCode);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedObjectExport {
-    pub artifact_uid: String,
-    pub archive_size_bytes: u64,
-    pub archive_sha256: String,
-}
+super::artifact::define_saved_export!(SavedObjectExport);
 
 #[derive(Debug, Error)]
 pub enum ObjectPerformanceError {
@@ -741,6 +548,8 @@ pub enum ObjectPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+artifact::impl_export_errors!(ObjectPerformanceError);
+
 pub fn measure_object<'a>(
     request: &'a ObjectPerformanceRequest,
     probe: &'a impl ObjectProbe,
@@ -748,13 +557,7 @@ pub fn measure_object<'a>(
 ) -> futures::future::BoxFuture<'a, Result<ObjectMeasurement, ObjectPerformanceError>> {
     Box::pin(async move {
         request.validate(unix_now()?)?;
-        if OBJECT_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ObjectPerformanceError::Busy);
-        }
-        let _guard = ActiveGuard;
+        let _guard = ActiveGuard::acquire()?;
         if cancel.is_cancelled() {
             return Ok(terminal_measurement(
                 request,
@@ -805,11 +608,7 @@ pub fn sign_object_export(
     if result_json.is_empty() || result_json.len() > MAX_OBJECT_RESULT_BYTES {
         return Err(ObjectPerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = ObjectEnvelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -822,33 +621,14 @@ pub fn sign_object_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: ObjectPayload {
-            path: RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).map_err(|_| ObjectPerformanceError::LimitExceeded)?,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| ObjectPerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(ObjectPerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(ObjectPerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(ObjectPerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(ObjectPerformanceError::Expired);
     }
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ObjectPerformanceError::LimitExceeded);
     }
@@ -880,44 +660,13 @@ pub fn save_signed_object_export(
     if hex_lower(&Sha256::digest(&export.archive_bytes)) != export.archive_sha256 {
         return Err(ObjectPerformanceError::InvalidRequest);
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = output
-        .file_name()
-        .ok_or(ObjectPerformanceError::InvalidRequest)?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{filename}.{}.partial", export.artifact_uid));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
-    }
-    let mut file = options.open(&temporary).map_err(map_create_error)?;
-    let saved = (|| {
-        file.write_all(&export.archive_bytes).map_err(ObjectPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        file.sync_all().map_err(ObjectPerformanceError::Io)?;
-        check_cancel(cancel)?;
-        fs::hard_link(&temporary, output).map_err(map_publish_error)?;
-        fs::remove_file(&temporary).map_err(ObjectPerformanceError::DurabilityAfterCommit)?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(ObjectPerformanceError::DurabilityAfterCommit)?;
+    artifact::publish(output, &export.artifact_uid, &export.archive_bytes, cancel, || {
         Ok(SavedObjectExport {
             artifact_uid: export.artifact_uid.clone(),
             archive_size_bytes: u64::try_from(export.archive_bytes.len()).map_err(|_| ObjectPerformanceError::LimitExceeded)?,
             archive_sha256: export.archive_sha256.clone(),
         })
-    })();
-    if saved.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    saved
+    })
 }
 
 pub fn validate_object_limits(
@@ -947,56 +696,12 @@ pub fn validate_object_limits(
 }
 
 pub fn read_protected_object_credential(path: &Path) -> Result<Zeroizing<String>, ObjectPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(ObjectPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ObjectPerformanceError::InvalidCredential);
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(ObjectPerformanceError::Io)?;
-        let opened = file.metadata().map_err(ObjectPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(ObjectPerformanceError::InvalidCredential);
-        }
-        read_credential_value(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = File::open(path).map_err(ObjectPerformanceError::Io)?;
-        read_credential_value(&mut file)
-    }
-}
+    use super::credential;
 
-fn read_credential_value(reader: &mut impl Read) -> Result<Zeroizing<String>, ObjectPerformanceError> {
-    let mut bytes = Vec::with_capacity(256);
-    reader
-        .take(4_097)
-        .read_to_end(&mut bytes)
-        .map_err(ObjectPerformanceError::Io)?;
-    if bytes.is_empty() || bytes.len() > 4_096 || bytes.contains(&0) {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    let value = String::from_utf8(bytes).map_err(|_| ObjectPerformanceError::InvalidCredential)?;
-    if value.is_empty() || value.len() > 4_096 || value.trim() != value {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    Ok(Zeroizing::new(value))
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
+    credential::read_transfer(path).map_err(|err| match err {
+        credential::Error::Invalid => ObjectPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => ObjectPerformanceError::Io(err),
+    })
 }
 
 impl ObjectPerformanceRequest {
@@ -1007,23 +712,7 @@ impl ObjectPerformanceRequest {
         if self.capability != OBJECT_CAPABILITY {
             return Err(ObjectPerformanceError::UnsupportedCapability);
         }
-        if !self.consent.confirmed || self.consent.policy_revision == 0 {
-            return Err(ObjectPerformanceError::ConsentRequired);
-        }
-        if self.consent.expires_at_unix <= now_unix || self.expires_at_unix > self.consent.expires_at_unix {
-            return Err(ObjectPerformanceError::ConsentExpired);
-        }
-        let validity = self
-            .expires_at_unix
-            .checked_sub(self.produced_at_unix)
-            .ok_or(ObjectPerformanceError::Expired)?;
-        if self.produced_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECONDS)
-            || validity <= 0
-            || validity > MAX_VALIDITY_SECONDS
-            || self.expires_at_unix <= now_unix
-        {
-            return Err(ObjectPerformanceError::Expired);
-        }
+        super::validation::validate_artifact_consent!(self, now_unix, ObjectPerformanceError)?;
         validate_object_limits(self.duration, self.operation, self.traffic_bytes)?;
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
@@ -1047,83 +736,6 @@ impl ObjectPerformanceRequest {
     }
 }
 
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        OBJECT_COLLECTOR_ACTIVE.store(false, Ordering::Release);
-    }
-}
-
-fn success_measurement(request: &ObjectPerformanceRequest, sample: ObjectProbeMeasurement) -> ObjectMeasurement {
-    let duration_millis = elapsed_millis(sample.duration);
-    let data = ObjectPerformanceData {
-        operation: request.operation,
-        transferred_bytes: sample.transferred_bytes,
-        completed_operations: 1,
-        duration_millis,
-        error_count: 0,
-    };
-    ObjectMeasurement {
-        result: result(
-            request,
-            ObjectOutcome::Succeeded,
-            ObjectReasonCode::Complete,
-            duration_millis,
-            1,
-            Some(data),
-        ),
-        target: ObjectTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome: ObjectOutcome::Succeeded,
-            reason_code: ObjectTargetReasonCode::Complete,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: sample.transferred_bytes,
-            completed_operations: 1,
-            latency_micros: Some(elapsed_micros(sample.latency)),
-            duration_millis,
-        },
-    }
-}
-
-fn failed_measurement(
-    request: &ObjectPerformanceRequest,
-    elapsed: Duration,
-    target_reason: ObjectTargetReasonCode,
-) -> ObjectMeasurement {
-    let reason = match target_reason {
-        ObjectTargetReasonCode::EndpointUnavailable => ObjectReasonCode::SourceUnavailable,
-        ObjectTargetReasonCode::PermissionDenied => ObjectReasonCode::PermissionDenied,
-        _ => ObjectReasonCode::CollectionFailed,
-    };
-    terminal_measurement(request, ObjectOutcome::Failed, reason, target_reason, elapsed)
-}
-
-fn terminal_measurement(
-    request: &ObjectPerformanceRequest,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    target_reason: ObjectTargetReasonCode,
-    elapsed: Duration,
-) -> ObjectMeasurement {
-    let duration_millis = elapsed_millis_allow_zero(elapsed);
-    ObjectMeasurement {
-        result: result(request, outcome, reason_code, duration_millis, 0, None),
-        target: ObjectTargetResult {
-            target_alias: request.target_alias.clone(),
-            outcome,
-            reason_code: target_reason,
-            parameters: target_parameters(request),
-            units: target_units(),
-            transferred_bytes: 0,
-            completed_operations: 0,
-            latency_micros: None,
-            duration_millis,
-        },
-    }
-}
-
 fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
     match error {
         ObjectProbeError::EndpointUnavailable => ObjectTargetReasonCode::EndpointUnavailable,
@@ -1135,172 +747,6 @@ fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
         ObjectProbeError::CleanupFailed => ObjectTargetReasonCode::CleanupFailed,
         ObjectProbeError::ProtocolFailure => ObjectTargetReasonCode::ProtocolFailure,
     }
-}
-
-fn target_parameters(request: &ObjectPerformanceRequest) -> ObjectTargetParameters {
-    ObjectTargetParameters {
-        operation: request.operation,
-        requested_bytes: request.traffic_bytes,
-        duration_millis: elapsed_millis_allow_zero(request.duration),
-        concurrency: 1,
-    }
-}
-
-fn target_units() -> ObjectTargetUnits {
-    ObjectTargetUnits {
-        bytes: "BYTE",
-        duration: "MILLISECOND",
-        latency: "MICROSECOND",
-        operation_count: "OPERATION",
-    }
-}
-
-fn result(
-    request: &ObjectPerformanceRequest,
-    outcome: ObjectOutcome,
-    reason_code: ObjectReasonCode,
-    duration_millis: u64,
-    completed_units: u32,
-    data: Option<ObjectPerformanceData>,
-) -> ObjectDiagnosticResult {
-    ObjectDiagnosticResult {
-        schema_version: OBJECT_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: OBJECT_TOOL_ID,
-        capability: OBJECT_CAPABILITY,
-        outcome,
-        reason_code,
-        duration_millis: duration_millis.min(30_000),
-        provenance: request.provenance.clone(),
-        coverage: ObjectCoverage {
-            requested_units: 1,
-            completed_units,
-            unit: "WINDOW",
-        },
-        data,
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: ObjectPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectPayload<'a> {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, ObjectPerformanceError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| ObjectPerformanceError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| ObjectPerformanceError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&ObjectSignature {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| ObjectPerformanceError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, ObjectPerformanceError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| ObjectPerformanceError::Encoding)?;
-        writer.write_all(bytes).map_err(ObjectPerformanceError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| ObjectPerformanceError::Encoding)
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidEndpoint);
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn proxy_url(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidProxy)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidProxy);
-    }
-    Ok(url)
-}
-
-fn elapsed_millis(duration: Duration) -> u64 {
-    elapsed_millis_allow_zero(duration).max(1)
-}
-
-fn elapsed_millis_allow_zero(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
-}
-
-fn elapsed_micros(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX).min(MAX_SAFE_INTEGER)
 }
 
 fn unix_now() -> Result<i64, ObjectPerformanceError> {
@@ -1322,30 +768,5 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ObjectPerformanceError
         Err(ObjectPerformanceError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
-fn map_create_error(error: std::io::Error) -> ObjectPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ObjectPerformanceError::AlreadyExists
-    } else {
-        ObjectPerformanceError::Io(error)
-    }
-}
-
-fn map_publish_error(error: std::io::Error) -> ObjectPerformanceError {
-    if error.kind() == std::io::ErrorKind::AlreadyExists {
-        ObjectPerformanceError::AlreadyExists
-    } else {
-        ObjectPerformanceError::Io(error)
     }
 }
