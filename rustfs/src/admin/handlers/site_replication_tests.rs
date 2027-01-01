@@ -8112,7 +8112,7 @@ pub(super) async fn admitted_site_resync_run(env: &rustfs_test_utils::TestECStor
     arn
 }
 
-async fn saved_site_resync_run(bucket: &str, arn: &str) -> replication::TargetReplicationResyncStatus {
+pub(super) async fn saved_site_resync_run(bucket: &str, arn: &str) -> replication::TargetReplicationResyncStatus {
     let status = current_replication_pool_handle()
         .expect("replication pool")
         .read_durable_bucket_resync_status(bucket)

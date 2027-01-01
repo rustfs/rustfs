@@ -4,9 +4,9 @@
 use super::*;
 use crate::admin::handlers::site_replication::{
     cancel_site_bucket_resync,
-    tests::{admitted_site_resync_run, site_resync_env},
+    tests::{admitted_site_resync_run, saved_site_resync_run, site_resync_env},
 };
-use crate::admin::storage_api::bucket::metadata_sys::acquire_bucket_metadata_transaction_lock;
+use crate::admin::storage_api::bucket::{metadata_sys::acquire_bucket_metadata_transaction_lock, replication::ResyncStatusType};
 use crate::site_replication::{PendingRotation, save_site_replication_state};
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
     init_bucket_metadata_sys,
@@ -160,13 +160,13 @@ async fn request_admission_survives_reopen_and_never_overwrites_another_claim() 
     );
 }
 
-/// A bucket can be locked at the moment of the create. Nothing in this API starts it later, so it has to fail: a run that
-/// stays open never reaches a final state, and no other one can be created.
+/// A bucket can be locked at the moment of the create, or still belong to another run. Nothing in this API starts it later,
+/// so it has to fail: a run that stays open never reaches a final state, and no other one can be created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
-async fn a_bucket_that_was_locked_at_the_create_does_not_keep_the_run_open() {
+async fn a_bucket_that_cannot_be_started_at_the_create_does_not_keep_the_run_open() {
     let scenario = Box::pin(async {
-        let env = site_resync_env("site_resync_v5_locked").await;
+        let env = site_resync_env("site_resync_v5_not_started").await;
         // The state of a site without peers is only kept while something else is pending.
         save_site_replication_state(&SiteReplicationState {
             pending_rotation: Some(PendingRotation {
@@ -182,6 +182,8 @@ async fn a_bucket_that_was_locked_at_the_create_does_not_keep_the_run_open() {
         let arn = admitted_site_resync_run(&env, bucket, "previous").await;
         let previous = cancel_site_bucket_resync(bucket, &arn, "previous").await;
         assert_eq!(previous.status, "canceled", "{}", previous.err_detail);
+        let taken = "taken-by-another-run";
+        let taken_arn = admitted_site_resync_run(&env, taken, "another").await;
 
         let mut plan = Plan {
             peer: "remote".to_owned(),
@@ -191,6 +193,10 @@ async fn a_bucket_that_was_locked_at_the_create_does_not_keep_the_run_open() {
         plan.status.buckets[0].bucket = bucket.to_owned();
         plan.status.buckets[0].target_arn = arn;
         plan.status.buckets[0].status = "pending".to_owned();
+        let mut second = plan.status.buckets[0].clone();
+        second.bucket = taken.to_owned();
+        second.target_arn = taken_arn.clone();
+        plan.status.buckets.push(second);
         let locked = acquire_bucket_metadata_transaction_lock(bucket)
             .await
             .expect("lock the bucket metadata");
@@ -202,8 +208,15 @@ async fn a_bucket_that_was_locked_at_the_create_does_not_keep_the_run_open() {
         .expect("drive the create");
         drop(locked);
 
-        assert_eq!(plan.status.buckets[0].status, "failed");
-        assert!(!plan.status.buckets[0].err_detail.is_empty());
+        for bucket in &plan.status.buckets {
+            assert_eq!(bucket.status, "failed", "{}", bucket.bucket);
+            assert!(!bucket.err_detail.is_empty(), "{}", bucket.bucket);
+        }
+        let detail = &plan.status.buckets[1].err_detail;
+        assert!(detail.contains("different active resync operation"), "{detail}");
+        let other = saved_site_resync_run(taken, &taken_arn).await;
+        assert_eq!(other.resync_id, "another");
+        assert_eq!(other.resync_status, ResyncStatusType::ResyncPending);
         assert_eq!(plan.status.state, "failed");
         let recorded = load_site_replication_state().await.expect("read the site state");
         assert_eq!(recorded.resync_status["remote"].state, "failed");

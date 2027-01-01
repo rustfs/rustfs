@@ -298,6 +298,10 @@ impl Plan {
                 let started = start_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await;
                 // No later request of this API starts a bucket, so one that is left waiting would keep the run open.
                 let mut result = settle_site_bucket_resync_start(started, &self.status.resync_id).await;
+                if result.status == "conflict" {
+                    // Another run has the target. This one was not admitted, and nothing here notices the end of the other.
+                    result.status = "failed".to_owned();
+                }
                 result.created_at = previous.created_at;
                 result.started_at = Some(OffsetDateTime::now_utc());
                 result.updated_at = result.started_at;
