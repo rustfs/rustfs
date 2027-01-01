@@ -76,14 +76,14 @@ pub fn bucket_operation_is_destructive(operation: &str) -> bool {
 /// the wire: it can have left the group by the time the request arrives, no lock of this site covers a
 /// removal that another site started, and the shared credentials stay valid. The queue matches its
 /// entries by path, so the origin is not part of what is recorded.
-pub(crate) fn bucket_op_wire_path(host: &dyn SiteReplicationHost, state: &SiteReplicationState, path: &str) -> String {
-    let origin = current_local_runtime_peer(host, state).deployment_id;
-    // The peers know this site by the id in the shared member list. Without one they could only refuse.
-    if !retry_bucket_operation(path).is_some_and(|operation| bucket_operation_is_destructive(&operation))
-        || !state.peers.contains_key(&origin)
-    {
+///
+/// The member list of this site has no say in it. A site that was removed under another name can have
+/// dropped only itself from that list, and then does not know that it has left.
+pub(crate) fn bucket_op_wire_path(host: &dyn SiteReplicationHost, path: &str) -> String {
+    let destructive = retry_bucket_operation(path).is_some_and(|operation| bucket_operation_is_destructive(&operation));
+    let Some(origin) = host.current_deployment_id().filter(|_| destructive) else {
         return path.to_string();
-    }
+    };
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair(SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY, &origin)
         .finish();
@@ -939,7 +939,6 @@ pub(crate) async fn broadcast_site_replication_delete_bucket(
         async move {
             let fallback_peer = reservation.peer.clone();
             let observed = reservation.observed.clone();
-            let recorded_path = request_path.clone();
             let delivery = with_site_replication_state_read_lock(host, move |state| async move {
                 let Some(current_peer) = state.peers.get(&fallback_peer.deployment_id).cloned() else {
                     return Ok(None);
@@ -962,20 +961,15 @@ pub(crate) async fn broadcast_site_replication_delete_bucket(
                             secret
                         }
                     };
-                let wire_path = bucket_op_wire_path(host, &state, &recorded_path);
-                Ok(Some((
-                    current_peer,
-                    wire_path,
-                    state.service_account_access_key.clone(),
-                    service_account_secret_key,
-                )))
+                Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))
             })
             .await;
             // The request runs without the state lock: a peer that does not answer would keep every
             // other failure of this site from being recorded meanwhile. This site can leave the group
             // before the request arrives; the peer refuses it then by the origin in the path.
             let delivery = match delivery {
-                Ok(Some((current_peer, wire_path, access_key, secret_key))) => {
+                Ok(Some((current_peer, access_key, secret_key))) => {
+                    let wire_path = bucket_op_wire_path(host, &request_path);
                     let result = async {
                         let transport = PeerTransport::for_runtime_peer(host, &current_peer).await?;
                         PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)

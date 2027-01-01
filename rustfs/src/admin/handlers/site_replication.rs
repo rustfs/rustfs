@@ -920,20 +920,38 @@ fn require_site_replicator_on_peer_bucket_ops(
 /// Refuses a bucket operation that can delete when its sender has left the group. The credentials do not
 /// tell: a removal keeps the shared service account. A sender of an older version names no origin and is
 /// served as before.
+///
+/// So is an unknown sender while another member is stored under a placeholder, because the two can be the
+/// same site.
 fn require_destructive_bucket_op_from_member(
     state: &SiteReplicationState,
     operation: &str,
     origin: Option<&str>,
 ) -> S3Result<()> {
-    if rustfs_site_replication::bucket_operation_is_destructive(operation)
-        && origin.is_some_and(|origin| !state.peers.contains_key(origin))
+    if !rustfs_site_replication::bucket_operation_is_destructive(operation)
+        || origin.is_none_or(|origin| state.peers.contains_key(origin))
     {
-        return Err(s3_error!(
-            InvalidRequest,
-            "the site that deleted the bucket is not a member of this site replication group"
-        ));
+        return Ok(());
     }
-    Ok(())
+    let local_id = current_local_runtime_peer(state).deployment_id;
+    if state
+        .peers
+        .keys()
+        .any(|id| *id != local_id && is_placeholder_deployment_id(id))
+    {
+        return Ok(());
+    }
+    Err(s3_error!(
+        InvalidRequest,
+        "the site that deleted the bucket is not a member of this site replication group"
+    ))
+}
+
+/// Whether `id` was made by [`deployment_id_for_endpoint`]. Sites that an early version joined can list a
+/// peer like this until the next add or edit. Comparing the id with the endpoint is not enough, because an
+/// edit of the endpoint keeps the id. The id of a site itself is random.
+fn is_placeholder_deployment_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|id| id.get_version() == Some(uuid::Version::Sha1))
 }
 
 fn go_gob_site_netperf_response(value: &SiteNetPerfNodeResult) -> AdminResponse {

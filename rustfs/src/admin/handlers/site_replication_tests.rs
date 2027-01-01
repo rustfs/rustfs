@@ -707,6 +707,37 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
     clear_seeded_state().await;
 }
 
+/// A member that an early version joined can be listed here under an id made from its endpoint, and it names its
+/// real one. It cannot be told from a site that has left. In a group without such a member an unknown sender has left.
+#[test]
+fn a_member_listed_under_a_placeholder_can_delete_buckets() {
+    let local = current_local_runtime_peer(&SiteReplicationState::default()).deployment_id;
+    let (member, sender) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let check = |third_id: &str, operation: &str| {
+        let state = SiteReplicationState {
+            peers: [local.as_str(), member.as_str(), third_id]
+                .map(|id| {
+                    let listed = PeerInfo {
+                        deployment_id: id.to_string(),
+                        ..peer(id, "https://c.example:9000")
+                    };
+                    (id.to_string(), listed)
+                })
+                .into(),
+            ..Default::default()
+        };
+        require_destructive_bucket_op_from_member(&state, operation, Some(&sender))
+    };
+    for operation in ["delete-bucket", "force-delete-bucket"] {
+        for endpoint in ["https://c.example:9000", "https://c-before-an-edit.example:9000"] {
+            check(&deployment_id_for_endpoint(endpoint), operation).expect("the sender can be this member");
+        }
+        let err = check(&Uuid::new_v4().to_string(), operation).expect_err("every member has its real id");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        check(&sender, operation).expect("a member");
+    }
+}
+
 /// A peer of an older version ignores the origin. So a removal must not take effect before the deletions that other
 /// nodes of this site still deliver have ended.
 #[tokio::test]
