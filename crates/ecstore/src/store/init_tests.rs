@@ -1465,6 +1465,19 @@ async fn test_fresh_pool_joining_an_initialized_deployment_never_reopens_bootstr
         establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut joiner, elected)
             .await
             .expect("an initialized deployment ignores first-hand proof for a new pool");
+        crate::core::pools::establish_startup_pool_identity(
+            pools.clone(),
+            &mut joiner,
+            elected,
+            None,
+            super::StartupWriteReadiness {
+                metadata: true,
+                identity: false,
+            }
+            .require(false, true),
+        )
+        .await
+        .expect("initialized deployments do not need write quorum for a no-op attestation");
         assert!(
             startup_object(&pool1, POOL_META_IDENTITY_NAME).is_none(),
             "no pending identity may be written to an expansion pool"
@@ -2987,6 +3000,120 @@ async fn build_isolated_test_store_with_layout(
     set_decommission_capacity_info_overrides_for_test(store.id, (0..128).map(|_| snapshot.clone()).collect());
 
     (instance_ctx, store, shutdown)
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn startup_write_readiness_checks_all_and_only_the_intended_pools() {
+    use crate::core::pools::PoolMetaBootstrapAuthority::{Fresh, None as Unproven};
+
+    let directory = tempfile::tempdir().expect("create startup quorum fixture");
+    let (_, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(directory.path(), "startup-quorum", &[4, 4, 4])).await;
+    let state = |authorities| PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(Uuid::new_v4(), authorities, false);
+    let reader = state(vec![Unproven; 3]);
+    let creator = state(vec![Unproven, Fresh, Fresh]);
+    let one_pool = state(vec![Unproven, Fresh, Unproven]);
+    let slots = &store.pools[2].disk_set[0].disks;
+    let last = slots.write().await[3].take().expect("fourth drive");
+    store
+        .prepare_startup_pool_writes(true, &reader)
+        .await
+        .expect("check healthy writers")
+        .require(true, true)
+        .expect("three writers suffice");
+    let third = slots.write().await[2].take().expect("third drive");
+    let elected = store
+        .prepare_startup_pool_writes(true, &reader)
+        .await
+        .expect("probe elected targets")
+        .require(true, true);
+    let attested = store
+        .prepare_startup_pool_writes(false, &creator)
+        .await
+        .expect("probe creator targets")
+        .require(false, true);
+    store
+        .prepare_startup_pool_writes(false, &reader)
+        .await
+        .expect("probe creator targets")
+        .require(false, true)
+        .expect("readers have no write targets");
+    store
+        .prepare_startup_pool_writes(false, &one_pool)
+        .await
+        .expect("probe creator targets")
+        .require(false, true)
+        .expect("unrelated pools cannot block an attestation");
+    slots.write().await[2] = Some(third);
+    store
+        .prepare_startup_pool_writes(false, &creator)
+        .await
+        .expect("probe creator targets")
+        .require(false, true)
+        .expect("a recovered creator can retry");
+    slots.write().await[3] = Some(last);
+    shutdown.cancel();
+    assert!(matches!(elected, Err(crate::error::Error::InsufficientWriteQuorum(_, _))), "{elected:?}");
+    assert!(
+        matches!(attested, Err(crate::error::Error::InsufficientWriteQuorum(_, _))),
+        "{attested:?}"
+    );
+}
+
+#[test]
+fn startup_only_requires_quorum_for_objects_being_written() {
+    for metadata in [true, false] {
+        let ready = super::StartupWriteReadiness {
+            metadata,
+            identity: !metadata,
+        };
+        ready
+            .require(metadata, !metadata)
+            .expect("the other set only needs read quorum");
+        ready.require(false, false).expect("read-only startup");
+        assert!(matches!(
+            ready.require(true, true),
+            Err(crate::error::Error::InsufficientWriteQuorum(_, _))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn startup_creator_requires_identity_quorum_only_when_attesting() {
+    use crate::core::pools::establish_startup_pool_identity;
+    let cluster = Uuid::new_v4();
+    let pools = vec![
+        Arc::new(StartupPoolMetaStorage::new(Vec::new())),
+        Arc::new(StartupPoolMetaStorage::new(Vec::new())),
+    ];
+    let (mut writer, mut creator) = two_pool_creator_states(cluster);
+    let unavailable = || {
+        super::StartupWriteReadiness {
+            metadata: true,
+            identity: false,
+        }
+        .require(false, true)
+    };
+
+    establish_startup_pool_identity(pools.clone(), &mut creator, false, None, unavailable())
+        .await
+        .expect("no nonce means no write");
+    establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut writer, true)
+        .await
+        .expect("publish the initial nonce");
+    let blocked = establish_startup_pool_identity(pools.clone(), &mut creator, false, None, unavailable()).await;
+    assert!(matches!(blocked, Err(crate::error::Error::InsufficientWriteQuorum(_, _))));
+    assert!(startup_object(&pools[1], POOL_META_IDENTITY_NAME).is_none());
+    creator.ensure_write_safe("creator retry").expect("nothing was staged");
+    establish_startup_pool_identity(pools.clone(), &mut creator, false, None, Ok(()))
+        .await
+        .expect("creator can retry once quorum returns");
+    let attested = startup_object(&pools[1], POOL_META_IDENTITY_NAME).expect("creator wrote its identity");
+    establish_startup_pool_identity(pools.clone(), &mut creator, false, None, unavailable())
+        .await
+        .expect("an already attested pool needs no write quorum");
+    assert_eq!(startup_object(&pools[1], POOL_META_IDENTITY_NAME), Some(attested));
 }
 
 #[tokio::test]

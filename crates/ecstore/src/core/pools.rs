@@ -9805,6 +9805,21 @@ async fn persist_pool_meta_identity<S>(
 where
     S: EcstoreObjectIO,
 {
+    persist_pool_meta_identity_with_admission(pools, write_state, initialized, scope, fence, transaction_arm, Ok(())).await
+}
+
+async fn persist_pool_meta_identity_with_admission<S>(
+    pools: Vec<Arc<S>>,
+    write_state: &mut PoolMetaWriteState,
+    initialized: bool,
+    scope: PoolMetaIdentityWriteScope<'_>,
+    fence: &PoolMetaPersistenceFence<'_>,
+    transaction_arm: &mut PoolMetaTransactionArm,
+    admission: Result<()>,
+) -> Result<()>
+where
+    S: EcstoreObjectIO,
+{
     let Some(cluster_id) = write_state.expected_cluster_id else {
         return Ok(());
     };
@@ -9875,6 +9890,11 @@ where
         };
         if identity_write_satisfied(&selection, identity, scope, &targets) {
             return Ok(());
+        }
+        // A creator may only discover that its attestation is unnecessary
+        // after reading the durable nonce or an initialized deployment.
+        if let Err(err) = admission {
+            return Err(err);
         }
         let data = encode_pool_meta_identity(identity)?;
         let mut conflict = false;
@@ -9972,30 +9992,34 @@ where
     Ok(())
 }
 
-/// Attest, during startup, the pending cluster identity for the pools this
-/// process formatted or adopted first-hand. The first pool's creator mints the
-/// deployment nonce; every other creator copies it once it is durable. Nothing
-/// is written while the deployment is already initialized or while the nonce
-/// is not yet durable, so callers simply retry through the startup loop.
-pub(crate) async fn persist_pool_meta_identity_for_attested_pools<S>(
+/// Only a deployment-wide creator may initialize every pool. Other
+/// creators attest their own pools under the first creator's durable nonce.
+pub(crate) async fn establish_startup_pool_identity<S: EcstoreObjectIO>(
     pools: Vec<Arc<S>>,
     write_state: &mut PoolMetaWriteState,
-    pool_indices: &[usize],
-) -> Result<()>
-where
-    S: EcstoreObjectIO,
-{
-    let mut transaction_arm = write_state.arm_transaction();
-    persist_pool_meta_identity(
-        pools,
-        write_state,
-        false,
-        PoolMetaIdentityWriteScope::Pools(pool_indices),
-        &PoolMetaPersistenceFence::OfflineRecovery,
-        &mut transaction_arm,
-    )
-    .await?;
-    transaction_arm.disarm();
+    elected: bool,
+    guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+    admission: Result<()>,
+) -> Result<()> {
+    let attested;
+    let (scope, fence) = if write_state.bootstrap_identity_proven() {
+        if !elected {
+            return Ok(());
+        }
+        (
+            PoolMetaIdentityWriteScope::All,
+            guard.map_or(PoolMetaPersistenceFence::OfflineRecovery, PoolMetaPersistenceFence::Owned),
+        )
+    } else {
+        attested = write_state.attested_pool_indices();
+        if attested.is_empty() {
+            return Ok(());
+        }
+        (PoolMetaIdentityWriteScope::Pools(&attested), PoolMetaPersistenceFence::OfflineRecovery)
+    };
+    let mut arm = write_state.arm_transaction();
+    persist_pool_meta_identity_with_admission(pools, write_state, false, scope, &fence, &mut arm, admission).await?;
+    arm.disarm();
     Ok(())
 }
 
