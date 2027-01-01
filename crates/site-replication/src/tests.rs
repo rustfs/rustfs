@@ -1812,12 +1812,13 @@ fn test_delete_bucket_broadcast_resolves_its_target_under_the_state_lock_and_sen
             && delete_broadcast.contains("site_replicator_service_account_secret(host, &state.service_account_access_key)"),
         "a destructive bucket delivery must resolve current topology and credentials under the distributed state read lock"
     );
-    // A peer that left the group meanwhile refuses the request itself: its site replication is off.
+    // The members can change before the request arrives. A peer that left the group meanwhile refuses it
+    // because its site replication is off, one that stays refuses it if this site has left.
     let (_, after_lock) = delete_broadcast
-        .split_once("Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))")
-        .expect("the locked part should end with the resolved target");
+        .split_once("let wire_path = bucket_op_wire_path(host, &state, &recorded_path);")
+        .expect("the locked part should end with the resolved request");
     assert!(
-        after_lock.contains("PeerAdminRequest::put(host, &transport.connection, &request_path, &access_key)"),
+        after_lock.contains("PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)"),
         "a peer that does not answer must not hold the state lock that every other failure needs to be recorded"
     );
     assert!(
@@ -5354,6 +5355,93 @@ fn stored_retry_state(
 
 fn installed_state(probe: &StubStateLockProbe) -> SiteReplicationState {
     parse_site_replication_state(&probe.state_json.lock().expect("state lock")).expect("parse state")
+}
+
+/// Spawns an HTTP peer that answers 200 to every request and keeps the request lines.
+async fn spawn_recording_peer() -> (String, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind recording peer");
+    let endpoint = format!("http://{}", listener.local_addr().expect("recording peer address"));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&request);
+            recorded
+                .lock()
+                .expect("recorded requests")
+                .push(head.lines().next().unwrap_or_default().to_string());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    (endpoint, requests, server)
+}
+
+/// This site can have left the group before the request arrives, and only its id tells the peer. The
+/// queue matches its entries by path, so they are recorded without it.
+#[tokio::test]
+#[serial]
+async fn a_bucket_deletion_names_its_sender_on_the_wire_only() {
+    let (endpoint, requests, server) = spawn_recording_peer().await;
+    let target = retry_peer();
+    let local = current_local_runtime_peer(&TEST_HOST, &SiteReplicationState::default());
+    let state = SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: [local.clone(), target.clone()]
+            .map(|peer| (peer.deployment_id.clone(), peer))
+            .into(),
+        ..Default::default()
+    };
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: std::sync::Mutex::new(serde_json::to_vec(&state).expect("serialize state")),
+        writes: AtomicU64::new(0),
+    });
+    let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), Some(server));
+    let make = make_with_versioning_bucket_op_path("photos", None, false);
+    let deliver = async {
+        let intent = prepare_site_replication_delete_bucket(&TEST_HOST, "photos", false)
+            .await
+            .expect("reserve the deletion")
+            .expect("a peer is owed the deletion");
+        let recorded = installed_state(&probe).retry_queue[0].path.clone();
+
+        // The stub has no IAM, so the secret comes from the state as an older version wrote it.
+        let mut stored: Value = serde_json::from_slice(&probe.state_json.lock().expect("state lock")).expect("stored state");
+        stored["service_account_secret_key"] = serde_json::json!("site-replicator-secret");
+        *probe.state_json.lock().expect("state lock") = serde_json::to_vec(&stored).expect("serialize state");
+        broadcast_site_replication_delete_bucket(&TEST_HOST, &intent)
+            .await
+            .expect("first delivery");
+
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
+        for path in [&recorded, &make] {
+            let body = serde_json::json!({});
+            let sent = send_retry_request_if_peer_current(&TEST_HOST, &target, &transport, path, "access", "secret", body).await;
+            assert!(sent.expect("replay"), "the peer is a member");
+        }
+        recorded
+    };
+    let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
+    let recorded = RETRY_CONFIG
+        .scope(retry_config(&target, &endpoint, 1), temp_env::async_with_vars(loopback, deliver))
+        .await;
+
+    assert!(!recorded.contains("origin="), "{recorded}");
+    let deletion = format!("PUT {recorded}&origin={} HTTP/1.1", local.deployment_id);
+    assert_eq!(
+        *requests.lock().expect("recorded requests"),
+        [deletion.clone(), deletion, format!("PUT {make} HTTP/1.1")]
+    );
 }
 
 /// Such a replay sends all other buckets. Unless it counts as an attempt, every pass of every node does so again.

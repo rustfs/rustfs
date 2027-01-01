@@ -106,6 +106,8 @@ or the remote endpoint.
 
 The original topology and each peer acknowledgement are persisted before the operation finalizes. Ordinary removal requires every original remote peer to acknowledge, including the removed peer. Repeating ordinary removal, including with `--all`, resumes the recorded operation and does not bypass that acknowledgement requirement.
 
+A removal first waits up to 30 seconds for the bucket creations and deletions that the nodes of the site are still sending to the peers. Meanwhile new ones wait and can be refused. If a delivery takes longer, because a peer does not answer, the removal changes nothing and fails with `SlowDown`; run it again. A site refuses a bucket deletion from a site that is no longer a member. Sites of an older version do not check this, so upgrade them before relying on it for a removal that another site starts.
+
 For a permanently retired peer, use durable decommissioning after upgrading every node in the surviving sites to support the v2 removal protocol:
 
 ```bash

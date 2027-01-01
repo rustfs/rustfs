@@ -38,6 +38,10 @@
 //! metadata. Registration writers take the shared state lock, then the
 //! management registry and required revisions in that order. A path may skip
 //! levels, but must not acquire an earlier level while holding a later one.
+//!
+//! A transaction in which members leave the group takes the bucket-mutation
+//! admission writer, because bucket deletions are sent after the state lock is
+//! released, to the members read under it.
 
 use crate::host::{
     BoxedAny, ConfigLockError, ConfigObjectReadTx, ConfigObjectWriteTx, ConfigReadLockOp, ConfigWriteLockOp, SiteReplicationHost,

@@ -29,6 +29,9 @@ pub const SITE_REPLICATION_BUCKET_OP_DELETE: &str = "delete-bucket";
 /// `delete-bucket` with a time that the receiver has to respect.
 pub const SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE: &str = "replay-delete-bucket";
 
+/// Names the sending site on a bucket operation that can delete.
+pub const SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY: &str = "origin";
+
 pub static SITE_REPLICATION_BUCKET_OP_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
 
 const SITE_REPLICATION_BUCKET_MUTATION_LOCK_PREFIX: &str = "config/site-replication/bucket-mutation";
@@ -64,6 +67,32 @@ pub fn with_site_replication_bootstrap_token(path: &str, token: &str) -> String 
         .append_pair("bootstrapToken", token)
         .finish();
     format!("{path}{separator}{query}")
+}
+
+/// Whether a peer that carries out `operation` can lose a bucket. An unknown operation counts too.
+pub fn bucket_operation_is_destructive(operation: &str) -> bool {
+    !matches!(
+        operation,
+        SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING | SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION
+    )
+}
+
+/// The path to request for the recorded `path`. A bucket operation that can delete names this site on
+/// the wire: it can have left the group by the time the request arrives, no lock of this site covers a
+/// removal that another site started, and the shared credentials stay valid. The queue matches its
+/// entries by path, so the origin is not part of what is recorded.
+pub(crate) fn bucket_op_wire_path(host: &dyn SiteReplicationHost, state: &SiteReplicationState, path: &str) -> String {
+    let origin = current_local_runtime_peer(host, state).deployment_id;
+    // The peers know this site by the id in the shared member list. Without one they could only refuse.
+    if !retry_bucket_operation(path).is_some_and(|operation| bucket_operation_is_destructive(&operation))
+        || !state.peers.contains_key(&origin)
+    {
+        return path.to_string();
+    }
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair(SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY, &origin)
+        .finish();
+    format!("{path}&{query}")
 }
 
 /// Query for a peer `make-with-versioning` bucket op. `versioningEnabled`
@@ -961,7 +990,7 @@ pub fn cancel_site_replication_delete_bucket(
     })
 }
 
-async fn broadcast_site_replication_delete_bucket(
+pub(crate) async fn broadcast_site_replication_delete_bucket(
     host: &'static dyn SiteReplicationHost,
     intent: &SiteReplicationDeleteBucketIntent,
 ) -> S3Result<()> {
@@ -970,6 +999,7 @@ async fn broadcast_site_replication_delete_bucket(
         async move {
             let fallback_peer = reservation.peer.clone();
             let observed = reservation.observed.clone();
+            let recorded_path = request_path.clone();
             let delivery = with_site_replication_state_read_lock(host, move |state| async move {
                 let Some(current_peer) = state.peers.get(&fallback_peer.deployment_id).cloned() else {
                     return Ok(None);
@@ -992,16 +1022,23 @@ async fn broadcast_site_replication_delete_bucket(
                             secret
                         }
                     };
-                Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))
+                let wire_path = bucket_op_wire_path(host, &state, &recorded_path);
+                Ok(Some((
+                    current_peer,
+                    wire_path,
+                    state.service_account_access_key.clone(),
+                    service_account_secret_key,
+                )))
             })
             .await;
             // The request runs without the state lock: a peer that does not answer would keep every
-            // other failure of this site from being recorded meanwhile.
+            // other failure of this site from being recorded meanwhile. This site can leave the group
+            // before the request arrives; the peer refuses it then by the origin in the path.
             let delivery = match delivery {
-                Ok(Some((current_peer, access_key, secret_key))) => {
+                Ok(Some((current_peer, wire_path, access_key, secret_key))) => {
                     let result = async {
                         let transport = PeerTransport::for_runtime_peer(host, &current_peer).await?;
-                        PeerAdminRequest::put(host, &transport.connection, &request_path, &access_key)
+                        PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)
                             .with_client(&transport.client)
                             .send(&secret_key, &serde_json::json!({}))
                             .await

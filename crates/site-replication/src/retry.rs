@@ -1423,7 +1423,7 @@ async fn current_retry_connection(
     tx: &dyn ConfigObjectReadTx,
     peer: &PeerInfo,
     expected: &PeerConnection,
-) -> S3Result<Option<PeerConnection>> {
+) -> S3Result<Option<(SiteReplicationState, PeerConnection)>> {
     let id = Uuid::parse_str(&peer.deployment_id).ok().filter(|id| !id.is_nil());
     let ((state, origins), required) = tokio::try_join!(state::load_state_with_origins_no_lock(tx), async {
         if id.is_none() {
@@ -1448,7 +1448,7 @@ async fn current_retry_connection(
     } else {
         return Ok(None);
     };
-    Ok((&connection == expected).then_some(connection))
+    Ok((&connection == expected).then_some((state, connection)))
 }
 
 pub fn send_retry_request_if_peer_current<'a>(
@@ -1467,7 +1467,7 @@ pub fn send_retry_request_if_peer_current<'a>(
             current_retry_connection(tx.as_ref(), &peer_owned, &expected).await
         })
         .await?;
-        let Some(connection) = current else {
+        let Some((state, connection)) = current else {
             return Ok(false);
         };
         // A replay receiver may take its own site's state write transaction
@@ -1475,7 +1475,8 @@ pub fn send_retry_request_if_peer_current<'a>(
         // the request prevents simultaneous A -> B and B -> A retries from
         // waiting on each other's write lock. Peer edits carry a generation
         // fence in `path`, and IAM items are judged by their source stamp.
-        PeerAdminRequest::put(host, &connection, path, access_key)
+        let wire_path = bucket_op_wire_path(host, &state, path);
+        PeerAdminRequest::put(host, &connection, &wire_path, access_key)
             .send(secret_key, &body)
             .await?;
         Ok(true)
