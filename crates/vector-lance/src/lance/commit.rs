@@ -229,9 +229,43 @@ impl ValidatedSnapshotCache {
 }
 
 #[derive(Default)]
+struct ProofEntries<T> {
+    entries: Mutex<VecDeque<([u8; 32], T)>>,
+}
+
+impl<T: Copy> ProofEntries<T> {
+    fn get(&self, key: &[u8; 32]) -> Result<Option<T>, LanceManifestError> {
+        let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
+            reason: "numeric proof cache is unavailable",
+        })?;
+        if let Some(pos) = cache.iter().position(|(k, _)| k == key)
+            && let Some(item) = cache.remove(pos)
+        {
+            let value = item.1;
+            cache.push_back(item);
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    fn put(&self, key: [u8; 32], value: T) -> Result<(), LanceManifestError> {
+        let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
+            reason: "numeric proof cache is unavailable",
+        })?;
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            cache.remove(pos);
+        } else if cache.len() >= NUMERIC_PROOF_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((key, value));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub struct LanceNumericProofCache {
-    entries: Mutex<VecDeque<([u8; 32], Option<usize>)>>,
-    base_index_proofs: Mutex<VecDeque<([u8; 32], usize)>>,
+    snapshot_proofs: ProofEntries<Option<usize>>,
+    base_index_proofs: ProofEntries<usize>,
     snapshot_owner: OnceLock<uuid::Uuid>,
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
     spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
@@ -272,66 +306,6 @@ impl LanceNumericProofCache {
             self.list_vectors_budget
                 .get_or_init(|| Arc::new(super::ListVectorsMemoryBudget::default())),
         )
-    }
-
-    fn get_entry(&self, key: &[u8; 32]) -> Result<Option<Option<usize>>, LanceManifestError> {
-        let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
-            reason: "numeric proof cache is unavailable",
-        })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == key)
-            && let Some(item) = cache.remove(pos)
-        {
-            let value = item.1;
-            cache.push_back(item);
-            return Ok(Some(value));
-        }
-        Ok(None)
-    }
-
-    fn put_entry(&self, key: [u8; 32], value: Option<usize>) -> Result<(), LanceManifestError> {
-        let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
-            reason: "numeric proof cache is unavailable",
-        })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(pos);
-        } else if cache.len() >= NUMERIC_PROOF_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back((key, value));
-        Ok(())
-    }
-
-    fn get_base_partitions(&self, key: &[u8; 32]) -> Result<Option<usize>, LanceManifestError> {
-        let mut cache = self
-            .base_index_proofs
-            .lock()
-            .map_err(|_| LanceManifestError::ReferenceMismatch {
-                reason: "numeric proof cache is unavailable",
-            })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == key)
-            && let Some(item) = cache.remove(pos)
-        {
-            let partitions = item.1;
-            cache.push_back(item);
-            return Ok(Some(partitions));
-        }
-        Ok(None)
-    }
-
-    fn put_base_partitions(&self, key: [u8; 32], partitions: usize) -> Result<(), LanceManifestError> {
-        let mut cache = self
-            .base_index_proofs
-            .lock()
-            .map_err(|_| LanceManifestError::ReferenceMismatch {
-                reason: "numeric proof cache is unavailable",
-            })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(pos);
-        } else if cache.len() >= NUMERIC_PROOF_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back((key, partitions));
-        Ok(())
     }
 
     fn session_caches(&self) -> &SharedSessionCaches {
@@ -1473,9 +1447,49 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         self.owner.ann_completions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn ann_proof_keys(&self, current_index: &IndexMetadata) -> ([u8; 32], [u8; 32]) {
+        let proof_digest = |domain: &[u8]| {
+            let mut digest = Sha256::new();
+            digest.update(domain);
+            digest.update(self.owner.resource.storage_bucket_id().as_bytes());
+            digest.update([0]);
+            digest.update(self.owner.resource.incarnation().as_bytes());
+            digest.update(self.owner.resource.table_id().as_str().as_bytes());
+            digest.update([0]);
+            digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
+            digest.update(current_index.uuid.as_bytes());
+            digest
+        };
+        let mut snapshot = proof_digest(b"rustfs.vector.ann-snapshot-proof.v2\0");
+        snapshot.update(self.info.manifest_version.to_be_bytes());
+        snapshot.update(self.info.reference.content_sha256().as_bytes());
+        if let Some(revision) = self.info.reference.body_revision() {
+            snapshot.update(revision.as_uuid().as_bytes());
+        }
+        let snapshot_key = snapshot.finalize().into();
+        let base_index_key = proof_digest(b"rustfs.vector.ann-base-index-proof.v2\0").finalize().into();
+        (snapshot_key, base_index_key)
+    }
+
+    fn record_ann_proof(
+        &self,
+        key: [u8; 32],
+        kind: crate::table_catalog::VectorIndexKind,
+        partitions: Option<usize>,
+        reason: crate::table_catalog::VectorQueryFallbackReason,
+    ) -> Result<dataset::AnnProofResolution, DatasetError> {
+        self.owner.numeric_proofs.snapshot_proofs.put(key, partitions)?;
+        Ok(match partitions {
+            Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
+            None => dataset::AnnProofResolution::Fallback { kind, reason },
+        })
+    }
+
     fn ann_proof_resolution<'a>(&'a self) -> BoxFuture<'a, Result<dataset::AnnProofResolution, DatasetError>> {
         Box::pin(async move {
-            use crate::table_catalog::VectorQueryFallbackReason;
+            use crate::table_catalog::VectorQueryFallbackReason::{
+                DatasetNumericIneligible, IndexUncovered, InvalidIndexPartitions,
+            };
             use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
             let indices = self.dataset.load_indices().await?;
@@ -1497,13 +1511,13 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             if !covers_live || self.dataset.count_rows(None).await? == 0 {
                 return Ok(dataset::AnnProofResolution::Fallback {
                     kind,
-                    reason: VectorQueryFallbackReason::IndexUncovered,
+                    reason: IndexUncovered,
                 });
             }
             if self.descriptor_numeric_eligible == Some(false) {
                 return Ok(dataset::AnnProofResolution::Fallback {
                     kind,
-                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
+                    reason: DatasetNumericIneligible,
                 });
             }
             if self.descriptor_numeric_eligible == Some(true)
@@ -1516,48 +1530,20 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 } else {
                     dataset::AnnProofResolution::Fallback {
                         kind,
-                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
+                        reason: InvalidIndexPartitions,
                     }
                 });
             }
 
-            let snapshot_cache_key: [u8; 32] = {
-                let mut digest = Sha256::new();
-                digest.update(b"rustfs.vector.ann-snapshot-proof.v2\0");
-                digest.update(self.owner.resource.storage_bucket_id().as_bytes());
-                digest.update([0]);
-                digest.update(self.owner.resource.incarnation().as_bytes());
-                digest.update(self.owner.resource.table_id().as_str().as_bytes());
-                digest.update([0]);
-                digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
-                digest.update(current_index.uuid.as_bytes());
-                digest.update(self.info.manifest_version.to_be_bytes());
-                digest.update(self.info.reference.content_sha256().as_bytes());
-                if let Some(revision) = self.info.reference.body_revision() {
-                    digest.update(revision.as_uuid().as_bytes());
-                }
-                digest.finalize().into()
-            };
-            let base_index_key: [u8; 32] = {
-                let mut digest = Sha256::new();
-                digest.update(b"rustfs.vector.ann-base-index-proof.v2\0");
-                digest.update(self.owner.resource.storage_bucket_id().as_bytes());
-                digest.update([0]);
-                digest.update(self.owner.resource.incarnation().as_bytes());
-                digest.update(self.owner.resource.table_id().as_str().as_bytes());
-                digest.update([0]);
-                digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
-                digest.update(current_index.uuid.as_bytes());
-                digest.finalize().into()
-            };
-            if let Some(cached) = self.owner.numeric_proofs.get_entry(&snapshot_cache_key)? {
+            let (snapshot_key, base_index_key) = self.ann_proof_keys(current_index);
+            if let Some(cached) = self.owner.numeric_proofs.snapshot_proofs.get(&snapshot_key)? {
                 return Ok(match cached {
                     Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
                     None => {
-                        let reason = if self.owner.numeric_proofs.get_base_partitions(&base_index_key)? == Some(0) {
-                            VectorQueryFallbackReason::InvalidIndexPartitions
+                        let reason = if self.owner.numeric_proofs.base_index_proofs.get(&base_index_key)? == Some(0) {
+                            InvalidIndexPartitions
                         } else {
-                            VectorQueryFallbackReason::DatasetNumericIneligible
+                            DatasetNumericIneligible
                         };
                         dataset::AnnProofResolution::Fallback { kind, reason }
                     }
@@ -1565,7 +1551,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             }
 
             if self.descriptor_numeric_eligible == Some(true) {
-                let partitions = match self.owner.numeric_proofs.get_base_partitions(&base_index_key)? {
+                let partitions = match self.owner.numeric_proofs.base_index_proofs.get(&base_index_key)? {
                     Some(partitions) => partitions,
                     None => {
                         let native = self
@@ -1573,19 +1559,11 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                             .open_vector_index("vector", &current_index.uuid, &lance_index::metrics::NoOpMetricsCollector)
                             .await?;
                         let partitions = native.total_partitions();
-                        self.owner.numeric_proofs.put_base_partitions(base_index_key, partitions)?;
+                        self.owner.numeric_proofs.base_index_proofs.put(base_index_key, partitions)?;
                         partitions
                     }
                 };
-                let result = (partitions > 0).then_some(partitions);
-                self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(match result {
-                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
-                    None => dataset::AnnProofResolution::Fallback {
-                        kind,
-                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
-                    },
-                });
+                return self.record_ann_proof(snapshot_key, kind, (partitions > 0).then_some(partitions), InvalidIndexPartitions);
             }
 
             if let Some(partitions) = self
@@ -1596,35 +1574,15 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 let eligible = dataset::numeric_eligibility(&self.dataset, &self.info.index, None)
                     .await?
                     .is_some();
-                let result = eligible.then_some(partitions);
-                self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(match result {
-                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
-                    None => dataset::AnnProofResolution::Fallback {
-                        kind,
-                        reason: VectorQueryFallbackReason::DatasetNumericIneligible,
-                    },
-                });
+                return self.record_ann_proof(snapshot_key, kind, eligible.then_some(partitions), DatasetNumericIneligible);
             }
 
-            if let Some(partitions) = self.owner.numeric_proofs.get_base_partitions(&base_index_key)? {
+            if let Some(partitions) = self.owner.numeric_proofs.base_index_proofs.get(&base_index_key)? {
                 if partitions == 0 {
-                    self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
-                    return Ok(dataset::AnnProofResolution::Fallback {
-                        kind,
-                        reason: VectorQueryFallbackReason::InvalidIndexPartitions,
-                    });
+                    return self.record_ann_proof(snapshot_key, kind, None, InvalidIndexPartitions);
                 }
                 let eligible = dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?;
-                let result = eligible.then_some(partitions);
-                self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-                return Ok(match result {
-                    Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
-                    None => dataset::AnnProofResolution::Fallback {
-                        kind,
-                        reason: VectorQueryFallbackReason::DatasetNumericIneligible,
-                    },
-                });
+                return self.record_ann_proof(snapshot_key, kind, eligible.then_some(partitions), DatasetNumericIneligible);
             }
 
             let versions = self.owner.committed_versions_since(None).await?;
@@ -1703,39 +1661,23 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 )
             };
             if !source_eligible {
-                self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
-                return Ok(dataset::AnnProofResolution::Fallback {
-                    kind,
-                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
-                });
+                return self.record_ann_proof(snapshot_key, kind, None, DatasetNumericIneligible);
             }
             let native = self
                 .dataset
                 .open_vector_index("vector", &current_index.uuid, &lance_index::metrics::NoOpMetricsCollector)
                 .await?;
             let partitions = native.total_partitions();
-            self.owner.numeric_proofs.put_base_partitions(base_index_key, partitions)?;
+            self.owner.numeric_proofs.base_index_proofs.put(base_index_key, partitions)?;
             if partitions == 0 {
-                self.owner.numeric_proofs.put_entry(snapshot_cache_key, None)?;
-                return Ok(dataset::AnnProofResolution::Fallback {
-                    kind,
-                    reason: VectorQueryFallbackReason::InvalidIndexPartitions,
-                });
+                return self.record_ann_proof(snapshot_key, kind, None, InvalidIndexPartitions);
             }
             let current_eligible = if check_unindexed {
                 dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?
             } else {
                 true
             };
-            let result = current_eligible.then_some(partitions);
-            self.owner.numeric_proofs.put_entry(snapshot_cache_key, result)?;
-            Ok(match result {
-                Some(partitions) => dataset::AnnProofResolution::Ready { partitions, kind },
-                None => dataset::AnnProofResolution::Fallback {
-                    kind,
-                    reason: VectorQueryFallbackReason::DatasetNumericIneligible,
-                },
-            })
+            self.record_ann_proof(snapshot_key, kind, current_eligible.then_some(partitions), DatasetNumericIneligible)
         })
     }
 
