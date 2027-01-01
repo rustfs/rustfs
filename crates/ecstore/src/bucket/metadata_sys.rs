@@ -2086,6 +2086,74 @@ pub fn update_s3_tagging_config(
     })
 }
 
+/// The time of the stored config if that stays although another site sends `data` with the time `updated_at`.
+///
+/// Two sites can give different edits the same time, see [`super::metadata::local_edit_stamp`]. Each of them then receives the
+/// edit of the other one, so the content decides, by a rule that has the same result on every site.
+fn overruling_config_stamp(
+    metadata: &BucketMetadata,
+    config_file: &str,
+    data: &[u8],
+    updated_at: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    use std::cmp::Ordering;
+
+    let (stored, stored_at) = metadata.replicated_config(config_file)?;
+    let stored_stays = match updated_at.cmp(&stored_at) {
+        // A config that was never set carries the time of the bucket.
+        Ordering::Less => stored_at != metadata.created,
+        Ordering::Equal => replicated_config_rank(config_file, stored) > replicated_config_rank(config_file, data),
+        Ordering::Greater => false,
+    };
+    stored_stays.then_some(stored_at)
+}
+
+/// The order of configs that have the same time. What cannot be read comes first, so that a readable config repairs it, then a
+/// removed config, then the others by their content.
+///
+/// The stored bytes of one edit differ between sites: a policy stays as its author wrote it, but it is parsed on its way to the
+/// peers, and the Swift tags of a bucket stay on their site.
+fn replicated_config_rank(config_file: &str, data: &[u8]) -> (u8, Vec<u8>) {
+    use super::metadata::{
+        BUCKET_POLICY_CONFIG, BUCKET_QUOTA_CONFIG_FILE, BUCKET_SSECONFIG, BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG,
+    };
+    use super::utils::{BucketConfigXml, deserialize, serialize};
+
+    fn xml<T: BucketConfigXml>(data: &[u8]) -> Option<Vec<u8>> {
+        serialize(&deserialize::<T>(data).ok()?).ok()
+    }
+
+    let content = match config_file {
+        _ if data.is_empty() => Some(Vec::new()),
+        BUCKET_POLICY_CONFIG => BucketPolicy::from_stored_json(data)
+            .and_then(|_| serde_json::from_slice(data))
+            .map(|mut document| {
+                BucketPolicy::normalize_cors_actions(&mut document);
+                rustfs_policy::policy::canonical_policy_json(document)
+            })
+            .ok(),
+        BUCKET_QUOTA_CONFIG_FILE => BucketQuota::unmarshal(data).and_then(|quota| quota.marshal_msg()).ok(),
+        BUCKET_TAGGING_CONFIG => deserialize::<Tagging>(data).ok().and_then(|tagging| {
+            let tagging = s3_tagging(tagging);
+            if tagging.tag_set.is_empty() {
+                Some(Vec::new())
+            } else {
+                serialize(&tagging).ok()
+            }
+        }),
+        BUCKET_VERSIONING_CONFIG => xml::<VersioningConfiguration>(data),
+        OBJECT_LOCK_CONFIG => xml::<ObjectLockConfiguration>(data),
+        BUCKET_SSECONFIG => xml::<ServerSideEncryptionConfiguration>(data),
+        BUCKET_CORS_CONFIG => xml::<CORSConfiguration>(data),
+        _ => Some(data.to_vec()),
+    };
+    match content {
+        None => (0, data.to_vec()),
+        Some(content) if content.is_empty() => (1, content),
+        Some(content) => (2, content),
+    }
+}
+
 fn validated_s3_tags(bucket: &str, tagging: Option<Tagging>) -> Result<Vec<Tag>> {
     let tags = tagging.map(|tagging| tagging.tag_set).unwrap_or_default();
     let invalid = |message: &str| Error::InvalidArgument(bucket.to_owned(), String::new(), message.to_owned());
@@ -5304,10 +5372,8 @@ impl BucketMetadataSys {
 
         // The caller judged a replicated edit before it had the lock. A newer
         // edit may have been stored since, and this one must not undo it.
-        // A config that was never set carries the time of the bucket.
-        if let Some(stored) = bm.replicated_config_updated_at(config_file)
-            && stored != bm.created
-            && updated_at.is_some_and(|updated_at| updated_at < stored)
+        if let Some(updated_at) = updated_at
+            && let Some(stored) = overruling_config_stamp(&bm, config_file, &data, updated_at)
         {
             return Ok(stored);
         }
@@ -10434,6 +10500,118 @@ mod tests {
         assert_eq!(stored.tagging_config_updated_at, newer);
         let local = delete_with_sys(sys.clone(), bucket, BUCKET_TAGGING_CONFIG).await;
         assert!(local.expect("local removal") > newer);
+    }
+
+    /// Two sites replace the same setting, and their edits have the same time. Each stores its own edit as it was written and
+    /// then receives the edit of the other one as it was sent. Here two buckets stand in for the two sites.
+    #[tokio::test]
+    async fn replicated_edits_with_the_same_time_leave_the_same_config_on_both_sites() {
+        use crate::bucket::metadata::{BUCKET_QUOTA_CONFIG_FILE, SWIFT_TAGGING_MARKER};
+
+        async fn store(sys: &Arc<RwLock<BucketMetadataSys>>, bucket: &str, config_file: &str, data: &str, at: OffsetDateTime) {
+            let stamp = if data.is_empty() {
+                delete_with_sys_expected(sys.clone(), bucket, config_file, None, Some(at)).await
+            } else {
+                update_with_sys_expected(sys.clone(), bucket, config_file, data.as_bytes().to_vec(), None, Some(at)).await
+            };
+            assert_eq!(stamp.expect("edit should be settled"), at);
+        }
+
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        let sites = ["same-time-first", "same-time-second"];
+        for dir in &dirs {
+            for site in sites {
+                std::fs::create_dir_all(dir.path().join(site)).expect("bucket volume should be created");
+            }
+        }
+        let sys = Arc::new(RwLock::new(BucketMetadataSys::new(ecstore)));
+
+        let policy = |sid: &str| {
+            format!(
+                r#"{{ "Version": "2012-10-17", "Statement": [ {{ "Sid": "{sid}", "Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::same-time/*"] }} ] }}"#
+            )
+        };
+        let parsed = |json: String| serde_json::from_str::<serde_json::Value>(&json).expect("JSON").to_string();
+        let tags = |swift: &str, value: &str| {
+            format!("<Tagging><TagSet>{swift}<Tag><Key>w</Key><Value>{value}</Value></Tag></TagSet></Tagging>")
+        };
+        let swift = format!("<Tag><Key>{SWIFT_TAGGING_MARKER}</Key><Value>1</Value></Tag>");
+        let versioning = |status: &str| format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>");
+        // The config, the edit of each site as stored there, and as sent to the other site. The last column holds what tells the
+        // two edits apart.
+        let cases = [
+            (
+                BUCKET_POLICY_CONFIG,
+                [policy("one"), policy("two")],
+                [parsed(policy("one")), parsed(policy("two"))],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_QUOTA_CONFIG_FILE,
+                [r#"{ "quota": 1001 }"#.to_owned(), r#"{ "quota": 1002 }"#.to_owned()],
+                [r#"{"quota":1001}"#.to_owned(), r#"{"quota":1002}"#.to_owned()],
+                ["1001", "1002"],
+            ),
+            (
+                BUCKET_VERSIONING_CONFIG,
+                [versioning("Enabled"), versioning("Suspended")],
+                [versioning("Enabled"), versioning("Suspended")],
+                ["Enabled", "Suspended"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags("", "one"), tags("", "two")],
+                [tags("", "one"), tags("", "two")],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags(&swift, "one"), tags(&swift, "two")],
+                [tags("", "one"), tags("", "two")],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags("", "one"), String::new()],
+                [tags("", "one"), String::new()],
+                ["one", "two"],
+            ),
+        ];
+        let mut at = OffsetDateTime::now_utc() - Duration::from_secs(60);
+        for (config_file, own, sent, marks) in cases {
+            at += Duration::from_secs(1);
+            for (site, (edit, received)) in sites.iter().zip(own.iter().zip(sent.iter().rev())) {
+                store(&sys, site, config_file, edit, at).await;
+                store(&sys, site, config_file, received, at).await;
+            }
+            let metadata_sys = sys.read().await.clone();
+            let mut kept = Vec::new();
+            for site in sites {
+                let metadata = metadata_sys.get_config_from_disk(site).await.expect("reload from disk");
+                let (data, stored_at) = metadata.replicated_config(config_file).expect("replicated config");
+                assert_eq!(stored_at, at, "{config_file} {marks:?}");
+                let data = String::from_utf8_lossy(data).into_owned();
+                kept.push(marks.map(|mark| data.contains(mark)));
+            }
+            assert_eq!(kept[0], kept[1], "{config_file}: the sites disagree about {marks:?}");
+            assert_eq!(kept[0].iter().filter(|held| **held).count(), 1, "{config_file} {marks:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_never_wins_over_one_with_the_same_time() {
+        for (config_file, unreadable, readable) in [
+            (BUCKET_POLICY_CONFIG, "~", r#"{"Version":"2012-10-17","Statement":[]}"#),
+            (
+                BUCKET_TAGGING_CONFIG,
+                "~",
+                "<Tagging><TagSet><Tag><Key>w</Key><Value>a</Value></Tag></TagSet></Tagging>",
+            ),
+        ] {
+            let [unreadable, removed, readable] =
+                [unreadable, "", readable].map(|data| replicated_config_rank(config_file, data.as_bytes()));
+            assert!(unreadable < removed && removed < readable, "{config_file}");
+        }
     }
 
     /// The load and the persisted write share one write guard, so concurrent
