@@ -940,20 +940,38 @@ fn require_site_replicator_on_peer_bucket_ops(
 /// Refuses a bucket operation that can delete when its sender has left the group. The credentials do not
 /// tell: a removal keeps the shared service account. A sender of an older version names no origin and is
 /// served as before.
+///
+/// So is an unknown sender while another member is stored under a placeholder, because the two can be the
+/// same site.
 fn require_destructive_bucket_op_from_member(
     state: &SiteReplicationState,
     operation: &str,
     origin: Option<&str>,
 ) -> S3Result<()> {
-    if rustfs_site_replication::bucket_operation_is_destructive(operation)
-        && origin.is_some_and(|origin| !state.peers.contains_key(origin))
+    if !rustfs_site_replication::bucket_operation_is_destructive(operation)
+        || origin.is_none_or(|origin| state.peers.contains_key(origin))
     {
-        return Err(s3_error!(
-            InvalidRequest,
-            "the site that deleted the bucket is not a member of this site replication group"
-        ));
+        return Ok(());
     }
-    Ok(())
+    let local_id = current_local_runtime_peer(state).deployment_id;
+    if state
+        .peers
+        .keys()
+        .any(|id| *id != local_id && is_placeholder_deployment_id(id))
+    {
+        return Ok(());
+    }
+    Err(s3_error!(
+        InvalidRequest,
+        "the site that deleted the bucket is not a member of this site replication group"
+    ))
+}
+
+/// Whether `id` was made by [`deployment_id_for_endpoint`]. Sites that an early version joined can list a
+/// peer like this until the next add or edit. Comparing the id with the endpoint is not enough, because an
+/// edit of the endpoint keeps the id. The id of a site itself is random.
+fn is_placeholder_deployment_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|id| id.get_version() == Some(uuid::Version::Sha1))
 }
 
 fn go_gob_site_netperf_response(value: &SiteNetPerfNodeResult) -> AdminResponse {
@@ -9771,6 +9789,20 @@ impl Operation for SRPeerRemoveHandler {
             .and_then(|stamp| stamp.parse::<i128>().ok())
             .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
+        // The fence can outlast the wait of the sender, and the removal would end with the connection. While a
+        // site that does not answer slows down every bucket change here, each attempt could end like that.
+        tokio::spawn(Self::remove(remove_req, remove_id_valid, remove_at))
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("the removal stopped: {err}")))?
+    }
+}
+
+impl SRPeerRemoveHandler {
+    async fn remove(
+        remove_req: SRRemoveReq,
+        remove_id_valid: bool,
+        remove_at: Option<OffsetDateTime>,
+    ) -> S3Result<AdminResponse> {
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let bucket_mutations = acquire_bucket_mutation_fence().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
