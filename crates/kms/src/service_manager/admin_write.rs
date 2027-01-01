@@ -159,10 +159,27 @@ impl KmsAdminWriteGuard<'_> {
         edit: KeyStateEdit,
         context: &OperationContext,
     ) -> Result<Option<KeyMetadata>> {
+        if self.admin_snapshot(false).backend != Some(KmsBackend::Local) {
+            return Err(KmsError::unsupported_capability("non-local", "conditional key state changes"));
+        }
+        Ok(self
+            .update_key_state_if_current(key_id, expected, edit, context)
+            .await?
+            .map(|v| v.metadata))
+    }
+
+    /// Keep service configuration stable through the provider's atomic revision check.
+    pub async fn update_key_state_if_current(
+        &mut self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+        context: &OperationContext,
+    ) -> Result<Option<crate::types::ObservedKey>> {
         let state = self.owner.state.load_full();
         running(&state)?
             .manager
-            .update_local_key_state(key_id, expected, edit, context)
+            .update_key_state_if_current(key_id, expected, edit, context)
             .await
     }
 

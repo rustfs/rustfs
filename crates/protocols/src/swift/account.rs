@@ -16,8 +16,9 @@
 
 use super::metadata_update::{ACCOUNT_META_TAG_PREFIX, MetadataUpdate};
 use super::storage_api::account::{BucketOperations, MakeBucketOptions};
+use super::storage_api::require_object_store;
 use super::{SwiftError, SwiftResult};
-use super::{get_swift_bucket_metadata, resolve_swift_object_store_handle, update_swift_bucket_tagging};
+use super::{get_swift_bucket_metadata, update_swift_bucket_tagging};
 use rustfs_credentials::Credentials;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -186,9 +187,7 @@ pub async fn update_account_metadata(
 
     let bucket_name = get_account_metadata_bucket_name(account);
 
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Create bucket if it doesn't exist
     let bucket_exists = get_swift_bucket_metadata(&bucket_name).await.is_ok();

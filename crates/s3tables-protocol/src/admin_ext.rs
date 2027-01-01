@@ -60,6 +60,10 @@ pub struct TableBucketResponse {
     pub credential_scope_prefix: String,
     #[serde(rename = "catalog-entry-present")]
     pub catalog_entry_present: bool,
+    /// The marker protects the bucket, but its catalog stays unusable until every node has
+    /// finished the writes it admitted before the marker.
+    #[serde(rename = "enablement-pending")]
+    pub enablement_pending: bool,
     pub properties: BTreeMap<String, String>,
 }
 

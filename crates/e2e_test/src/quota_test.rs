@@ -12,24 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestEnvironment, admin_request, awscurl_delete, awscurl_get, awscurl_post, awscurl_put, init_logging};
+use crate::common::{RustFSTestEnvironment, admin_request, init_logging};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use http::{Method, StatusCode};
 use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, info};
 
-/// A successful reporting response can still have unknown scanner usage.
+fn quota_bytes(value: &serde_json::Value) -> std::io::Result<u64> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "quota byte count is not an unsigned decimal string");
+    let text = value.as_str().ok_or_else(invalid)?;
+    text.parse::<u64>().ok().filter(|n| n.to_string() == text).ok_or_else(invalid)
+}
+
+/// An unmeasured scanner snapshot does not imply an empty bucket.
 fn reported_quota_usage(response: &serde_json::Value) -> std::io::Result<Option<u64>> {
-    let value = response
-        .get("current_usage")
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "quota response is missing current_usage"))?;
-    if value.is_null() {
-        return Ok(None);
+    match (response["usageState"].as_str(), response.get("usedBytes")) {
+        (Some("UNKNOWN"), None) => Ok(None),
+        (Some("MEASURED"), Some(size)) => quota_bytes(size).map(Some),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent quota usage")),
     }
-    value.as_u64().map(Some).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "quota current_usage is not an unsigned integer or null")
-    })
 }
 
 /// Test environment setup for quota tests
@@ -81,26 +83,43 @@ impl QuotaTestEnv {
     }
 
     pub async fn get_bucket_quota(&self) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/quota/{}", self.management_url, self.bucket_name);
-        let response = awscurl_get(&url, &self.env.access_key, &self.env.secret_key).await?;
-
-        if response.contains("error") {
-            Err(format!("Failed to get quota: {}", response).into())
-        } else {
-            let quota_info: serde_json::Value = serde_json::from_str(&response)?;
-            Ok(quota_info.get("quota").and_then(|v| v.as_u64()))
+        let config = self.config(&self.bucket_name).await?;
+        match (config["mode"].as_str(), config.get("limitBytes")) {
+            (Some("UNLIMITED"), None) => Ok(None),
+            (Some("HARD"), Some(value)) => Ok(Some(quota_bytes(value)?)),
+            _ => Err("invalid quota configuration".into()),
         }
     }
 
-    pub async fn clear_bucket_quota(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/quota/{}", self.management_url, self.bucket_name);
-        let response = awscurl_delete(&url, &self.env.access_key, &self.env.secret_key).await?;
-
-        if response.contains("error") {
-            Err(format!("Failed to clear quota: {}", response).into())
-        } else {
-            Ok(())
+    async fn config(&self, bucket: &str) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = format!("/rustfs/admin/v5/buckets/{bucket}/quota?view=CONFIG");
+        let (status, body) =
+            admin_request(&self.management_url, Method::GET, &path, None, &self.env.access_key, &self.env.secret_key).await?;
+        if status != StatusCode::OK {
+            return Err(format!("quota config read failed: {status} {body}").into());
         }
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        if value["name"] != format!("buckets/{bucket}/quota") || value["etag"].as_str().is_none_or(str::is_empty) {
+            return Err("missing quota identity or revision".into());
+        }
+        Ok(value)
+    }
+
+    pub async fn clear_bucket_quota(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.config(&self.bucket_name).await?;
+        let (status, response) = admin_request(
+            &self.management_url,
+            Method::POST,
+            &format!("/rustfs/admin/v5/buckets/{}/quota:clear", self.bucket_name),
+            Some(serde_json::json!({"etag":config["etag"]}).to_string()),
+            &self.env.access_key,
+            &self.env.secret_key,
+        )
+        .await?;
+        if status != StatusCode::OK {
+            return Err(format!("quota clear failed: {status} {response}").into());
+        }
+        Ok(())
     }
 
     async fn wait_for_usage_response(
@@ -145,8 +164,13 @@ impl QuotaTestEnv {
         bucket: &str,
         expected_usage: u64,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.wait_for_usage_response(Method::GET, &format!("/rustfs/admin/v3/quota-stats/{bucket}"), None, expected_usage)
-            .await
+        self.wait_for_usage_response(
+            Method::GET,
+            &format!("/rustfs/admin/v5/buckets/{bucket}/quotaStats"),
+            None,
+            expected_usage,
+        )
+        .await
     }
 
     async fn wait_for_bucket_quota_check(
@@ -155,17 +179,30 @@ impl QuotaTestEnv {
         operation_size: u64,
         expected_usage: u64,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let check_request = serde_json::json!({
-            "operation_type": operation_type,
-            "operation_size": operation_size
-        });
-        self.wait_for_usage_response(
+        self.wait_for_bucket_quota_stats(&self.bucket_name, expected_usage).await?;
+        // The projection takes growth in bytes. A deletion requires no new space.
+        let growth = match operation_type {
+            "DELETE" => 0,
+            "PUT" => operation_size,
+            _ => return Err("unsupported quota operation".into()),
+        };
+        let (status, body) = admin_request(
+            &self.management_url,
             Method::POST,
-            &format!("/rustfs/admin/v3/quota-check/{}", self.bucket_name),
-            Some(check_request.to_string()),
-            expected_usage,
+            &format!("/rustfs/admin/v5/buckets/{}/quota:check", self.bucket_name),
+            Some(serde_json::json!({"operationSize":growth.to_string()}).to_string()),
+            &self.env.access_key,
+            &self.env.secret_key,
         )
-        .await
+        .await?;
+        if status != StatusCode::OK {
+            return Err(format!("quota check failed: {status} {body}").into());
+        }
+        let check: serde_json::Value = serde_json::from_str(&body)?;
+        if check["reason"] == "USAGE_UNKNOWN" || check["allowed"].as_bool().is_none() {
+            return Err("quota projection did not report a measured decision".into());
+        }
+        Ok(check)
     }
 
     pub async fn upload_object(&self, key: &str, size_bytes: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -205,17 +242,20 @@ impl QuotaTestEnv {
         bucket: &str,
         quota_bytes: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let quota_path = format!("/rustfs/admin/v3/quota/{bucket}");
+        let quota_path = format!(
+            "/rustfs/admin/v5/buckets/{bucket}/quota?updateMask=limitBytes&requestId={}",
+            uuid::Uuid::new_v4()
+        );
+        let config = self.config(bucket).await?;
         let quota_config = serde_json::json!({
-            "quota": quota_bytes,
-            "quota_type": "HARD"
+            "name":config["name"], "etag":config["etag"], "limitBytes":quota_bytes.to_string()
         })
         .to_string();
         let readiness = async {
             loop {
                 let (status, response) = admin_request(
                     &self.management_url,
-                    Method::PUT,
+                    Method::PATCH,
                     &quota_path,
                     Some(quota_config.clone()),
                     &self.env.access_key,
@@ -272,11 +312,11 @@ mod usage_response_tests {
     #[test]
     fn unknown_usage_is_not_zero() {
         assert_eq!(
-            reported_quota_usage(&serde_json::json!({"current_usage": null})).expect("valid unknown usage"),
+            reported_quota_usage(&serde_json::json!({"usageState":"UNKNOWN"})).expect("valid unknown usage"),
             None
         );
         assert_eq!(
-            reported_quota_usage(&serde_json::json!({"current_usage": 0})).expect("known zero usage"),
+            reported_quota_usage(&serde_json::json!({"usageState":"MEASURED","usedBytes":"0"})).expect("known zero usage"),
             Some(0)
         );
     }
@@ -285,10 +325,14 @@ mod usage_response_tests {
     fn missing_or_invalid_usage_is_not_readiness() {
         for response in [
             serde_json::json!({}),
-            serde_json::json!({"current_usage": -1}),
-            serde_json::json!({"current_usage": "0"}),
-            serde_json::json!({"current_usage": 1.5}),
-            serde_json::json!({"current_usage": false}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes": -1}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes":0}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes": 1.5}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes": false}),
+            serde_json::json!({"usageState":"UNKNOWN","usedBytes":"0"}),
+            serde_json::json!({"usageState":"MEASURED"}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes":"-1"}),
+            serde_json::json!({"usageState":"MEASURED","usedBytes":"00"}),
         ] {
             let error = reported_quota_usage(&response).expect_err("malformed usage must fail");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -342,13 +386,13 @@ mod usage_response_tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (env, mut tasks) = mock_environment(vec![
             (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-            (StatusCode::OK, r#"{"current_usage":null}"#),
-            (StatusCode::OK, r#"{"current_usage":1}"#),
-            (StatusCode::OK, r#"{"current_usage":0,"allowed":false}"#),
+            (StatusCode::OK, r#"{"usageState":"UNKNOWN"}"#),
+            (StatusCode::OK, r#"{"usageState":"MEASURED","usedBytes":"1"}"#),
+            (StatusCode::OK, r#"{"usageState":"MEASURED","usedBytes":"0","allowed":false}"#),
         ])
         .await?;
         let response = env.wait_for_usage_response(Method::GET, "/reporting", None, 0).await?;
-        assert_eq!(response["current_usage"], 0);
+        assert_eq!(response["usedBytes"], "0");
         assert_eq!(response["allowed"], false, "readiness must not select a desired admission outcome");
         timeout(Duration::from_secs(1), tasks.join_next())
             .await?
@@ -359,12 +403,13 @@ mod usage_response_tests {
 
     #[tokio::test]
     async fn reporting_rejects_malformed_success_instead_of_retrying() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (env, mut tasks) = mock_environment(vec![(StatusCode::OK, r#"{"current_usage":"unknown"}"#)]).await?;
+        let (env, mut tasks) =
+            mock_environment(vec![(StatusCode::OK, r#"{"usageState":"MEASURED","usedBytes":"unknown"}"#)]).await?;
         let error = env
             .wait_for_usage_response(Method::GET, "/reporting", None, 0)
             .await
             .expect_err("malformed usage must fail");
-        assert!(error.to_string().contains("not an unsigned integer or null"));
+        assert!(error.to_string().contains("not an unsigned decimal string"));
         timeout(Duration::from_secs(1), tasks.join_next())
             .await?
             .expect("reporting mock task")
@@ -394,10 +439,8 @@ mod integration_tests {
 
     fn assert_error_response(status: StatusCode, body: &str, expected_status: StatusCode, expected_code: &str) {
         assert_eq!(status, expected_status, "unexpected error status: {status} {body}");
-        assert!(
-            body.contains(&format!("<Code>{expected_code}</Code>")),
-            "expected {expected_code}, got: {body}"
-        );
+        let error: serde_json::Value = serde_json::from_str(body).expect("V5 error envelope");
+        assert_eq!(error["error"]["status"], expected_code, "{body}");
     }
 
     fn assert_quota_rejection<E>(status: Option<u16>, service_error: Option<&E>, error: &impl std::fmt::Debug)
@@ -792,12 +835,13 @@ mod integration_tests {
         // Get detailed quota statistics
         let stats = env.wait_for_bucket_quota_stats(&env.bucket_name, (1024 + 512) * 1024).await?;
 
-        assert_eq!(stats.get("bucket").unwrap().as_str().unwrap(), env.bucket_name);
-        assert_eq!(stats.get("quota_limit").unwrap().as_u64().unwrap(), 2 * 1024 * 1024);
-        assert_eq!(stats.get("current_usage").unwrap().as_u64().unwrap(), (1024 + 512) * 1024);
-        assert_eq!(stats.get("remaining_quota").unwrap().as_u64().unwrap(), 512 * 1024);
-
-        let usage_percentage = stats.get("usage_percentage").unwrap().as_f64().unwrap();
+        assert_eq!(stats["name"], format!("buckets/{}/quotaStats", env.bucket_name));
+        let limit = quota_bytes(&stats["limitBytes"])?;
+        let used = quota_bytes(&stats["usedBytes"])?;
+        assert_eq!(limit, 2 * 1024 * 1024);
+        assert_eq!(used, (1024 + 512) * 1024);
+        assert_eq!(limit - used, 512 * 1024);
+        let usage_percentage = f64::from(u32::try_from(used)?) * 100.0 / f64::from(u32::try_from(limit)?);
         assert!((usage_percentage - 75.0).abs() < 0.1);
 
         env.cleanup_bucket().await?;
@@ -821,13 +865,13 @@ mod integration_tests {
         // Check if we can upload another 512KB (should succeed, exactly fill quota)
         let check_result = env.wait_for_bucket_quota_check("PUT", 512 * 1024, 512 * 1024).await?;
         assert!(check_result.get("allowed").unwrap().as_bool().unwrap());
-        assert_eq!(check_result.get("remaining_quota").unwrap().as_u64().unwrap(), 0);
+        assert_eq!(quota_bytes(&check_result["availableBytes"])?, 0);
 
-        // Note: we haven't actually uploaded the second file yet, so current_usage is still 512KB
+        // Note: we haven't actually uploaded the second file yet, so usage is still 512KB
         // Check if we can upload 1KB (should succeed - we haven't used the full quota yet)
         let check_result = env.wait_for_bucket_quota_check("PUT", 1024, 512 * 1024).await?;
         assert!(check_result.get("allowed").unwrap().as_bool().unwrap());
-        assert_eq!(check_result.get("remaining_quota").unwrap().as_u64().unwrap(), 523264); // 511 * 1024
+        assert_eq!(quota_bytes(&check_result["availableBytes"])?, 523264); // 511 * 1024
 
         // Check if we can upload 600KB (should fail - would exceed quota)
         let check_result = env.wait_for_bucket_quota_check("PUT", 600 * 1024, 512 * 1024).await?;
@@ -869,8 +913,8 @@ mod integration_tests {
         let stats1 = env.wait_for_bucket_quota_stats(&bucket1, 1024 * 1024).await?;
         let stats2 = env.wait_for_bucket_quota_stats(&bucket2, (1024 + 512) * 1024).await?;
 
-        assert_eq!(stats1.get("current_usage").unwrap().as_u64().unwrap(), 1024 * 1024);
-        assert_eq!(stats2.get("current_usage").unwrap().as_u64().unwrap(), (1024 + 512) * 1024);
+        assert_eq!(quota_bytes(&stats1["usedBytes"])?, 1024 * 1024);
+        assert_eq!(quota_bytes(&stats2["usedBytes"])?, (1024 + 512) * 1024);
 
         // Clean up
         env.env.delete_test_bucket(&bucket1).await?;
@@ -886,78 +930,64 @@ mod integration_tests {
 
         env.create_bucket().await?;
 
-        let quota_path = format!("/rustfs/admin/v3/quota/{}", env.bucket_name);
-
-        let valid_config = serde_json::json!({"quota": 1024, "quota_type": "HARD"}).to_string();
+        let path = format!("/rustfs/admin/v5/buckets/{}/quota?updateMask=limitBytes", env.bucket_name);
+        let config = env.config(&env.bucket_name).await?;
+        let update = serde_json::json!({"name":config["name"],"etag":config["etag"],"limitBytes":"1024"}).to_string();
         let (status, body) = admin_request(
             &env.env.url,
-            Method::PUT,
-            &quota_path,
-            Some(valid_config.clone()),
+            Method::PATCH,
+            &path,
+            Some(update.clone()),
             &env.env.access_key,
             &env.env.secret_key,
         )
         .await?;
         assert_eq!(status, StatusCode::NOT_FOUND, "quota write on the data listener: {body}");
         assert!(!body.contains("<html"), "data listener returned Console HTML");
-
+        assert_eq!(env.get_bucket_quota().await?, None, "wrong-port write changed quota state");
         let (status, body) = admin_request(
             &env.management_url,
-            Method::GET,
-            &quota_path,
-            None,
-            &env.env.access_key,
-            &env.env.secret_key,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let response: serde_json::Value = serde_json::from_str(&body)?;
-        assert_eq!(
-            response.get("quota"),
-            Some(&serde_json::Value::Null),
-            "wrong-port write changed quota state"
-        );
-
-        let (status, body) = admin_request(
-            &env.management_url,
-            Method::PUT,
-            &quota_path,
-            Some(valid_config),
+            Method::PATCH,
+            &path,
+            Some(update.clone()),
             &env.env.access_key,
             &env.env.secret_key,
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "quota write on the management listener: {body}");
-
-        // Test invalid quota type
-
-        let invalid_config = serde_json::json!({
-            "quota": 1024,
-            "quota_type": "SOFT"  // Invalid type
-        });
-
+        assert_eq!(env.get_bucket_quota().await?, Some(1024));
         let (status, body) = admin_request(
             &env.management_url,
-            Method::PUT,
-            &quota_path,
-            Some(invalid_config.to_string()),
+            Method::PATCH,
+            &path,
+            Some(update),
             &env.env.access_key,
             &env.env.secret_key,
         )
         .await?;
-        assert_error_response(status, &body, StatusCode::BAD_REQUEST, "InvalidArgument");
-
-        // Test operations on non-existent bucket
+        assert_error_response(status, &body, StatusCode::CONFLICT, "ABORTED");
+        let mut invalid = env.config(&env.bucket_name).await?;
+        invalid["mode"] = serde_json::json!("SOFT");
+        let (status, body) = admin_request(
+            &env.management_url,
+            Method::PATCH,
+            &path,
+            Some(invalid.to_string()),
+            &env.env.access_key,
+            &env.env.secret_key,
+        )
+        .await?;
+        assert_error_response(status, &body, StatusCode::BAD_REQUEST, "INVALID_ARGUMENT");
         let (status, body) = admin_request(
             &env.management_url,
             Method::GET,
-            "/rustfs/admin/v3/quota/non-existent-bucket",
+            "/rustfs/admin/v5/buckets/non-existent-bucket/quota",
             None,
             &env.env.access_key,
             &env.env.secret_key,
         )
         .await?;
-        assert_error_response(status, &body, StatusCode::NOT_FOUND, "NoSuchBucket");
+        assert_error_response(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND");
 
         env.cleanup_bucket().await?;
 
@@ -971,55 +1001,29 @@ mod integration_tests {
 
         env.create_bucket().await?;
 
-        // Test 1: GET quota for bucket without quota config
-        let url = format!("{}/rustfs/admin/v3/quota/{}", env.management_url, env.bucket_name);
-        let response = awscurl_get(&url, &env.env.access_key, &env.env.secret_key).await?;
-        assert!(response.contains("quota") && response.contains("null"));
-
-        // Test 2: PUT quota - valid config
+        assert_eq!(env.get_bucket_quota().await?, None);
         env.set_bucket_quota(1048576).await?;
-
-        // Test 3: GET quota after setting
-        let response = awscurl_get(&url, &env.env.access_key, &env.env.secret_key).await?;
-        assert!(response.contains("1048576"));
-
-        // Test 4: GET quota stats
-        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.management_url, env.bucket_name);
-        let response = awscurl_get(&stats_url, &env.env.access_key, &env.env.secret_key).await?;
-        assert!(response.contains("quota_limit") && response.contains("current_usage"));
-
-        // Test 5: POST quota check
-        let check_url = format!("{}/rustfs/admin/v3/quota-check/{}", env.management_url, env.bucket_name);
-        let check_request = serde_json::json!({
-            "operation_type": "PUT",
-            "operation_size": 1024
-        });
-        let response = awscurl_post(&check_url, &check_request.to_string(), &env.env.access_key, &env.env.secret_key).await?;
-        assert!(response.contains("allowed"));
-
-        // Test 6: DELETE quota
-        let response = awscurl_delete(&url, &env.env.access_key, &env.env.secret_key).await?;
-        assert!(!response.contains("error"));
-
-        // Test 7: GET quota after deletion
-        let response = awscurl_get(&url, &env.env.access_key, &env.env.secret_key).await?;
-        assert!(response.contains("quota") && response.contains("null"));
-
-        // Test 8: Invalid quota type
-        let invalid_config = serde_json::json!({
-            "quota": 1024,
-            "quota_type": "SOFT"
-        });
+        assert_eq!(env.get_bucket_quota().await?, Some(1048576));
+        env.upload_object("projection", 1024).await?;
+        let stats = env.wait_for_bucket_quota_stats(&env.bucket_name, 1024).await?;
+        assert_eq!(stats["limitBytes"], "1048576");
+        let check = env.wait_for_bucket_quota_check("PUT", 1024, 1024).await?;
+        assert_eq!(check["allowed"], true);
+        assert_eq!(check["availableBytes"], "1046528");
+        env.clear_bucket_quota().await?;
+        assert_eq!(env.get_bucket_quota().await?, None);
+        let config = env.config(&env.bucket_name).await?;
+        let invalid = serde_json::json!({"name":config["name"],"etag":config["etag"],"limitBytes":"1024","mode":"SOFT"});
         let (status, body) = admin_request(
             &env.management_url,
-            Method::PUT,
-            &format!("/rustfs/admin/v3/quota/{}", env.bucket_name),
-            Some(invalid_config.to_string()),
+            Method::PATCH,
+            &format!("/rustfs/admin/v5/buckets/{}/quota?updateMask=limitBytes", env.bucket_name),
+            Some(invalid.to_string()),
             &env.env.access_key,
             &env.env.secret_key,
         )
         .await?;
-        assert_error_response(status, &body, StatusCode::BAD_REQUEST, "InvalidArgument");
+        assert_error_response(status, &body, StatusCode::BAD_REQUEST, "INVALID_ARGUMENT");
 
         env.cleanup_bucket().await?;
 
@@ -1039,45 +1043,38 @@ mod integration_tests {
         // Create a normal user via admin API
         let normal_ak = "normaluser";
         let normal_sk = "normaluser123";
-        let add_user_url = format!("{}/rustfs/admin/v3/add-user?accessKey={}", env.management_url, normal_ak);
-        let user_body = serde_json::json!({ "secretKey": normal_sk, "status": "enabled" }).to_string();
-        awscurl_put(&add_user_url, &user_body, &env.env.access_key, &env.env.secret_key).await?;
-
-        // Attach `readwrite` policy to the normal user
-        let policy_url = format!(
-            "{}/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup={}&isGroup=false",
-            env.management_url, normal_ak
-        );
-        awscurl_put(&policy_url, "", &env.env.access_key, &env.env.secret_key).await?;
-
-        // Normal user reads quota — should succeed
-        let get_url = format!("{}/rustfs/admin/v3/quota/{}", env.management_url, env.bucket_name);
-        let resp = awscurl_get(&get_url, normal_ak, normal_sk).await?;
-        let quota_info: serde_json::Value = serde_json::from_str(&resp)?;
-        assert_eq!(quota_info.get("quota").and_then(|v| v.as_u64()), Some(1024 * 1024));
-
-        // Normal user reads quota stats — should succeed
-        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.management_url, env.bucket_name);
-        let resp = awscurl_get(&stats_url, normal_ak, normal_sk).await?;
-        assert!(resp.contains("quota_limit"));
-
-        // Normal user sets quota — should be denied
-        let quota_path = format!("/rustfs/admin/v3/quota/{}", env.bucket_name);
         let (status, body) = admin_request(
             &env.management_url,
-            Method::PUT,
-            &quota_path,
-            Some(serde_json::json!({"quota": 2048, "quota_type": "HARD"}).to_string()),
-            normal_ak,
-            normal_sk,
+            Method::POST,
+            &format!("/rustfs/admin/v5/users?userId={normal_ak}"),
+            Some(serde_json::json!({"secretKey":normal_sk}).to_string()),
+            &env.env.access_key,
+            &env.env.secret_key,
         )
         .await?;
-        assert_error_response(status, &body, StatusCode::FORBIDDEN, "AccessDenied");
-
-        // Normal user clears quota — should be denied
-        let (status, body) = admin_request(&env.management_url, Method::DELETE, &quota_path, None, normal_ak, normal_sk).await?;
-        assert_error_response(status, &body, StatusCode::FORBIDDEN, "AccessDenied");
-
+        assert_eq!(status, StatusCode::OK, "{body}");
+        crate::common::set_user_policies(&env.env, normal_ak, &["readwrite"]).await?;
+        let path = format!("/rustfs/admin/v5/buckets/{}/quota", env.bucket_name);
+        for read in [&path, &format!("{path}Stats")] {
+            let (status, body) = admin_request(&env.management_url, Method::GET, read, None, normal_ak, normal_sk).await?;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let info: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(quota_bytes(&info["limitBytes"])?, 1024 * 1024);
+        }
+        let config = env.config(&env.bucket_name).await?;
+        for (method, url, payload) in [
+            (
+                Method::PATCH,
+                format!("{path}?updateMask=limitBytes"),
+                serde_json::json!({"name":config["name"],"etag":config["etag"],"limitBytes":"2048"}),
+            ),
+            (Method::POST, format!("{path}:clear"), serde_json::json!({"etag":config["etag"]})),
+        ] {
+            let (status, body) =
+                admin_request(&env.management_url, method, &url, Some(payload.to_string()), normal_ak, normal_sk).await?;
+            assert_error_response(status, &body, StatusCode::FORBIDDEN, "PERMISSION_DENIED");
+        }
+        assert_eq!(env.get_bucket_quota().await?, Some(1024 * 1024));
         env.cleanup_bucket().await?;
         Ok(())
     }

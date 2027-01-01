@@ -2881,62 +2881,30 @@ impl NotificationSys {
             .cloned()
     }
 
-    pub fn delete_policy<'a>(&'a self, policy_name: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+    // Keep one outcome per configured slot, including peers without a client.
+    fn notify_peers<'a>(
+        &'a self,
+        notify: impl Fn(&'a PeerRestClient) -> BoxFuture<'a, Result<()>> + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
         Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let policy = policy_name.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.delete_policy(&policy).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
+            let notify = &notify;
+            join_all(self.peer_clients.iter().map(|client| async move {
+                let Some(client) = client else {
+                    return unreachable_notification_peer_err();
+                };
+                let result = notify(client).await;
+                notification_peer_result(client.host.to_string(), result)
+            }))
+            .await
         })
     }
 
+    pub fn delete_policy<'a>(&'a self, policy_name: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        self.notify_peers(move |client| client.delete_policy(policy_name))
+    }
+
     pub fn load_policy<'a>(&'a self, policy_name: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let policy = policy_name.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.load_policy(&policy).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.load_policy(policy_name))
     }
 
     pub fn load_policy_mapping<'a>(
@@ -2945,106 +2913,30 @@ impl NotificationSys {
         user_type: u64,
         is_group: bool,
     ) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let uog = user_or_group.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.load_policy_mapping(&uog, user_type, is_group).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.load_policy_mapping(user_or_group, user_type, is_group))
     }
 
     pub fn delete_user<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let ak = access_key.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.delete_user(&ak).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.delete_user(access_key))
     }
 
     fn signal_dynamic_config<'a>(&'a self, sub_sys: &'a str, dry_run: bool) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let sub_sys = sub_sys.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client
-                            .signal_service(
-                                crate::cluster::rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC,
-                                &sub_sys,
-                                dry_run,
-                                SystemTime::UNIX_EPOCH,
-                            )
-                            .await
-                        {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
+        self.notify_peers(move |client| {
+            client.signal_service(
+                crate::cluster::rpc::SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                sub_sys,
+                dry_run,
+                SystemTime::UNIX_EPOCH,
+            )
         })
     }
 
     pub fn preflight_dynamic_config<'a>(&'a self, sub_sys: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move { self.signal_dynamic_config(sub_sys, true).await })
+        self.signal_dynamic_config(sub_sys, true)
     }
 
     pub fn reload_dynamic_config<'a>(&'a self, sub_sys: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move { self.signal_dynamic_config(sub_sys, false).await })
+        self.signal_dynamic_config(sub_sys, false)
     }
 
     /// Ask every peer to re-read the cluster-persisted KMS configuration.
@@ -3053,7 +2945,7 @@ impl NotificationSys {
     /// peer that fails is reported rather than rolled back. Peers built before
     /// the KMS subsystem existed reject the signal with an explicit error.
     pub fn reload_kms_config(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
-        Box::pin(async move { self.reload_dynamic_config(crate::cluster::rpc::KMS_SIGNAL_SUBSYSTEM).await })
+        self.reload_dynamic_config(crate::cluster::rpc::KMS_SIGNAL_SUBSYSTEM)
     }
 
     /// Coordinate cooperative scanner leader yield (`acquire` or `release`) across
@@ -3136,33 +3028,8 @@ impl NotificationSys {
     }
 
     pub fn refresh_config_snapshot(&self) -> BoxFuture<'_, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client
-                            .signal_service(crate::cluster::rpc::SERVICE_SIGNAL_REFRESH_CONFIG, "", false, SystemTime::UNIX_EPOCH)
-                            .await
-                        {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
+        self.notify_peers(|client| {
+            client.signal_service(crate::cluster::rpc::SERVICE_SIGNAL_REFRESH_CONFIG, "", false, SystemTime::UNIX_EPOCH)
         })
     }
 
@@ -3441,119 +3308,19 @@ impl NotificationSys {
     }
 
     pub fn load_user<'a>(&'a self, access_key: &'a str, temp: bool) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let ak = access_key.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.load_user(&ak, temp).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.load_user(access_key, temp))
     }
 
     pub fn load_group<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let gname = group.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.load_group(&gname).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.load_group(group))
     }
 
     pub fn delete_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let ak = access_key.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.delete_service_account(&ak).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.delete_service_account(access_key))
     }
 
     pub fn load_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let ak = access_key.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.load_service_account(&ak).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.load_service_account(access_key))
     }
 
     pub fn reload_pool_meta(&self) -> BoxFuture<'_, Result<()>> {
@@ -3947,223 +3714,68 @@ impl NotificationSys {
     }
 
     pub fn delete_bucket_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let b = bucket.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.delete_bucket_metadata(&b).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.notify_peers(move |client| client.delete_bucket_metadata(bucket))
     }
 
     pub fn start_profiling<'a>(&'a self, profiler: &'a str) -> BoxFuture<'a, Vec<NotificationPeerErr>> {
+        self.notify_peers(move |client| client.start_profiling(profiler))
+    }
+
+    // System probes use a default sample for both missing and failed peers.
+    fn collect_peer_info<'a, T: Default + Send + 'a>(
+        &'a self,
+        fetch: impl Fn(&'a PeerRestClient) -> BoxFuture<'a, Result<T>> + Send + Sync + 'a,
+    ) -> BoxFuture<'a, Vec<T>> {
         Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter() {
-                let pf = profiler.to_string();
-                futures.push(async move {
-                    if let Some(client) = client {
-                        match client.start_profiling(&pf).await {
-                            Ok(_) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: None,
-                            },
-                            Err(e) => NotificationPeerErr {
-                                host: client.host.to_string(),
-                                err: Some(e),
-                            },
-                        }
-                    } else {
-                        NotificationPeerErr {
-                            host: "".to_string(),
-                            err: Some(Error::other("peer is not reachable")),
-                        }
-                    }
-                });
-            }
-            join_all(futures).await
+            let fetch = &fetch;
+            join_all(self.peer_clients.iter().map(|client| async move {
+                match client {
+                    Some(client) => fetch(client).await.unwrap_or_default(),
+                    None => T::default(),
+                }
+            }))
+            .await
         })
     }
 
     pub fn get_cpus(&self) -> BoxFuture<'_, Vec<Cpus>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_cpus().await.unwrap_or_default()
-                    } else {
-                        Cpus::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_cpus)
     }
 
     pub fn get_net_info(&self) -> BoxFuture<'_, Vec<NetInfo>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_net_info().await.unwrap_or_default()
-                    } else {
-                        NetInfo::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_net_info)
     }
 
     pub fn get_partitions(&self) -> BoxFuture<'_, Vec<Partitions>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_partitions().await.unwrap_or_default()
-                    } else {
-                        Partitions::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_partitions)
     }
 
     pub fn get_os_info(&self) -> BoxFuture<'_, Vec<OsInfo>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_os_info().await.unwrap_or_default()
-                    } else {
-                        OsInfo::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_os_info)
     }
 
     pub fn get_sys_services(&self) -> BoxFuture<'_, Vec<SysServices>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_se_linux_info().await.unwrap_or_default()
-                    } else {
-                        SysServices::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_se_linux_info)
     }
 
     pub fn get_sys_config(&self) -> BoxFuture<'_, Vec<SysConfig>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_sys_config().await.unwrap_or_default()
-                    } else {
-                        SysConfig::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_sys_config)
     }
 
     pub fn get_sys_errors(&self) -> BoxFuture<'_, Vec<SysErrors>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_sys_errors().await.unwrap_or_default()
-                    } else {
-                        SysErrors::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_sys_errors)
     }
 
     pub fn get_mem_info(&self) -> BoxFuture<'_, Vec<MemInfo>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_mem_info().await.unwrap_or_default()
-                    } else {
-                        MemInfo::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_mem_info)
     }
 
     pub fn get_proc_info(&self) -> BoxFuture<'_, Vec<ProcInfo>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_proc_info().await.unwrap_or_default()
-                    } else {
-                        ProcInfo::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(PeerRestClient::get_proc_info)
     }
 
     pub fn get_metrics<'a>(&'a self, t: MetricType, opts: &'a CollectMetricsOpts) -> BoxFuture<'a, Vec<RealtimeMetrics>> {
-        Box::pin(async move {
-            let mut futures = Vec::with_capacity(self.peer_clients.len());
-            for client in self.peer_clients.iter().cloned() {
-                let t_clone = t;
-                let opts_clone = opts;
-                futures.push(async move {
-                    if let Some(client) = client {
-                        client.get_metrics(t_clone, opts_clone).await.unwrap_or_default()
-                    } else {
-                        RealtimeMetrics::default()
-                    }
-                });
-            }
-            join_all(futures).await
-        })
+        self.collect_peer_info(move |client| client.get_metrics(t, opts))
     }
 
     pub fn scanner_activity_snapshots(&self) -> BoxFuture<'_, Result<Vec<(String, ScannerPeerActivity)>>> {

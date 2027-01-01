@@ -18,19 +18,19 @@ on:
         required: false
         type: string
       rc_archive_url:
-        description: 'Exact RustFS CLI Linux archive URL.'
+        description: 'Optional exact Linux archive URL. Supply both hashes with an override. Otherwise build the pinned V5 client.'
         required: false
-        default: 'https://github.com/rustfs/cli/releases/download/v0.1.32/rustfs-cli-linux-amd64-v0.1.32.tar.gz'
+        default: ''
         type: string
       rc_archive_sha256:
         description: 'Expected SHA-256 of the RustFS CLI archive.'
         required: false
-        default: 'ab00d937079dcb6f1c7b41d34bbfaad0eb0bd4f7218672cbcb7c33652d1c46df'
+        default: ''
         type: string
       rc_sha256:
         description: 'Expected SHA-256 of the extracted RustFS CLI binary.'
         required: false
-        default: '320bdd4223a4d1986c1a098165f2198e92c35c4042b9a4d5e6fa33e9152477df'
+        default: ''
         type: string
       force_case_failure:
         description: 'Diagnostic only: rewrite single-single/TIER-101 to FAIL after execution to verify artifact and final-gate behavior.'
@@ -49,20 +49,63 @@ defaults:
   run:
     shell: bash
 
-env:
-  RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
-  RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
-  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES }}
-  RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
-  RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
-  RUSTFS_RC_ARCHIVE_URL: ${{ inputs.rc_archive_url || 'https://github.com/rustfs/cli/releases/download/v0.1.32/rustfs-cli-linux-amd64-v0.1.32.tar.gz' }}
-  RUSTFS_RC_ARCHIVE_SHA256: ${{ inputs.rc_archive_sha256 || 'ab00d937079dcb6f1c7b41d34bbfaad0eb0bd4f7218672cbcb7c33652d1c46df' }}
-  RUSTFS_EXPECTED_RC_SHA256: ${{ inputs.rc_sha256 || '320bdd4223a4d1986c1a098165f2198e92c35c4042b9a4d5e6fa33e9152477df' }}
-  PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
-  TIER_ARTIFACTS_DIR: /tmp/rustfs-tier-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
-
 jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      binary: ${{ steps.pin.outputs.binary }}
+      archive: ${{ steps.pin.outputs.archive }}
+      artifact_name: ${{ steps.pin.outputs.artifact_name }}
+    steps:
+      - name: Require a complete override
+        if: (inputs.rc_archive_url != '' && (inputs.rc_archive_sha256 == '' || inputs.rc_sha256 == '')) || (inputs.rc_archive_url == '' && (inputs.rc_archive_sha256 != '' || inputs.rc_sha256 != ''))
+        run: exit 1
+      - name: Check out the V5 client
+        if: inputs.rc_archive_url == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rustfs/cli
+          ref: f0da7847a9343aa2c1f9b7c859a9209c615c86d7
+          persist-credentials: false
+      - name: Build and hash the locked client
+        id: pin
+        if: inputs.rc_archive_url == ''
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin rc
+          strip target/x86_64-unknown-linux-musl/release/rc
+          tar -czf rustfs-cli.tar.gz -C target/x86_64-unknown-linux-musl/release rc
+          {
+            echo "binary=$(sha256sum target/x86_64-unknown-linux-musl/release/rc | cut -d' ' -f1)"
+            echo "archive=$(sha256sum rustfs-cli.tar.gz | cut -d' ' -f1)"
+            echo "artifact_name=tier-rc-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Share this run's verified CLI
+        if: inputs.rc_archive_url == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.pin.outputs.artifact_name }}
+          path: rustfs-cli.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   tier-test:
+    needs: cli
+    env:
+      RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
+      RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
+      RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES }}
+      RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
+      RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
+      TIER_ARTIFACTS_DIR: /tmp/rustfs-tier-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+      PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+      RUSTFS_RC_ARCHIVE_URL: ${{ inputs.rc_archive_url }}
+      RUSTFS_RC_ARCHIVE_SHA256: ${{ inputs.rc_archive_sha256 || needs.cli.outputs.archive }}
+      RUSTFS_EXPECTED_RC_SHA256: ${{ inputs.rc_sha256 || needs.cli.outputs.binary }}
     runs-on: smoke-testing
     timeout-minutes: 60
     if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
@@ -100,6 +143,13 @@ jobs:
           path: auto-testing
           persist-credentials: false
 
+      - name: Download this run's V5 client
+        if: inputs.rc_archive_url == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.cli.outputs.artifact_name }}
+          path: ${{ runner.temp }}/tier-client
+
       - name: Prepare pinned RustFS CLI
         timeout-minutes: 5
         id: rc
@@ -108,7 +158,7 @@ jobs:
           umask 077
 
           case "${RUSTFS_RC_ARCHIVE_URL}" in
-            https://*) ;;
+            ""|https://*) ;;
             *)
               echo "RustFS CLI archive URL must use HTTPS" >&2
               exit 1
@@ -134,10 +184,15 @@ jobs:
             exit 1
           fi
 
-          curl --fail --location --retry 3 --retry-all-errors \
-            --connect-timeout 15 --max-time 180 \
-            --proto '=https' --proto-redir '=https' \
-            --output "${RC_ARCHIVE}" "${RUSTFS_RC_ARCHIVE_URL}"
+          if [[ -z "$RUSTFS_RC_ARCHIVE_URL" ]]; then
+            cp "$RUNNER_TEMP/tier-client/rustfs-cli.tar.gz" "$RC_ARCHIVE"
+            RUSTFS_RC_ARCHIVE_URL="https://github.com/rustfs/cli/commit/f0da7847a9343aa2c1f9b7c859a9209c615c86d7"
+          else
+            curl --fail --location --retry 3 --retry-all-errors \
+              --connect-timeout 15 --max-time 180 \
+              --proto '=https' --proto-redir '=https' \
+              --output "${RC_ARCHIVE}" "${RUSTFS_RC_ARCHIVE_URL}"
+          fi
           RC_ARCHIVE_SIZE="$(wc -c < "${RC_ARCHIVE}" | tr -d '[:space:]')"
           if [ "${RC_ARCHIVE_SIZE}" -eq 0 ] || [ "${RC_ARCHIVE_SIZE}" -gt 33554432 ]; then
             echo "RustFS CLI archive size is outside the accepted range: ${RC_ARCHIVE_SIZE}" >&2

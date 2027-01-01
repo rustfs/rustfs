@@ -41,11 +41,7 @@ use crate::services::tier::{
     tier::{TierConfigMgr, TierOperationLease},
     warm_backend::TransitionCandidateProbe,
 };
-use crate::storage_api_contracts::{
-    list::ListOperations as _,
-    namespace::NamespaceLocking as _,
-    object::{HTTPPreconditions, ObjectOperations as _},
-};
+use crate::storage_api_contracts::{list::ListOperations as _, namespace::NamespaceLocking as _, object::ObjectOperations as _};
 use crate::store::ECStore;
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
@@ -627,21 +623,7 @@ pub(crate) async fn save_transition_transaction_record(
     let object =
         transition_transaction_record_object_name(transaction.transaction_id).map_err(transition_transaction_store_error)?;
     let data = transaction.encode().map_err(transition_transaction_store_error)?;
-    config_boundary::save_config_with_opts(
-        api.clone(),
-        &object,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await?;
+    config_boundary::save_config_with_opts(api.clone(), &object, data.clone(), &ObjectOptions::record_write_if_absent()).await?;
     // Box::pin: the durable-receipt state machine is large and sits on the
     // already-deep transition worker poll chain; keeping it inline overflows
     // the default 2 MiB tokio worker stack in debug builds.
@@ -674,21 +656,8 @@ pub(crate) async fn save_transition_transaction_record_if_current(
         return Err(Error::PreconditionFailed);
     }
     let data = next.encode().map_err(transition_transaction_store_error)?;
-    config_boundary::save_config_with_opts(
-        api.clone(),
-        &object,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(etag),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await?;
+    config_boundary::save_config_with_opts(api.clone(), &object, data.clone(), &ObjectOptions::record_write_if_match(etag))
+        .await?;
     // Box::pin: see save_transition_transaction_record.
     api.record_durable_ilm_decommission_progress(&object, &data).boxed().await
 }

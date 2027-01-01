@@ -83,16 +83,11 @@ pub(crate) struct DistCluster {
 
 impl DistCluster {
     pub async fn start(layout: DistLayout) -> TestResult<Self> {
-        if matches!(layout, DistLayout::SingleNodeFourDrive) {
-            return Self::start_with_management(layout, &[]).await;
-        }
-        Self::start_with_env(layout, &[]).await
+        Self::start_with_management(layout, &[]).await
     }
 
     pub async fn start_with_env(layout: DistLayout, extra_env: &[(&str, &str)]) -> TestResult<Self> {
-        let mut dist = Self::new_stopped_with_env(layout, extra_env).await?;
-        dist.cluster.start().await?;
-        Ok(dist)
+        Self::start_with_management(layout, extra_env).await
     }
 
     pub async fn start_with_management(layout: DistLayout, extra_env: &[(&str, &str)]) -> TestResult<Self> {
@@ -610,36 +605,22 @@ pub(crate) async fn set_remote_target(
     target: &RustFSTestClusterEnvironment,
     target_bucket: &str,
 ) -> TestResult<String> {
+    let collection = format!("buckets/{source_bucket}/replicationTargets");
     let body = serde_json::json!({
-        "endpoint": target.nodes[0].address,
-        "credentials": {
-            "accessKey": target.access_key,
-            "secretKey": target.secret_key
-        },
-        "targetbucket": target_bucket,
-        "secure": false,
-        "type": "replication"
+        "source": {"provider":"S3","endpoint":target.nodes[0].url,"bucket":target_bucket},
+        "credentials": {"accessKey":target.access_key,"secretKey":target.secret_key},
     });
-    let url = format!(
-        "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source.nodes[0].admin_url(),
-        urlencoding::encode(source_bucket)
-    );
-    let response = signed_request(
-        Method::PUT,
-        &url,
-        &source.access_key,
-        &source.secret_key,
-        Some(body.to_string().into_bytes()),
-        Some("application/json"),
-    )
-    .await?;
-    if response.status() != StatusCode::OK {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("set remote target failed: {status} {body}").into());
+    let response =
+        cluster_admin_ok(source, Method::POST, &format!("/rustfs/admin/v5/{collection}"), Some(body.to_string())).await?;
+    let value: serde_json::Value = serde_json::from_str(&response)?;
+    let arn = value["arn"]
+        .as_str()
+        .filter(|s| s.starts_with("arn:"))
+        .ok_or("missing target ARN")?;
+    if value["name"] != format!("{collection}/{arn}") {
+        return Err("replication target does not match the requested bucket".into());
     }
-    Ok(serde_json::from_slice(&response.bytes().await?)?)
+    Ok(arn.to_owned())
 }
 
 pub(crate) async fn put_bucket_replication(source: &RustFSTestClusterEnvironment, bucket: &str, target_arn: &str) -> TestResult {
@@ -722,7 +703,7 @@ pub(crate) async fn quota_stats_on_every_node(
     cluster: &RustFSTestClusterEnvironment,
     bucket: &str,
 ) -> TestResult<Vec<(StatusCode, String)>> {
-    let path = format!("/rustfs/admin/v3/quota-stats/{bucket}");
+    let path = format!("/rustfs/admin/v5/buckets/{bucket}/quota");
     try_join_all(cluster.nodes.iter().map(|node| {
         let path = path.as_str();
         async move { admin_request(&node.admin_url(), Method::GET, path, None, &cluster.access_key, &cluster.secret_key).await }
@@ -730,21 +711,18 @@ pub(crate) async fn quota_stats_on_every_node(
     .await
 }
 
-/// `current_usage` from a quota-stats body. `None` means the node has no
-/// scanner usage for the bucket yet: a quota admitted by the reservation
-/// ledger reports `null` rather than a guess.
+/// A missing scanner measurement is distinct from a measured empty bucket.
 pub(crate) fn quota_stats_current_usage(body: &str) -> TestResult<Option<u64>> {
-    let stats: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| format!("quota stats returned invalid JSON: {error}: {body}"))?;
-    match stats.get("current_usage") {
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(usage) => Ok(Some(
-            usage
-                .as_u64()
-                .ok_or_else(|| format!("quota stats current_usage is not a byte count: {stats}"))?,
-        )),
-        None => Err(format!("quota stats omitted current_usage: {stats}").into()),
+    let stats: serde_json::Value = serde_json::from_str(body)?;
+    match (stats["usageState"].as_str(), stats.get("usedBytes")) {
+        (Some("UNKNOWN"), None) => Ok(None),
+        (Some("MEASURED"), Some(value)) => Ok(Some(decimal(value)?)),
+        _ => Err("inconsistent V5 bucket quota measurement".into()),
     }
+}
+
+fn decimal(value: &serde_json::Value) -> TestResult<u64> {
+    Ok(value.as_str().ok_or("expected a decimal string")?.parse()?)
 }
 
 pub(crate) async fn set_bucket_quota(cluster: &RustFSTestClusterEnvironment, bucket: &str, quota_bytes: u64) -> TestResult {
@@ -759,13 +737,22 @@ pub(crate) async fn set_bucket_quota(cluster: &RustFSTestClusterEnvironment, buc
         "quota stats ready",
     )
     .await?;
-    let body = serde_json::json!({ "quota": quota_bytes, "quota_type": "HARD" }).to_string();
+    let name = format!("buckets/{bucket}/quota");
+    let path = format!("/rustfs/admin/v5/{name}");
     wait_until(
         Duration::from_secs(30),
         || async {
-            let (status, response) =
-                cluster_admin(cluster, Method::PUT, &format!("/rustfs/admin/v3/quota/{bucket}"), Some(body.clone())).await?;
+            let (status,current) = cluster_admin(cluster,Method::GET,&path,None).await?;
+            if status == StatusCode::SERVICE_UNAVAILABLE { return Ok(false); }
+            let current: serde_json::Value = serde_json::from_str(&current)?;
+            if !status.is_success() || current["name"]!=name { return Err("quota lookup failed".into()); }
+            let body=serde_json::json!({"name":name,"limitBytes":quota_bytes.to_string(),"etag":current["etag"].as_str().ok_or("quota has no etag")?});
+            let (status,response)=cluster_admin(cluster,Method::PATCH,&format!("{path}?updateMask=limitBytes"),Some(body.to_string())).await?;
             if status.is_success() {
+                let quota:serde_json::Value=serde_json::from_str(&response)?;
+                if quota["name"]!=name || decimal(&quota["limitBytes"])?!=quota_bytes || quota["reloadState"]!="COMPLETE" {
+                    return Err("quota change was not confirmed on all nodes".into());
+                }
                 return Ok(true);
             }
             if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -785,9 +772,66 @@ const DECOMMISSION_START_PROOF_BUDGET: Duration = Duration::from_secs(45);
 
 /// Start decommission and fail closed unless the admin API acknowledges it.
 pub(crate) async fn start_decommission(cluster: &RustFSTestClusterEnvironment, pool_id: usize) -> TestResult {
-    let path = format!("/rustfs/admin/v3/pools/decommission?pool={pool_id}&by-id=true");
-    post_decommission_start(cluster, &path, DECOMMISSION_START_BUSY_BUDGET).await?;
+    post_decommission_start(cluster, &pool_id.to_string(), DECOMMISSION_START_BUSY_BUDGET).await?;
     Ok(())
+}
+
+fn pool_by_index(inventory: &serde_json::Value, index: usize) -> TestResult<&serde_json::Value> {
+    let mut rows = inventory["pools"]
+        .as_array()
+        .ok_or("missing pool inventory")?
+        .iter()
+        .filter(|row| row["poolIndex"].as_u64() == Some(index as u64));
+    let row = rows.next().ok_or("missing requested pool")?;
+    if rows.next().is_some() {
+        return Err("ambiguous pool index".into());
+    }
+    Ok(row)
+}
+
+pub(crate) async fn decommission_request(cluster: &RustFSTestClusterEnvironment, targets: &str) -> TestResult<(String, String)> {
+    let inventory = list_pools_json(cluster).await?;
+    let mut names = Vec::new();
+    for index in targets.split(',') {
+        let row = pool_by_index(&inventory, index.parse()?)?;
+        let name = row["name"]
+            .as_str()
+            .filter(|s| s.starts_with("pools/"))
+            .ok_or("invalid pool name")?;
+        names.push(name);
+    }
+    let etag = inventory["snapshotEtag"].as_str().ok_or("missing pool snapshot etag")?;
+    Ok((
+        format!("/rustfs/admin/v5/decommissions?requestId={}", Uuid::new_v4()),
+        serde_json::json!({"pools":names,"etag":etag}).to_string(),
+    ))
+}
+
+pub(crate) async fn control_decommission(
+    cluster: &RustFSTestClusterEnvironment,
+    index: usize,
+    action: &str,
+) -> TestResult<String> {
+    let inventory = list_pools_json(cluster).await?;
+    let row = pool_by_index(&inventory, index)?;
+    let record = &row["decommission"];
+    let id = record["name"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("decommissions/"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("invalid decommission name")?;
+    if record["pools"] != serde_json::json!([row["name"]]) {
+        return Err("decommission does not belong to selected pool".into());
+    }
+    let etag = record["etag"].as_str().ok_or("missing decommission etag")?;
+    let body = serde_json::json!({"etag":etag,"requestId":Uuid::new_v4().to_string()});
+    cluster_admin_ok(
+        cluster,
+        Method::POST,
+        &format!("/rustfs/admin/v5/decommissions/{id}:{action}"),
+        Some(body.to_string()),
+    )
+    .await
 }
 
 /// POST a decommission start and return the response body. A start that meets
@@ -796,13 +840,14 @@ pub(crate) async fn start_decommission(cluster: &RustFSTestClusterEnvironment, p
 /// retried for 45 s. Every other status is fatal.
 pub(crate) async fn post_decommission_start(
     cluster: &RustFSTestClusterEnvironment,
-    path: &str,
+    targets: &str,
     busy_budget: Duration,
 ) -> TestResult<String> {
+    let (path, body) = decommission_request(cluster, targets).await?;
     let started = Instant::now();
     let mut delay = Duration::from_millis(250);
     loop {
-        let (status, response) = cluster_admin(cluster, Method::POST, path, None).await?;
+        let (status, response) = cluster_admin(cluster, Method::POST, &path, Some(body.clone())).await?;
         if status.is_success() {
             return Ok(response);
         }
@@ -820,8 +865,36 @@ pub(crate) async fn post_decommission_start(
 }
 
 pub(crate) async fn decommission_status_json(cluster: &RustFSTestClusterEnvironment) -> TestResult<serde_json::Value> {
-    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v3/decommission/status", None).await?;
-    Ok(serde_json::from_str(&body)?)
+    decommission_status_from_inventory(&list_pools_json(cluster).await?)
+}
+
+fn decommission_status_from_inventory(inventory: &serde_json::Value) -> TestResult<serde_json::Value> {
+    if inventory["decommissionStatus"]["state"] != "AVAILABLE" {
+        return Err("V5 decommission status unavailable".into());
+    }
+    let mut pools = Vec::new();
+    for row in inventory["pools"].as_array().ok_or("missing pool inventory")? {
+        let index = row["poolIndex"].as_u64().ok_or("missing pool index")?;
+        let pool_state = row["state"].as_str().ok_or("missing V5 pool state")?;
+        let mut pool = serde_json::json!({"id":index,"poolStatus":pool_state});
+        if let Some(record) = row.get("decommission") {
+            let p = &record["progress"];
+            let state = p["state"].as_str().ok_or("missing decommission state")?;
+            if !matches!(state, "QUEUED" | "RUNNING" | "FAILED" | "COMPLETE" | "CANCELLED") || p.get("lastError").is_some() {
+                return Err(format!("unhealthy decommission: {p}").into());
+            }
+            pool["status"] = serde_json::json!(state);
+            pool["decommissionInfo"] = serde_json::json!({
+                "queued":state=="QUEUED","failed":state=="FAILED","complete":state=="COMPLETE","canceled":state=="CANCELLED",
+                "objectsDecommissioned":decimal(&p["objectsDecommissioned"])?,"bytesDecommissioned":decimal(&p["completed"])?,
+                "objectsDecommissionedFailed":decimal(&p["objectsDecommissionedFailed"])?,
+                "bytesDecommissionedFailed":decimal(&p["bytesDecommissionedFailed"])?,
+                "unresolvedEntryCount":decimal(&p["unresolvedEntryCount"])?,
+            });
+        }
+        pools.push(pool);
+    }
+    Ok(serde_json::json!({"pools":pools}))
 }
 
 fn pool_entry(status: &serde_json::Value, pool_id: usize) -> Option<&serde_json::Value> {
@@ -852,10 +925,11 @@ fn decommission_failure(pool: &serde_json::Value) -> Option<String> {
             .is_some_and(|status| status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("canceled"));
     let object_failures = nonzero_u64(info.and_then(|value| value.get("objectsDecommissionedFailed")));
     let byte_failures = nonzero_u64(info.and_then(|value| value.get("bytesDecommissionedFailed")));
-    let unresolved = info
-        .and_then(|value| value.get("unresolvedEntries"))
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|entries| !entries.is_empty());
+    let unresolved = nonzero_u64(info.and_then(|value| value.get("unresolvedEntryCount")))
+        || info
+            .and_then(|value| value.get("unresolvedEntries"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| !entries.is_empty());
     terminal_flag
         .then(|| "decommission reported failed or canceled".to_string())
         .or_else(|| object_failures.then(|| "decommission reported failed objects".to_string()))
@@ -966,10 +1040,11 @@ async fn wait_for_decommission_state(
 }
 
 pub(crate) async fn start_rebalance(cluster: &RustFSTestClusterEnvironment) -> TestResult<String> {
-    let path = "/rustfs/admin/v3/rebalance/start";
+    let path = "/rustfs/admin/v5/cluster:startRebalance";
+    let body = serde_json::json!({"requestId": Uuid::new_v4()}).to_string();
     let deadline = Instant::now() + Duration::from_secs(45);
     let response = loop {
-        let (status, response) = cluster_admin(cluster, Method::POST, path, None).await?;
+        let (status, response) = cluster_admin(cluster, Method::POST, path, Some(body.clone())).await?;
         if status.is_success() {
             break response;
         }
@@ -985,17 +1060,97 @@ pub(crate) async fn start_rebalance(cluster: &RustFSTestClusterEnvironment) -> T
         return Err(format!("POST {path} did not start rebalance: {status} {response}").into());
     };
     let parsed: serde_json::Value = serde_json::from_str(&response)?;
-    parsed
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("rebalance start response omitted id: {response}").into())
+    if parsed.get("error").is_some() {
+        return Err("V5 start rebalance operation failed".into());
+    }
+    Ok(rebalance_id(&parsed["name"])?.to_owned())
+}
+
+fn rebalance_id(value: &serde_json::Value) -> TestResult<&str> {
+    let id = value
+        .as_str()
+        .and_then(|s| s.strip_prefix("operations/rebalance-"))
+        .ok_or("missing V5 rebalance operation")?;
+    if Uuid::parse_str(id)?.to_string() != id {
+        return Err("invalid rebalance operation".into());
+    }
+    Ok(id)
 }
 
 pub(crate) async fn rebalance_status_json(cluster: &RustFSTestClusterEnvironment) -> TestResult<serde_json::Value> {
-    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v3/rebalance/status", None).await?;
-    Ok(serde_json::from_str(&body)?)
+    rebalance_snapshot(cluster, Instant::now() + Duration::from_secs(5)).await
+}
+
+fn rebalance_snapshot_busy(status: StatusCode, response: &str) -> bool {
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        return false;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(response) else {
+        return false;
+    };
+    let error = &body["error"];
+    error["code"] == 503
+        && error["status"] == "UNAVAILABLE"
+        && error["details"].as_array().is_some_and(|details| {
+            details
+                .iter()
+                .any(|detail| detail["domain"] == "admin.rustfs.com" && detail["reason"] == "SERVICE_UNAVAILABLE")
+        })
+}
+
+async fn rebalance_snapshot(cluster: &RustFSTestClusterEnvironment, deadline: Instant) -> TestResult<serde_json::Value> {
+    const PATH: &str = "/rustfs/admin/v5/rebalance";
+    // The V5 snapshot uses try_read while a worker persists progress. Only a
+    // temporary read failure is pending. Never replay a movement command here.
+    let body = loop {
+        let (status, body) = cluster_admin(cluster, Method::GET, PATH, None).await?;
+        if status.is_success() {
+            break body;
+        }
+        if !rebalance_snapshot_busy(status, &body) || Instant::now() + Duration::from_secs(1) >= deadline {
+            return Err(format!("GET {PATH} failed: {status}").into());
+        }
+        sleep(Duration::from_secs(1)).await;
+    };
+    let mut status: serde_json::Value = serde_json::from_str(&body)?;
+    // Terminal snapshots always use historical offsets; active runs can also
+    // report historical offsets during stop drain or post-restart recovery
+    // before the local run reattaches.
+    match (status["state"].as_str(), status["poolBinding"].as_str()) {
+        (Some("RUNNING" | "STOPPING"), Some("CURRENT" | "HISTORICAL"))
+        | (Some("COMPLETED" | "STOPPED" | "FAILED"), Some("HISTORICAL")) => {}
+        _ => return Err("inconsistent rebalance state and pool binding".into()),
+    }
+    status["id"] = serde_json::json!(rebalance_id(&status["operation"])?);
+    let pending = status["pendingTerminalReload"]
+        .as_bool()
+        .ok_or("missing terminal reload state")?;
+    let mut propagation = status
+        .get("stopPropagation")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    propagation["pendingTerminalReload"] = serde_json::json!(pending);
+    status["stopPropagation"] = propagation;
+    for row in status["pools"].as_array_mut().ok_or("missing rebalance pools")? {
+        let (state, stopping) = match row["state"].as_str() {
+            Some("NOT_PARTICIPATING") => ("None", false),
+            Some("RUNNING") => ("Started", false),
+            Some("STOPPING") => ("Started", true),
+            Some("STOPPED") => ("Stopped", false),
+            Some("COMPLETED") => ("Completed", false),
+            Some("FAILED") => ("Failed", false),
+            _ => return Err("unknown rebalance state".into()),
+        };
+        row["status"] = serde_json::json!(state);
+        row["stopping"] = serde_json::json!(stopping);
+        if row.get("movedBytes").is_some() {
+            row["progress"] = serde_json::json!({"bytes":decimal(&row["movedBytes"])?,"objects":decimal(&row["movedObjects"])?,"versions":decimal(&row["movedVersions"])?});
+        }
+        if let Some(error) = row.get("lastError") {
+            row["lastError"] = serde_json::json!(error["reason"].as_str().ok_or("invalid rebalance error")?);
+        }
+    }
+    Ok(status)
 }
 
 /// Mirrors `REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX` in `crates/ecstore/src/services/rebalance`.
@@ -1006,7 +1161,7 @@ const REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX: &str = "deferred transient rebalanc
 /// worker clears it when the pool completes. It is only acceptable while the
 /// pool is still started: a terminal pool keeping it is a real failure.
 fn is_retrying_deferred_rebalance_error(pool: &serde_json::Value, error: &str) -> bool {
-    error.starts_with(REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX)
+    (error.starts_with(REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX) || error == "REBALANCE_ENTRY_DEFERRED")
         && pool
             .get("status")
             .and_then(serde_json::Value::as_str)
@@ -1049,10 +1204,12 @@ fn validate_rebalance_status<'a>(status: &'a serde_json::Value, expected_id: &st
         }
     }
     let propagation_failed = status.get("stopPropagation").is_some_and(|propagation| {
-        propagation
-            .get("failedPeers")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|peers| !peers.is_empty())
+        nonzero_u64(propagation.get("stopFailureCount"))
+            || nonzero_u64(propagation.get("terminalReloadFailureCount"))
+            || propagation
+                .get("failedPeers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|peers| !peers.is_empty())
             || propagation
                 .get("terminalReloadFailedPeers")
                 .and_then(serde_json::Value::as_array)
@@ -1118,7 +1275,7 @@ pub(crate) async fn wait_for_rebalance_active(
 ) -> TestResult {
     let deadline = Instant::now() + timeout;
     loop {
-        let status = rebalance_status_json(cluster).await?;
+        let status = rebalance_snapshot(cluster, deadline).await?;
         if rebalance_active(&status, expected_id)? {
             return Ok(());
         }
@@ -1136,7 +1293,7 @@ pub(crate) async fn wait_for_rebalance_complete(
 ) -> TestResult {
     let deadline = Instant::now() + timeout;
     loop {
-        let status = rebalance_status_json(cluster).await?;
+        let status = rebalance_snapshot(cluster, deadline).await?;
         if rebalance_complete(&status, expected_id)? {
             return Ok(());
         }
@@ -1150,8 +1307,13 @@ pub(crate) async fn wait_for_rebalance_complete(
 }
 
 pub(crate) async fn list_pools_json(cluster: &RustFSTestClusterEnvironment) -> TestResult<serde_json::Value> {
-    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v3/pools/list", None).await?;
-    Ok(serde_json::from_str(&body)?)
+    let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v5/pools?view=OPERATIONS", None).await?;
+    let inventory: serde_json::Value = serde_json::from_str(&body)?;
+    // These test topologies have at most four pools. Never resolve an ordinal from a partial snapshot.
+    if inventory.get("nextPageToken").is_some() {
+        return Err("incomplete pool inventory".into());
+    }
+    Ok(inventory)
 }
 
 pub(crate) async fn retrying_put(client: &Client, bucket: &str, key: &str, body: Vec<u8>, timeout: Duration) -> TestResult {
@@ -1233,6 +1395,20 @@ mod retry_tests {
             None,
             "distributed-retry-test",
         ))
+    }
+
+    #[test]
+    fn rebalance_snapshot_only_retries_a_v5_unavailable_response() {
+        let unavailable = serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","details":[
+            {"domain":"admin.rustfs.com","reason":"SERVICE_UNAVAILABLE"}
+        ]}});
+        let body = unavailable.to_string();
+        assert!(rebalance_snapshot_busy(StatusCode::SERVICE_UNAVAILABLE, &body));
+        assert!(!rebalance_snapshot_busy(StatusCode::FORBIDDEN, &body));
+        assert!(!rebalance_snapshot_busy(StatusCode::SERVICE_UNAVAILABLE, "not a snapshot"));
+        let mut other = unavailable;
+        other["error"]["details"][0]["reason"] = serde_json::json!("UNSUPPORTED");
+        assert!(!rebalance_snapshot_busy(StatusCode::SERVICE_UNAVAILABLE, &other.to_string()));
     }
 
     #[tokio::test]
@@ -1522,6 +1698,23 @@ async fn pool_storage_roots_reject_distinct_paths_on_the_same_device() {
     let joined = std::env::join_paths(&roots).expect("join same-device paths");
     let error = validate_pool_storage_roots(&joined).expect_err("same-device pool roots must be rejected");
     assert!(error.to_string().contains("distinct filesystems"), "unexpected error: {error}");
+}
+
+#[test]
+fn v5_decommission_completion_requires_both_pool_and_progress_state() -> TestResult {
+    let mut inventory = serde_json::json!({
+        "decommissionStatus":{"state":"AVAILABLE"},
+        "pools":[{"poolIndex":2,"state":"DECOMMISSIONED","decommission":{"progress":{
+            "state":"COMPLETE","completed":"1024","objectsDecommissioned":"1",
+            "objectsDecommissionedFailed":"0","bytesDecommissionedFailed":"0","unresolvedEntryCount":"0"
+        }}}]
+    });
+    assert!(decommission_complete(&decommission_status_from_inventory(&inventory)?, 2)?);
+    inventory["pools"][0]["state"] = serde_json::json!("DECOMMISSIONING");
+    assert!(!decommission_complete(&decommission_status_from_inventory(&inventory)?, 2)?);
+    inventory["pools"][0]["state"] = serde_json::Value::Null;
+    assert!(decommission_status_from_inventory(&inventory).is_err());
+    Ok(())
 }
 
 #[test]

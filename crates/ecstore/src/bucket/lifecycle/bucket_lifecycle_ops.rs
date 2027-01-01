@@ -5672,6 +5672,8 @@ pub async fn put_restore_opts(
     // The fleet capability gate guarantees physical copy-back support. Keep
     // the completed transition identity for orphan recovery and remote cleanup.
     rustfs_utils::http::metadata_compat::remove_str(&mut meta, rustfs_utils::http::metadata_compat::SUFFIX_RESTORE_OPERATION_ID);
+    rustfs_utils::http::metadata_compat::remove_str(&mut meta, crate::disk::local::admin_publication::BODY);
+    rustfs_utils::http::metadata_compat::remove_str(&mut meta, crate::disk::local::admin_publication::PROTECTION);
     if let Some(tags) = oi.persisted_user_tags() {
         meta.insert(AMZ_OBJECT_TAGGING.to_string(), tags.to_owned());
     }
@@ -18508,5 +18510,38 @@ mod tests {
                 "empty multipart sha dir should be removed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn put_restore_opts_strips_admin_publication_and_protection_markers() {
+        let mut user_defined = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::disk::local::admin_publication::BODY,
+            Uuid::new_v4().to_string(),
+        );
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::disk::local::admin_publication::PROTECTION,
+            Uuid::new_v4().to_string(),
+        );
+        let oi = ObjectInfo {
+            bucket: "restore-bucket".to_string(),
+            name: "key".to_string(),
+            user_defined: Arc::new(user_defined),
+            ..Default::default()
+        };
+        let opts = super::put_restore_opts("restore-bucket", "key", &super::RestoreRequest::default(), &oi)
+            .await
+            .expect("restore opts");
+        assert_eq!(opts.user_defined.get("content-type").map(String::as_str), Some("text/plain"));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &opts.user_defined,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &opts.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
     }
 }

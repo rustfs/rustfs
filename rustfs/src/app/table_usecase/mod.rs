@@ -523,7 +523,8 @@ pub(crate) fn table_catalog_backend_from_envelope(
     Ok(crate::table_catalog::EcStoreTableCatalogObjectBackend::new_with_registration_cache(
         context.object_store(),
         context.table_catalog_registration_cache(),
-    ))
+    )
+    .with_owner(context))
 }
 
 pub(crate) fn table_catalog_store_from_envelope(

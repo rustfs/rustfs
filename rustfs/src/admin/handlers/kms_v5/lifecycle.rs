@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Conditional Local key state changes. The key's state and revision are
+//! Conditional key state changes. The key's state and revision are
 //! checked together by the provider, including when the requested state is
 //! already current.
 
@@ -141,7 +141,9 @@ impl StateMutation {
         let manager = app.kms().handle();
         let mut guard = manager.admin_write().await;
         let snapshot = guard.admin_snapshot(false);
-        if !supported(&snapshot) {
+        let transit_plan = super::metadata::transit_deletion(&snapshot)
+            && matches!(self.edit, KeyStateEdit::ScheduleDeletion(_) | KeyStateEdit::CancelDeletion);
+        if !supported(&snapshot) && !transit_plan {
             self.audit.reject_key_control(operation, &self.id, "service_unavailable");
             return Err(s3_error!(PreconditionFailed));
         }
@@ -187,14 +189,15 @@ impl StateMutation {
             Admission::Fresh(permit) => permit,
         };
         let outcome = guard
-            .update_local_key_state(&self.id, &self.expected, self.edit, self.audit.context())
+            .update_key_state_if_current(&self.id, &self.expected, self.edit, self.audit.context())
             .await;
         drop(guard);
         let result = match outcome {
             Ok(Some(key)) => {
-                let mut result = receipt(&key)?;
+                let mut result = receipt(&key.metadata)?;
+                result["etag"] = Value::String(super::metadata::revision_etag(&key.revision));
                 if let Some(view) = impact {
-                    let deadline = key.deletion_date.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+                    let deadline = key.metadata.deletion_date.ok_or_else(|| s3_error!(ServiceUnavailable))?;
                     result["deleteTime"] = Value::String(deadline.timestamp().to_string());
                     result["impact"] = view;
                 }

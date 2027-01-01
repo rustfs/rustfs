@@ -270,7 +270,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_bucket_retirement_record(&(&authority.reference).into(), fence)
                 .await?;
             if current != authority.record {
-                return Err(TableCatalogStoreError::Conflict("Catalog retirement authority changed".into()));
+                return Err(error::conflict("Catalog retirement authority changed"));
             }
             Ok(ValidatedBucketCatalogRetirement {
                 authority: authority.record,

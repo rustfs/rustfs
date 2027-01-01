@@ -675,7 +675,7 @@ async fn wait_for_manual_transition_job_running(
 async fn scanner_transition_queue_state(
     hot: &RustFSTestEnvironment,
 ) -> Result<ScannerTransitionQueueState, Box<dyn std::error::Error + Send + Sync>> {
-    let path = "/rustfs/admin/v3/scanner/status";
+    let path = "/rustfs/admin/v5/scanner?view=DETAIL";
     let (status, body) = signed_admin_request(hot, Method::GET, path, None).await?;
     if !status.is_success() {
         return Err(format!("scanner status failed: status={status}, body={body}").into());

@@ -72,113 +72,97 @@ pub enum ChecksumAlgorithm {
     Xxhash128,
 }
 
-impl FromStr for ChecksumAlgorithm {
-    type Err = UnknownChecksumAlgorithmError;
+// A variant selects its streaming implementation and the corresponding wire metadata together.
+// Keep the matches exhaustive so adding a variant requires an explicit registration (backlog#1844).
+macro_rules! register_checksums {
+    ($($algorithm:ident => ($name:ident, $wire:literal, $header:ident, $len:literal),)+) => {
+        impl FromStr for ChecksumAlgorithm {
+            type Err = UnknownChecksumAlgorithmError;
 
-    fn from_str(checksum_algorithm: &str) -> Result<Self, Self::Err> {
-        if checksum_algorithm.eq_ignore_ascii_case(CRC_32_NAME) {
-            Ok(Self::Crc32)
-        } else if checksum_algorithm.eq_ignore_ascii_case(CRC_32_C_NAME) {
-            Ok(Self::Crc32c)
-        } else if checksum_algorithm.eq_ignore_ascii_case(SHA_1_NAME) {
-            Ok(Self::Sha1)
-        } else if checksum_algorithm.eq_ignore_ascii_case(SHA_256_NAME) {
-            Ok(Self::Sha256)
-        } else if checksum_algorithm.eq_ignore_ascii_case(CRC_64_NVME_NAME) {
-            Ok(Self::Crc64Nvme)
-        } else if checksum_algorithm.eq_ignore_ascii_case(SHA_512_NAME) {
-            Ok(Self::Sha512)
-        } else if checksum_algorithm.eq_ignore_ascii_case(XXHASH_3_NAME) {
-            Ok(Self::Xxhash3)
-        } else if checksum_algorithm.eq_ignore_ascii_case(XXHASH_64_NAME) {
-            Ok(Self::Xxhash64)
-        } else if checksum_algorithm.eq_ignore_ascii_case(XXHASH_128_NAME) {
-            Ok(Self::Xxhash128)
-        } else {
-            Err(UnknownChecksumAlgorithmError::new(checksum_algorithm))
+            fn from_str(checksum_algorithm: &str) -> Result<Self, Self::Err> {
+                $(
+                    if checksum_algorithm.eq_ignore_ascii_case($name) {
+                        return Ok(Self::$algorithm);
+                    }
+                )+
+                Err(UnknownChecksumAlgorithmError::new(checksum_algorithm))
+            }
         }
-    }
+
+        impl ChecksumAlgorithm {
+            pub fn into_impl(self) -> Box<dyn http::HttpChecksum> {
+                match self {
+                    $(Self::$algorithm => Box::<$algorithm>::default(),)+
+                }
+            }
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$algorithm => $name,)+
+                }
+            }
+
+            /// The canonical `x-amz-checksum-algorithm` wire value (uppercase), as
+            /// carried in S3 requests/responses and stored checksum maps.
+            pub fn s3_algorithm_name(&self) -> &'static str {
+                match self {
+                    $(Self::$algorithm => $wire,)+
+                }
+            }
+
+            /// The `x-amz-checksum-*` HTTP header that carries this algorithm's
+            /// base64-encoded digest.
+            pub fn http_header_name(&self) -> &'static str {
+                match self {
+                    $(Self::$algorithm => http::$header,)+
+                }
+            }
+
+            /// Raw (unencoded) digest length in bytes.
+            pub fn raw_len(&self) -> usize {
+                match self {
+                    $(Self::$algorithm => $len,)+
+                }
+            }
+        }
+
+        $(
+            impl Checksum for $algorithm {
+                fn update(&mut self, bytes: &[u8]) {
+                    Self::update(self, bytes)
+                }
+
+                fn finalize(self: Box<Self>) -> Bytes {
+                    Self::finalize(*self)
+                }
+
+                fn size(&self) -> u64 {
+                    Self::size()
+                }
+            }
+
+            impl http::HttpChecksum for $algorithm {
+                fn header_name(&self) -> &'static str {
+                    http::$header
+                }
+            }
+        )+
+    };
+}
+
+register_checksums! {
+    Crc32 => (CRC_32_NAME, "CRC32", CRC_32_HEADER_NAME, 4),
+    Crc32c => (CRC_32_C_NAME, "CRC32C", CRC_32_C_HEADER_NAME, 4),
+    Sha1 => (SHA_1_NAME, "SHA1", SHA_1_HEADER_NAME, 20),
+    Sha256 => (SHA_256_NAME, "SHA256", SHA_256_HEADER_NAME, 32),
+    Crc64Nvme => (CRC_64_NVME_NAME, "CRC64NVME", CRC_64_NVME_HEADER_NAME, 8),
+    Sha512 => (SHA_512_NAME, "SHA512", SHA_512_HEADER_NAME, 64),
+    Xxhash3 => (XXHASH_3_NAME, "XXHASH3", XXHASH_3_HEADER_NAME, 8),
+    Xxhash64 => (XXHASH_64_NAME, "XXHASH64", XXHASH_64_HEADER_NAME, 8),
+    Xxhash128 => (XXHASH_128_NAME, "XXHASH128", XXHASH_128_HEADER_NAME, 16),
 }
 
 impl ChecksumAlgorithm {
-    pub fn into_impl(self) -> Box<dyn http::HttpChecksum> {
-        match self {
-            Self::Crc32 => Box::<Crc32>::default(),
-            Self::Crc32c => Box::<Crc32c>::default(),
-            Self::Crc64Nvme => Box::<Crc64Nvme>::default(),
-            Self::Sha1 => Box::<Sha1>::default(),
-            Self::Sha256 => Box::<Sha256>::default(),
-            Self::Sha512 => Box::<Sha512>::default(),
-            Self::Xxhash3 => Box::<Xxhash3>::default(),
-            Self::Xxhash64 => Box::<Xxhash64>::default(),
-            Self::Xxhash128 => Box::<Xxhash128>::default(),
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Crc32 => CRC_32_NAME,
-            Self::Crc32c => CRC_32_C_NAME,
-            Self::Crc64Nvme => CRC_64_NVME_NAME,
-            Self::Sha1 => SHA_1_NAME,
-            Self::Sha256 => SHA_256_NAME,
-            Self::Sha512 => SHA_512_NAME,
-            Self::Xxhash3 => XXHASH_3_NAME,
-            Self::Xxhash64 => XXHASH_64_NAME,
-            Self::Xxhash128 => XXHASH_128_NAME,
-        }
-    }
-
-    // Per-algorithm wire metadata. These matches are deliberately exhaustive
-    // (no `_` arm): adding a ChecksumAlgorithm variant without deciding its
-    // name, header, digest length, and checksum-type support must fail to
-    // compile rather than silently inherit a default (backlog#1844).
-
-    /// The canonical `x-amz-checksum-algorithm` wire value (uppercase), as
-    /// carried in S3 requests/responses and stored checksum maps.
-    pub fn s3_algorithm_name(&self) -> &'static str {
-        match self {
-            Self::Crc32 => "CRC32",
-            Self::Crc32c => "CRC32C",
-            Self::Crc64Nvme => "CRC64NVME",
-            Self::Sha1 => "SHA1",
-            Self::Sha256 => "SHA256",
-            Self::Sha512 => "SHA512",
-            Self::Xxhash3 => "XXHASH3",
-            Self::Xxhash64 => "XXHASH64",
-            Self::Xxhash128 => "XXHASH128",
-        }
-    }
-
-    /// The `x-amz-checksum-*` HTTP header that carries this algorithm's
-    /// base64-encoded digest.
-    pub fn http_header_name(&self) -> &'static str {
-        match self {
-            Self::Crc32 => http::CRC_32_HEADER_NAME,
-            Self::Crc32c => http::CRC_32_C_HEADER_NAME,
-            Self::Crc64Nvme => http::CRC_64_NVME_HEADER_NAME,
-            Self::Sha1 => http::SHA_1_HEADER_NAME,
-            Self::Sha256 => http::SHA_256_HEADER_NAME,
-            Self::Sha512 => http::SHA_512_HEADER_NAME,
-            Self::Xxhash3 => http::XXHASH_3_HEADER_NAME,
-            Self::Xxhash64 => http::XXHASH_64_HEADER_NAME,
-            Self::Xxhash128 => http::XXHASH_128_HEADER_NAME,
-        }
-    }
-
-    /// Raw (unencoded) digest length in bytes.
-    pub fn raw_len(&self) -> usize {
-        match self {
-            Self::Crc32 | Self::Crc32c => 4,
-            Self::Crc64Nvme => 8,
-            Self::Sha1 => 20,
-            Self::Sha256 => 32,
-            Self::Sha512 => 64,
-            Self::Xxhash3 | Self::Xxhash64 => 8,
-            Self::Xxhash128 => 16,
-        }
-    }
-
     /// Whether the algorithm supports the S3 COMPOSITE multipart checksum
     /// type. Per the AWS registry, every algorithm does except CRC64NVME,
     /// which is FULL_OBJECT-only.
@@ -243,18 +227,6 @@ impl Crc32 {
     }
 }
 
-impl Checksum for Crc32 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
-    }
-}
-
 #[derive(Debug)]
 struct Crc32c {
     hasher: crc_fast::Digest,
@@ -281,18 +253,6 @@ impl Crc32c {
 
     fn size() -> u64 {
         4
-    }
-}
-
-impl Checksum for Crc32c {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
     }
 }
 
@@ -323,18 +283,6 @@ impl Crc64Nvme {
     }
 }
 
-impl Checksum for Crc64Nvme {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
-    }
-}
-
 #[derive(Debug, Default)]
 struct Sha1 {
     hasher: sha1::Sha1,
@@ -354,19 +302,6 @@ impl Sha1 {
     fn size() -> u64 {
         use sha1::Digest;
         sha1::Sha1::output_size() as u64
-    }
-}
-
-impl Checksum for Sha1 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
     }
 }
 
@@ -392,18 +327,6 @@ impl Sha256 {
     }
 }
 
-impl Checksum for Sha256 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes);
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
-    }
-}
-
 #[derive(Debug, Default)]
 struct Sha512 {
     hasher: sha2::Sha512,
@@ -423,18 +346,6 @@ impl Sha512 {
     fn size() -> u64 {
         use sha2::Digest;
         sha2::Sha512::output_size() as u64
-    }
-}
-
-impl Checksum for Sha512 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes);
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
     }
 }
 
@@ -468,18 +379,6 @@ impl Xxhash3 {
     }
 }
 
-impl Checksum for Xxhash3 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
-    }
-}
-
 /// XXH3 (128-bit) hasher with the canonical seed of 0.
 ///
 /// The raw digest is a `u128` serialized as 16 big-endian bytes.
@@ -509,18 +408,6 @@ impl Xxhash128 {
     }
 }
 
-impl Checksum for Xxhash128 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
-    }
-}
-
 /// XXH64 hasher with the canonical seed of 0.
 ///
 /// The raw digest is a `u64` serialized as 8 big-endian bytes.
@@ -547,18 +434,6 @@ impl Xxhash64 {
 
     fn size() -> u64 {
         8
-    }
-}
-
-impl Checksum for Xxhash64 {
-    fn update(&mut self, bytes: &[u8]) {
-        Self::update(self, bytes)
-    }
-    fn finalize(self: Box<Self>) -> Bytes {
-        Self::finalize(*self)
-    }
-    fn size(&self) -> u64 {
-        Self::size()
     }
 }
 

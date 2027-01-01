@@ -20,7 +20,7 @@
 //! bounds are unchanged and helper access is via inherent calls.
 
 use super::super::{
-    Arc, DiskError, DiskInfo, DiskInfoOptions, DiskOption, DiskStore, Endpoint, Error, FormatV3, HealChannelPriority, LockResult,
+    Arc, DiskError, DiskInfo, DiskInfoOptions, DiskOption, DiskStore, Endpoint, Error, FormatV3, HealChannelPriority,
     NamespaceLock, NamespaceLockWrapper, ObjectKey, Result, SetDisks, StorageError, debug, disk, load_format_erasure, warn,
 };
 use crate::cluster::rpc::remote_disk::RemoteDisk;
@@ -243,42 +243,6 @@ impl SetDisks {
         guards
     }
 
-    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
-    pub(in crate::set_disk) fn format_lock_error(&self, bucket: &str, object: &str, mode: &str, err: &LockResult) -> String {
-        match err {
-            LockResult::Timeout => {
-                format!("{mode} lock acquisition timed out on {bucket}/{object} (owner={})", self.locker_owner)
-            }
-            LockResult::Conflict {
-                current_owner,
-                current_mode,
-            } => format!("{mode} lock conflicted on {bucket}/{object}: held by {current_owner} as {current_mode:?}"),
-            LockResult::Acquired => format!("unexpected lock state while acquiring {mode} lock on {bucket}/{object}"),
-        }
-    }
-
-    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
-    pub(in crate::set_disk) fn format_lock_error_from_error(
-        &self,
-        bucket: &str,
-        object: &str,
-        mode: &str,
-        err: &rustfs_lock::error::LockError,
-    ) -> String {
-        match err {
-            rustfs_lock::error::LockError::Timeout { .. } => {
-                format!(
-                    "ns_loc: {mode} lock acquisition timed out on {bucket}/{object} (owner={})",
-                    self.locker_owner
-                )
-            }
-            rustfs_lock::error::LockError::AlreadyLocked { owner, .. } => {
-                format!("ns_loc: {mode} lock conflicted on {bucket}/{object}: held by {owner}")
-            }
-            _ => format!("ns_loc: {mode} lock acquisition failed on {bucket}/{object}: {}", err),
-        }
-    }
-
     pub(in crate::set_disk) fn map_namespace_lock_error(
         &self,
         bucket: &str,
@@ -328,22 +292,6 @@ impl SetDisks {
         let mut disks = snapshot.strict_online_candidates().into_iter().map(Some).collect::<Vec<_>>();
 
         let mut rng = rand::rng();
-        disks.shuffle(&mut rng);
-
-        disks
-    }
-
-    #[allow(dead_code, reason = "local-disk variant of get_online_disks (backlog#1823)")]
-    pub(in crate::set_disk) async fn get_online_local_disks(&self) -> Vec<Option<DiskStore>> {
-        let snapshot = self.drive_membership_snapshot().await;
-        let mut disks = snapshot
-            .strict_online_local_candidates()
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-
-        let mut rng = rand::rng();
-
         disks.shuffle(&mut rng);
 
         disks
@@ -828,69 +776,6 @@ impl SetDisks {
             Some(&self.ctx),
         )
         .await
-    }
-
-    #[allow(dead_code, reason = "online disk lookup with aggregate healing status (backlog#1823)")]
-    pub(in crate::set_disk) async fn get_online_disk_with_healing(
-        &self,
-        incl_healing: bool,
-    ) -> Result<(Vec<Option<DiskStore>>, bool)> {
-        let (new_disks, _, healing) = self.get_online_disk_with_healing_and_info(incl_healing).await?;
-        Ok((new_disks, healing > 0))
-    }
-
-    #[allow(dead_code, reason = "disk lookup used by get_online_disk_with_healing (backlog#1823)")]
-    pub(in crate::set_disk) async fn get_online_disk_with_healing_and_info(
-        &self,
-        incl_healing: bool,
-    ) -> Result<(Vec<Option<DiskStore>>, Vec<DiskInfo>, usize)> {
-        let mut infos = vec![DiskInfo::default(); self.disks.read().await.len()];
-        for (idx, disk) in self.disks.write().await.iter().enumerate() {
-            if let Some(disk) = disk {
-                match disk.disk_info(&DiskInfoOptions::default()).await {
-                    Ok(disk_info) => infos[idx] = disk_info,
-                    Err(err) => infos[idx].error = err.to_string(),
-                }
-            } else {
-                infos[idx].error = "disk not found".to_string();
-            }
-        }
-
-        let mut new_disks = Vec::new();
-        let mut healing_disks = Vec::new();
-        let mut scanning_disks = Vec::new();
-        let mut new_infos = Vec::new();
-        let mut healing_infos = Vec::new();
-        let mut scanning_infos = Vec::new();
-        let mut healing = 0;
-
-        infos.iter().zip(self.disks.write().await.iter()).for_each(|(info, disk)| {
-            if info.error.is_empty() {
-                if info.healing {
-                    healing += 1;
-                    if incl_healing {
-                        healing_disks.push(disk.clone());
-                        healing_infos.push(info.clone());
-                    }
-                } else if !info.scanning {
-                    new_disks.push(disk.clone());
-                    new_infos.push(info.clone());
-                } else {
-                    scanning_disks.push(disk.clone());
-                    scanning_infos.push(info.clone());
-                }
-            }
-        });
-
-        // Prefer non-scanning disks over disks which are currently being scanned.
-        new_disks.extend(scanning_disks);
-        new_infos.extend(scanning_infos);
-
-        // Then add healing disks.
-        new_disks.extend(healing_disks);
-        new_infos.extend(healing_infos);
-
-        Ok((new_disks, new_infos, healing))
     }
 }
 

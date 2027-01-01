@@ -11,25 +11,19 @@ In Console, select **Hours** under current-version expiration. Rules can filter 
 
 Buckets opted in to `RUSTFS_LOCKLESS_CACHE_BUCKETS` retain the concurrent write and delete semantics of that mode. Use the normal bucket mode for a cache that rewrites keys and relies on serialization with lifecycle deletion.
 
-## API
+## Managing hourly rules
 
-Use `GET` and `PUT` requests with a SigV4 `Authorization` header on `/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`. The target bucket requires `s3:GetLifecycleConfiguration` for GET and `s3:PutLifecycleConfiguration` for PUT. A GET returns `version`, `revision`, and `rules`, with the revision also supplied as `ETag`.
+Use a current `rc` alias for the S3 endpoint and its private management address. Select the hourly scope explicitly. Reading requires `s3:GetLifecycleConfiguration` and writing requires `s3:PutLifecycleConfiguration` on the target bucket.
 
-To replace the hourly configuration, send that ETag as `If-Match` and sign it along with the JSON body's SHA-256. Submit the full set of hourly rules. Use an empty `rules` array to clear the hourly configuration. A concurrent update returns `412 Precondition Failed`. Read the latest configuration before retrying.
+List the current rules before adding a rule that expires objects under `cache/` after six hours. Use an isolated bucket for this example. Review the prefix and retention requirements before applying it.
 
-```json
-{
-  "version": 1,
-  "rules": [
-    {
-      "id": "runner-cache",
-      "status": "Enabled",
-      "hours": 6,
-      "filter": { "prefix": "cache/" }
-    }
-  ]
-}
+```bash
+rc ilm rule list local/photos --scope hourly --admin-endpoint "$MANAGEMENT_URL"
+rc ilm rule add local/photos --scope hourly --admin-endpoint "$MANAGEMENT_URL" --prefix cache/ --expiry-hours 6
+rc ilm rule list local/photos --scope hourly --admin-endpoint "$MANAGEMENT_URL"
 ```
+
+V5 stores the complete hourly rule set with an `etag`. If another writer changes the revision, re-read the rules and review the proposed change again. An empty replacement clears the hourly rules.
 
 The standard S3 `?lifecycle` API manages the standard rules for the same bucket. RustFS evaluates both configurations and applies the existing priority of eligible expirations and transitions. `x-amz-expiration` reports the predicted expiration deadline for current objects.
 

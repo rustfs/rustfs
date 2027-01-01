@@ -1026,6 +1026,18 @@ where
         self.deferred_reopeners = reopeners;
         self
     }
+
+    /// Engage every present reader from stripe 0. Prefix replay reads a fresh
+    /// immutable snapshot rather than the live stream and has no deferred
+    /// stripe handles, so parity readers captured as snapshots must advance
+    /// with the data readers and stay aligned if a later stripe needs them.
+    pub(crate) fn with_all_shards_engaged(mut self) -> Self {
+        self.demand_bound_lockstep = false;
+        for (engaged, reader) in self.engaged.iter_mut().zip(self.readers.iter()) {
+            *engaged = reader.is_some();
+        }
+        self
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6755,6 +6767,100 @@ mod tests {
             1,
             "a reopened healthy reader must stay aligned across stripes"
         );
+    }
+
+    /// The immutable prefix replay engages every captured shard from stripe 0.
+    /// Under the demand-bound gate parity readers are otherwise unopened until
+    /// a data shard fails, and replay has no deferred stripe handles to align
+    /// a parity reader first needed on stripe >= 1.
+    #[tokio::test(start_paused = true)]
+    async fn all_shards_engaged_replay_keeps_parity_aligned_on_later_stripes() {
+        const REPLAY_DATA_SHARDS: usize = 2;
+        const REPLAY_PARITY_SHARDS: usize = 2;
+        const REPLAY_BLOCK_SIZE: usize = 64;
+        const REPLAY_SHARD_SIZE: usize = REPLAY_BLOCK_SIZE / REPLAY_DATA_SHARDS;
+        let erasure = Erasure::new(REPLAY_DATA_SHARDS, REPLAY_PARITY_SHARDS, REPLAY_BLOCK_SIZE);
+        let data: Vec<u8> = (0..=191).collect();
+        let mut shard_bytes = vec![Vec::new(); REPLAY_DATA_SHARDS + REPLAY_PARITY_SHARDS];
+        for block in data.chunks(REPLAY_BLOCK_SIZE) {
+            for (bytes, encoded) in shard_bytes
+                .iter_mut()
+                .zip(erasure.encode_data(block).expect("encode replay stripe"))
+            {
+                bytes.extend_from_slice(&encoded);
+            }
+        }
+        let make_readers = || -> Vec<Option<BitrotReader<TestShardReader>>> {
+            shard_bytes
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| {
+                    Some(BitrotReader::new(
+                        if index == 0 {
+                            // Data shard 0 serves stripe 0 and then stalls on stripe 1.
+                            TestShardReader::PrefixThenSlow {
+                                cursor: Cursor::new(bytes[..REPLAY_SHARD_SIZE].to_vec()),
+                                stall: Duration::from_secs(3600),
+                                sleep: None,
+                                stall_polls: Arc::new(AtomicUsize::new(0)),
+                            }
+                        } else {
+                            TestShardReader::Ready(Cursor::new(bytes.clone()))
+                        },
+                        REPLAY_SHARD_SIZE,
+                        HashAlgorithm::None,
+                        false,
+                    ))
+                })
+                .collect()
+        };
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE, Some("true"))], async {
+            let mut reader = ParallelReader::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
+                make_readers(),
+                erasure.clone(),
+                0,
+                data.len(),
+                None,
+                vec![ShardReadCost::Unknown; 4],
+                Duration::from_millis(500),
+                true,
+            )
+            .with_all_shards_engaged();
+            assert!(!reader.demand_bound_lockstep);
+            assert!(reader.engaged.iter().all(|engaged| *engaged));
+
+            let (first, first_errors) = reader.read().await;
+            assert!(first_errors.iter().all(Option::is_none));
+            assert_eq!(
+                first.iter().flatten().count(),
+                REPLAY_DATA_SHARDS + REPLAY_PARITY_SHARDS,
+                "every captured shard must advance on stripe 0"
+            );
+
+            let (mut shards, errors) = reader.read().await;
+            assert!(
+                matches!(&errors[0], Some(DiskError::Io(error)) if error.kind() == ErrorKind::TimedOut),
+                "data shard 0 must fail on stripe 1: {errors:?}"
+            );
+            assert_eq!(
+                shards.iter().flatten().count(),
+                REPLAY_DATA_SHARDS + 1,
+                "captured parity must already be aligned for stripe 1"
+            );
+            assert!(
+                erasure
+                    .decode_data_with_reconstruction_verification(&mut shards)
+                    .expect("surplus parity must verify the reconstructed stripe")
+            );
+            let actual: Vec<u8> = shards[..REPLAY_DATA_SHARDS]
+                .iter()
+                .flatten()
+                .flat_map(|shard| shard.iter().copied())
+                .collect();
+            assert_eq!(actual, data[REPLAY_BLOCK_SIZE..2 * REPLAY_BLOCK_SIZE]);
+        })
+        .await;
     }
 
     /// Demand-bound lockstep regression: a slow data shard must be hedged as

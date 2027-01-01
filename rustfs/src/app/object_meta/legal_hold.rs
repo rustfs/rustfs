@@ -54,6 +54,21 @@ impl ObjectMetaUsecase {
         version_id: Option<String>,
         legal_hold: Option<RequestedObjectLegalHold>,
     ) -> S3Result<PutObjectLegalHoldOutput> {
+        self.commit_object_legal_hold(envelope, bucket, key, version_id, legal_hold)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    /// Return the committed metadata as well as the S3 response. A separate
+    /// HEAD could observe a different version before the caller records it.
+    pub(crate) async fn commit_object_legal_hold(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: &str,
+        key: &str,
+        version_id: Option<String>,
+        legal_hold: Option<RequestedObjectLegalHold>,
+    ) -> S3Result<(PutObjectLegalHoldOutput, super::ObjectInfo)> {
         let helper = OperationHelper::from_view(
             &envelope.audit_view(),
             EventName::ObjectCreatedPutLegalHold,
@@ -111,14 +126,22 @@ impl ObjectMetaUsecase {
 
         let legal_hold = legal_hold.ok_or_else(|| S3Error::with_message(S3ErrorCode::MalformedXML, "LegalHold is required"))?;
         let mut eval_metadata = parse_object_lock_legal_hold_native(Some(legal_hold))?;
+        if let Some(attempt) = envelope.admin_publication_id.filter(|id| !id.is_nil()) {
+            insert_str(&mut eval_metadata, "admin-protection-id", attempt.to_string());
+        }
         if dsc.replicate_any() {
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
             insert_str(&mut eval_metadata, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
         }
+        popts.expected_protection_revision = envelope.admin_protection_revision;
+        popts.admin_publication_id = envelope.admin_publication_id;
         popts.eval_metadata = Some(eval_metadata);
 
         let info = store.put_object_metadata(bucket, key, &popts).await.map_err(|e| {
+            if popts.expected_protection_revision.is_some() {
+                return S3Error::from(ApiError::from(e));
+            }
             error!(
                 event = "object_metadata_write_failed",
                 component = "storage",
@@ -138,7 +161,7 @@ impl ObjectMetaUsecase {
             request_charged: Some(RequestCharged::REQUESTER),
         };
         let version_id = version_id.unwrap_or_default();
-        let helper = helper.object(info).version_id(version_id);
+        let helper = helper.object(info.clone()).version_id(version_id);
 
         let result = Ok(output);
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
@@ -147,7 +170,7 @@ impl ObjectMetaUsecase {
             key,
             rustfs_scanner::SegmentInvalidationProducerIdentity::ObjectMetadata,
         );
-        result
+        result.map(|output| (output, info))
     }
 
     /// The legal hold of the object `input` names.

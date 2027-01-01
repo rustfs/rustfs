@@ -252,13 +252,7 @@ impl<'a> DeleteCommitContext<'a> {
 
     fn ensure_transaction_lock_held(&self, bucket: &str, object: &str) -> Result<()> {
         if self.transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "delete_transaction",
-                bucket: bucket.to_owned(),
-                object: object.to_owned(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("delete_transaction", bucket, object));
         }
         Ok(())
     }
@@ -317,15 +311,10 @@ fn rename_tail_cleanup_zero_target_tmp_delete_skip_enabled() -> bool {
 }
 
 fn tier_free_version_source_reuse_rename_data_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::set_disk::cached_setting(&ENABLED, || {
         rustfs_utils::get_env_bool(TIER_FREE_VERSION_SOURCE_REUSE_RENAME_DATA_ENV, true)
-    }
-    #[cfg(not(test))]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| rustfs_utils::get_env_bool(TIER_FREE_VERSION_SOURCE_REUSE_RENAME_DATA_ENV, true))
-    }
+    })
 }
 
 fn tier_free_version_source_reuse_rename_data_assume_homogeneous_enabled() -> bool {
@@ -965,17 +954,10 @@ fn rebuild_file_info_replication_state(fi: &mut FileInfo) {
 }
 
 fn is_get_mid_size_streaming_enabled() -> bool {
-    #[cfg(test)]
-    {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::set_disk::cached_setting(&ENABLED, || {
         rustfs_utils::get_env_bool(ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, DEFAULT_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE)
-    }
-    #[cfg(not(test))]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            rustfs_utils::get_env_bool(ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, DEFAULT_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE)
-        })
-    }
+    })
 }
 
 /// Return the requested length for the bounded plain single-part reader.
@@ -4306,6 +4288,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             &object_info,
             fi,
             lock_optimization_enabled,
+            opts.get_object_sink.is_some(),
             read_path_plan,
         );
         record_get_stage_duration_if_enabled(GET_OBJECT_PATH_SET_DISK, GET_STAGE_PATH_DECISION, path_decision_stage_start);
@@ -4401,7 +4384,21 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // A sink that offers segments takes the body as several concurrently
         // produced, erasure-block-aligned ranges (each segment writer knows its
         // offset), so one GET keeps several stripes in flight across cores.
-        let segment_ranges = caller_sink.as_ref().and_then(|sink| {
+        // Both segment writers and direct shard emission bypass the ordered
+        // part digest. Metadata-online drives do not prove that surplus shard
+        // readers will survive through EOF, and a part can still degrade to
+        // exact quorum mid-stream (late shard loss), where the whole-part
+        // digest is the only remaining proof. Keep the ordered, digest-checked
+        // sink for every checkable part; segments and the zero-copy emitter
+        // stay available for parts that carry an independent shard-integrity
+        // proof (or are otherwise not whole-part digest checkable).
+        let verify_parts = caller_sink.is_some()
+            && crate::set_disk::read::covers_checkable_part(
+                fi,
+                offset,
+                usize::try_from(length).map_err(|_| Error::other("invalid GET sink length"))?,
+            );
+        let segment_ranges = caller_sink.as_ref().filter(|_| !verify_parts).and_then(|sink| {
             let segments = sink.segments()?;
             let ranges =
                 plan_sink_segments(offset, length, erasure_block_size, segments.max_segments, segments.min_segment_bytes);
@@ -4421,7 +4418,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 Some(writer) => {
                     sink_taken = true;
                     drop(wd);
-                    LegacyProducerDownstream::Writer(writer)
+                    LegacyProducerDownstream::Writer(if verify_parts {
+                        GetObjectSinkWriter::new(writer.into_parts().0)
+                    } else {
+                        writer
+                    })
                 }
                 None => LegacyProducerDownstream::Writer(GetObjectSinkWriter::new(Box::new(wd))),
             },
@@ -4895,6 +4896,118 @@ mod get_object_sink_bounds_tests {
     }
 
     #[tokio::test]
+    async fn large_small_parity_object_with_sink_keeps_legacy_producer_bounds() {
+        #[derive(Clone, Default)]
+        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl tokio::io::AsyncWrite for CountingSink {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        // Four drives with the hermetic default parity (2) form a 2+2 set, so a
+        // 64 MiB object is in the default auto codec-streaming rollout.
+        let (_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "sink-auto-rollout-bounds";
+        let object = "large-64m-plain.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let payload = vec![0x5au8; 64 * 1024 * 1024];
+        let mut upload = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut upload,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upload 64 MiB fixture object");
+
+        // `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` is unset (auto). A caller sink
+        // must keep the legacy producer so GetObjectSink::max_bytes is enforced
+        // before the sink is taken or any byte is written.
+        let undersized_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let undersized_sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(CountingSink(
+            Arc::clone(&undersized_bytes),
+        ))))
+        .with_max_bytes((payload.len() - 1) as u64);
+        let opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(undersized_sink.clone()),
+            ..Default::default()
+        };
+        let error = match set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("undersized sink on an auto-selected object must be rejected, not bypassed"),
+        };
+        assert!(
+            matches!(error, StorageError::InvalidRangeSpec(_)),
+            "expected InvalidRangeSpec, got {error:?}"
+        );
+        assert!(!undersized_sink.is_taken(), "undersized sink must not be taken");
+        assert_eq!(
+            undersized_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no bytes may be written before the sink bounds are enforced"
+        );
+
+        let fitting_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fitting_sink =
+            crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(CountingSink(Arc::clone(&fitting_bytes)))))
+                .with_max_bytes(payload.len() as u64);
+        let fit_opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(fitting_sink.clone()),
+            ..Default::default()
+        };
+        let mut reader = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &fit_opts)
+            .await
+            .expect("fitting sink must open reader");
+        assert!(fitting_sink.is_taken(), "the legacy producer must take the caller sink");
+        let mut pipe_drain = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut pipe_drain)
+            .await
+            .expect("wait for producer completion");
+        assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
+        assert_eq!(
+            fitting_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            payload.len(),
+            "the sink must receive the full object"
+        );
+    }
+
+    #[tokio::test]
     async fn dropping_single_segment_sink_reader_cancels_detached_producer_without_shutdown() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5243,8 +5356,11 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     ];
 
     let mut changed = false;
+    let mut lock_changed = false;
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
+        let is_lock_category = timestamp_suffix == SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP
+            || timestamp_suffix == SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP;
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
         if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
             && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
@@ -5285,6 +5401,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
                 rotate_tag_revision(target);
             }
             changed = true;
+            lock_changed |= is_lock_category;
         }
 
         if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339) {
@@ -5295,8 +5412,13 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             {
                 insert_str(target, timestamp_suffix, source_authored);
                 changed = true;
+                lock_changed |= is_lock_category;
             }
         }
+    }
+
+    if lock_changed && opts.admin_publication_id.is_none() {
+        rustfs_utils::http::metadata_compat::remove_str(target, crate::disk::local::admin_publication::PROTECTION);
     }
 
     changed
@@ -6706,7 +6828,45 @@ impl SetDisks {
             } else {
                 false
             };
+            // A preserved public ETag (object data movement, S3 replication,
+            // lifecycle tier restore, ...) may be an opaque source token that
+            // is not the content digest. Keep the locally computed content
+            // digest (MD5 or XXH3-128) in a separate part-record field so
+            // exact-quorum GET and heal still verify decoded bytes while the
+            // public ETag stays in `fi.metadata["etag"]` and `part.etag`.
+            // Encrypted streams keep their attested ETag, compressed objects
+            // are not part-digest checked, and object data movement restores
+            // its own per-part ETags below.
+            let has_encryption_marker = fi
+                .metadata
+                .keys()
+                .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+            let content_digest = if opts.preserve_etag.is_some()
+                && !opts.data_movement
+                && !data.stream.encrypted_etag
+                && !has_encryption_marker
+                && !fi.is_compressed()
+            {
+                match data.stream.try_resolve_etag().filter(|digest| !digest.is_empty()) {
+                    // Always persist the resolved local digest on a
+                    // preserve_etag write, even when it equals the preserved
+                    // public ETag. Otherwise a new REPLICA/restored/ODM object
+                    // would look like a pre-upgrade marker and skip exact-
+                    // quorum verification.
+                    Some(digest) => Some(digest),
+                    // Preserved opaque token but no local digest was resolved:
+                    // record the marker so verification skips instead of
+                    // comparing decoded bytes against the token.
+                    None => Some(String::new()),
+                }
+            } else {
+                None
+            };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
+            fi.parts[0].content_digest = content_digest;
+            if !opts.data_movement {
+                fi.persist_part_content_digest()?;
+            }
             if let Some(source) = &opts.data_movement_part_etags {
                 if !opts.data_movement {
                     return Err(Error::PartMissingOrCorrupt);
@@ -6716,6 +6876,9 @@ impl SetDisks {
                     fi.metadata.remove("etag");
                 }
             }
+            // Data movement carries the source sidecar through the copied
+            // metadata; hydrate it onto the restored part record here.
+            fi.hydrate_part_content_digest()?;
             fi.parts[0].integrity = part_integrity;
             fi.persist_shard_integrity()?;
             if opts.data_movement {
@@ -7204,26 +7367,14 @@ impl SetDisks {
                                     .as_ref()
                                     .is_some_and(RemoteTuplePublicationCommitGuard::is_lock_lost)
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "put_object_commit",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable("put_object_commit", bucket, object));
                             }
                             if opts
                                 .namespace_lock_fence
                                 .as_ref()
                                 .is_some_and(NamespaceLockFence::is_lock_lost)
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "put_object_outer_lock",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable("put_object_outer_lock", bucket, object));
                             }
                             if opts
                                 .bucket_lifecycle_lock_fence
@@ -7231,25 +7382,13 @@ impl SetDisks {
                                 .is_some_and(NamespaceLockFence::is_lock_lost)
                                 || bucket_lifecycle_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "put_object_bucket_generation",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable("put_object_bucket_generation", bucket, object));
                             }
                             if decommission_object_lock_guard
                                 .iter()
                                 .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
                             {
-                                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                                    mode: "put_object_external_namespace",
-                                    bucket: bucket.to_string(),
-                                    object: object.to_string(),
-                                    required: 1,
-                                    achieved: 0,
-                                });
+                                return Err(StorageError::namespace_lock_unavailable("put_object_external_namespace", bucket, object));
                             }
 
                             if metadata_changed {
@@ -7337,13 +7476,7 @@ impl SetDisks {
                     .as_ref()
                     .is_some_and(RemoteTuplePublicationCommitGuard::is_lock_lost)
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "put_object_commit",
-                    bucket: bucket.to_string(),
-                    object: object.to_string(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable("put_object_commit", bucket, object));
             }
 
             if opts
@@ -7351,13 +7484,7 @@ impl SetDisks {
                 .as_ref()
                 .is_some_and(NamespaceLockFence::is_lock_lost)
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "put_object_outer_lock",
-                    bucket: bucket.to_string(),
-                    object: object.to_string(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable("put_object_outer_lock", bucket, object));
             }
 
             if opts
@@ -7366,13 +7493,7 @@ impl SetDisks {
                 .is_some_and(NamespaceLockFence::is_lock_lost)
                 || bucket_lifecycle_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "put_object_bucket_generation",
-                    bucket: bucket.to_string(),
-                    object: object.to_string(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable("put_object_bucket_generation", bucket, object));
             }
 
             let decommission_capacity_fence_started = rustfs_io_metrics::put_stage_timer();
@@ -7401,13 +7522,7 @@ impl SetDisks {
                 .iter()
                 .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "put_object_external_namespace",
-                    bucket: bucket.to_string(),
-                    object: object.to_string(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable("put_object_external_namespace", bucket, object));
             }
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_FENCE_VERIFY,
@@ -7592,10 +7707,7 @@ impl SetDisks {
             // A caller that fences another bucket's lifecycle, such as a write below
             // that bucket's metadata prefix, lends its guard until the last drive ends.
             // The tail alone would drop it with a slow drive still able to publish.
-            let commit_lent_fence = opts
-                .bucket_lifecycle_lock_owner
-                .clone()
-                .map(|owner| owner as Arc<dyn Send + Sync>);
+            let commit_lent_fence = opts.bucket_lifecycle_lock_owner.clone();
             let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
                 .take()
                 .map(Arc::new)
@@ -7631,6 +7743,8 @@ impl SetDisks {
                 || quota_mutation_fence;
             let commit_write_path_label = write_path.metric_label();
             let commit_is_versioned = opts.versioned || opts.version_suspended;
+            let admin_publication = opts.admin_publication_id.zip(opts.expected_bucket_incarnation_id);
+            let admin_upload_commit = opts.admin_upload_commit.clone();
             let commit_versioned = opts.versioned;
             let commit_version_suspended = opts.version_suspended;
             let commit_restore_version_id = expected_restore_operation_id.and_then(|_| opts.version_id.clone());
@@ -7717,13 +7831,7 @@ impl SetDisks {
                             .as_ref()
                             .is_some_and(|guard| guard.is_lock_lost())
                     {
-                        return Err(StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "quota_reservation",
-                            bucket: commit_bucket.clone(),
-                            object: commit_object.clone(),
-                            required: 1,
-                            achieved: 0,
-                        });
+                        return Err(StorageError::namespace_lock_unavailable("quota_reservation", &commit_bucket, &commit_object));
                     }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_FIRST_FENCE_CHECK,
@@ -7772,6 +7880,13 @@ impl SetDisks {
                             transaction_fence_verify_started,
                         );
                     }
+                    // A prepared upload may be retried until this exact
+                    // publication wins its receipt CAS under the target lock.
+                    if let Some(admit) = admin_upload_commit.as_ref()
+                        && (admin_publication.is_none() || !admit().await)
+                    {
+                        return Err(StorageError::ErasureWriteQuorum);
+                    }
                     let second_fence_check_started = rustfs_io_metrics::put_stage_timer();
                     if quota_reservation.is_lock_lost()
                         || write_context.is_lock_lost()
@@ -7793,13 +7908,7 @@ impl SetDisks {
                             .as_ref()
                             .is_some_and(|guard| guard.is_lock_lost())
                     {
-                        return Err(StorageError::NamespaceLockQuorumUnavailable {
-                            mode: "quota_reservation",
-                            bucket: commit_bucket.clone(),
-                            object: commit_object.clone(),
-                            required: 1,
-                            achieved: 0,
-                        });
+                        return Err(StorageError::namespace_lock_unavailable("quota_reservation", &commit_bucket, &commit_object));
                     }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_SECOND_FENCE_CHECK,
@@ -8250,6 +8359,9 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                if let Some((attempt, incarnation)) = admin_publication {
+                    commit_set.record_admin_publication(&commit_bucket, &commit_object, &fi, commit_is_versioned, attempt, incarnation).await;
+                }
                 if crate::disk::local::express_checkpoint::is_checkpoint(&commit_bucket, &commit_object) {
                     crate::disk::local::express_checkpoint::strip(&mut fi);
                 }
@@ -11377,13 +11489,7 @@ impl SetDisks {
                     .as_ref()
                     .is_some_and(NamespaceLockFence::is_lock_lost)
             {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: operation,
-                    bucket: bucket.to_string(),
-                    object: object.to_string(),
-                    required: 1,
-                    achieved: 0,
-                });
+                return Err(StorageError::namespace_lock_unavailable(operation, bucket, object));
             }
             Ok(())
         };
@@ -13034,6 +13140,7 @@ impl SetDisks {
                 check_opts.incl_free_versions,
                 true,
                 true,
+                false,
                 self.default_parity_count,
                 crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
                 crate::set_disk::core::metadata_read::AbsencePolicy::Wait,
@@ -13200,8 +13307,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // content headers, tags, lock state, and the encryption
                 // material sealing the rewritten bytes. The destination
                 // options carry none of it.
+                let admin_publication = dst_opts
+                    .admin_publication_id
+                    .filter(|id| !id.is_nil())
+                    .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
                 let mut put_opts = dst_opts.clone();
+                put_opts.admin_publication_id = admin_publication.map(|(attempt, _)| attempt);
                 put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
+                if let Some((attempt, _)) = admin_publication {
+                    rustfs_utils::http::insert_str(
+                        &mut put_opts.user_defined,
+                        crate::disk::local::admin_publication::BODY,
+                        attempt.to_string(),
+                    );
+                }
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -13410,7 +13529,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         } else {
             None
         };
+        let admin_publication = dst_opts
+            .admin_publication_id
+            .filter(|id| !id.is_nil())
+            .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
         let mut replacement_metadata = (*src_info.user_defined).clone();
+        rustfs_utils::http::metadata_compat::remove_str(&mut replacement_metadata, crate::disk::local::admin_publication::BODY);
+        rustfs_utils::http::metadata_compat::remove_str(
+            &mut replacement_metadata,
+            crate::disk::local::admin_publication::PROTECTION,
+        );
+        if let Some((attempt, _)) = admin_publication {
+            rustfs_utils::http::insert_str(
+                &mut replacement_metadata,
+                crate::disk::local::admin_publication::BODY,
+                attempt.to_string(),
+            );
+        }
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut replacement_metadata);
         rustfs_utils::http::metadata_compat::remove_str(
             &mut replacement_metadata,
@@ -13436,9 +13571,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 rustfs_utils::http::insert_str(&mut replacement_metadata, suffix, quantum.to_owned());
             }
         }
+        // Never inherit a caller or source part-content-digest descriptor: only
+        // the destination FileInfo sidecar (copied below when present) may
+        // claim a part local digest.
+        rustfs_utils::http::remove_str(&mut replacement_metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST);
         for suffix in [
             rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
             rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
+            rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST,
         ] {
             if rustfs_utils::http::contains_key_str(&fi.metadata, suffix) {
                 let value = rustfs_utils::http::get_consistent_str(&fi.metadata, suffix).ok_or(Error::FileCorrupt)?;
@@ -13528,13 +13668,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .as_ref()
                 .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "copy_object_commit",
-                bucket: dst_bucket.to_string(),
-                object: dst_object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("copy_object_commit", dst_bucket, dst_object));
         }
 
         if let Some(ReplicationCopyUpdate::Locked(locked_version_id)) = replication_update {
@@ -13626,6 +13760,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             )
             .await
             .map_err(|e| to_object_err(e.into(), vec![src_bucket, src_object]))?;
+        }
+
+        if let Some((attempt, incarnation)) = admin_publication {
+            self.record_admin_publication(
+                src_bucket,
+                src_object,
+                &fi,
+                src_opts.versioned || src_opts.version_suspended,
+                attempt,
+                incarnation,
+            )
+            .await;
         }
 
         self.invalidate_get_object_metadata_cache(src_bucket, src_object).await;
@@ -14666,13 +14812,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             for (index, object) in objects.iter().enumerate() {
                 if del_errs[index].is_none() {
                     fence_summary.failed_object_count += 1;
-                    del_errs[index] = Some(Error::NamespaceLockQuorumUnavailable {
-                        mode: "delete_objects_commit",
-                        bucket: bucket.to_string(),
-                        object: decode_dir_object(&object.object_name),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    del_errs[index] = Some(Error::namespace_lock_unavailable(
+                        "delete_objects_commit",
+                        bucket,
+                        decode_dir_object(&object.object_name),
+                    ));
                 }
             }
             fence_summary.log(self.pool_index, self.set_index, None);
@@ -14890,13 +15034,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if del_errs[index].is_none() {
                     fence_summary.failed_object_count += 1;
                     accounting[index] = None;
-                    del_errs[index] = Some(StorageError::NamespaceLockQuorumUnavailable {
-                        mode: "delete_transaction",
-                        bucket: bucket.to_owned(),
-                        object: object.object_name.clone(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    del_errs[index] = Some(StorageError::namespace_lock_unavailable(
+                        "delete_transaction",
+                        bucket,
+                        &object.object_name,
+                    ));
                 }
             }
             fence_summary.log(self.pool_index, self.set_index, None);
@@ -14979,13 +15121,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             for (index, object) in objects.iter().enumerate() {
                 if del_errs[index].is_none() {
                     fence_summary.failed_object_count += 1;
-                    del_errs[index] = Some(Error::NamespaceLockQuorumUnavailable {
-                        mode: "delete_objects_commit",
-                        bucket: bucket.to_string(),
-                        object: decode_dir_object(&object.object_name),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    del_errs[index] = Some(Error::namespace_lock_unavailable(
+                        "delete_objects_commit",
+                        bucket,
+                        decode_dir_object(&object.object_name),
+                    ));
                 }
             }
             fence_summary.log(self.pool_index, self.set_index, None);
@@ -15676,12 +15816,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
             ensure_delete_commit_locks_held(_lock_guard.as_deref(), bucket, object, &opts)?;
             begin_scanner_publication_delete_mutation(scanner_publication_commit_scope.as_ref())?;
+            let metadata_owner = if opts.data_movement && is_meta_bucketname(bucket) {
+                opts.bucket_lifecycle_lock_owner
+                    .clone()
+                    .map(|owner| owner as Arc<dyn Send + Sync>)
+            } else {
+                None
+            };
             Self::delete_prefix_with_scanner_publication_lease(
                 &disks,
                 bucket,
                 object,
                 scanner_publication_lease_tokens.as_ref(),
                 scanner_publication_commit_scope.clone(),
+                metadata_owner,
                 observed_revision.is_some(),
             )
             .await
@@ -16293,6 +16441,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let obj_info = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
 
+        if let Some(expected) = opts.expected_protection_revision {
+            let incarnation = opts.expected_bucket_incarnation_id.ok_or(Error::PreconditionFailed)?;
+            if obj_info.protection_revision(incarnation) != Some(expected) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+
         let eval_metadata = match opts.replication_status_writeback.as_deref() {
             Some(condition) => replication_writeback_metadata(&obj_info, condition, opts.eval_metadata.as_ref())?,
             None => opts.eval_metadata.as_ref().map(Cow::Borrowed),
@@ -16319,19 +16474,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .as_ref()
                 .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "put_object_metadata_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("put_object_metadata_commit", bucket, object));
         }
 
         if replication_validate_only {
             return Ok(obj_info);
         }
         drop(obj_info);
+
+        if opts.admin_publication_id.is_none()
+            && eval_metadata.as_deref().is_some_and(|values| {
+                values.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD) || values.contains_key(metadata_keys::OBJECT_LOCK_MODE)
+            })
+        {
+            // A standalone S3 lock edit supersedes the Admin attempt. Do not
+            // attribute this edit to an earlier writer during crash recovery.
+            rustfs_utils::http::remove_str(&mut fi.metadata, "admin-protection-id");
+        }
 
         if let Some(mt) = eval_metadata.as_deref()
             && merge_evaluated_metadata(&mut fi.metadata, mt)?
@@ -16351,6 +16510,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         self.update_object_meta(bucket, object, &fi, &online_disks)
             .await
             .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+
+        if let Some((attempt, incarnation)) = opts.admin_publication_id.zip(opts.expected_bucket_incarnation_id) {
+            self.record_admin_publication(bucket, object, &fi, opts.versioned || opts.version_suspended, attempt, incarnation)
+                .await;
+        }
 
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
@@ -16725,13 +16889,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if upload_cleanup.cleanup().await.is_ok() {
                 delete_transition_transaction_after_remote_cleanup(transaction_api.as_ref(), &transaction, bucket, object).await;
             }
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "transition_object_commit",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable("transition_object_commit", bucket, object));
         }
         #[cfg(test)]
         pause_transition_commit(bucket, object, TransitionCommitPause::BeforeLeaseValidation).await;
@@ -16920,13 +17078,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "restore_object_bucket_generation",
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
+            return Err(StorageError::namespace_lock_unavailable(
+                "restore_object_bucket_generation",
+                bucket,
+                object,
+            ));
         }
         let mut restore_read_opts = opts.clone();
         restore_read_opts.include_part_checksums = true;
@@ -17541,6 +17697,52 @@ mod object_encryption_resolver_wiring_tests {
         assert_eq!(written.etag.as_deref(), Some(etag));
         assert_eq!(stored.etag.as_deref(), Some(etag));
         assert_eq!(stored.size, payload.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn plaintext_replica_preserved_etag_matching_md5_still_persists_content_digest() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-preserved-etag-equals-md5";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let payload = b"replica whose preserved etag equals its md5";
+        let digest = rustfs_utils::hash::FastMd5::digest(payload);
+        let digest_hex = rustfs_utils::crypto::hex(digest);
+        let mut opts = ObjectOptions {
+            preserve_etag: Some(digest_hex.clone()),
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            ..Default::default()
+        };
+        opts.set_replica_status(ReplicationStatusType::Replica);
+        set_disks
+            .put_object(bucket, "object", &mut PutObjReader::from_vec(payload.to_vec()), &opts)
+            .await
+            .expect("store inbound replica with matching preserved etag");
+        let physical = set_disks.get_disks_internal().await;
+        let fi = physical[0]
+            .as_ref()
+            .expect("local disk")
+            .read_version("", bucket, "object", "", &ReadOptions::default())
+            .await
+            .expect("read persisted metadata");
+        assert_eq!(fi.parts[0].etag, digest_hex);
+        assert_eq!(
+            fi.parts[0].content_digest.as_deref(),
+            Some(digest_hex.as_str()),
+            "a preserved ETag equal to the local MD5 must still persist an explicit sidecar"
+        );
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            Some(format!("1={digest_hex}").as_str())
+        );
+        assert_eq!(
+            crate::set_disk::read::full_part_digest(&fi, &fi.parts[0], 0, payload.len()),
+            Some(digest),
+            "new replica writes must not fall back to the legacy unverifiable marker path"
+        );
     }
 
     #[tokio::test]
@@ -33240,6 +33442,40 @@ mod put_object_tags_early_stop_regression_tests {
             store.put_object_tags(bucket, key, "a=stale", &stale).await,
             Err(Error::PreconditionFailed)
         ));
+    }
+
+    #[tokio::test]
+    async fn protection_update_rejects_a_same_content_replacement_under_the_metadata_lock() {
+        let (_dir, disks, store) = hermetic_set_disks(4).await;
+        let bucket = "protection-revision";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create protection fixture");
+        }
+        let plain = ObjectOptions::default();
+        let incarnation = Uuid::new_v4();
+        let mut reader = PutObjReader::from_vec(vec![7; 1024]);
+        let first = store.put_object(bucket, key, &mut reader, &plain).await.expect("first write");
+        let stale = ObjectOptions {
+            expected_protection_revision: Some(first.protection_revision(incarnation).expect("first write identity")),
+            expected_bucket_incarnation_id: Some(incarnation),
+            eval_metadata: Some(HashMap::from([(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned())])),
+            ..Default::default()
+        };
+        let mut replacement = PutObjReader::from_vec(vec![7; 1024]);
+        store
+            .put_object(bucket, key, &mut replacement, &plain)
+            .await
+            .expect("same-content replacement");
+        assert!(matches!(
+            store.put_object_metadata(bucket, key, &stale).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let current = store
+            .get_object_info(bucket, key, &plain)
+            .await
+            .expect("replacement remains readable");
+        assert!(!current.user_defined.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD));
     }
 
     #[tokio::test]

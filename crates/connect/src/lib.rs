@@ -45,6 +45,7 @@ pub mod relay;
 mod report_bundle;
 pub mod report_upload;
 pub mod runtime;
+pub mod support_usage;
 mod telemetry;
 
 pub use client::{ClientError, ConnectClient, ConnectConfig};
@@ -170,3 +171,10 @@ pub use relay::{
 };
 pub use report_upload::{MAX_SUPPORT_BUNDLE_BYTES, ReportUploadClient, ReportUploadError, ReportUploadReceipt};
 pub use runtime::{HeartbeatRuntime, InventoryRuntime, spawn_heartbeat_runtime, spawn_inventory_runtime};
+
+#[cfg(unix)]
+// SAFETY: geteuid has no pointer arguments or caller preconditions.
+#[allow(unsafe_code)]
+fn process_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}

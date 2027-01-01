@@ -147,7 +147,7 @@ While a record exists, the scanner sees the `FAILED` status but does not queue a
 
 ### Source temporarily unavailable
 
-This applies to deletes on the in-memory worker queue. When the replication lock cannot be taken or the source state cannot be read, the worker does not touch the target (`process_replication_operation`).
+This applies to deletes on the in-memory worker queue. When the replication lock cannot be taken or the source state cannot be read, the worker does not touch the target (`process_replication_operation_with_retry`).
 
 - A delete marker gets a few fast in-memory retries (`SOURCE_DEFERRED_FAST_RETRY_MAX`, `spawn_fast_delete_retry`) and is then written to `mrf.bin`.
 - A version delete is written to `mrf.bin` at once, so a crash cannot lose it.

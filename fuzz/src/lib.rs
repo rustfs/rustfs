@@ -74,6 +74,8 @@ mod s3vectors;
 #[cfg(feature = "core")]
 mod sse_and_tls;
 #[cfg(feature = "core")]
+mod startup_latch_recovery;
+#[cfg(feature = "core")]
 mod storage_ranges;
 #[cfg(feature = "core")]
 mod stream_integrity;
@@ -145,6 +147,8 @@ pub use s3tables_iceberg_rest::fuzz_s3tables_and_iceberg_rest;
 pub use s3vectors::fuzz_s3vectors_protocol;
 #[cfg(feature = "core")]
 pub use sse_and_tls::fuzz_sse_and_tls_material;
+#[cfg(feature = "core")]
+pub use startup_latch_recovery::fuzz_startup_latch_recovery;
 #[cfg(feature = "core")]
 pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 #[cfg(feature = "core")]

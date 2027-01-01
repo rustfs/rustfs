@@ -89,17 +89,7 @@ fn authorize_write_request_tagging_erased<'a>(req: &'a mut dyn AuthorizationRequ
 }
 
 /// Authorizes completion and records the bucket generation before publication.
-pub(crate) fn authorize_complete_multipart_upload<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    specific_etag: bool,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_complete_multipart_upload_erased(req.as_dyn_mut(), server, bucket, key, specific_etag)
-}
-
-fn authorize_complete_multipart_upload_erased<'a>(
+pub(crate) fn authorize_complete_multipart_upload<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -148,17 +138,7 @@ pub(crate) fn authorize_upload_part_copy_destination_for_directory_source<'a, R:
     })
 }
 
-pub(crate) fn authorize_upload_part_copy<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    bucket: &'a str,
-    key: &'a str,
-    source: Option<CopySourceObject<'a>>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_upload_part_copy_erased(req.as_dyn_mut(), server, bucket, key, source)
-}
-
-fn authorize_upload_part_copy_erased<'a>(
+pub(crate) fn authorize_upload_part_copy<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     bucket: &'a str,
@@ -234,17 +214,7 @@ pub(crate) struct CopyObjectAuthorization<'a> {
 /// Authorize the exact tag set selected by CopyObject's source reader before publication.
 /// The access hook also calls this with a preliminary snapshot, so tag-dependent
 /// destination Allow statements can be evaluated before opening either object.
-pub(crate) fn authorize_copy_object_tags<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    source: CopySourceObject<'a>,
-    copies_tags: bool,
-    source_tags: &'a str,
-    effective_tags: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_copy_object_tags_erased(req.as_dyn_mut(), source, copies_tags, source_tags, effective_tags)
-}
-
-fn authorize_copy_object_tags_erased<'a>(
+pub(crate) fn authorize_copy_object_tags<'a>(
     req: &'a mut dyn AuthorizationRequest,
     source: CopySourceObject<'a>,
     copies_tags: bool,
@@ -363,7 +333,7 @@ pub(crate) fn authorize_copy_object_destination_for_directory_source<'a, R: Auth
         )?;
         // Directory buckets do not support object tags, so only explicit REPLACE tags are written.
         req.install_requested_object_tags(RequestedObjectTags::default());
-        authorize_copy_object_tags_erased(req, source, false, "", replacement.as_deref().unwrap_or("")).await?;
+        authorize_copy_object_tags(req, source, false, "", replacement.as_deref().unwrap_or("")).await?;
         if !replication_request_authorized(req) {
             authorize_replication_only_put_headers(req).await?;
         }
@@ -378,15 +348,7 @@ pub(crate) fn authorize_copy_object_destination_for_directory_source<'a, R: Auth
     })
 }
 
-pub(crate) fn authorize_copy_object<'a, R: AuthorizationRequest + ?Sized>(
-    req: &'a mut R,
-    server: &'a ServerContextSlot,
-    facts: CopyObjectAuthorization<'a>,
-) -> BoxFuture<'a, S3Result<()>> {
-    authorize_copy_object_erased(req.as_dyn_mut(), server, facts)
-}
-
-fn authorize_copy_object_erased<'a>(
+pub(crate) fn authorize_copy_object<'a>(
     req: &'a mut dyn AuthorizationRequest,
     server: &'a ServerContextSlot,
     facts: CopyObjectAuthorization<'a>,
@@ -488,7 +450,7 @@ fn authorize_copy_object_erased<'a>(
             .await?;
         }
         req.install_requested_object_tags(RequestedObjectTags::default());
-        authorize_copy_object_tags_erased(req, source, copies_tags, &source_tags, replacement.as_deref().unwrap_or(&source_tags))
+        authorize_copy_object_tags(req, source, copies_tags, &source_tags, replacement.as_deref().unwrap_or(&source_tags))
             .await?;
         if !replication_request_authorized(req) {
             authorize_replication_only_put_headers(req).await?;

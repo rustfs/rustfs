@@ -37,6 +37,13 @@ shown. The manifest contains their complete module paths.
 | Stale writer | `put_object_no_lock_aborts_after_outer_namespace_lock_loss` | A lost outer fence rejects publication. |
 | Cancelled writer | `tail_drained_put_owned_commit_survives_waiter_cancellation` | Cancelling the waiter does not cancel the commit owner. |
 | GET reconstruction | `blackbox_get_restores_body_after_one_shard_file_is_removed` | The complete returned body equals the original bytes. |
+| Exact-quorum GET | `codec_streaming_auto_rejects_stale_frames_at_late_exact_quorum` | A stale frame with a valid local checksum cannot satisfy the declared length after late parity loss. |
+| Complete part verification | `full_get_does_not_split_away_legacy_part_verification` | A whole part keeps its digest check even on quantized storage or a segmented sink. Migrated objects retain the source ETag separately from their local digest. |
+| Lockstep reconstruction | `codec_streaming_lockstep_requires_surplus_or_proof_before_emitting_reconstructed_data` | Reconstructed bytes require an extra source or an independent proof before emission. |
+| Multipart GET | `codec_streaming_checks_degraded_later_part_before_success` | A later part with missing parity returns valid bytes or fails before the final stripe on a digest mismatch. |
+| Metadata fanout | `codec_streaming_auto_preserves_quorum_plan_for_excluded_requests` | On a healthy 2+2 set, two-phase reads use three metadata requests for excluded objects and four for selected objects. |
+| Heal at exact quorum | `normal_heal_checks_legacy_part_at_exact_quorum_before_publishing` | Normal heal rejects stale data before publishing new parity and can repair the part once the correct data is restored. |
+| Codec repair admission | `codec_streaming_repair_evidence_requires_recovered_damage` | The streaming reader submits repair only on verified recovery. A failed digest does not enqueue a repair. |
 | Range reconstruction | `blackbox_range_read_restores_exact_slice_with_one_offline_disk` | The requested byte slice is reconstructed exactly. |
 | Transitioned Range | `transitioned_compressed_object_range_get_returns_plaintext_slice` | A transitioned compressed object returns plaintext Range bytes. |
 | MPU cancellation | `cancelled_complete_keeps_upload_lock_through_tail_cleanup` | Upload lock ownership survives caller cancellation and tail cleanup. |

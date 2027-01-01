@@ -66,27 +66,18 @@ use tracing::warn;
 use url::form_urlencoded;
 
 pub fn register_plugin_instance_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v4/plugins/instances").as_str(),
-        AdminOperation(&ListPluginInstancesHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v4/plugins/instances/{id}").as_str(),
-        AdminOperation(&GetPluginInstanceHandler {}),
-    )?;
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v4/plugins/instances/{id}").as_str(),
-        AdminOperation(&PutPluginInstanceHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v4/plugins/instances/{id}").as_str(),
-        AdminOperation(&DeletePluginInstanceHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::GET, "/v4/plugins/instances", AdminOperation(&ListPluginInstancesHandler {})),
+        (Method::GET, "/v4/plugins/instances/{id}", AdminOperation(&GetPluginInstanceHandler {})),
+        (Method::PUT, "/v4/plugins/instances/{id}", AdminOperation(&PutPluginInstanceHandler {})),
+        (
+            Method::DELETE,
+            "/v4/plugins/instances/{id}",
+            AdminOperation(&DeletePluginInstanceHandler {}),
+        ),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

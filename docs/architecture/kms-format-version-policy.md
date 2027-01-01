@@ -1,6 +1,6 @@
 # KMS Format Version and Deprecation Policy
 
-**Use this when:** adding, evolving, or deprecating a persisted KMS/SSE record format, an object ciphertext stream frame type, or a `/rustfs/admin/v3/kms/*` request/response schema, or before bumping any KMS format version constant.
+**Use this when:** adding, evolving, or deprecating a persisted KMS/SSE record format, an object ciphertext stream frame type, or a V5 or legacy KMS management schema, or before bumping any KMS format version constant.
 **Source of truth:** `crates/kms/src/backup/manifest.rs`, `crates/kms/src/backup/local_restore.rs`, `crates/kms/src/backup/vault_restore.rs`, `crates/kms/src/backup/drill.rs`, `crates/kms/src/backends/local.rs`, `crates/kms/src/backends/vault.rs`, `crates/kms/src/backends/vault_transit.rs`, `crates/kms/src/encryption/dek.rs`, `crates/kms/src/config.rs`, `crates/kms/src/persisted_observability.rs`, `crates/kms/src/api_types.rs`, `crates/sse/src/kms/local.rs`, `crates/utils/src/http/object_encryption_keys.rs`, `crates/rio/src/encrypt_reader.rs`, and `scripts/check_kms_format_versions.py`.
 
 This document defines the architectural persistence and API evolution contract for RustFS KMS and SSE. Operator rolling-upgrade procedures and deployment matrices live in [kms-backend-security.md](../operations/kms-backend-security.md); bulk envelope re-wrap contracts live in [kms-bulk-rekey-contract.md](kms-bulk-rekey-contract.md); MinIO on-disk SSE interoperability lives in [minio-file-format-compat.md](minio-file-format-compat.md).
@@ -79,7 +79,7 @@ Complete every step below before merging a change that bumps any KMS/SSE format 
 
 ## API Surface Stability and Deprecation Policy
 
-The KMS administrative API is versioned in the URL path (`/rustfs/admin/v3/kms/*`) rather than inside JSON request/response bodies (`crates/kms/src/api_types.rs`, `rustfs/src/admin/handlers/kms*.rs`):
+Use the [V5 management schema](../../rustfs/src/admin/openapi.v5.json) for current KMS operations. The following compatibility rules describe the legacy V3 request and response types in `crates/kms/src/api_types.rs` and `rustfs/src/admin/handlers/kms*.rs`. Protocol and stored format versions evolve independently.
 
 - **Request strictness policy.** Admin request structs reject unknown fields with `#[serde(deny_unknown_fields)]` so typos or unsupported security options fail closed with HTTP 400 rather than being silently ignored. The configure and start requests in `crates/kms/src/api_types.rs` and the handler-local request types in `rustfs/src/admin/handlers/kms_keys.rs` and `rustfs/src/admin/handlers/kms_backup.rs` already enforce this; `UpdateKeyDescriptionRequest`, `TagKeyRequest`, and `UntagKeyRequest` in `crates/kms/src/api_types.rs` remain open for strictness convergence under `rustfs/backlog#1641` once client compatibility is confirmed.
 - **Response compatibility policy.** Response structs omit `deny_unknown_fields` so older clients can ignore additive fields, and their wire JSON shapes are pinned by `insta` snapshots under `crates/kms/src/snapshots/`.
@@ -103,7 +103,7 @@ RustFS intentionally does **not** build a generic KMS format migration framework
 
 - **Zero v1-to-v2 transitions exist yet.** Every explicitly versioned KMS format (`BackupManifest`, `RestoreCommitMarker`, `VaultRestoreCommitMarker`, `DrillEvidence`, `StoredMasterKey`, `LocalSseDekEnvelope`) is still at version 1, so a generic framework would have no real input and would freeze speculative abstractions before the first migration's real constraints are known.
 - **Backup and restore already serve as the cross-version transport.** KMS backup export and restore (`crates/kms/src/backup/local_export.rs`, `crates/kms/src/backup/local_restore.rs`, `crates/kms/src/backup/vault_restore.rs`) already serialize KMS state into a self-describing, versioned, integrity-verified bundle and validate target compatibility before cutover.
-- **Explicit trigger condition.** Instead of a pre-built framework, every format version bump must specify its downgrade behavior and concrete one-time upgrade path under the [Format Version Bump Checklist](#format-version-bump-checklist); a dedicated migration utility will be built alongside the first actual v1-to-v2 bump if backup/restore or online rewrite (such as `POST /rustfs/admin/v3/kms/keys/rekey`) cannot serve it directly.
+- **Explicit trigger condition.** Instead of a pre-built framework, every format version bump must specify its downgrade behavior and concrete one-time upgrade path under the [Format Version Bump Checklist](#format-version-bump-checklist); a dedicated migration utility will be built alongside the first actual v1-to-v2 bump if backup/restore or online rewrite (such as `rc admin kms rekey start`) cannot serve it directly.
 
 ## Verification
 

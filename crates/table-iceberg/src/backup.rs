@@ -48,23 +48,17 @@ fn insert_backup_reference_kind(
     kind: ObjectCatalogBackupReferenceKind,
 ) -> TableCatalogStoreResult<()> {
     if !safe_object_key(object) {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup reference has an invalid object key".to_string(),
-        ));
+        return Err(invalid("catalog backup reference has an invalid object key"));
     }
     let key = (bucket.to_string(), object.to_string());
     if let Some(existing) = keys.get(&key) {
         if *existing != kind {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "catalog backup reference has conflicting kinds: {bucket}/{object}"
-            )));
+            return Err(invalid(format!("catalog backup reference has conflicting kinds: {bucket}/{object}")));
         }
         return Ok(());
     }
     if keys.len() == OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup reference count exceeds its limit".to_string(),
-        ));
+        return Err(invalid("catalog backup reference count exceeds its limit"));
     }
     keys.insert(key, kind);
     Ok(())
@@ -79,27 +73,20 @@ pub(super) fn backup_reference_metadata_log_locations(
     };
     let entries = metadata_log
         .as_array()
-        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata-log must be an array for a catalog backup".to_string()))?;
+        .ok_or_else(|| invalid("table metadata-log must be an array for a catalog backup"))?;
     if entries.len() > OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup metadata history exceeds its limit".to_string(),
-        ));
+        return Err(invalid("catalog backup metadata history exceeds its limit"));
     }
     let mut locations = BTreeSet::new();
     for log_entry in entries {
         let location = log_entry
             .get("metadata-file")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                TableCatalogStoreError::Invalid("catalog backup metadata-log entry requires a metadata-file".to_string())
-            })?;
-        let key = table_catalog_object_key_from_location(&entry.table_bucket, location).ok_or_else(|| {
-            TableCatalogStoreError::Invalid("catalog backup metadata history is outside its table bucket".to_string())
-        })?;
+            .ok_or_else(|| invalid("catalog backup metadata-log entry requires a metadata-file"))?;
+        let key = table_catalog_object_key_from_location(&entry.table_bucket, location)
+            .ok_or_else(|| invalid("catalog backup metadata history is outside its table bucket"))?;
         if !is_valid_table_metadata_location_for_entry(entry, &key) {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog backup metadata history is outside its metadata directory".to_string(),
-            ));
+            return Err(invalid("catalog backup metadata history is outside its metadata directory"));
         }
         locations.insert(key);
     }
@@ -114,26 +101,18 @@ pub(super) fn validate_backup_reference_table_metadata(
 ) -> TableCatalogStoreResult<()> {
     validate_supported_table_metadata(metadata)?;
     if table_metadata_uuid(metadata)? != entry.table_uuid {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup metadata UUID does not match its table".to_string(),
-        ));
+        return Err(invalid("catalog backup metadata UUID does not match its table"));
     }
     let warehouse_location = table_metadata_location(metadata)?;
     validate_table_warehouse_location(&entry.table_bucket, warehouse_location)?;
     if current && warehouse_location != entry.warehouse_location {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup current metadata does not match its warehouse".to_string(),
-        ));
+        return Err(invalid("catalog backup current metadata does not match its warehouse"));
     }
     if current && table_metadata_format_version(metadata)? != entry.format_version {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup current metadata does not match its table format version".to_string(),
-        ));
+        return Err(invalid("catalog backup current metadata does not match its table format version"));
     }
     if !is_valid_table_metadata_location_for_entry(entry, object) {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup metadata is outside its metadata directory".to_string(),
-        ));
+        return Err(invalid("catalog backup metadata is outside its metadata directory"));
     }
     Ok(())
 }
@@ -150,15 +129,11 @@ pub(super) fn validate_backup_reference_view_metadata(
         || metadata.get("location").and_then(serde_json::Value::as_str) != Some(entry.warehouse_location.as_str())
         || metadata.get("format-version").and_then(serde_json::Value::as_u64) != Some(u64::from(entry.format_version))
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup metadata does not match its view identity".to_string(),
-        ));
+        return Err(invalid("catalog backup metadata does not match its view identity"));
     }
     validate_view_warehouse_location(&entry.table_bucket, &entry.warehouse_location)?;
     if !is_valid_view_metadata_location(namespace, view, object) {
-        return Err(TableCatalogStoreError::Invalid(
-            "catalog backup view metadata is outside its metadata directory".to_string(),
-        ));
+        return Err(invalid("catalog backup view metadata is outside its metadata directory"));
     }
     Ok(())
 }
@@ -304,17 +279,15 @@ where
             .filter(|object| object.bucket == CATALOG_META_BUCKET && object.object.ends_with(TABLE_ENTRY_FILE))
         {
             let entry: TableEntry = serde_json::from_slice(&object.data)
-                .map_err(|error| TableCatalogStoreError::Invalid(format!("table catalog entry is invalid: {error}")))?;
+                .map_err(|error| invalid(format!("table catalog entry is invalid: {error}")))?;
             if entry.state != TableCatalogEntryState::Active {
                 continue;
             }
             if entry.table_bucket != table_bucket {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup contains an entry for another table bucket".to_string(),
-                ));
+                return Err(invalid("catalog backup contains an entry for another table bucket"));
             }
             let metadata_object = table_catalog_object_key_from_location(&entry.table_bucket, &entry.metadata_location)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata location is not an object path".to_string()))?;
+                .ok_or_else(|| invalid("table metadata location is not an object path"))?;
             let metadata = objects
                 .iter()
                 .find(|candidate| candidate.bucket == entry.table_bucket && candidate.object == metadata_object)
@@ -333,9 +306,7 @@ where
                     .and_then(serde_json::Value::as_u64)
                     .is_none_or(|version| version < u64::from(entry.format_version))
             {
-                return Err(TableCatalogStoreError::Invalid(
-                    "catalog backup metadata does not match its table identity".to_string(),
-                ));
+                return Err(invalid("catalog backup metadata does not match its table identity"));
             }
             tables.push((entry, metadata));
         }
@@ -366,10 +337,8 @@ where
             let tables = self.validated_backup_table_metadata(table_bucket, objects)?;
             let mut keys = BTreeMap::new();
             for (entry, current_metadata) in &tables {
-                let current_object =
-                    table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("catalog backup current metadata location is invalid".to_string())
-                    })?;
+                let current_object = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                    .ok_or_else(|| invalid("catalog backup current metadata location is invalid"))?;
                 validate_backup_reference_table_metadata(entry, &current_object, current_metadata, true)?;
                 let mut metadata_locations = backup_reference_metadata_log_locations(current_metadata, entry)?;
                 metadata_locations.insert(current_object.clone());
@@ -408,15 +377,9 @@ where
                     let graph = validated_table_snapshot_graph_inventory(&context, metadata).await?;
                     for reference in table_statistics_object_references(metadata)? {
                         let statistics_object = table_catalog_object_key_from_location(table_bucket, &reference.location)
-                            .ok_or_else(|| {
-                                TableCatalogStoreError::Invalid(
-                                    "catalog backup statistics are outside their table bucket".to_string(),
-                                )
-                            })?;
+                            .ok_or_else(|| invalid("catalog backup statistics are outside their table bucket"))?;
                         if !statistics_object.starts_with(&warehouse_prefix) {
-                            return Err(TableCatalogStoreError::Invalid(
-                                "catalog backup statistics are outside their table warehouse".to_string(),
-                            ));
+                            return Err(invalid("catalog backup statistics are outside their table warehouse"));
                         }
                         insert_backup_reference_kind(
                             &mut keys,
@@ -438,9 +401,8 @@ where
             for entry in views {
                 let namespace = parse_namespace_for_store(&entry.namespace)?;
                 let view = parse_table_for_store(&entry.view)?;
-                let object = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("catalog backup view metadata location is invalid".to_string())
-                })?;
+                let object = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                    .ok_or_else(|| invalid("catalog backup view metadata location is invalid"))?;
                 let metadata = read_table_metadata_value(&self.backend, table_bucket, &object)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound(format!("catalog backup view metadata {object}")))?;
@@ -464,10 +426,8 @@ where
             let views = self.backup_reference_view_entries(table_bucket, &backup.objects)?;
             let tables = self.validated_backup_table_metadata(table_bucket, &backup.objects)?;
             for (entry, metadata) in &tables {
-                let current =
-                    table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("backup table current metadata location is invalid".to_string())
-                    })?;
+                let current = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                    .ok_or_else(|| invalid("backup table current metadata location is invalid"))?;
                 validate_backup_reference_table_metadata(entry, &current, metadata, true)?;
                 validate_preparation_warehouse_owner(entry, &tables)?;
                 if reference.kind == ObjectCatalogBackupReferenceKind::TableMetadata {
@@ -478,13 +438,9 @@ where
                                 .objects
                                 .iter()
                                 .find(|object| object.bucket == table_bucket && object.object == current)
-                                .ok_or_else(|| {
-                                    TableCatalogStoreError::Invalid("backup is missing its current metadata payload".to_string())
-                                })?;
+                                .ok_or_else(|| invalid("backup is missing its current metadata payload"))?;
                             if embedded.data.as_slice() != data {
-                                return Err(TableCatalogStoreError::Invalid(
-                                    "current metadata preparation differs from the embedded backup payload".to_string(),
-                                ));
+                                return Err(invalid("current metadata preparation differs from the embedded backup payload"));
                             }
                         }
                         let prepared = decode_table_metadata_json(&reference.object, data)?;
@@ -524,9 +480,7 @@ where
                 reference.kind,
                 ObjectCatalogBackupReferenceKind::TableMetadata | ObjectCatalogBackupReferenceKind::ViewMetadata
             ) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "backup metadata preparation is outside an active entry's direct metadata scope".to_string(),
-                ));
+                return Err(invalid("backup metadata preparation is outside an active entry's direct metadata scope"));
             }
 
             let mut inspected = 0usize;
@@ -535,10 +489,8 @@ where
             let max_read_bytes = u64::try_from(OBJECT_CATALOG_BACKUP_MAX_SIZE)
                 .map_err(|_| TableCatalogStoreError::Internal("backup preparation history budget is invalid".to_string()))?;
             for (entry, metadata) in &tables {
-                let current =
-                    table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("backup table current metadata location is invalid".to_string())
-                    })?;
+                let current = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                    .ok_or_else(|| invalid("backup table current metadata location is invalid"))?;
                 for object in backup_reference_metadata_log_locations(metadata, entry)? {
                     fence.ensure_held()?;
                     if object == current {
@@ -560,15 +512,9 @@ where
                         })
                         .ok()
                         .and_then(|index| references.get(index))
-                        .ok_or_else(|| {
-                            TableCatalogStoreError::Invalid(
-                                "direct history metadata is missing from the backup reference inventory".to_string(),
-                            )
-                        })?;
+                        .ok_or_else(|| invalid("direct history metadata is missing from the backup reference inventory"))?;
                     if saved.kind != ObjectCatalogBackupReferenceKind::TableMetadata {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "direct history has a conflicting backup reference kind".to_string(),
-                        ));
+                        return Err(invalid("direct history has a conflicting backup reference kind"));
                     }
                     read_bytes = read_bytes
                         .checked_add(saved.size_bytes)
@@ -605,8 +551,8 @@ where
                         .to_string(),
                 ));
             }
-            Err(TableCatalogStoreError::Invalid(
-                "backup object preparation is outside its active entries and prepared direct history scopes".to_string(),
+            Err(invalid(
+                "backup object preparation is outside its active entries and prepared direct history scopes",
             ))
         })
     }
@@ -628,13 +574,11 @@ where
                     .list_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), limit)
                     .await?;
                 if page.objects.len() > limit.get() || (page.is_truncated && page.objects.is_empty()) {
-                    return Err(TableCatalogStoreError::Invalid("invalid catalog backup listing page".to_string()));
+                    return Err(invalid("invalid catalog backup listing page"));
                 }
                 for object in page.objects {
                     if !object.starts_with(&prefix) || cursor.as_ref().is_some_and(|previous| object <= *previous) {
-                        return Err(TableCatalogStoreError::Invalid(
-                            "catalog backup listing escaped its prefix or did not advance".to_string(),
-                        ));
+                        return Err(invalid("catalog backup listing escaped its prefix or did not advance"));
                     }
                     if !self.is_catalog_directory_sidecar(table_bucket, &object) {
                         let payload = self.capture_backup_object(self.catalog_bucket(), &object).await?;
@@ -649,12 +593,10 @@ where
             let mut entries = Vec::new();
             for object in objects.iter().filter(|object| object.object.ends_with(TABLE_ENTRY_FILE)) {
                 let entry: TableEntry = serde_json::from_slice(&object.data)
-                    .map_err(|error| TableCatalogStoreError::Invalid(format!("table catalog entry is invalid: {error}")))?;
+                    .map_err(|error| invalid(format!("table catalog entry is invalid: {error}")))?;
                 validate_table_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.table_bucket != table_bucket {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup table owner belongs to another bucket".to_string(),
-                    ));
+                    return Err(invalid("catalog backup table owner belongs to another bucket"));
                 }
                 entries.push(entry);
             }
@@ -663,13 +605,9 @@ where
                     continue;
                 }
                 let metadata_object = table_catalog_object_key_from_location(&entry.table_bucket, &entry.metadata_location)
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid("table metadata location is not an object path".to_string())
-                    })?;
+                    .ok_or_else(|| invalid("table metadata location is not an object path"))?;
                 if !is_valid_table_metadata_location_for_entry(&entry, &metadata_object) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog backup metadata is outside its owner's metadata scope".to_string(),
-                    ));
+                    return Err(invalid("catalog backup metadata is outside its owner's metadata scope"));
                 }
                 if !objects
                     .iter()

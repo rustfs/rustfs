@@ -2492,6 +2492,8 @@ fn cancelled_delete_requests_complete_audit_and_notifications() {
             let (entered, resume) = probe.pause_after_commit();
             let usecase = DefaultObjectUsecase::with_context(Some(context.clone()));
             let request_bucket = bucket.clone();
+            let guards = TableDataPlanePublicationGuards::default();
+            let publication = Arc::downgrade(&guards.state);
             let deletion = tokio::spawn(async move {
                 if batch {
                     let input = DeleteBatchInput {
@@ -2510,14 +2512,16 @@ fn cancelled_delete_requests_complete_audit_and_notifications() {
                         format!("/{request_bucket}").parse().expect("URI"),
                         http::Extensions::new(),
                     );
+                    request.install_table_publication_guards(guards);
                     request.install_req_info(crate::storage::req_info::ReqInfo::default());
                     usecase.execute_delete_objects(request, input).await.map(|_| ())
                 } else {
-                    let envelope = delete_envelope(
+                    let mut envelope = delete_envelope(
                         Method::DELETE,
                         format!("/{request_bucket}/first").parse().expect("URI"),
                         http::Extensions::new(),
                     );
+                    envelope.install_table_publication_guards(guards);
                     usecase
                         .execute_delete_object_fields(envelope, request_bucket, "first".to_owned(), None)
                         .await
@@ -2529,6 +2533,10 @@ fn cancelled_delete_requests_complete_audit_and_notifications() {
                 .expect("committed delete");
             deletion.abort();
             assert!(deletion.await.expect_err("cancel waiter").is_cancelled());
+            assert!(
+                publication.upgrade().is_some(),
+                "the delete owner must retain publication guards after disconnect"
+            );
             resume.wait().await;
             probe.wait_for(1, if batch { 2 } else { 1 }).await;
             assert!(
