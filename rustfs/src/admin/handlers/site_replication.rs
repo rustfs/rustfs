@@ -947,11 +947,12 @@ fn require_destructive_bucket_op_from_member(
     ))
 }
 
-/// Whether `id` was made by [`deployment_id_for_endpoint`]. Sites that an early version joined can list a
-/// peer like this until the next add or edit. Comparing the id with the endpoint is not enough, because an
-/// edit of the endpoint keeps the id. The id of a site itself is random.
+/// Whether `id` was made from an endpoint. Sites that an early version joined can list a peer like this
+/// until the next add or edit. Comparing the id with the endpoint is not enough: an edit of the endpoint
+/// keeps the id, and before [`deployment_id_for_endpoint`] made UUIDs the id was a plain hash. The id of a
+/// site itself is a random UUID.
 fn is_placeholder_deployment_id(id: &str) -> bool {
-    Uuid::parse_str(id).is_ok_and(|id| id.get_version() == Some(uuid::Version::Sha1))
+    Uuid::parse_str(id).map_or(true, |id| id.get_version() == Some(uuid::Version::Sha1))
 }
 
 fn go_gob_site_netperf_response(value: &SiteNetPerfNodeResult) -> AdminResponse {

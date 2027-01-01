@@ -581,6 +581,11 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// Ids as sites give them to themselves. A group that lists a member under another kind of id cannot tell who has left.
+const SITE_A_ID: &str = "5a1f0c3e-8d27-4b96-a1c4-0e7d93b2f6a1";
+const SITE_B_ID: &str = "c47e92d0-1b58-4f3a-8e6d-52a90c7b14e2";
+const SITE_C_ID: &str = "e90b6d14-73fa-4c82-b5d9-3f18a6e0c753";
+
 /// Puts this site in a group. A test acts as a peer of it with the credentials.
 async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
     let context = crate::app::gating_test_env::shared_gating_ambient().await;
@@ -595,6 +600,11 @@ async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
     seed_two_peer_state_for_iam_apply().await;
     update_site_replication_state(move |state| {
         state.service_account_access_key = replicator;
+        for (name, id) in [("site-a", SITE_A_ID), ("site-b", SITE_B_ID)] {
+            let mut member = state.peers.remove(name).expect("seeded member");
+            member.deployment_id = id.to_string();
+            state.peers.insert(id.to_string(), member);
+        }
         Ok(())
     })
     .await
@@ -606,7 +616,7 @@ async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
 async fn add_third_site_to_the_group() {
     update_site_replication_state(|state| {
         let third = PeerInfo {
-            deployment_id: "site-c".to_string(),
+            deployment_id: SITE_C_ID.to_string(),
             ..peer("site-c", "https://c.example:9000")
         };
         state.peers.insert(third.deployment_id.clone(), third);
@@ -635,7 +645,7 @@ fn third_site_removal(peer: &rustfs_credentials::Credentials) -> AdminRequest {
 
 async fn third_site_is_member() -> bool {
     let state = load_site_replication_state().await.expect("state");
-    state.peers.contains_key("site-c")
+    state.peers.contains_key(SITE_C_ID)
 }
 
 /// Another node shares only the distributed locks with this one. The deletion holds them until the sender is used.
@@ -685,7 +695,7 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
         .await
         .expect("another site has removed the sender");
 
-        let err = deletion(operation, &bucket, Some("site-c"))
+        let err = deletion(operation, &bucket, Some(SITE_C_ID))
             .await
             .expect_err("the sender is no longer a member");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{operation}");
@@ -694,7 +704,7 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
             .await
             .expect("the bucket stays");
 
-        deletion(operation, &bucket, Some("site-b"))
+        deletion(operation, &bucket, Some(SITE_B_ID))
             .await
             .expect("a member deletes the bucket");
         assert!(store.get_bucket_info(&bucket, &BucketOptions::default()).await.is_err());
@@ -709,6 +719,7 @@ async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
 
 /// A member that an early version joined can be listed here under an id made from its endpoint, and it names its
 /// real one. It cannot be told from a site that has left. In a group without such a member an unknown sender has left.
+/// Up to 1.0.0-rc.3 the made id was a hash and no UUID.
 #[test]
 fn a_member_listed_under_a_placeholder_can_delete_buckets() {
     let local = current_local_runtime_peer(&SiteReplicationState::default()).deployment_id;
@@ -729,8 +740,12 @@ fn a_member_listed_under_a_placeholder_can_delete_buckets() {
         require_destructive_bucket_op_from_member(&state, operation, Some(&sender))
     };
     for operation in ["delete-bucket", "force-delete-bucket"] {
-        for endpoint in ["https://c.example:9000", "https://c-before-an-edit.example:9000"] {
-            check(&deployment_id_for_endpoint(endpoint), operation).expect("the sender can be this member");
+        for listed in [
+            deployment_id_for_endpoint("https://c.example:9000"),
+            deployment_id_for_endpoint("https://c-before-an-edit.example:9000"),
+            "0f3c9a51e7d2b864".to_string(),
+        ] {
+            check(&listed, operation).expect("the sender can be this member");
         }
         let err = check(&Uuid::new_v4().to_string(), operation).expect_err("every member has its real id");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
