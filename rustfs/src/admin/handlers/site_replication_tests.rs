@@ -5046,8 +5046,12 @@ async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestSt
 struct JoiningPeer {
     info: SRInfo,
     peer: PeerInfo,
+    /// The time of the topology that the join has brought.
+    joined_at: StdMutex<Option<OffsetDateTime>>,
     /// The ids of the sites whose records have arrived.
     edits: StdMutex<Vec<String>>,
+    /// For each of them the time that marks the record of a pass.
+    resumed: StdMutex<Vec<Option<String>>>,
     edit_arrived: tokio::sync::Notify,
     /// Leaves the edits that arrive without an answer until `answer` is notified.
     holds_edits: AtomicBool,
@@ -5058,6 +5062,10 @@ struct JoiningPeer {
 impl JoiningPeer {
     fn take_edits(&self) -> Vec<String> {
         std::mem::take(&mut *self.edits.lock().expect("edits"))
+    }
+
+    fn take_resumed(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut *self.resumed.lock().expect("marks"))
     }
 }
 
@@ -5070,6 +5078,8 @@ async fn joining_peer_with_a_deferred_sync(
     let body = match uri.path() {
         "/rustfs/admin/peer/v5/siteReplication/metadata" => serde_json::to_string(&site.info),
         SITE_REPLICATION_PEER_JOIN_PATH => {
+            let join: SRPeerJoinEnvelope = serde_json::from_slice(&body).expect("join");
+            *site.joined_at.lock().expect("time of the join") = join.request.updated_at;
             let mut response = applied_join_response(site.peer.clone(), String::new());
             response.initial_sync_deferred = true;
             response.detaches_initial_sync = true;
@@ -5078,6 +5088,8 @@ async fn joining_peer_with_a_deferred_sync(
         SITE_REPLICATION_PEER_EDIT_PATH => {
             let record: PeerInfo = serde_json::from_slice(&body).expect("record of a site");
             site.edits.lock().expect("edits").push(record.deployment_id);
+            let mark = query_pairs(&uri).remove(SITE_REPLICATION_RESUMED_ADD_QUERY);
+            site.resumed.lock().expect("marks").push(mark);
             site.edit_arrived.notify_one();
             if site.holds_edits.load(Ordering::SeqCst) {
                 site.answer.notified().await;
@@ -5131,7 +5143,9 @@ async fn spawn_joining_peer(buckets: &[&str]) -> SpawnedJoiningPeer {
             ..Default::default()
         },
         peer: remote,
+        joined_at: StdMutex::default(),
         edits: StdMutex::default(),
+        resumed: StdMutex::default(),
         edit_arrived: tokio::sync::Notify::new(),
         holds_edits: AtomicBool::new(false),
         answer: tokio::sync::Notify::new(),
@@ -5230,6 +5244,11 @@ async fn add_whose_node_stops_before_the_last_edits_sends_them_later_inner(admin
     assert!(add.await.expect_err("the node stops").is_cancelled());
     site.holds_edits.store(false, Ordering::SeqCst);
     site.take_edits();
+    assert_eq!(
+        site.take_resumed(),
+        [None::<String>],
+        "a site can need the records of the add itself in full"
+    );
 
     let members = update_site_replication_state(|state| {
         // A pass leaves the sync alone while the node may still be at it.
@@ -5243,6 +5262,13 @@ async fn add_whose_node_stops_before_the_last_edits_sends_them_later_inner(admin
     resume_initial_sync().await;
 
     assert_eq!(site.take_edits(), members, "the site gets the final record of every site");
+    let joined_at = site.joined_at.lock().expect("time of the join").map(topology_stamp);
+    assert!(joined_at.is_some());
+    assert_eq!(
+        site.take_resumed(),
+        [joined_at.clone(), joined_at],
+        "the site can tell whether it still has the topology of the join"
+    );
     let state = load_site_replication_state().await.expect("state");
     assert_eq!(state.pending_initial_sync, None);
     joining.server.abort();
@@ -5388,7 +5414,7 @@ fn the_last_edits_of_an_add_do_not_bring_a_removed_site_back() {
         };
         owe_final_records(&site.peer, std::slice::from_ref(&leaving)).await;
         site.holds_edits.store(true, Ordering::SeqCst);
-        let sending = tokio::spawn(send_final_records("test-secret"));
+        let sending = tokio::spawn(send_final_records("test-secret", true));
         tokio::time::timeout(Duration::from_secs(60), site.edit_arrived.notified())
             .await
             .expect("the first record is on its way");
@@ -5409,7 +5435,7 @@ fn the_last_edits_of_an_add_do_not_bring_a_removed_site_back() {
         let edits = site.take_edits();
         assert!(!edits.contains(&leaving.deployment_id), "{edits:?}");
         assert_eq!(owed_final_records().await, BTreeSet::from([site.peer.deployment_id.clone()]));
-        let errors = send_final_records("test-secret").await;
+        let errors = send_final_records("test-secret", true).await;
         assert!(errors.is_empty(), "{}", errors.render());
         assert_eq!(owed_final_records().await, BTreeSet::new());
         joining.server.abort();
@@ -5426,7 +5452,7 @@ fn an_overtaken_last_edit_of_an_add_is_not_acknowledged() {
         let site = &joining.site;
         owe_final_records(&site.peer, &[]).await;
         site.holds_edits.store(true, Ordering::SeqCst);
-        let sending = tokio::spawn(send_final_records("test-secret"));
+        let sending = tokio::spawn(send_final_records("test-secret", true));
         tokio::time::timeout(Duration::from_secs(60), site.edit_arrived.notified())
             .await
             .expect("the first record is on its way");
@@ -5439,12 +5465,117 @@ fn an_overtaken_last_edit_of_an_add_is_not_acknowledged() {
         assert!(errors.render().contains("the records have changed meanwhile"), "{}", errors.render());
         assert_eq!(owed_final_records().await, BTreeSet::from([site.peer.deployment_id.clone()]));
 
-        let errors = send_final_records("test-secret").await;
+        let errors = send_final_records("test-secret", true).await;
         assert!(errors.is_empty(), "{}", errors.render());
         assert_eq!(owed_final_records().await, BTreeSet::new());
         joining.server.abort();
         clear_seeded_state().await;
     });
+}
+
+/// This site has joined the group by an add of `site-a` and has not got the final records. Returns them with the time of
+/// their topology.
+async fn join_without_final_records() -> (rustfs_credentials::Credentials, OffsetDateTime, BTreeMap<String, PeerInfo>) {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let added_at = OffsetDateTime::now_utc();
+    let mut records = update_site_replication_state(move |state| {
+        state.updated_at = Some(added_at);
+        state.sync_state_initialized = true;
+        for member in state.peers.values_mut() {
+            member.sync_state = SyncStatus::Unknown;
+        }
+        Ok(state.peers.clone())
+    })
+    .await
+    .expect("join");
+    mark_unknown_peer_sync_enabled(&mut records);
+    (credentials, added_at, records)
+}
+
+/// `resumed` is the time of the topology if a pass of `site-a` sends the record, and not the add itself.
+async fn receive_final_record(credentials: &rustfs_credentials::Credentials, record: &PeerInfo, resumed: Option<OffsetDateTime>) {
+    let mark = resumed.map(|added_at| format!("&{SITE_REPLICATION_RESUMED_ADD_QUERY}={}", topology_stamp(added_at)));
+    let route = format!("edit?editOrigin={SITE_A_ID}&editGeneration=7{}", mark.unwrap_or_default());
+    let request = peer_request(credentials, &route, serde_json::to_string(record).expect("record"));
+    SRPeerEditHandler {}
+        .call(request, Params::new())
+        .await
+        .expect("the record is acknowledged");
+}
+
+/// The site that ran the add was away when another site removed a member, and still lists it.
+#[tokio::test]
+#[serial]
+async fn a_resumed_final_record_does_not_bring_a_removed_site_back() {
+    let (credentials, added_at, records) = join_without_final_records().await;
+    remove_third_site_on_another_node().await;
+    for record in records.values() {
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+    assert!(!third_site_is_member().await);
+    let state = load_site_replication_state().await.expect("state");
+    assert!(state.peers.values().all(|member| member.sync_state == SyncStatus::Enable));
+
+    // A site whose state was newer than the join has not taken that. Then the add itself brings it the members.
+    receive_final_record(&credentials, &records[SITE_C_ID], None).await;
+    assert!(third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The site that ran the add was away when members were edited here. It gets the edits only later, as they are here then.
+#[tokio::test]
+#[serial]
+async fn a_resumed_final_record_keeps_an_edit_made_since_the_join() {
+    let (credentials, added_at, records) = join_without_final_records().await;
+    update_site_replication_topology(|state| {
+        let mut edited = state.peers[SITE_C_ID].clone();
+        edited.name = "renamed".to_string();
+        edited.default_bandwidth.limit = 1 << 30;
+        edited.replicate_ilm_expiry = true;
+        let mut disabled = state.peers[SITE_B_ID].clone();
+        disabled.sync_state = SyncStatus::Disable;
+        for peer in [edited, disabled] {
+            *state = edit_state(std::mem::take(state), peer, None);
+        }
+        Ok(())
+    })
+    .await
+    .expect("edits of an operator");
+    for record in records.values() {
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+
+    let state = load_site_replication_state().await.expect("state");
+    let edited = &state.peers[SITE_C_ID];
+    assert_eq!(edited.name, "renamed");
+    assert_eq!(edited.default_bandwidth.limit, 1 << 30);
+    assert!(edited.replicate_ilm_expiry);
+    assert_eq!(edited.sync_state, SyncStatus::Enable, "the join is complete");
+    assert_eq!(state.peers[SITE_B_ID].sync_state, SyncStatus::Disable);
+    clear_seeded_state().await;
+}
+
+/// The answer to a join can correct what the others have got with theirs. One record must not count as the change that
+/// keeps the next one out.
+#[tokio::test]
+#[serial]
+async fn resumed_final_records_correct_a_site_that_has_not_changed_since_the_join() {
+    let (credentials, added_at, mut records) = join_without_final_records().await;
+    for record in records.values_mut() {
+        record.name.push_str("-corrected");
+        record.default_bandwidth.limit = 1 << 20;
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(state.peers.len(), records.len());
+    for (id, member) in &state.peers {
+        assert_eq!(member.name, records[id].name);
+        assert_eq!(member.default_bandwidth.limit, 1 << 20);
+        assert_eq!(member.sync_state, SyncStatus::Enable);
+    }
+    clear_seeded_state().await;
 }
 
 /// The entry of a missed edit stands for all records, and its replay sends them. A later edit that arrives says nothing

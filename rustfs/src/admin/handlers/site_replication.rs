@@ -158,6 +158,9 @@ const SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH: &str =
     "/rustfs/admin/peer/v5/siteReplication/editCapabilities?capability=peer-tls-settings";
 const SITE_REPLICATION_PEER_EDIT_REFRESH_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true";
 const SITE_REPLICATION_PEER_REMOVE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/remove";
+/// Marks a peer edit as a final record of an add that a reconcile pass sends. The value is the time of the topology that
+/// the sender has, see [`resumed_final_record`]. A peer that predates it ignores it and applies the record as any edit.
+const SITE_REPLICATION_RESUMED_ADD_QUERY: &str = "resumedAdd";
 const SITE_REPLICATION_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
 pub(crate) const SITE_REPLICATION_DEVNULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const SITE_REPLICATION_DEVNULL_MAX_DURATION: Duration = Duration::from_secs(30);
@@ -2632,7 +2635,7 @@ fn resume_initial_sync_locked() -> BoxFuture<'static, ()> {
         if pending.ran_add {
             match site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT).await {
                 Ok(secret) => {
-                    errors.extend(send_final_records(&secret).await);
+                    errors.extend(send_final_records(&secret, true).await);
                     if !final_records_only {
                         errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &secret).await);
                     }
@@ -4427,6 +4430,28 @@ fn peer_edit_fence(queries: &HashMap<String, String>) -> Option<(String, u64)> {
         .filter(|origin| !origin.is_empty())?;
     let generation = queries.get(SITE_REPLICATION_EDIT_GENERATION_QUERY)?.parse::<u64>().ok()?;
     Some((origin.clone(), generation))
+}
+
+/// The time of a topology as a peer edit carries it, see [`SITE_REPLICATION_RESUMED_ADD_QUERY`].
+fn topology_stamp(updated_at: OffsetDateTime) -> String {
+    updated_at.unix_timestamp_nanos().to_string()
+}
+
+/// What to apply of a final record that a reconcile pass of the site that ran an add sends. That site can have missed what
+/// has happened here since the join. The join has brought every member, so one that is missing has been removed since, and
+/// nothing is applied. If this site still has the topology of the join, which is the one of `added_at`, it takes the record
+/// as it is. Otherwise anything in the record, the name as well, can be older than an edit, and it only closes a sync state
+/// that is still open.
+fn resumed_final_record(state: &SiteReplicationState, incoming: PeerInfo, added_at: &str) -> Option<PeerInfo> {
+    let known = state.peers.get(&incoming.deployment_id)?;
+    if state.updated_at.map(topology_stamp).as_deref() == Some(added_at) {
+        return Some(incoming);
+    }
+    let mut record = known.clone();
+    if record.sync_state == SyncStatus::Unknown {
+        record.sync_state = incoming.sync_state;
+    }
+    Some(record)
 }
 
 /// How far below the recorded high-water mark a delivery may sit and still
@@ -8334,7 +8359,7 @@ async fn execute_site_add(
             }).await?;
 
     // Not under the initial sync lock: another sync can keep that one for long, and the sites need not wait for it.
-    initial_sync_errors.extend(send_final_records(&service_account_secret_key).await);
+    initial_sync_errors.extend(send_final_records(&service_account_secret_key, false).await);
 
     let sync = run_initial_sync(state.pending_initial_sync.clone(), move || async move {
         let mut errors = bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await;
@@ -8359,7 +8384,11 @@ async fn execute_site_add(
 /// The initial sync on record names the sites that lack them, and only the answer of a site takes it off. So a failure
 /// needs no entry in the retry queue, where an edit of a single record would settle it. And a site that has answered gets
 /// nothing again: it may have taken an edit of another site since that has not arrived here.
-fn send_final_records(service_account_secret_key: &str) -> BoxFuture<'_, SiteReplicationErrorSummary> {
+///
+/// The same goes for a site that has not answered by the time a pass takes this up, so `resumed` records are marked and do
+/// not replace what has changed there. Those of the add itself are not: a site whose own state was newer than the join has
+/// not taken that, and gets the new members only from them.
+fn send_final_records(service_account_secret_key: &str, resumed: bool) -> BoxFuture<'_, SiteReplicationErrorSummary> {
     Box::pin(async move {
         let mut errors = SiteReplicationErrorSummary::default();
         let state = match load_site_replication_state().await {
@@ -8371,7 +8400,7 @@ fn send_final_records(service_account_secret_key: &str) -> BoxFuture<'_, SiteRep
         };
         let owed = state.pending_initial_sync.iter().flat_map(|sync| &sync.owed_final_records);
         for target in owed.filter_map(|id| state.peers.get(id)) {
-            if let Err(err) = send_final_records_to(target, service_account_secret_key).await {
+            if let Err(err) = send_final_records_to(target, service_account_secret_key, resumed).await {
                 errors.push_queued(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
             }
         }
@@ -8382,7 +8411,11 @@ fn send_final_records(service_account_secret_key: &str) -> BoxFuture<'_, SiteRep
 /// The edits run outside of any state transaction: holding the state-object lock across peer traffic would block every node
 /// of this site. Each carries the generation of the state that it was read from, so the receiving site orders it against
 /// the edits that follow instead of applying whichever delivery happens to arrive last.
-fn send_final_records_to<'a>(target: &'a PeerInfo, service_account_secret_key: &'a str) -> BoxFuture<'a, S3Result<()>> {
+fn send_final_records_to<'a>(
+    target: &'a PeerInfo,
+    service_account_secret_key: &'a str,
+    resumed: bool,
+) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let transport = PeerTransport::for_runtime_peer(target).await?;
         let first = load_site_replication_state().await?;
@@ -8396,7 +8429,12 @@ fn send_final_records_to<'a>(target: &'a PeerInfo, service_account_secret_key: &
             let Some(record) = state.peers.get(id) else {
                 continue;
             };
-            let edit_path = peer_edit_path_with_fence(current_deployment_id().as_deref(), state.edit_generation);
+            let mut edit_path = peer_edit_path_with_fence(current_deployment_id().as_deref(), state.edit_generation);
+            if resumed {
+                let separator = if edit_path.contains('?') { '&' } else { '?' };
+                let topology_at = state.updated_at.map(topology_stamp).unwrap_or_default();
+                edit_path = format!("{edit_path}{separator}{SITE_REPLICATION_RESUMED_ADD_QUERY}={topology_at}");
+            }
             let sent = PeerAdminRequest::put(&transport.connection, &edit_path, &state.service_account_access_key)
                 .with_client(&transport.client)
                 .send(service_account_secret_key, record)
@@ -9618,6 +9656,7 @@ impl Operation for SRPeerEditHandler {
         let ilm_expiry_override = sr_edit_ilm_expiry_override(req.uri());
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
         let commit_fence = peer_edit_fence(&queries);
+        let resumed_add = queries.get(SITE_REPLICATION_RESUMED_ADD_QUERY).cloned();
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
         let (refresh_id, incoming): (Option<String>, PeerInfo) = if endpoint_refresh_requested {
@@ -9680,6 +9719,12 @@ impl Operation for SRPeerEditHandler {
                     incoming.name = local_peer.name.clone();
                 }
             }
+            if let Some(added_at) = resumed_add.as_deref() {
+                let Some(record) = resumed_final_record(state, incoming, added_at) else {
+                    return Ok(StateCommit::Unchanged(PeerEditOutcome::Acked));
+                };
+                incoming = record;
+            }
             align_peer_edit_deployment_id(state, &mut incoming);
             admin_endpoint::validate_registered_peer(&registered_peers, &incoming)?;
             if endpoint_refresh_requested
@@ -9711,7 +9756,12 @@ impl Operation for SRPeerEditHandler {
                     },
                 )?;
             } else {
+                let topology_at = state.updated_at;
                 *state = apply_internal_peer_edit(std::mem::take(state), &local_peer, incoming, ilm_expiry_override)?;
+                if resumed_add.is_some() {
+                    // It completes the join. The records that follow are compared with the same topology.
+                    state.updated_at = topology_at;
+                }
             }
             // Raise the origin's high-water mark in the same commit as the
             // edit it fences: a crash between the two would let the superseded
