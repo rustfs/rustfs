@@ -233,13 +233,11 @@ pub fn validate_table_maintenance_worker_condition(
         condition.expected_job_id.as_str(),
         MAINTENANCE_JOB_ALIAS_CURRENT | MAINTENANCE_JOB_ALIAS_LATEST
     ) {
-        return Err(TableCatalogStoreError::Invalid(
-            "expected maintenance job ID cannot be an alias".to_string(),
-        ));
+        return Err(error::invalid("expected maintenance job ID cannot be an alias"));
     }
     if worker_id.trim().is_empty() || condition.expected_attempt == u16::MAX {
-        return Err(TableCatalogStoreError::Invalid(
-            "conditional maintenance requires a nonempty worker ID and an incrementable expected attempt".to_string(),
+        return Err(error::invalid(
+            "conditional maintenance requires a nonempty worker ID and an incrementable expected attempt",
         ));
     }
     Ok(())
@@ -1041,7 +1039,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
 
         let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
             if control.dispatch_guard().is_ok() {
-                return Err(TableCatalogStoreError::Invalid("maintenance worker requires an unowned control".into()).into());
+                return Err(error::invalid("maintenance worker requires an unowned control").into());
             }
             let _record_memory = control
                 .reserve_memory((2 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES + 8 * VECTOR_MAINTENANCE_JOB_MAX_BYTES) as u64)?;

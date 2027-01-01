@@ -339,9 +339,7 @@ fn catalog_list_cursor<'a>(cursor: Option<&'a str>, prefix: &str) -> TableCatalo
             cursor
                 .strip_prefix(prefix)
                 .filter(|cursor| !cursor.is_empty())
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("page cursor does not match the active table catalog backing".to_string())
-                })
+                .ok_or_else(|| error::invalid("page cursor does not match the active table catalog backing"))
         })
         .transpose()
 }
