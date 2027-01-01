@@ -219,16 +219,12 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
                     .finished_at
                     .as_deref()
                     .and_then(|timestamp| OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339).ok())
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid(
-                            "periodic maintenance requires a valid successful job completion timestamp".to_string(),
-                        )
-                    })?;
+                    .ok_or_else(|| invalid("periodic maintenance requires a valid successful job completion timestamp"))?;
                 let interval = time::Duration::try_from(self.interval)
-                    .map_err(|_| TableCatalogStoreError::Invalid("periodic maintenance interval is out of range".to_string()))?;
-                let next_admission = finished_at.checked_add(interval).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("periodic maintenance completion timestamp is out of range".to_string())
-                })?;
+                    .map_err(|_| invalid("periodic maintenance interval is out of range"))?;
+                let next_admission = finished_at
+                    .checked_add(interval)
+                    .ok_or_else(|| invalid("periodic maintenance completion timestamp is out of range"))?;
                 if OffsetDateTime::now_utc() < next_admission {
                     return Ok(());
                 }
