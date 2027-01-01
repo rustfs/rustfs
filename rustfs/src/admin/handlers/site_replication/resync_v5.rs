@@ -11,9 +11,9 @@ use super::{
     SiteReplicationState, app_context_from_envelope, cancel_recorded_site_bucket_resync, current_deployment_id,
     current_replication_pool_handle, load_site_replication_state, observe_site_resync_bucket, owned_json_response,
     persist_site_resync_status, read_site_resync_status, recorded_site_resync_status, reject_site_replicator_on_public_admin,
-    site_bucket_resync_manifest_entry, site_bucket_resync_preceded, site_resync_is_active, start_site_bucket_resync,
-    summarize_peer_error_detail, summarize_site_resync_progress, summarize_site_resync_status, update_site_replication_state,
-    validate_site_replication_admin_request, with_config_object_write_lock,
+    settle_site_bucket_resync_start, site_bucket_resync_manifest_entry, site_bucket_resync_preceded, site_resync_is_active,
+    start_site_bucket_resync, summarize_peer_error_detail, summarize_site_resync_progress, summarize_site_resync_status,
+    update_site_replication_state, validate_site_replication_admin_request, with_config_object_write_lock,
 };
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, valid_etag},
@@ -295,7 +295,9 @@ impl Plan {
             let result = if cancel {
                 cancel_recorded_site_bucket_resync(previous, &self.status.resync_id, self.status.generation).await
             } else {
-                let mut result = start_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await;
+                let started = start_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await;
+                // No later request of this API starts a bucket, so one that is left waiting would keep the run open.
+                let mut result = settle_site_bucket_resync_start(started, &self.status.resync_id).await;
                 result.created_at = previous.created_at;
                 result.started_at = Some(OffsetDateTime::now_utc());
                 result.updated_at = result.started_at;

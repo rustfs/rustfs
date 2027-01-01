@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::admin::handlers::site_replication::{
+    cancel_site_bucket_resync,
+    tests::{admitted_site_resync_run, site_resync_env},
+};
+use crate::admin::storage_api::bucket::metadata_sys::acquire_bucket_metadata_transaction_lock;
+use crate::site_replication::{PendingRotation, save_site_replication_state};
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
     init_bucket_metadata_sys,
     test_support::{isolated_store_over_temp_disks, open_store_over_temp_disks},
@@ -152,6 +158,57 @@ async fn request_admission_survives_reopen_and_never_overwrites_another_claim() 
             .unwrap()
             .is_none()
     );
+}
+
+/// A bucket can be locked at the moment of the create. Nothing in this API starts it later, so it has to fail: a run that
+/// stays open never reaches a final state, and no other one can be created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_bucket_that_was_locked_at_the_create_does_not_keep_the_run_open() {
+    let scenario = Box::pin(async {
+        let env = site_resync_env("site_resync_v5_locked").await;
+        // The state of a site without peers is only kept while something else is pending.
+        save_site_replication_state(&SiteReplicationState {
+            pending_rotation: Some(PendingRotation {
+                id: "rotation".to_owned(),
+                access_key: "svc-account".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("seed the site state");
+        let bucket = "locked-at-the-create";
+        let arn = admitted_site_resync_run(&env, bucket, "previous").await;
+        let previous = cancel_site_bucket_resync(bucket, &arn, "previous").await;
+        assert_eq!(previous.status, "canceled", "{}", previous.err_detail);
+
+        let mut plan = Plan {
+            peer: "remote".to_owned(),
+            previous: [0; 32],
+            status: fixture(),
+        };
+        plan.status.buckets[0].bucket = bucket.to_owned();
+        plan.status.buckets[0].target_arn = arn;
+        plan.status.buckets[0].status = "pending".to_owned();
+        let locked = acquire_bucket_metadata_transaction_lock(bucket)
+            .await
+            .expect("lock the bucket metadata");
+        let plan = with_config_object_write_lock(env.ecstore.clone(), "site-resync-v5-test.lock".to_owned(), move |guard| {
+            Box::pin(async move { plan.drive(&guard).await.map(|()| plan) })
+        })
+        .await
+        .expect("lock the attempt")
+        .expect("drive the create");
+        drop(locked);
+
+        assert_eq!(plan.status.buckets[0].status, "failed");
+        assert!(!plan.status.buckets[0].err_detail.is_empty());
+        assert_eq!(plan.status.state, "failed");
+        let recorded = load_site_replication_state().await.expect("read the site state");
+        assert_eq!(recorded.resync_status["remote"].state, "failed");
+    });
+    temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], scenario).await;
 }
 
 proptest! {

@@ -5976,12 +5976,9 @@ fn backfill_existing_buckets_after_add<'a>(
                     let result = if manifest.target_arn.is_empty() {
                         manifest
                     } else {
-                        start_site_bucket_resync(name, &manifest.target_arn, &operation_resync_id).await
+                        let started = start_site_bucket_resync(name, &manifest.target_arn, &operation_resync_id).await;
+                        settle_site_bucket_resync_start(started, &operation_resync_id).await
                     };
-                    if result.status == "pending" {
-                        // Nobody asks for this run again. If it was saved, it would keep every later one from starting.
-                        cancel_site_bucket_resync(name, &result.target_arn, &operation_resync_id).await;
-                    }
                     if matches!(result.status.as_str(), "failed" | "pending") {
                         warn!(
                             event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -6231,10 +6228,14 @@ fn announce_site_bucket_resync(bucket: &str, operation: &'static str) {
     tokio::spawn(async move { reload_bucket_metadata_on_peers(&bucket, operation, false).await });
 }
 
-/// The result of a start or a cancel that has failed. A `failed` bucket is never looked at again, so the bucket stays
-/// `pending` if a later request can still do it: its run may have been saved and would block every other one.
+/// Whether a later attempt may succeed where this one met `err`.
+fn site_bucket_resync_error_can_pass(err: &StorageError) -> bool {
+    replication::resync_start_conflict_id(err).is_none() && replication::is_transient_bucket_resync_error(err)
+}
+
+/// The result of a start or a cancel that met `err`. The bucket stays `pending` if a later request can still do it.
 fn unfinished_site_bucket_resync(mut bucket: ResyncBucketStatus, err: &StorageError) -> ResyncBucketStatus {
-    bucket.status = if replication::is_transient_bucket_resync_error(err) {
+    bucket.status = if site_bucket_resync_error_can_pass(err) {
         "pending"
     } else {
         "failed"
@@ -6242,6 +6243,47 @@ fn unfinished_site_bucket_resync(mut bucket: ResyncBucketStatus, err: &StorageEr
     .to_string();
     bucket.err_detail = err.to_string();
     bucket
+}
+
+/// Gives up the run `resync_id` of a bucket. No request looks at a `failed` bucket again, so its saved run ends first: it
+/// would keep every later one from starting. The bucket is `pending` if that is not possible yet.
+fn give_up_site_bucket_resync(mut bucket: ResyncBucketStatus, resync_id: &str) -> BoxFuture<'_, ResyncBucketStatus> {
+    Box::pin(async move {
+        let opts = replication::resync_opts(&bucket.bucket, bucket.target_arn.clone(), resync_id, None);
+        let canceled = match current_replication_pool_handle() {
+            Some(pool) => pool.cancel_bucket_resync(opts).await,
+            None => Ok(()),
+        };
+        // A conflict names another saved run. This one was never admitted then, or has been replaced.
+        bucket.status = match canceled {
+            Err(err) if site_bucket_resync_error_can_pass(&err) => "pending",
+            _ => "failed",
+        }
+        .to_string();
+        bucket
+    })
+}
+
+/// Settles a start for a caller that never comes back to a `pending` bucket, so the bucket is given up. Only a run that the
+/// bucket target names stays `pending`, because the nodes take over such a run once it has been silent for a while.
+fn settle_site_bucket_resync_start(started: ResyncBucketStatus, resync_id: &str) -> BoxFuture<'_, ResyncBucketStatus> {
+    Box::pin(async move {
+        if started.status != "pending" {
+            return started;
+        }
+        let is_named = metadata_sys::list_bucket_targets_from_disk(&started.bucket)
+            .await
+            .is_ok_and(|targets| {
+                targets
+                    .targets
+                    .iter()
+                    .any(|target| target.arn == started.target_arn && target.reset_id == resync_id)
+            });
+        if is_named {
+            return started;
+        }
+        give_up_site_bucket_resync(started, resync_id).await
+    })
 }
 
 /// Starts the run `resync_id` of a bucket, or goes on with it. See [`unfinished_site_bucket_resync`] for what is left of
@@ -6285,15 +6327,14 @@ fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id:
 
         let existing_reset_id = targets.targets[target_index].reset_id.clone();
         if !existing_reset_id.is_empty() && existing_reset_id != resync_id {
-            let existing_is_active = pool
-                .get_bucket_resync_status(bucket)
-                .await
-                .ok()
-                .and_then(|status| status.targets_map.get(target_arn).cloned())
-                .is_none_or(|target| {
-                    // Its own run, admitted by a node that stopped before it wrote the target, is no conflict.
-                    target.resync_id != resync_id && site_bucket_resync_is_active(target.resync_status)
-                });
+            let saved = match pool.get_bucket_resync_status(bucket).await {
+                Ok(saved) => saved,
+                Err(err) => return unfinished_site_bucket_resync(bucket_status, &err),
+            };
+            let existing_is_active = saved.targets_map.get(target_arn).is_none_or(|target| {
+                // Its own run, admitted by a node that stopped before it wrote the target, is no conflict.
+                target.resync_id != resync_id && site_bucket_resync_is_active(target.resync_status)
+            });
             if existing_is_active {
                 bucket_status.status = "conflict".to_string();
                 bucket_status.err_detail = "target belongs to a different active resync operation".to_string();
@@ -6408,11 +6449,7 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
             .cancel_bucket_resync(replication::resync_opts(bucket, target_arn.to_string(), resync_id, None))
             .await
         {
-            bucket_status = unfinished_site_bucket_resync(bucket_status, &err);
-            if replication::resync_start_conflict_id(&err).is_some() {
-                bucket_status.status = "failed".to_string();
-            }
-            return bucket_status;
+            return unfinished_site_bucket_resync(bucket_status, &err);
         }
 
         let Some(target) = target else {
