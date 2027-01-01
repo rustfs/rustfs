@@ -1422,6 +1422,21 @@ get_object_counters! {
         => "rustfs_io_get_object_metadata_cache_total";
 }
 
+#[inline(always)]
+fn fanout_count_to_f64(value: usize) -> f64 {
+    u32::try_from(value).map(f64::from).unwrap_or(f64::from(u32::MAX))
+}
+
+// A group uses the same ordered labels for every sample. Keep one histogram call per metric.
+macro_rules! record_fanout_histograms {
+    ($labels:tt; $($metric:literal => $count:ident;)+) => {
+        $(record_fanout_histograms!($metric, $count, $labels);)+
+    };
+    ($metric:literal, $count:ident, [$($key:literal => $value:ident),+ $(,)?]) => {
+        histogram!($metric, $($key => $value),+).record(fanout_count_to_f64($count));
+    };
+}
+
 /// Record aggregate metadata fanout shape for one GetObject metadata read.
 ///
 /// The legacy `metadata_fanout_error_responses` series records every non-valid
@@ -1432,14 +1447,13 @@ pub fn record_get_object_metadata_fanout_shape(path: &'static str, total: usize,
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!("rustfs_io_get_object_metadata_fanout_total_responses", "path" => path)
-        .record(metadata_fanout_count_to_f64(total));
-    histogram!("rustfs_io_get_object_metadata_fanout_valid_responses", "path" => path)
-        .record(metadata_fanout_count_to_f64(valid));
-    histogram!("rustfs_io_get_object_metadata_fanout_ignored_responses", "path" => path)
-        .record(metadata_fanout_count_to_f64(ignored));
-    histogram!("rustfs_io_get_object_metadata_fanout_error_responses", "path" => path)
-        .record(metadata_fanout_count_to_f64(non_valid));
+    record_fanout_histograms! {
+        ["path" => path];
+        "rustfs_io_get_object_metadata_fanout_total_responses" => total;
+        "rustfs_io_get_object_metadata_fanout_valid_responses" => valid;
+        "rustfs_io_get_object_metadata_fanout_ignored_responses" => ignored;
+        "rustfs_io_get_object_metadata_fanout_error_responses" => non_valid;
+    }
 }
 
 /// Record task lifecycle shape for one GetObject metadata fanout.
@@ -1448,9 +1462,12 @@ pub fn record_get_object_metadata_fanout_lifecycle(path: &'static str, scheduled
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!("rustfs_io_get_object_metadata_fanout_scheduled", "path" => path).record(metadata_fanout_count_to_f64(scheduled));
-    histogram!("rustfs_io_get_object_metadata_fanout_completed", "path" => path).record(metadata_fanout_count_to_f64(completed));
-    histogram!("rustfs_io_get_object_metadata_fanout_cancelled", "path" => path).record(metadata_fanout_count_to_f64(cancelled));
+    record_fanout_histograms! {
+        ["path" => path];
+        "rustfs_io_get_object_metadata_fanout_scheduled" => scheduled;
+        "rustfs_io_get_object_metadata_fanout_completed" => completed;
+        "rustfs_io_get_object_metadata_fanout_cancelled" => cancelled;
+    }
 }
 
 /// Record a guarded metadata early-stop hit for GetObject.
@@ -1479,8 +1496,7 @@ pub fn record_get_object_metadata_early_stop_saved_responses(path: &'static str,
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!("rustfs_io_get_object_metadata_early_stop_saved_responses", "path" => path)
-        .record(metadata_fanout_count_to_f64(saved));
+    histogram!("rustfs_io_get_object_metadata_early_stop_saved_responses", "path" => path).record(fanout_count_to_f64(saved));
 }
 
 /// Record GetObject reader setup duration.
@@ -1840,16 +1856,6 @@ pub fn record_get_object_shard_read_observation(
     .record(verify_duration_secs);
 }
 
-#[inline(always)]
-fn shard_read_fanout_to_f64(value: usize) -> f64 {
-    u32::try_from(value).map(f64::from).unwrap_or(f64::from(u32::MAX))
-}
-
-#[inline(always)]
-fn metadata_fanout_count_to_f64(value: usize) -> f64 {
-    u32::try_from(value).map(f64::from).unwrap_or(f64::from(u32::MAX))
-}
-
 /// Record per-stripe shard locality shape for GetObject read-path attribution.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -1868,18 +1874,18 @@ pub fn record_get_object_shard_read_cost_summary(
         return;
     }
     histogram!("rustfs_io_get_object_shard_read_cost_class_count", "path" => path, "cost_class" => SHARD_READ_COST_LOCAL)
-        .record(shard_read_fanout_to_f64(local));
+        .record(fanout_count_to_f64(local));
     histogram!("rustfs_io_get_object_shard_read_cost_class_count", "path" => path, "cost_class" => SHARD_READ_COST_SAME_NODE)
-        .record(shard_read_fanout_to_f64(same_node));
+        .record(fanout_count_to_f64(same_node));
     histogram!("rustfs_io_get_object_shard_read_cost_class_count", "path" => path, "cost_class" => SHARD_READ_COST_REMOTE)
-        .record(shard_read_fanout_to_f64(remote));
+        .record(fanout_count_to_f64(remote));
     histogram!("rustfs_io_get_object_shard_read_cost_class_count", "path" => path, "cost_class" => SHARD_READ_COST_UNKNOWN)
-        .record(shard_read_fanout_to_f64(unknown));
+        .record(fanout_count_to_f64(unknown));
     histogram!("rustfs_io_get_object_shard_read_low_cost_available", "path" => path)
-        .record(shard_read_fanout_to_f64(low_cost_available));
+        .record(fanout_count_to_f64(low_cost_available));
     histogram!("rustfs_io_get_object_shard_read_low_cost_successful", "path" => path)
-        .record(shard_read_fanout_to_f64(low_cost_successful));
-    histogram!("rustfs_io_get_object_shard_read_quorum", "path" => path).record(shard_read_fanout_to_f64(read_quorum));
+        .record(fanout_count_to_f64(low_cost_successful));
+    histogram!("rustfs_io_get_object_shard_read_quorum", "path" => path).record(fanout_count_to_f64(read_quorum));
     counter!(
         "rustfs_io_get_object_shard_read_low_cost_quorum_candidate_total",
         "path" => path,
@@ -1929,10 +1935,11 @@ pub fn record_get_object_shard_locality_observe_only(path: &'static str, remote_
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!("rustfs_io_get_object_shard_remote_scheduled_observe_only", "path" => path)
-        .record(shard_read_fanout_to_f64(remote_scheduled));
-    histogram!("rustfs_io_get_object_shard_remote_avoid_potential", "path" => path)
-        .record(shard_read_fanout_to_f64(remote_avoid_potential));
+    record_fanout_histograms! {
+        ["path" => path];
+        "rustfs_io_get_object_shard_remote_scheduled_observe_only" => remote_scheduled;
+        "rustfs_io_get_object_shard_remote_avoid_potential" => remote_avoid_potential;
+    }
 }
 
 /// Record per-stripe shard-read fanout shape for GetObject read-path attribution.
@@ -1947,10 +1954,13 @@ pub fn record_get_object_shard_read_fanout(
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!("rustfs_io_get_object_shard_read_scheduled", "path" => path).record(shard_read_fanout_to_f64(scheduled));
-    histogram!("rustfs_io_get_object_shard_read_completed", "path" => path).record(shard_read_fanout_to_f64(completed));
-    histogram!("rustfs_io_get_object_shard_read_successful", "path" => path).record(shard_read_fanout_to_f64(successful));
-    histogram!("rustfs_io_get_object_shard_read_failed", "path" => path).record(shard_read_fanout_to_f64(failed));
+    record_fanout_histograms! {
+        ["path" => path];
+        "rustfs_io_get_object_shard_read_scheduled" => scheduled;
+        "rustfs_io_get_object_shard_read_completed" => completed;
+        "rustfs_io_get_object_shard_read_successful" => successful;
+        "rustfs_io_get_object_shard_read_failed" => failed;
+    }
 }
 
 fn batch_processor_count_to_f64(value: usize) -> f64 {
@@ -2041,36 +2051,14 @@ pub fn record_get_object_reader_setup_fanout(
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!(
-        "rustfs_io_get_object_reader_setup_scheduled",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .record(shard_read_fanout_to_f64(scheduled));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_attempted",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .record(shard_read_fanout_to_f64(attempted));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_ready",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .record(shard_read_fanout_to_f64(ready));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_failed",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .record(shard_read_fanout_to_f64(failed));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_deferred",
-        "strategy" => strategy,
-        "mode" => mode
-    )
-    .record(shard_read_fanout_to_f64(deferred));
+    record_fanout_histograms! {
+        ["strategy" => strategy, "mode" => mode];
+        "rustfs_io_get_object_reader_setup_scheduled" => scheduled;
+        "rustfs_io_get_object_reader_setup_attempted" => attempted;
+        "rustfs_io_get_object_reader_setup_ready" => ready;
+        "rustfs_io_get_object_reader_setup_failed" => failed;
+        "rustfs_io_get_object_reader_setup_deferred" => deferred;
+    }
 }
 
 /// Record the final bitrot reader setup fanout shape with bounded GET attribution labels.
@@ -2091,51 +2079,20 @@ pub fn record_get_object_reader_setup_fanout_by_size(
     if !get_stage_metrics_enabled() {
         return;
     }
-    histogram!(
-        "rustfs_io_get_object_reader_setup_scheduled_by_size",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .record(shard_read_fanout_to_f64(scheduled));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_attempted_by_size",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .record(shard_read_fanout_to_f64(attempted));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_ready_by_size",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .record(shard_read_fanout_to_f64(ready));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_failed_by_size",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .record(shard_read_fanout_to_f64(failed));
-    histogram!(
-        "rustfs_io_get_object_reader_setup_deferred_by_size",
-        "path" => path,
-        "strategy" => strategy,
-        "mode" => mode,
-        "object_class" => object_class,
-        "size_bucket" => size_bucket
-    )
-    .record(shard_read_fanout_to_f64(deferred));
+    record_fanout_histograms! {
+        [
+            "path" => path,
+            "strategy" => strategy,
+            "mode" => mode,
+            "object_class" => object_class,
+            "size_bucket" => size_bucket,
+        ];
+        "rustfs_io_get_object_reader_setup_scheduled_by_size" => scheduled;
+        "rustfs_io_get_object_reader_setup_attempted_by_size" => attempted;
+        "rustfs_io_get_object_reader_setup_ready_by_size" => ready;
+        "rustfs_io_get_object_reader_setup_failed_by_size" => failed;
+        "rustfs_io_get_object_reader_setup_deferred_by_size" => deferred;
+    }
 }
 
 /// Record GetObject metadata resolution duration.
