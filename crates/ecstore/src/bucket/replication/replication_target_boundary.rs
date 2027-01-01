@@ -46,6 +46,7 @@ pub(crate) use crate::bucket::bucket_target_sys::{
     PutObjectPartOptions, RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity,
     ReplicaLocation, ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
+use crate::bucket::target::ARN;
 pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
 pub use rustfs_replication::{ObjectLockIntegrity, object_lock_put_integrity};
@@ -183,6 +184,37 @@ pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRet
     }
 }
 
+/// The target that `recorded` names, as `defined`, the stored definition under
+/// the same ARN, describes it now. `None` if that ARN was pointed at another
+/// destination since: nothing that the record holds is owed there.
+///
+/// A site peer can move. A site-replication edit gives it another address
+/// under the same ARN, and that names the deployment and the bucket. It is the
+/// same target there.
+///
+/// A client has to match the result and not the record. This node may still
+/// have the one for an earlier address of the peer.
+pub(crate) fn recorded_target_as_defined(recorded: &DeleteRetryTarget, defined: &BucketTarget) -> Option<DeleteRetryTarget> {
+    let site = defined.deployment_id.trim();
+    let is_named_site = !site.is_empty()
+        && defined
+            .arn
+            .parse::<ARN>()
+            .is_ok_and(|arn| arn.id == site && arn.bucket == defined.target_bucket);
+    let current = configured_delete_retry_target(defined);
+    let is_same_destination = recorded.fingerprint == current.fingerprint
+        || respelled_destination_fingerprint(
+            &RemoteS3EndpointSpec::from(defined).endpoint_url(),
+            &defined.target_bucket,
+            site,
+            defined.secure,
+        ) == Some(recorded.fingerprint);
+    (is_named_site || is_same_destination).then_some(DeleteRetryTarget {
+        fingerprint: current.fingerprint,
+        adopts_source_version: recorded.adopts_source_version,
+    })
+}
+
 pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
     replication_destination_matches(&recorded.fingerprint, target)
 }
@@ -197,9 +229,14 @@ pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: 
 /// fingerprint they were written with.
 pub(crate) fn replication_destination_matches(recorded: &[u8; 32], target: &TargetClient) -> bool {
     *recorded == replication_destination_fingerprint(target)
-        || respell_scheme_default_port(&target.endpoint).is_some_and(|endpoint| {
-            *recorded == destination_fingerprint(&endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
-        })
+        || respelled_destination_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+            == Some(*recorded)
+}
+
+/// The fingerprint of a destination whose endpoint is spelled the other way,
+/// see [`respell_scheme_default_port`].
+fn respelled_destination_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> Option<[u8; 32]> {
+    respell_scheme_default_port(endpoint).map(|endpoint| destination_fingerprint(&endpoint, bucket, deployment, secure))
 }
 
 /// `endpoint` with its scheme-default port spelled the other way
@@ -816,6 +853,88 @@ mod tests {
                 "record from {recorded}, target now {}",
                 live.endpoint
             );
+            assert_eq!(
+                recorded_target_as_defined(&record, &live).is_some(),
+                matches,
+                "record from {recorded}, definition now {}",
+                live.endpoint
+            );
+        }
+    }
+
+    /// Only a site peer is the recorded target at another address, and only the
+    /// bucket and the deployment that its ARN names.
+    #[test]
+    fn a_recorded_target_is_followed_only_to_a_new_address_of_its_site() {
+        const PEER: &str = "arn:minio:replication::peer:target";
+        const OPERATOR: &str = "arn:minio:replication:us-east-1:0e7a1c5e-0000-4000-8000-000000000001:target";
+        let defined = |arn: &str, endpoint: &str, bucket: &str, deployment: &str| BucketTarget {
+            arn: arn.to_owned(),
+            endpoint: endpoint.to_owned(),
+            target_bucket: bucket.to_owned(),
+            deployment_id: deployment.to_owned(),
+            secure: true,
+            ..Default::default()
+        };
+        for (name, recorded, current, is_same) in [
+            (
+                "a site peer that moved",
+                defined(PEER, "old.example", "target", "peer"),
+                defined(PEER, "new.example", "target", "peer"),
+                true,
+            ),
+            (
+                "a legacy ARN of a site peer that moved",
+                defined("arn:rustfs:replication:us-east-1:peer:target", "old.example", "target", "peer"),
+                defined("arn:rustfs:replication:us-east-1:peer:target", "new.example", "target", "peer"),
+                true,
+            ),
+            (
+                "another bucket of the same site",
+                defined(PEER, "old.example", "target", "peer"),
+                defined(PEER, "old.example", "other", "peer"),
+                false,
+            ),
+            (
+                "another site",
+                defined(PEER, "old.example", "target", "peer"),
+                defined(PEER, "new.example", "target", "other"),
+                false,
+            ),
+            (
+                "no longer a site peer",
+                defined(PEER, "old.example", "target", "peer"),
+                defined(PEER, "new.example", "target", ""),
+                false,
+            ),
+            (
+                "an operator target that was not edited",
+                defined(OPERATOR, "old.example", "target", ""),
+                defined(OPERATOR, "old.example", "target", ""),
+                true,
+            ),
+            (
+                "an operator target at another endpoint",
+                defined(OPERATOR, "old.example", "target", ""),
+                defined(OPERATOR, "new.example", "target", ""),
+                false,
+            ),
+            (
+                "an ARN that names no deployment",
+                defined("arn:minio:replication:::target", "old.example", "target", ""),
+                defined("arn:minio:replication:::target", "new.example", "target", ""),
+                false,
+            ),
+        ] {
+            let record = DeleteRetryTarget {
+                adopts_source_version: true,
+                ..configured_delete_retry_target(&recorded)
+            };
+            let expected = is_same.then(|| DeleteRetryTarget {
+                adopts_source_version: true,
+                ..configured_delete_retry_target(&current)
+            });
+            assert_eq!(recorded_target_as_defined(&record, &current), expected, "{name}");
         }
     }
 

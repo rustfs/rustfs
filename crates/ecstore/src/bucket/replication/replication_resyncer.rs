@@ -5521,11 +5521,12 @@ fn scoped_version_purge_source(
 /// that content appears meanwhile. Any other delete names its version, and the
 /// key is free while it is sent. Two sites that purge different versions of one
 /// key would otherwise each wait for the key of the other one.
+///
+/// Only the targets in `unchanged` are sent anything, see [`DeleteRetryFence::unchanged`].
 pub(crate) fn purge_matches_content<'a>(
     delete: &'a DeletedObjectReplicationInfo,
     source: &'a ObjectInfo,
-    recorded: &'a BTreeMap<String, DeleteRetryTarget>,
-    configured: &'a HashSet<String>,
+    unchanged: &'a BTreeMap<String, DeleteRetryTarget>,
     previous_version: Option<Uuid>,
 ) -> BoxFuture<'a, bool> {
     Box::pin(async move {
@@ -5539,16 +5540,13 @@ pub(crate) fn purge_matches_content<'a>(
         let searched = state
             .purge_targets
             .iter()
-            .filter(|(arn, _)| configured.contains(*arn) && !ledger.contains_key(*arn))
-            .map(|(arn, status)| async move {
-                let Some(target) = ReplicationTargetStore::remote_target_client(&delete.bucket, arn).await else {
-                    return false;
-                };
-                // Nothing is sent to a target that replaced the recorded one.
-                let Some(recorded) = recorded
-                    .get(arn)
-                    .filter(|recorded| delete_retry_target_matches(recorded, &target))
-                else {
+            .filter(|(arn, _)| !ledger.contains_key(*arn))
+            .filter_map(|(arn, status)| Some((arn, status, unchanged.get(arn)?)))
+            .map(|(arn, status, recorded)| async move {
+                let client = ReplicationTargetStore::remote_target_client(&delete.bucket, arn)
+                    .await
+                    .filter(|client| delete_retry_target_matches(recorded, client));
+                let Some(target) = client else {
                     return false;
                 };
                 // The purge may be sent once more to a target that confirmed it.
@@ -10483,6 +10481,7 @@ mod tests {
                     endpoint: target.endpoint.trim_start_matches("http://").to_owned(),
                     target_bucket: target.client.bucket.clone(),
                     arn: target.client.arn.clone(),
+                    deployment_id: target.client.site_peer_deployment_id.clone(),
                     ..Default::default()
                 })
                 .to_vec(),
@@ -10559,6 +10558,51 @@ mod tests {
             assert!(left.is_err(), "{object}: {left:?}");
         }
         for target in [confirmed, returned, replacement] {
+            target.stop();
+        }
+    }
+
+    /// A site peer has confirmed a purge. Its address is edited, and the site that was away delivers the version to
+    /// it after that. It is still the same site, so the version has to go there too, as often as it takes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_follows_a_confirmed_site_peer_to_its_new_address() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (mut former, returned, mut moved) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        for peer in [&mut former, &mut moved] {
+            let client = Arc::get_mut(&mut peer.client).expect("unique client");
+            client.arn = format!("arn:minio:replication::peer-deployment:{}", client.bucket);
+            client.site_peer_deployment_id = "peer-deployment".to_owned();
+        }
+        let (_dirs, store) = install_owed_targets("source", &[&moved.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&moved, &returned]).await;
+
+        for (object, is_client_outdated) in [("current-client", false), ("outdated-client", true)] {
+            let version = Uuid::new_v4();
+            let held = version.to_string();
+            moved.holds(&[&held]);
+            returned.holds(&[&held]);
+            let source = write_and_purge(&store, object, version, [(&former, Complete), (&returned, Failed)]).await;
+            let record = purge_record(incarnation, object, &source, [&former, &returned]);
+
+            if is_client_outdated {
+                // The old address must not answer for the site. The purge is owed to the peer again, and the next
+                // replay has to recognise it as well.
+                register_test_target(&former.client).await;
+                assert!(!replay_one(&record, store.clone()).await.expect("replay"), "{object}: the record stays");
+                assert_eq!((former.asked(), returned.asked(), moved.asked()), (0, 1, 0), "{object}");
+                register_test_target(&moved.client).await;
+            }
+
+            assert!(replay_one(&record, store.clone()).await.expect("replay"), "{object}: the purge is over");
+            assert_eq!((former.asked(), returned.asked(), moved.asked()), (0, 1, 1), "{object}");
+            assert_eq!((returned.held(), moved.held()), (Vec::new(), Vec::new()), "{object}");
+            let left = read_source_delete_marker(&*store, "source", object, version).await;
+            assert!(left.is_err(), "{object}: {left:?}");
+        }
+        for target in [former, returned, moved] {
             target.stop();
         }
     }
@@ -15853,12 +15897,16 @@ mod tests {
 
             self.object = object.to_owned();
             self.former_target = None;
-            let deployment_id = if site_peer { "peer-deployment" } else { "" };
+            let deployment_id = if site_peer {
+                format!("peer-{}", Uuid::new_v4())
+            } else {
+                String::new()
+            };
             self.target = test_target_client(self.endpoint.clone());
             let target = Arc::get_mut(&mut self.target).expect("unique client");
-            target.site_peer_deployment_id = deployment_id.to_owned();
+            target.site_peer_deployment_id.clone_from(&deployment_id);
             if site_peer {
-                target.arn = target.arn.replace(":target:", &format!(":{deployment_id}:"));
+                target.arn = format!("arn:rustfs:replication:us-east-1:{deployment_id}:{}", target.bucket);
             }
             let sys = bucket_metadata_sys_of(&self.store.ctx).expect("metadata owner");
             let mut metadata = (*sys.read().await.get(Self::BUCKET).await.expect("bucket metadata")).clone();
@@ -15874,7 +15922,7 @@ mod tests {
                     endpoint: self.endpoint.trim_start_matches("http://").to_owned(),
                     target_bucket: self.target.bucket.clone(),
                     arn: self.target.arn.clone(),
-                    deployment_id: deployment_id.to_owned(),
+                    deployment_id,
                     ..Default::default()
                 }],
             })
@@ -16394,6 +16442,38 @@ mod tests {
             let purge = format!("versionId={version}");
             assert!(sent.iter().all(|line| line.contains(&purge)), "{name}: {sent:?}");
         }
+        lab.stop();
+    }
+
+    /// This node has not heard of an edit yet and still has the client of the former endpoint. Whatever that one
+    /// answers, the target that got the marker has not given it up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_waits_for_the_current_client_of_its_target() {
+        let mut lab = ReplayLab::new().await;
+        let former = PurgedTarget::new();
+        for (name, site_peer) in [("site peer", true), ("other target", false)] {
+            lab.start(name, site_peer, true).await;
+            let mut outdated = test_target_client(former.endpoint.clone());
+            let client = Arc::get_mut(&mut outdated).expect("unique client");
+            client.arn.clone_from(&lab.target.arn);
+            client.site_peer_deployment_id.clone_from(&lab.target.site_peer_deployment_id);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            lab.delete(Some(version), None).await.expect("remove the marker");
+
+            register_test_target(&outdated).await;
+            assert!(!lab.replay(&marker, true, true).await, "{name}: the record stays for the next replay");
+            assert_eq!((lab.sent(), former.asked()), (Vec::new(), 0), "{name}");
+
+            register_test_target(&lab.target).await;
+            assert!(lab.replay(&marker, true, true).await, "{name}");
+            let (sent, purge) = (lab.sent(), format!("versionId={version}"));
+            assert!(sent.len() == 1 && sent[0].contains(&purge), "{name}: {sent:?}");
+            assert_eq!(former.asked(), 0, "{name}");
+        }
+        former.stop();
         lab.stop();
     }
 
@@ -19636,8 +19716,8 @@ mod tests {
             recorded_as_adopting: bool,
             target_holds_version: bool,
             in_ledger: bool,
-            configured: bool,
-            replaced: bool,
+            unchanged: bool,
+            client_outdated: bool,
             creates_marker: bool,
             held: bool,
         }
@@ -19649,8 +19729,8 @@ mod tests {
             recorded_as_adopting: false,
             target_holds_version: false,
             in_ledger: false,
-            configured: true,
-            replaced: false,
+            unchanged: true,
+            client_outdated: false,
             creates_marker: false,
             held: true,
         };
@@ -19680,18 +19760,18 @@ mod tests {
                 ..released.clone()
             },
             Case {
-                name: "its rule is gone",
-                configured: false,
+                name: "its rule is gone or its endpoint was replaced",
+                unchanged: false,
                 ..released.clone()
             },
             Case {
-                name: "its endpoint was replaced",
-                replaced: true,
+                name: "this node has the client of another endpoint",
+                client_outdated: true,
                 ..released.clone()
             },
             Case {
-                name: "its endpoint was replaced after it confirmed",
-                replaced: true,
+                name: "the client is outdated since the target confirmed",
+                client_outdated: true,
                 status: Complete,
                 ..released.clone()
             },
@@ -19767,21 +19847,15 @@ mod tests {
                 ..Default::default()
             };
             let recorded = DeleteRetryTarget {
-                fingerprint: if case.replaced {
+                fingerprint: if case.client_outdated {
                     [0; 32]
                 } else {
                     replication_destination_fingerprint(&target)
                 },
                 adopts_source_version: case.recorded_as_adopting,
             };
-            let held = purge_matches_content(
-                &delete,
-                &source,
-                &BTreeMap::from([(target.arn.clone(), recorded)]),
-                &case.configured.then(|| target.arn.clone()).into_iter().collect(),
-                None,
-            )
-            .await;
+            let unchanged = case.unchanged.then(|| (target.arn.clone(), recorded)).into_iter().collect();
+            let held = purge_matches_content(&delete, &source, &unchanged, None).await;
 
             stop_scripted_target_server(&endpoint);
             server.join().expect("test HTTP server should finish");
