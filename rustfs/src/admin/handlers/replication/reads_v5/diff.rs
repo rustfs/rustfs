@@ -9,6 +9,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body_with_validated_query},
     artifact_v5::DiffExport,
     bucket_settings_v5::present_value,
+    mutation_v5::RequestIdQuery,
     upload_v5::request_id,
 };
 use crate::admin::storage_api::contract::list::ListOperations as _;
@@ -17,12 +18,6 @@ use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
 pub(crate) struct CreateReplicationDiffV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +139,7 @@ async fn scan(reader: &Reader<'_>, bucket: &str, prefix: &str) -> S3Result<Vec<u
 #[async_trait::async_trait]
 impl Operation for CreateReplicationDiffV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query: Query = parse_query(req.uri().query())?;
+        let query: RequestIdQuery = parse_query(req.uri().query())?;
         let id = request_id(query.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
         let selection: Selection = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         let (bucket, prefix) = selection.validate()?;

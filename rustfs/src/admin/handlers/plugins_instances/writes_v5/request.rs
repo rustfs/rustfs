@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{AdminAction, AdminRequest, Edit, KeyValue, S3Result, Target, invalid, require_action, unavailable};
 use crate::admin::handlers::{
-    admin_v5::valid_etag, bucket_settings_v5::present_request_id, pagination_v5::valid_escapes,
+    admin_v5::valid_etag, mutation_v5::present_request_id, pagination_v5::valid_escapes,
     target_descriptor::canonical_target_instance_id,
 };
 use percent_encoding::percent_decode_str;
@@ -24,22 +24,6 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct CreateQuery {
     pub instance_id: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    pub request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct UpdateQuery {
-    pub update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    pub request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct DeleteQuery {
-    pub etag: String,
     #[serde(default, deserialize_with = "present_request_id")]
     pub request_id: Option<String>,
 }

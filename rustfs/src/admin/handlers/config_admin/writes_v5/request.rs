@@ -5,7 +5,7 @@ use super::{
     Edit, Field, HEAL_SUB_SYS, IDENTITY_OPENID_SUB_SYS, SCANNER_SUB_SYS, STORAGE_CLASS_SUB_SYS, invalid, schema, selector,
     unavailable,
 };
-use crate::admin::handlers::{admin_v5::valid_etag, bucket_settings_v5::present_request_id, pagination_v5::valid_escapes};
+use crate::admin::handlers::{admin_v5::valid_etag, mutation_v5::present_request_id, pagination_v5::valid_escapes};
 use percent_encoding::percent_decode_str;
 use rustfs_config::{COMMENT_KEY, S3VECTORS_MAINTENANCE_SUB_SYS};
 use rustfs_s3_types::S3Result;
@@ -16,14 +16,6 @@ use serde::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct PatchQuery {
-    pub update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    pub request_id: Option<String>,
-}
 
 // Deserialize entries directly. A normal String map silently keeps the last
 // value on duplicate keys, including a second spelling using JSON escapes.

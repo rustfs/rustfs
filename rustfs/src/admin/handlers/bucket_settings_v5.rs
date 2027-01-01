@@ -6,6 +6,7 @@
 pub(super) use super::admin_v5::{etag_mismatch as settings_etag_mismatch, valid_etag as valid_settings_etag};
 use super::admin_v5::{read_json_body, read_json_body_with_validated_query};
 use super::mutation_receipt_v5::{Admission, Request};
+use super::mutation_v5::{UpdateQuery, present_request_id};
 use super::quota::{BucketQuotaV5, quota_read_actions_for_bucket};
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context,
@@ -651,24 +652,8 @@ pub(super) async fn authenticate_settings_request(
     object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))
 }
 
-pub(super) fn present_request_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
-    let value = String::deserialize(decoder)?;
-    if super::upload_v5::canonical_id(&value).is_none() {
-        return Err(serde::de::Error::custom("requestId must be a canonical UUIDv4"));
-    }
-    Ok(Some(value))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateSettingsQuery {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-fn update_settings_query(query: Option<&str>) -> S3Result<UpdateSettingsQuery> {
-    let query: UpdateSettingsQuery = super::pagination_v5::parse_query(query)?;
+fn update_settings_query(query: Option<&str>) -> S3Result<UpdateQuery> {
+    let query: UpdateQuery = super::pagination_v5::parse_query(query)?;
     if !matches!(
         query.update_mask.as_str(),
         "tags" | "cors" | "encryption" | "policy" | "objectLock" | "versioning"

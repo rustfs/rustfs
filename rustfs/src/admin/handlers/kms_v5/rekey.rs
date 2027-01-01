@@ -12,7 +12,7 @@ use super::{
 use crate::admin::{
     handlers::{
         admin_v5::{deployment_methods, read_limited_json_body},
-        bucket_settings_v5::{present_request_id, present_value},
+        bucket_settings_v5::present_value,
         operation_cancel_v5::{authorize_rekey, live_rekey, managed_operation, rekey_view},
         operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, write_operation_record},
         recovery_identity,
@@ -52,7 +52,7 @@ struct Scope {
     prefix: Option<String>,
     #[serde(default)]
     all_buckets: bool,
-    #[serde(default, deserialize_with = "present_request_id")]
+    #[serde(default, deserialize_with = "crate::admin::handlers::mutation_v5::present_request_id")]
     request_id: Option<String>,
 }
 

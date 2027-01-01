@@ -15,6 +15,7 @@ use crate::admin::handlers::admin_v5::{
     valid_etag,
 };
 use crate::admin::handlers::bucket_settings_v5::present_value;
+use crate::admin::handlers::mutation_v5::RequestIdQuery as CreateQuery;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
@@ -27,12 +28,6 @@ const BODY_LIMIT: usize = 16 * 1024;
 
 pub(in crate::admin::handlers) struct CreateTransitionJobV5Handler;
 pub(in crate::admin::handlers) struct CancelTransitionJobV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
