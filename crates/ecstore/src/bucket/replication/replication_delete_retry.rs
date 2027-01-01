@@ -19,7 +19,7 @@ use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt, replication_target_arn_deployment_id};
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result, is_err_strict_volume_not_found};
 use super::replication_filemeta_boundary::{
@@ -39,8 +39,8 @@ use super::replication_pool::force_delete_pending;
 use super::replication_queue_boundary::DeletedObjectReplicationInfo;
 use super::replication_resync_boundary::{DeleteRetryRecord, DeleteRetryTarget, map_replication_error};
 use super::replication_resyncer::{
-    DeleteReplicationAttempt, keeps_source_version_ids, marker_purge_decision, purge_matches_content,
-    replicate_delete_marker_purge_to_targets, replicate_delete_retry_attempt,
+    DeleteReplicationAttempt, keeps_source_version_ids, purge_matches_content, replicate_delete_marker_purge_to_targets,
+    replicate_delete_retry_attempt,
 };
 use super::replication_storage_boundary::{
     BucketIncarnationFenceGuard, ListOperations, ObjectInfo, ObjectOptions, ReplicationDeletedObject, ReplicationObjectStore,
@@ -351,6 +351,22 @@ fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Whether the rules replicate the removal of the delete marker `version` to `arn`.
+fn replicates_marker_removal(metadata: &BucketMetadata, object: &str, version: Uuid, arn: &str) -> bool {
+    let removal = ObjectOpts {
+        name: object.to_owned(),
+        version_id: Some(version),
+        delete_marker: true,
+        op_type: ReplicationType::Delete,
+        target_arn: arn.to_owned(),
+        ..Default::default()
+    };
+    metadata
+        .replication_config
+        .as_ref()
+        .is_some_and(|config| config.replicate(&removal))
+}
+
 fn stored_target(metadata: &BucketMetadata, arn: &str) -> Option<DeleteRetryTarget> {
     metadata
         .bucket_target_config
@@ -416,13 +432,7 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     let (metadata, present) = load_bucket_metadata_parse_with_presence(store, &delete.bucket, true).await?;
     validate_metadata(&metadata, present, incarnation)?;
     let configured = configured_target_arns(&metadata);
-    let mut marker_purge = delete_replication_creates_marker(&delete.delete_object).then(|| ObjectOpts {
-        name: delete.delete_object.object_name.clone(),
-        version_id: Some(version),
-        delete_marker: true,
-        op_type: ReplicationType::Delete,
-        ..Default::default()
-    });
+    let creates_marker = delete_replication_creates_marker(&delete.delete_object);
     let mut targets = BTreeMap::new();
     for arn in delete.admitted_target_arns() {
         if !target_pending(delete, &arn) {
@@ -433,24 +443,17 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
         let Some(mut target) = stored_target(&metadata, &arn).filter(|_| configured.contains(&arn)) else {
             return Ok(false);
         };
-        if let Some(purge) = marker_purge.as_mut() {
-            purge.target_arn.clone_from(&arn);
-            // A marker-only rule relies on the legacy worker's delayed purge
-            // watcher. It does not emit an independently retryable purge.
-            if metadata
-                .replication_config
-                .as_ref()
-                .is_none_or(|config| !config.replicate(purge))
-            {
-                return Ok(false);
-            }
+        // A marker-only rule relies on the legacy worker's delayed purge
+        // watcher. It does not emit an independently retryable purge.
+        if creates_marker && !replicates_marker_removal(&metadata, &delete.delete_object.object_name, version, &arn) {
+            return Ok(false);
         }
         if let Some(client) = ReplicationTargetStore::remote_target_client(&delete.bucket, &arn).await
             && delete_retry_target_matches(&target, &client)
         {
             // Targets that allocate their own marker ID retain the ordinary
             // creation and purge path and its recorded destination mapping.
-            if marker_purge.is_some() && client.version_identity_capability().version_addressing_unreliable() {
+            if creates_marker && client.version_identity_capability().version_addressing_unreliable() {
                 return Ok(false);
             }
             target.adopts_source_version |=
@@ -517,7 +520,9 @@ fn replay_targets(
 }
 
 /// Removes the marker of `record` from targets that may have received it after
-/// it was removed here, and returns whether the record is done.
+/// it was removed here, and returns whether the record is done. Nothing else
+/// says that a target may still have the marker, so the record stays until
+/// every target has given it up or is known not to have it.
 ///
 /// The source key is not locked while a marker is sent. Another site can purge
 /// the marker then, here and on a target that does not have it yet, and does not
@@ -527,7 +532,7 @@ async fn take_back_marker(
     record: &DeleteRetryRecord,
     version: Uuid,
     history: &[ObjectInfo],
-    configured: &HashSet<String>,
+    metadata: &BucketMetadata,
 ) -> Result<bool> {
     let entry = &record.entry;
     if !entry.delete_marker || entry.version_id.is_some() || history.iter().any(|info| info.version_id == Some(version)) {
@@ -551,16 +556,21 @@ async fn take_back_marker(
         event_type: REPLICATE_HEAL_DELETE.to_string(),
         ..Default::default()
     };
-    let decision = marker_purge_decision(&entry.bucket, &entry.object, version).await;
+    let configured = configured_target_arns(metadata);
     let (mut targets, mut done) = (Vec::new(), true);
     for (arn, recorded) in &record.targets {
-        if !configured.contains(arn) || !decision.targets_map.get(arn).is_some_and(|target| target.replicate) {
+        if !configured.contains(arn) || !replicates_marker_removal(metadata, &entry.object, version, arn) {
             continue;
         }
         let Some(client) = ReplicationTargetStore::remote_target_client(&entry.bucket, arn).await else {
             done = false;
             continue;
         };
+        // A site peer can move to another address. Its ARN names the site.
+        let is_same_site = replication_target_arn_deployment_id(arn).is_some_and(|site| site == client.site_peer_deployment_id);
+        if !is_same_site && !delete_retry_target_matches(recorded, &client) {
+            continue;
+        }
         // Without an older version here the marker must not leave a target before
         // the versions below it. Another target may keep those. A site peer gives
         // them up as well, once no forced delete is owed to it.
@@ -574,13 +584,27 @@ async fn take_back_marker(
             }
         }
         // A replay sends a marker only to a target that keeps the version ids.
-        if delete_retry_target_matches(recorded, &client)
-            && keeps_source_version_ids(&client, &purge, recorded.adopts_source_version, older_version).await
-        {
-            targets.push(arn.clone());
+        match keeps_source_version_ids(&client, &purge, recorded.adopts_source_version, older_version).await {
+            Some(true) => targets.push(arn.clone()),
+            Some(false) => {}
+            None => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    bucket = %entry.bucket,
+                    object = %entry.object,
+                    version_id = %version,
+                    arn = %arn,
+                    reason = "target_version_probe_inconclusive",
+                    "Retaining a removed delete marker until the target answers whether it holds it"
+                );
+                done = false;
+            }
         }
     }
-    let failed = replicate_delete_marker_purge_to_targets(&entry.bucket, &purge, &decision, Some(&targets)).await;
+    let decision = replicate_decision_for_admitted_targets(&targets);
+    let failed = replicate_delete_marker_purge_to_targets(&entry.bucket, &purge, &decision, None).await;
     Ok(done && failed.is_empty())
 }
 
@@ -648,7 +672,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
             let delete = reconstruct(record, source);
             purge_matches_content(&delete, source, &record.targets, &configured, previous_version(&history, source)).await
         }
-        None => return take_back_marker(&store, record, version, &history, &configured).await,
+        None => return take_back_marker(&store, record, version, &history, &metadata).await,
     };
     let object = if search {
         let (object, current) = read().await?;
@@ -659,7 +683,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     };
     drop(opts);
     let Some(source) = current_source(record, &history)? else {
-        return take_back_marker(&store, record, version, &history, &configured).await;
+        return take_back_marker(&store, record, version, &history, &metadata).await;
     };
     let mut delete = reconstruct(record, source);
     let (targets, conflicted) = replay_targets(record, &delete, &configured, |arn| stored_target(&metadata, arn));
