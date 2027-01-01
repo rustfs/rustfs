@@ -6519,6 +6519,86 @@ fn durable_iam_state_a_removal_gives_the_peers_no_derived_id() {
     });
 }
 
+/// The site that leaves is listed under an id that no site has, so this site has no management connection to it. The removal
+/// stays open for that site only.
+#[test]
+#[serial]
+fn durable_iam_state_a_removal_is_sent_to_the_peers_after_one_without_a_connection() {
+    crate::app::gating_test_env::run_large_stack_test("site-remove-no-connection", || async {
+        seed_three_site_group().await;
+        temp_env::async_with_vars(
+            [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+            removal_is_sent_to_the_peers_after_one_without_a_connection_inner(),
+        )
+        .await;
+        clear_seeded_state().await;
+    });
+}
+
+async fn removal_is_sent_to_the_peers_after_one_without_a_connection_inner() {
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
+
+    // The peers are told in the order of their ids.
+    let leaving = PeerInfo {
+        deployment_id: "0f3c9a51e7d2b864".to_string(),
+        ..peer("c", "https://c.example:9000")
+    };
+    let staying_id = Uuid::parse_str("d27a90c4-5b1e-4f68-b3d9-08e6f1c47a35").expect("deployment id");
+    let staying = PeerInfo {
+        deployment_id: staying_id.to_string(),
+        ..peer("staying", "https://staying.example:9000")
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind management listener");
+    let admin = format!("http://{}", listener.local_addr().expect("management address"));
+    save_verified_site_admin_endpoint(&HOST, &staying, &admin, "", staying_id, staying_id, 0)
+        .await
+        .expect("register management origin");
+    let router = Router::new().fallback(any(|| async { StatusCode::OK }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    update_site_replication_state(move |state| {
+        state.peers.remove(REAL_ID_B);
+        state.peers.remove(REAL_ID_C);
+        state.peers.insert(staying.deployment_id.clone(), staying);
+        let mut original_peers = state.peers.clone();
+        original_peers.insert(leaving.deployment_id.clone(), leaving);
+        state.pending_remove = Some(PendingRemove {
+            id: Uuid::new_v4().to_string(),
+            req: SRRemoveReq {
+                site_names: vec!["c".to_string()],
+                ..Default::default()
+            },
+            service_account_access_key: "test-access".to_string(),
+            secret_candidates: vec!["test-secret".to_string()],
+            original_peers,
+            ..Default::default()
+        });
+        Ok(())
+    })
+    .await
+    .expect("record a removal that no peer has confirmed");
+
+    let (_, _, body) = SiteReplicationRemoveHandler {}
+        .call(
+            removal_request("/rustfs/admin/v3/site-replication/remove", serde_json::json!({"sites": ["c"]})),
+            Params::new(),
+        )
+        .await
+        .expect("a peer without a connection is reported in the answer")
+        .into_parts();
+    let body = body.collect().await.expect("read the answer").to_bytes();
+    let status: ReplicateRemoveStatus = serde_json::from_slice(&body).expect("status of the removal");
+    assert_eq!(status.status, SITE_REPL_REMOVE_PARTIAL);
+    assert!(status.err_detail.contains("https://c.example:9000"), "{}", status.err_detail);
+    let state = load_site_replication_state().await.expect("reload state");
+    let pending = state
+        .pending_remove
+        .expect("the site that leaves has not confirmed the removal");
+    assert_eq!(pending.acked_deployment_ids, BTreeSet::from([staying_id.to_string()]));
+    server.abort();
+}
+
 /// The sending site has derived the ids from the names that it knows, so they decide on the peer route.
 #[test]
 #[serial]

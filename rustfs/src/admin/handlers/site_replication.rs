@@ -5053,14 +5053,16 @@ fn drive_pending_remove<'a>(
                         .map(|stamp| stamp.unix_timestamp_nanos())
                         .unwrap_or_default()
                 );
-                if let Err(err) = PeerAdminRequest::put(
-                    &runtime_peer_admin_connection(peer).await?,
-                    &remove_path,
-                    &pending_remove.service_account_access_key,
-                )
-                .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
-                .await
-                {
+                // A peer that has no management connection, such as one listed under an id that no site has, must not keep the
+                // peers after it from being told.
+                let sent = async {
+                    let connection = runtime_peer_admin_connection(peer).await?;
+                    PeerAdminRequest::put(&connection, &remove_path, &pending_remove.service_account_access_key)
+                        .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
+                        .await
+                }
+                .await;
+                if let Err(err) = sent {
                     let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
