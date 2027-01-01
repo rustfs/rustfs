@@ -94,7 +94,6 @@ pub struct UserInfo {
     #[serde(rename = "policyName", skip_serializing_if = "Option::is_none")]
     pub policy_name: Option<String>,
 
-    #[serde(rename = "status")]
     pub status: AccountStatus,
 
     #[serde(rename = "memberOf", skip_serializing_if = "Option::is_none")]
@@ -116,37 +115,32 @@ pub struct AddOrUpdateUserReq {
     #[serde(rename = "policy", skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
 
-    #[serde(rename = "status")]
     pub status: AccountStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceAccountInfo {
-    #[serde(rename = "parentUser")]
     pub parent_user: String,
 
-    #[serde(rename = "accountStatus")]
     pub account_status: String,
 
-    #[serde(rename = "impliedPolicy")]
     pub implied_policy: bool,
 
-    #[serde(rename = "accessKey")]
     pub access_key: String,
 
-    #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
-    #[serde(rename = "description", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
-    #[serde(rename = "expiration", with = "time::serde::rfc3339::option")]
+    #[serde(with = "time::serde::rfc3339::option")]
     pub expiration: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListServiceAccountsResp {
-    #[serde(rename = "accounts")]
     pub accounts: Vec<ServiceAccountInfo>,
 }
 
@@ -614,13 +608,12 @@ where
 
 /// SRSvcAccCreate - create operation
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SRSvcAccCreate {
     pub parent: String,
 
-    #[serde(rename = "accessKey")]
     pub access_key: String,
 
-    #[serde(rename = "secretKey")]
     pub secret_key: String,
 
     #[serde(default, deserialize_with = "deserialize_vec_or_default")]
@@ -628,7 +621,6 @@ pub struct SRSvcAccCreate {
 
     pub claims: HashMap<String, serde_json::Value>,
 
-    #[serde(rename = "sessionPolicy")]
     pub session_policy: SRSessionPolicy,
 
     pub status: String,
@@ -645,7 +637,7 @@ pub struct SRSvcAccCreate {
     )]
     pub expiration: Option<OffsetDateTime>,
 
-    #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
 }
 
@@ -671,6 +663,7 @@ pub struct ImportIAMResult {
 
 /// IAMEntities - represents different IAM entities
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IAMEntities {
     /// List of policy names
     pub policies: Vec<String>,
@@ -682,22 +675,18 @@ pub struct IAMEntities {
     pub groups: Vec<String>,
 
     /// List of Service Account names
-    #[serde(rename = "serviceAccounts")]
     pub service_accounts: Vec<String>,
 
     /// List of user policies, each entry in map represents list of policies
     /// applicable to the user
-    #[serde(rename = "userPolicies")]
     pub user_policies: Vec<HashMap<String, Vec<String>>>,
 
     /// List of group policies, each entry in map represents list of policies
     /// applicable to the group
-    #[serde(rename = "groupPolicies")]
     pub group_policies: Vec<HashMap<String, Vec<String>>>,
 
     /// List of STS policies, each entry in map represents list of policies
     /// applicable to the STS
-    #[serde(rename = "stsPolicies")]
     pub sts_policies: Vec<HashMap<String, Vec<String>>>,
 }
 
@@ -751,6 +740,7 @@ pub struct PolicyEntities {
 
 /// IAMErrEntities - represents errored out IAM entries while import with error
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct IAMErrEntities {
     /// List of errored out policies with errors
     pub policies: Vec<IAMErrEntity>,
@@ -762,19 +752,15 @@ pub struct IAMErrEntities {
     pub groups: Vec<IAMErrEntity>,
 
     /// List of errored out service accounts with errors
-    #[serde(rename = "serviceAccounts")]
     pub service_accounts: Vec<IAMErrEntity>,
 
     /// List of errored out user policies with errors
-    #[serde(rename = "userPolicies")]
     pub user_policies: Vec<IAMErrPolicyEntity>,
 
     /// List of errored out group policies with errors
-    #[serde(rename = "groupPolicies")]
     pub group_policies: Vec<IAMErrPolicyEntity>,
 
     /// List of errored out STS policies with errors
-    #[serde(rename = "stsPolicies")]
     pub sts_policies: Vec<IAMErrPolicyEntity>,
 }
 
