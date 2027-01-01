@@ -71,6 +71,16 @@ When a same-name bucket becomes visible, its identity is recorded as the observe
 
 An explicit refresh distinguishes a successful lookup with no identity from a lookup failure. The former returns an unresolved-identity error; permission, quorum, transport, and invalid-identity failures return service unavailable without exposing internal storage details. Neither case is reported as a proven incarnation change.
 
+## Durable capacity and restart planning
+
+A rising `rustfs_heal_mrf_durable_capacity_rejected_total{reason="lifecycle_bytes"}` means the owner could not reserve space for another lifecycle record. The resident queue and both checkpoint files have independent limits. In 1.1.0 the lifecycle reservation alone could stop admission at about 55,923 entries with the default limits. The count also depends on object key lengths and any recorded operator evidence.
+
+`RUSTFS_HEAL_MRF_JOURNAL_MAX_BYTES` defaults to 8 MiB. A 32 MiB journal allows a lifecycle companion of up to 128 MiB per owner. Larger checkpoints may take longer to flush and replay. Measure `rustfs_heal_mrf_flush_seconds`, `rustfs_heal_mrf_flush_component_bytes`, and free space during a staged increase. Keep the limit consistent across owners. Before rolling back or reducing it, verify that each returning reader can accommodate the files already written by that owner. A reader configured with a smaller limit can reject a larger checkpoint. Keep all checkpoint files intact.
+
+Increasing capacity buys time for investigation. An object that is present and readable can still lack shard integrity evidence. Review the retained responsibility and any available repair proof before an operator disposition. An explicit acceptance records that decision and preserves the unverified status.
+
+A rejected durable admission can fall back to best-effort processing. Monitor `rustfs_heal_mrf_dropped_total` and `rustfs_heal_mrf_queue_depth` alongside the rejection counter. These aggregate measurements cannot certify completion for a particular rejected write. Before restarting an affected owner, verify the affected objects against independent integrity evidence and confirm the owner's checkpoint is readable. If the affected set or integrity evidence is unavailable, treat the recovery outcome as unknown.
+
 ## Unreadable checkpoint
 
 A committed lifecycle companion with an unknown state, unsupported version, invalid contents, mismatched owner/sequence, conflicting replicas, or no readable replica must not be treated as an absent legacy companion. A genuinely absent companion remains compatible with older snapshots.

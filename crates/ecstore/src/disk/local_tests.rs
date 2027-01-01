@@ -17492,6 +17492,46 @@ async fn walk_dir_reports_completed_directory_progress_on_opt_in() {
 }
 
 #[tokio::test]
+async fn scan_dir_ignores_plain_object_committed_after_prefix_probe() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let bucket = "test-bucket";
+    let path = dir.path().join(bucket).join("key");
+    fs::create_dir_all(path.join("child")).await.expect("create child");
+    fs::write(path.join("child").join(STORAGE_FORMAT_FILE), b"child")
+        .await
+        .expect("write child");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("disk path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+
+    // The parent saw a prefix without xl.meta. A PUT publishes key before descent.
+    assert!(matches!(disk.read_listing_metadata(bucket, "key").await, Err(Error::FileNotFound)));
+    fs::write(path.join(STORAGE_FORMAT_FILE), b"plain")
+        .await
+        .expect("commit plain key");
+    let opts = WalkDirOptions {
+        bucket: bucket.to_owned(),
+        recursive: true,
+        limit: 1,
+        ..Default::default()
+    };
+    let (reader, mut writer) = tokio::io::duplex(4096);
+    let mut out = MetacacheWriter::new(&mut writer);
+    let mut count = 0;
+    disk.scan_dir("key/".to_owned(), String::new(), &opts, &mut out, &mut count, false, None)
+        .await
+        .expect("descend into prefix");
+    out.close().await.expect("close listing");
+    let entries = MetacacheReader::new(reader).read_all().await.expect("read listing");
+    let objects = entries.iter().filter(|entry| !entry.metadata.is_empty()).collect::<Vec<_>>();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].name, "key/child");
+    assert_eq!(objects[0].metadata.as_slice(), b"child");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
 async fn test_scan_dir_reports_base_dir_object_metadata() {
     use rustfs_filemeta::MetacacheReader;
     use tempfile::tempdir;

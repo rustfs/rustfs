@@ -943,8 +943,12 @@ impl<C: TransitionConnector> TransitionClient<C> {
             }
         }
 
-        //req.content_length = metadata.content_length;
-        if metadata.content_length <= -1 {
+        // An empty HTTP body alone is not a length declaration. S3 requires
+        // an explicit length even for zero-byte PutObject requests.
+        if metadata.content_length == 0 && *method == http::Method::PUT {
+            req.headers_mut()
+                .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        } else if metadata.content_length <= -1 {
             req.headers_mut()
                 .insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         }

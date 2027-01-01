@@ -31,6 +31,16 @@ use crate::app::storage_api::object_usecase::object_cache::{
 use crate::on_demand_migration::WriteBackBody;
 use futures::future::BoxFuture;
 
+fn normalize_empty_suffix(
+    range: &mut Option<HTTPRangeSpec>,
+    prepared: &mut crate::storage::storage_api::ecstore_object::PreparedGetObjectReader,
+) {
+    if is_positive_suffix(range.as_ref()) && prepared.object_info().get_actual_size().is_ok_and(|size| size == 0) {
+        *range = None;
+        prepared.clear_range();
+    }
+}
+
 struct ConditionalRead {
     bucket: String,
     object: String,
@@ -3636,6 +3646,7 @@ impl DefaultObjectUsecase {
             // ecstore without a request principal (rustfs/backlog#2702).
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
             let mut rs = rs;
+            normalize_empty_suffix(&mut rs, &mut prepared);
             if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, prepared.object_info()).await {
                 // A stale validator drops the range: serving bytes from the representation the
                 // client did not hold is the spliced download If-Range exists to prevent.
@@ -3808,6 +3819,7 @@ impl DefaultObjectUsecase {
         // fills, or `into_reader()` DEK unwrapping (rustfs/backlog#2702).
         authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
         let mut rs = rs;
+        normalize_empty_suffix(&mut rs, &mut initial_metadata);
         if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, initial_metadata.object_info()).await {
             // A stale validator drops the range: serving bytes from the representation the client
             // did not hold is the spliced download If-Range exists to prevent.
@@ -4206,7 +4218,7 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let prepared = track_object_read_setup(
+            let mut prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -4218,6 +4230,7 @@ impl DefaultObjectUsecase {
             .await
             .map_err(map_get_object_reader_error)?;
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            normalize_empty_suffix(&mut rs, &mut prepared);
             if conditional || part_number.is_some() {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
