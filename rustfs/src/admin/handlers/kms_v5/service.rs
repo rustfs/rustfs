@@ -10,9 +10,10 @@ use super::{
     authorize_authenticated_admin_envelope_with_context_and_scope, etag, keys::valid_id, metadata::revision, publication,
     write::reply,
 };
+use crate::admin::handlers::mutation_v5::present_request_id;
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body, single_node_deployment},
-    bucket_settings_v5::{present_request_id, present_value},
+    bucket_settings_v5::present_value,
     kms_dynamic::{kms_config_is_unchanged, load_kms_config_from_store, reload_v5::Coordinator},
     mutation_receipt_v5::{Admission, Request},
     recovery_identity,

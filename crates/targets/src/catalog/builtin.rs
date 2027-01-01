@@ -132,56 +132,32 @@ impl BuiltinCatalog {
         fields: &'static [&'static str],
     ) -> TargetPluginDescriptor<E> {
         let name = channel.as_str();
+
+        // MQTT validates without a queue directory. Redis also needs the domain's default channel.
+        macro_rules! queue_plugin {
+            ($module:ident::$target:ident, $validate:ident, $build:ident) => {
+                TargetPluginDescriptor::new(
+                    name,
+                    fields,
+                    move |config| $validate(config, self.queue_dir),
+                    move |id, config| {
+                        let args = $build(config, self.queue_dir, self.target_type)?;
+                        Ok(boxed_target(crate::target::$module::$target::<E>::new(id, args)?))
+                    },
+                )
+            };
+        }
+
         match channel {
-            ChannelTargetType::Amqp => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_amqp_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_amqp_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::amqp::AMQPTarget::<E>::new(id, args)?))
-                },
-            ),
-            ChannelTargetType::Webhook => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_webhook_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_webhook_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::webhook::WebhookTarget::<E>::new(id, args)?))
-                },
-            ),
+            ChannelTargetType::Amqp => queue_plugin!(amqp::AMQPTarget, validate_amqp_config, build_amqp_args),
+            ChannelTargetType::Webhook => queue_plugin!(webhook::WebhookTarget, validate_webhook_config, build_webhook_args),
             ChannelTargetType::Mqtt => TargetPluginDescriptor::new(name, fields, validate_mqtt_config, move |id, config| {
                 let args = build_mqtt_args(config, self.queue_dir, self.target_type)?;
                 Ok(boxed_target(crate::target::mqtt::MQTTTarget::<E>::new(id, args)?))
             }),
-            ChannelTargetType::Nats => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_nats_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_nats_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::nats::NATSTarget::<E>::new(id, args)?))
-                },
-            ),
-            ChannelTargetType::Pulsar => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_pulsar_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_pulsar_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::pulsar::PulsarTarget::<E>::new(id, args)?))
-                },
-            ),
-            ChannelTargetType::Kafka => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_kafka_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_kafka_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::kafka::KafkaTarget::<E>::new(id, args)?))
-                },
-            ),
+            ChannelTargetType::Nats => queue_plugin!(nats::NATSTarget, validate_nats_config, build_nats_args),
+            ChannelTargetType::Pulsar => queue_plugin!(pulsar::PulsarTarget, validate_pulsar_config, build_pulsar_args),
+            ChannelTargetType::Kafka => queue_plugin!(kafka::KafkaTarget, validate_kafka_config, build_kafka_args),
             ChannelTargetType::Redis => TargetPluginDescriptor::new(
                 name,
                 fields,
@@ -191,24 +167,8 @@ impl BuiltinCatalog {
                     Ok(boxed_target(crate::target::redis::RedisTarget::<E>::new(id, args)?))
                 },
             ),
-            ChannelTargetType::MySql => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_mysql_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_mysql_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::mysql::MySqlTarget::<E>::new(id, args)?))
-                },
-            ),
-            ChannelTargetType::Postgres => TargetPluginDescriptor::new(
-                name,
-                fields,
-                move |config| validate_postgres_config(config, self.queue_dir),
-                move |id, config| {
-                    let args = build_postgres_args(config, self.queue_dir, self.target_type)?;
-                    Ok(boxed_target(crate::target::postgres::PostgresTarget::<E>::new(id, args)?))
-                },
-            ),
+            ChannelTargetType::MySql => queue_plugin!(mysql::MySqlTarget, validate_mysql_config, build_mysql_args),
+            ChannelTargetType::Postgres => queue_plugin!(postgres::PostgresTarget, validate_postgres_config, build_postgres_args),
         }
     }
 }

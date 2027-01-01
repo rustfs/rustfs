@@ -16,61 +16,53 @@ use crate::node_identity::SERVER_LABEL;
 use crate::{MetricName, subsystems};
 
 metric_descriptors! {
-    subsystems::SYSTEM_MEMORY;
+    subsystems::SYSTEM_MEMORY, &[SERVER_LABEL];
 
     /// Total memory available on the node
     MEM_TOTAL_MD = new_gauge_md(
         MetricName::MemTotal,
         "Total memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Memory currently in use on the node
     MEM_USED_MD = new_gauge_md(
         MetricName::MemUsed,
         "Used memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Percentage of total memory currently in use
     MEM_USED_PERC_MD = new_gauge_md(
         MetricName::MemUsedPerc,
         "Used memory percentage on the node",
-        &[SERVER_LABEL],
     );
 
     /// Memory not currently in use and available for allocation
     MEM_FREE_MD = new_gauge_md(
         MetricName::MemFree,
         "Free memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Memory used for file buffers by the kernel
     MEM_BUFFERS_MD = new_gauge_md(
         MetricName::MemBuffers,
         "Buffers memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Memory used for caching file data by the kernel
     MEM_CACHE_MD = new_gauge_md(
         MetricName::MemCache,
         "Cache memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Memory shared between multiple processes
     MEM_SHARED_MD = new_gauge_md(
         MetricName::MemShared,
         "Shared memory on the node",
-        &[SERVER_LABEL],
     );
 
     /// Estimate of memory available for new applications without swapping
     MEM_AVAILABLE_MD = new_gauge_md(
         MetricName::MemAvailable,
         "Available memory on the node",
-        &[SERVER_LABEL],
     );
 }

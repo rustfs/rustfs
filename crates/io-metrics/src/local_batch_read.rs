@@ -126,7 +126,7 @@ impl LocalBatchReadMetrics {
 
     /// Count shards actually submitted to this blocking batch.
     pub fn record_batch(&self, shards: usize) {
-        self.batch_size.record(crate::shard_read_fanout_to_f64(shards));
+        self.batch_size.record(crate::fanout_count_to_f64(shards));
     }
 
     /// Record an executed stage; unattempted stages receive no sample.

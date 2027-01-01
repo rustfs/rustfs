@@ -14,6 +14,8 @@
 
 use uuid::{Uuid, Variant, Version};
 
+pub(super) use crate::encoding::is_lower_hex as lower_hex;
+
 pub(super) const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
@@ -69,13 +71,6 @@ pub(super) fn resource_names_match(organization_name: &str, cluster_name: &str, 
     }
     let device_prefix = format!("{cluster_name}/clusterDevices/");
     device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-pub(super) fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub(super) fn version(value: &str) -> bool {

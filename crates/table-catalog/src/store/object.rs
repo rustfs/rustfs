@@ -8339,6 +8339,15 @@ fn initial_vector_entry(
     Ok(entry)
 }
 
+// Release the table lock before completing the enclosing publication.
+// Rust drops these fields in declaration order.
+struct PreparedVectorEntryLocks<'a> {
+    fence: TableCatalogObjectMutationFence,
+    table_lock: TableCatalogLockGuard,
+    table_path: String,
+    _completion: TableCommitPublicationCompletion<'a>,
+}
+
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     fn list_vector_creation_intents_unprotected<'a>(
         &'a self,
@@ -8631,6 +8640,33 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
+    async fn prepare_vector_entry_locks<'a>(
+        &self,
+        publication: &'a TableCommitLockPublication<'_, B>,
+        bucket: &BucketHandle,
+        guard: &VectorCatalogOperationGuard,
+    ) -> TableCatalogStoreResult<PreparedVectorEntryLocks<'a>> {
+        let table_bucket = bucket.storage_bucket_id().as_str();
+        publication.begin_table_bucket(table_bucket).await?;
+        let completion = TableCommitPublicationCompletion::new(publication);
+        let table_path = self.paths.table_entry_path(table_bucket, guard.namespace(), guard.name());
+        let table_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+        publication
+            .prepare(table_bucket, &guard.namespace().public_name(), guard.name().as_str())
+            .await?;
+        retain_publication_preparation_fence(publication);
+        let mut fence = publication.object_mutation_fence().unwrap_or_default();
+        fence.signals.extend(guard.inner.fence.signals.iter().cloned());
+        fence.extend_signals([table_lock.lock_lost_signal()]);
+        fence.ensure_held()?;
+        Ok(PreparedVectorEntryLocks {
+            fence,
+            table_lock,
+            table_path,
+            _completion: completion,
+        })
+    }
+
     fn reserve_vector_index_guarded<'a>(
         &'a self,
         guard: &'a VectorCatalogOperationGuard,
@@ -8643,24 +8679,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             publication_preparation(
                 &publication,
                 async {
-                    publication.begin_table_bucket(bucket.storage_bucket_id().as_str()).await?;
-                    let _completion = TableCommitPublicationCompletion::new(&publication);
-                    let table_path =
-                        self.paths
-                            .table_entry_path(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name());
-                    let table_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
-                    publication
-                        .prepare(
-                            bucket.storage_bucket_id().as_str(),
-                            &guard.namespace().public_name(),
-                            guard.name().as_str(),
-                        )
-                        .await?;
-                    retain_publication_preparation_fence(&publication);
-                    let mut fence = publication.object_mutation_fence().unwrap_or_default();
-                    fence.signals.extend(guard.inner.fence.signals.iter().cloned());
-                    fence.extend_signals([table_lock.lock_lost_signal()]);
-                    fence.ensure_held()?;
+                    let locks = self.prepare_vector_entry_locks(&publication, bucket, guard).await?;
                     let (parent, parent_etag) = self.require_vector_parent_and_namespace(bucket, guard.namespace()).await?;
                     let current = self
                         .read_table_with_etag_unlocked(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name())
@@ -8767,7 +8786,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         return Err(TableCatalogStoreError::Conflict("Vector table ID was already used".into()));
                     }
                     let entries = self
-                        .list_all_table_entries_with_limit(bucket.storage_bucket_id().as_str(), None, Some(&table_path), 1)
+                        .list_all_table_entries_with_limit(bucket.storage_bucket_id().as_str(), None, Some(&locks.table_path), 1)
                         .await?;
                     if entries.iter().any(|entry| entry.table_id == requested.table_id) {
                         return Err(TableCatalogStoreError::Conflict("Vector table ID belongs to another entry".into()));
@@ -8787,7 +8806,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let precondition = existing.map_or(TableCatalogPutPrecondition::IfAbsent, |(_, etag)| {
                         TableCatalogPutPrecondition::IfMatch(etag)
                     });
-                    self.write_vector_record_fenced(&path, &requested, precondition, &fence)
+                    self.write_vector_record_fenced(&path, &requested, precondition, &locks.fence)
                         .await?;
                     VectorIndexCreateReservation::from_intent(requested)
                 }
@@ -8883,24 +8902,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             publication_preparation(
                 &publication,
                 async {
-                    publication.begin_table_bucket(bucket.storage_bucket_id().as_str()).await?;
-                    let _completion = TableCommitPublicationCompletion::new(&publication);
-                    let table_path =
-                        self.paths
-                            .table_entry_path(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name());
-                    let table_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
-                    publication
-                        .prepare(
-                            bucket.storage_bucket_id().as_str(),
-                            &guard.namespace().public_name(),
-                            guard.name().as_str(),
-                        )
-                        .await?;
-                    retain_publication_preparation_fence(&publication);
-                    let mut fence = publication.object_mutation_fence().unwrap_or_default();
-                    fence.signals.extend(guard.inner.fence.signals.iter().cloned());
-                    fence.extend_signals([table_lock.lock_lost_signal()]);
-                    fence.ensure_held()?;
+                    let locks = self.prepare_vector_entry_locks(&publication, bucket, guard).await?;
                     self.backend.revalidate_bucket_handle(bucket).await?;
                     self.require_vector_parent_and_namespace(bucket, guard.namespace()).await?;
                     let (mut intent, mut etag) = self
@@ -8948,8 +8950,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             intent.phase = VectorIndexCreatePhase::CandidateReady;
                             intent.updated_at = next_table_catalog_update_time(Some(&intent.updated_at));
                             intent.validate()?;
-                            self.write_vector_record_fenced(&path, &intent, TableCatalogPutPrecondition::IfMatch(etag), &fence)
-                                .await?;
+                            self.write_vector_record_fenced(
+                                &path,
+                                &intent,
+                                TableCatalogPutPrecondition::IfMatch(etag),
+                                &locks.fence,
+                            )
+                            .await?;
                             let (saved, saved_etag) = self
                                 .read_vector_create_intent(bucket, guard.namespace(), guard.name())
                                 .await?
@@ -8967,11 +8974,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         });
                         self.write_entry_unlocked_with_fence(
                             self.catalog_bucket(),
-                            &table_path,
+                            &locks.table_path,
                             &initial,
                             condition,
-                            table_lock.write_commit_guards(),
-                            Some(&fence),
+                            locks.table_lock.write_commit_guards(),
+                            Some(&locks.fence),
                         )
                         .await?;
                         let (published, _) = self
@@ -8989,10 +8996,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         intent.published_head = Some(initial.clone());
                         intent.updated_at = next_table_catalog_update_time(Some(&intent.updated_at));
                         intent.validate()?;
-                        self.write_vector_record_fenced(&path, &intent, TableCatalogPutPrecondition::IfMatch(etag), &fence)
+                        self.write_vector_record_fenced(&path, &intent, TableCatalogPutPrecondition::IfMatch(etag), &locks.fence)
                             .await?;
                     }
-                    fence.ensure_held()?;
+                    locks.fence.ensure_held()?;
                     VectorCatalogEntry::from_entry(initial)
                 }
                 .boxed(),
@@ -9168,24 +9175,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             publication_preparation(
                 &publication,
                 async {
-                    publication.begin_table_bucket(bucket.storage_bucket_id().as_str()).await?;
-                    let _completion = TableCommitPublicationCompletion::new(&publication);
-                    let table_path =
-                        self.paths
-                            .table_entry_path(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name());
-                    let table_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
-                    publication
-                        .prepare(
-                            bucket.storage_bucket_id().as_str(),
-                            &guard.namespace().public_name(),
-                            guard.name().as_str(),
-                        )
-                        .await?;
-                    retain_publication_preparation_fence(&publication);
-                    let mut fence = publication.object_mutation_fence().unwrap_or_default();
-                    fence.signals.extend(guard.inner.fence.signals.iter().cloned());
-                    fence.extend_signals([table_lock.lock_lost_signal()]);
-                    fence.ensure_held()?;
+                    let locks = self.prepare_vector_entry_locks(&publication, bucket, guard).await?;
                     self.backend.revalidate_bucket_handle(bucket).await?;
                     if let Some((existing, _)) = self.read_vector_delete_intent(bucket, &requested.table_id).await? {
                         if existing.delete_id != requested.delete_id
@@ -9213,7 +9203,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let path = self
                         .paths
                         .vector_delete_intent_path(bucket.storage_bucket_id().as_str(), &requested.table_id);
-                    self.write_vector_record_fenced(&path, &requested, TableCatalogPutPrecondition::IfAbsent, &fence)
+                    self.write_vector_record_fenced(&path, &requested, TableCatalogPutPrecondition::IfAbsent, &locks.fence)
                         .await?;
                     Ok(requested)
                 }
@@ -9249,24 +9239,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             publication_preparation(
                 &publication,
                 async {
-                    publication.begin_table_bucket(bucket.storage_bucket_id().as_str()).await?;
-                    let _completion = TableCommitPublicationCompletion::new(&publication);
-                    let table_path =
-                        self.paths
-                            .table_entry_path(bucket.storage_bucket_id().as_str(), guard.namespace(), guard.name());
-                    let table_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
-                    publication
-                        .prepare(
-                            bucket.storage_bucket_id().as_str(),
-                            &guard.namespace().public_name(),
-                            guard.name().as_str(),
-                        )
-                        .await?;
-                    retain_publication_preparation_fence(&publication);
-                    let mut fence = publication.object_mutation_fence().unwrap_or_default();
-                    fence.signals.extend(guard.inner.fence.signals.iter().cloned());
-                    fence.extend_signals([table_lock.lock_lost_signal()]);
-                    fence.ensure_held()?;
+                    let locks = self.prepare_vector_entry_locks(&publication, bucket, guard).await?;
                     self.backend.revalidate_bucket_handle(bucket).await?;
                     let (mut saved, etag) = self
                         .read_vector_delete_intent(bucket, &intent.table_id)
@@ -9285,7 +9258,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let log_path =
                         self.paths
                             .commit_log_entry_path(bucket.storage_bucket_id().as_str(), &saved.table_id, &saved.delete_id);
-                    self.finalize_commit_log_with_fence(&log_path, None, &log, Some(&fence))
+                    self.finalize_commit_log_with_fence(&log_path, None, &log, Some(&locks.fence))
                         .await?;
                     if saved.phase == VectorIndexDeletePhase::Prepared {
                         saved.phase = VectorIndexDeletePhase::LogicallyDeleted;
@@ -9294,10 +9267,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         let path = self
                             .paths
                             .vector_delete_intent_path(bucket.storage_bucket_id().as_str(), &saved.table_id);
-                        self.write_vector_record_fenced(&path, &saved, TableCatalogPutPrecondition::IfMatch(etag), &fence)
+                        self.write_vector_record_fenced(&path, &saved, TableCatalogPutPrecondition::IfMatch(etag), &locks.fence)
                             .await?;
                     }
-                    fence.ensure_held()
+                    locks.fence.ensure_held()
                 }
                 .boxed(),
             )

@@ -29,6 +29,7 @@ pub mod client;
 pub mod config;
 pub mod credential_store;
 pub mod diagnostics;
+mod encoding;
 pub mod environment;
 pub mod heartbeat;
 pub mod host;

@@ -16,26 +16,23 @@ use crate::MetricSubsystem;
 use crate::node_identity::SERVER_LABEL;
 
 metric_descriptors! {
-    MetricSubsystem::new("/process");
+    MetricSubsystem::new("/process"), &[SERVER_LABEL];
 
     /// CPU usage of the RustFS process as a percentage
     PROCESS_CPU_PERCENT_MD = new_gauge_md(
         "cpu_percent",
         "CPU usage of the RustFS process as a percentage",
-        &[SERVER_LABEL],
     );
 
     /// Resident memory usage of the RustFS process in bytes
     PROCESS_MEMORY_BYTES_MD = new_gauge_md(
         "memory_bytes",
         "Resident memory usage of the RustFS process in bytes",
-        &[SERVER_LABEL],
     );
 
     /// Uptime of the RustFS process in seconds
     PROCESS_UPTIME_SECONDS_MD = new_gauge_md(
         "uptime_seconds",
         "Uptime of the RustFS process in seconds",
-        &[SERVER_LABEL],
     );
 }

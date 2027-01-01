@@ -39,6 +39,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::artifact::{self, PublishError};
 use super::validation::{build_feature, lower_hex, uuid7};
+use crate::encoding::hex_lower;
 use crate::identity::DeviceIdentity;
 
 pub const TOP_SCHEMA_VERSION: u8 = 1;
@@ -924,10 +925,6 @@ fn io_error(error: std::io::Error) -> TopCaptureError {
 
 fn unix_now() -> Result<i64, TopCaptureError> {
     Ok(OffsetDateTime::now_utc().unix_timestamp())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }
 
 #[cfg(test)]
