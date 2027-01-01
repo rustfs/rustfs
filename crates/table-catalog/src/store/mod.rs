@@ -56,9 +56,9 @@ pub use backup_types::{
 };
 pub use cleanup::{EmptyTableBucketCleanup, TableBucketDisablement, cleanup_conflict};
 pub use manifest::table_catalog_backing_manifest;
-pub use object::ObjectTableCatalogStore;
 #[cfg(test)]
 pub(super) use object::bounded_table_entry_objects_for_data_plane_scan;
+pub use object::{ObjectTableCatalogStore, parse_table_catalog_update_time};
 
 pub struct PeriodicTableMaintenanceQueueGuard<'a> {
     pub table_id: &'a str,
@@ -630,6 +630,11 @@ pub trait TableCommitPublication: Send + Sync {
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         Arc::new(TablePublicationPreparation::default())
+    }
+
+    /// Whether newly written commit logs may persist `request_fingerprint`.
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()>;
@@ -1424,6 +1429,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Arc::new(TablePublicationPreparation::default())
     }
 
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
+    }
+
     async fn begin_table_bucket_commit_publication(&self, _table_bucket: &str) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -1467,6 +1476,10 @@ where
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         self.table_publication_preparation_budget()
+    }
+
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        self.persist_table_commit_request_fingerprint()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()> {

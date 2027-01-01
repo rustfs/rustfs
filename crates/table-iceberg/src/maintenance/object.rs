@@ -731,6 +731,20 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                     TableMetadataMaintenanceReason::MetadataLog,
                 );
             }
+            for location in self
+                .legacy_commit_metadata_locations(entry, None)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Conflict("incomplete commit inventory".into()))?
+                .into_iter()
+                .filter(|key| is_valid_location(key))
+            {
+                retained.insert(location.clone());
+                insert_metadata_maintenance_reason(
+                    &mut maintenance_reasons,
+                    location,
+                    TableMetadataMaintenanceReason::MetadataLog,
+                );
+            }
             retained.insert(current_object.clone());
             insert_metadata_maintenance_reason(
                 &mut maintenance_reasons,
@@ -1196,7 +1210,16 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 )));
             };
 
-            let mut protected = metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location);
+            let mut protected = if publication.is_some() {
+                table_metadata_direct_retained_locations(entry, &current_metadata)
+            } else {
+                metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location)
+            };
+            protected.extend(
+                self.legacy_commit_metadata_locations(entry, None)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::Conflict("incomplete commit inventory".into()))?,
+            );
             protected.insert(current_object);
             protected.extend(report.retained_metadata_locations.iter().cloned());
             protected.extend(

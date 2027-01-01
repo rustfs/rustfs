@@ -132,6 +132,14 @@ pub const ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED: &str = "RUSTFS_TA
 /// ordinary-bucket write gates. Until then, ordinary-bucket writes keep taking the table-bucket
 /// publication fence, because an older node's enablement waits only for writes holding it.
 pub const ENV_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED: &str = "RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED";
+pub const ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED: &str =
+    "RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED";
+/// Whether all nodes support metadata log retention writes and cleanup.
+pub fn table_catalog_metadata_log_retention_fleet_confirmed() -> bool {
+    // RUSTFS_COMPAT_TODO(table-metadata-log-retention-v1): Remove after every supported direct-upgrade and rollback release supports persisted fingerprints and trimmed metadata-log replay, and the default has been flipped on.
+    rustfs_utils::get_env_bool(ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED, false)
+}
+
 pub const TABLE_CATALOG_BACKING_OBJECT: &str = "object";
 pub const TABLE_RESERVED_PREFIX: &str = BUCKET_TABLE_RESERVED_PREFIX;
 const WAREHOUSE_ROOT: &str = "warehouses";

@@ -953,6 +953,7 @@ impl IcebergCatalogCommit for NoopTableCatalogStore {
             updated_at: None,
         };
         let commit_log = CommitLogEntry {
+            request_fingerprint: None,
             vector_resource_mutation: None,
             vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
@@ -1059,6 +1060,7 @@ impl IcebergCatalogCommit for TestTableCatalogStore {
         drop(tables);
 
         let commit_log = CommitLogEntry {
+            request_fingerprint: None,
             vector_resource_mutation: None,
             vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
