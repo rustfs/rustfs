@@ -35,18 +35,7 @@ use tower::{Layer, Service};
 #[derive(Clone)]
 pub struct IcebergRestErrorCompatLayer;
 
-impl<S> Layer<S> for IcebergRestErrorCompatLayer {
-    type Service = IcebergRestErrorCompatService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        IcebergRestErrorCompatService { inner }
-    }
-}
-
-#[derive(Clone)]
-pub struct IcebergRestErrorCompatService<S> {
-    inner: S,
-}
+compat_service!(IcebergRestErrorCompatLayer, IcebergRestErrorCompatService);
 
 type BoxServiceFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
 

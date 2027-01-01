@@ -38,18 +38,7 @@ use tower::{Layer, Service};
 #[derive(Clone)]
 pub struct BodylessStatusFixLayer;
 
-impl<S> Layer<S> for BodylessStatusFixLayer {
-    type Service = BodylessStatusFixService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        BodylessStatusFixService { inner }
-    }
-}
-
-#[derive(Clone)]
-pub struct BodylessStatusFixService<S> {
-    inner: S,
-}
+compat_service!(BodylessStatusFixLayer, BodylessStatusFixService);
 
 pin_project_lite::pin_project! {
     pub struct BodylessStatusFixFuture<F> {
@@ -66,42 +55,14 @@ where
     type Output = Result<Response<HybridBody<RestBody, GrpcBody>>, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let response = match self.project().inner.poll(cx) {
-            Poll::Ready(Ok(response)) => response,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
-        };
-        if !is_bodyless_status(response.status()) {
-            return Poll::Ready(Ok(response));
+        let mut response = std::task::ready!(self.project().inner.poll(cx))?;
+        if is_bodyless_status(response.status()) && matches!(response.body(), HybridBody::Rest { .. }) {
+            let headers = response.headers_mut();
+            headers.remove(http::header::CONTENT_LENGTH);
+            headers.remove(http::header::CONTENT_TYPE);
+            headers.remove(http::header::TRANSFER_ENCODING);
+            *response.body_mut() = HybridBody::from(Bytes::new());
         }
-        let (mut parts, body) = response.into_parts();
-        let response = match body {
-            HybridBody::Rest { .. } => {
-                parts.headers.remove(http::header::CONTENT_LENGTH);
-                parts.headers.remove(http::header::CONTENT_TYPE);
-                parts.headers.remove(http::header::TRANSFER_ENCODING);
-                Response::from_parts(
-                    parts,
-                    HybridBody::Rest {
-                        rest_body: RestBody::from(Bytes::new()),
-                    },
-                )
-            }
-            HybridBody::Grpc {
-                grpc_body,
-                first_frame_started,
-                body_started,
-                first_frame_recorded,
-            } => Response::from_parts(
-                parts,
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                },
-            ),
-        };
         Poll::Ready(Ok(response))
     }
 }
