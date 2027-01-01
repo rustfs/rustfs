@@ -765,6 +765,54 @@ async fn durable_iam_state_deletions_reach_records_from_a_site_with_a_fast_clock
     clear_seeded_state().await;
 }
 
+/// A user from a site whose clock is ahead is deleted here, and the other member of its group and the group itself go next.
+/// A peer hears of all that later. It has to give the group the time that it got here, or it takes what follows for old.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_group_changes_after_the_deletion_of_a_user_from_a_fast_site_arrive() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc();
+    let ahead = start + time::Duration::hours(1);
+    let request = || user_req("fast-member-secret-123", rustfs_madmin::AccountStatus::Enabled);
+    let (user, member, group) = ("sr-fast-member", "sr-honest-member", "sr-honest-group");
+    iam.create_user(member, &request()).await.expect("other member");
+    let records = [
+        sr_user_item(user, Some(request()), ahead),
+        sr_group_item(group, &[user, member], false, start),
+    ];
+    for item in records.clone() {
+        apply_iam_item(item).await.expect("record");
+    }
+    let deleted_at = iam.delete_user(user, true).await.expect("delete user");
+    let changed_at = iam.get_group_info(group).await.expect("group").update_at;
+    let members = vec![member.to_string()];
+    let removed_at = iam.remove_users_from_group(group, members).await.expect("remove member");
+    let group_deleted_at = iam.remove_users_from_group(group, Vec::new()).await.expect("delete group");
+
+    // The peer holds the same records.
+    for item in records {
+        apply_iam_item(item).await.expect("record of the peer");
+    }
+    apply_iam_item(sr_user_item(user, None, deleted_at))
+        .await
+        .expect("user deletion");
+    let info = iam.get_group_info(group).await.expect("group of the peer");
+    assert_eq!(info.members, [member]);
+    assert_eq!(info.update_at, changed_at);
+    apply_iam_item(sr_group_item(group, &[member], true, removed_at))
+        .await
+        .expect("member removal");
+    let info = iam.get_group_info(group).await.expect("group without members");
+    assert!(info.members.is_empty(), "the member must be gone: {:?}", info.members);
+    apply_iam_item(sr_group_item(group, &[], true, group_deleted_at))
+        .await
+        .expect("group deletion");
+    assert!(iam.get_group_info(group).await.is_none(), "the group must be gone");
+    clear_seeded_state().await;
+}
+
 /// Two sites change one record at the same time, and each receives the change of the other one. The removal wins on both.
 #[tokio::test]
 #[serial]

@@ -1060,7 +1060,7 @@ fn peer_revision_a_deletion_is_later_than_what_it_removes() {
             if last == "group" {
                 let stored = store.group_record(group).await.expect("read group").group;
                 assert!(stored.members.is_empty());
-                assert_eq!(stored.update_at, Some(removed_at), "the group keeps its own time");
+                assert_eq!(stored.update_at, Some(deleted_at));
             }
         }
 
@@ -1108,7 +1108,7 @@ fn peer_revision_a_shared_user_deletion_is_later_than_what_another_node_stored()
             .await
             .expect("mapping of another node");
 
-        let (deleted_at, _) = Box::pin(store.delete_shared_user_at(user, Some(Some(&observed)), None, observed.update_at))
+        let deleted_at = Box::pin(store.delete_shared_user_at(user, Some(Some(&observed)), None, observed.update_at))
             .await
             .expect("delete shared user");
         assert!(deleted_at > attached_at, "{deleted_at}");
@@ -1213,8 +1213,8 @@ fn peer_revision_a_record_made_again_is_later_than_its_deletion() {
     });
 }
 
-/// A site whose clock is ahead made a user and a group. What the user gets here, and the other groups of the user, keep the
-/// time of this site. Otherwise the peers ignore what an administrator removes there with an honest clock.
+/// A site whose clock is ahead made a user and a group. The policies and accounts that they get here keep the time of this
+/// site. Otherwise the peers ignore it when an administrator removes those with an honest clock.
 #[test]
 #[serial]
 fn peer_revision_a_fast_clock_does_not_spread_to_other_records() {
@@ -1229,14 +1229,14 @@ fn peer_revision_a_fast_clock_does_not_spread_to_other_records() {
         let ahead = start + time::Duration::hours(2);
         // A removal that a peer makes some time after the changes here.
         let later = start + time::Duration::hours(1);
-        let (owner, fast_group, group) = ("spread-owner", "spread-fast-group", "spread-group");
+        let (owner, group) = ("spread-owner", "spread-group");
         let request = AddOrUpdateUserReq {
             secret_key: "spread-fixture-secret".to_owned(),
             policy: None,
             status: AccountStatus::Enabled,
         };
         iam.create_user_at(owner, &request, ahead).await.expect("user from a peer");
-        iam.add_users_to_group_at(fast_group, vec![owner.to_owned()], ahead)
+        iam.add_users_to_group_at(group, vec![owner.to_owned()], ahead)
             .await
             .expect("group from a peer");
 
@@ -1246,7 +1246,7 @@ fn peer_revision_a_fast_clock_does_not_spread_to_other_records() {
             .expect("create account");
         let removed = iam.delete_service_account_at(&account.access_key, later).await;
         assert!(removed.expect("delete account"), "the deletion on a peer counts");
-        for (name, is_group) in [(owner, false), (fast_group, true)] {
+        for (name, is_group) in [(owner, false), (group, true)] {
             let mut edit_at = None;
             let edit = iam
                 .lock_binding_target(name, is_group)
@@ -1270,36 +1270,6 @@ fn peer_revision_a_fast_clock_does_not_spread_to_other_records() {
                 .expect("detach policy");
             let mapping = iam.get_mapped_policy_record(name, UserType::Reg, is_group).await;
             assert!(mapping.is_none(), "{name}: the detachment on a peer counts");
-        }
-
-        for replicated in [false, true] {
-            let deleted_at = if replicated {
-                create_local_user(&iam, owner).await;
-                let at = ahead + time::Duration::hours(1);
-                iam.add_users_to_group_at(group, vec![owner.to_owned()], start)
-                    .await
-                    .expect("group");
-                assert!(iam.delete_user_at(owner, false, at).await.expect("deletion from a peer"));
-                at
-            } else {
-                iam.add_users_to_group(group, vec![owner.to_owned()]).await.expect("group");
-                iam.delete_user(owner, false).await.expect("delete user")
-            };
-            assert!(deleted_at > ahead, "{deleted_at}");
-            for source in ["cache", "storage"] {
-                let info = iam.get_group_info(group).await.expect("group");
-                assert!(info.members.is_empty(), "{source}, replicated: {replicated}");
-                assert!(
-                    info.update_at.is_some_and(|at| at < later),
-                    "{source}, replicated: {replicated}: {:?}",
-                    info.update_at
-                );
-                let info = iam.get_group_info(fast_group).await.expect("group of the peer");
-                assert_eq!(info.update_at, Some(ahead), "{source}, replicated: {replicated}");
-                for name in [group, fast_group] {
-                    iam.load_group(name).await.expect("read the group from storage");
-                }
-            }
         }
     });
 }

@@ -28,7 +28,7 @@ use crate::{
     storage_api::local_edit_stamp,
     store::{
         DeletedRecord, GroupChange, GroupEdit, GroupInfo, MappedPolicy, RegularUserWrite, Store, UserType, WriteOrder,
-        mapping_rank, member_loss_stamp,
+        mapping_rank,
         object::{IAM_CONFIG_PREFIX, validate_iam_policy_name},
         order_edit, order_write,
     },
@@ -2036,9 +2036,8 @@ where
     }
 
     /// [`Self::delete_user`] stamping the groups that lose the user with `updated_at`, the source
-    /// time of a replicated deletion, unless that is ahead of the clock here. The local clock would
-    /// make them newer than changes that the source made to the same groups after the deletion and
-    /// that arrive next.
+    /// time of a replicated deletion. The local clock would make them newer than changes that the
+    /// source made to the same groups after the deletion and that arrive next.
     ///
     /// Returns whether the user was deleted: it stays if it was edited after `updated_at`.
     pub async fn delete_user_at(&self, access_key: &str, utype: UserType, updated_at: OffsetDateTime) -> Result<bool> {
@@ -2190,7 +2189,7 @@ where
             let observed = cached.users.get(access_key).cloned();
             let member_of = cached.user_group_memberships.get(access_key).cloned().unwrap_or_default();
             drop(cached);
-            let (deleted_at, groups_at) = self
+            let deleted_at = self
                 .api
                 .delete_shared_user_at(access_key, Some(observed.as_ref()), source, removed_at)
                 .await?;
@@ -2199,7 +2198,7 @@ where
                 self.forget_regular_user(cache, access_key, now);
                 for name in &member_of {
                     if let Some(mut group) = cache.state().groups.get(name).cloned() {
-                        group.update_at = group.update_at.max(Some(groups_at));
+                        group.update_at = group.update_at.max(Some(deleted_at));
                         cache.add_or_update_group(name, &group, now);
                     }
                 }
@@ -2211,7 +2210,6 @@ where
 
         let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
         if utype == UserType::Reg {
-            let groups_at = member_loss_stamp(deleted_at);
             let cache = self.cache.snapshot();
             let member_of = cache.user_group_memberships.get(access_key).cloned();
             drop(cache);
@@ -2224,14 +2222,14 @@ where
                         && let Some(group) = stored.get(member)
                         && !group.members.iter().any(|name| name == access_key)
                     {
-                        let updated_at = group.update_at.unwrap_or(groups_at);
+                        let updated_at = group.update_at.unwrap_or(deleted_at);
                         self.remove_members_from_group_at(member, vec![access_key.to_string()], true, updated_at)
                             .await?;
                         continue;
                     }
                     // Never backwards: a change older than the group's last one must stay stale.
                     let current = self.get_group_info(member).await.and_then(|group| group.update_at);
-                    let updated_at = current.map_or(groups_at, |current| current.max(groups_at));
+                    let updated_at = current.map_or(deleted_at, |current| current.max(deleted_at));
                     let _ = self
                         .remove_members_from_group_at(member, vec![access_key.to_string()], false, updated_at)
                         .await?;

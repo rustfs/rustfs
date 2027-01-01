@@ -16,7 +16,7 @@ use crate::cache::CacheState;
 use crate::error::is_err_undecodable;
 use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
 use crate::storage_api::local_edit_stamp;
-use crate::store::{CachedOwnerReferences, Store as _, member_loss_stamp};
+use crate::store::{CachedOwnerReferences, Store as _};
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
 use tokio::sync::mpsc;
@@ -368,7 +368,7 @@ impl ObjectStore {
         name: &str,
         owner: &UserEdit,
         transactions: super::initial_access::GroupTransactions,
-        groups_at: time::OffsetDateTime,
+        deleted_at: time::OffsetDateTime,
     ) -> Result<()> {
         let parents = if distributed(&self.api()) {
             std::slice::from_ref(&owner.guard)
@@ -379,7 +379,7 @@ impl ObjectStore {
             let mut current = edit.lock_record(&group).await?.group;
             current.members.retain(|member| member != name);
             // Never backwards: a change older than the last one of the group must stay stale.
-            current.update_at = current.update_at.max(Some(groups_at));
+            current.update_at = current.update_at.max(Some(deleted_at));
             owner.ensure_live()?;
             edit.save_with_parents(&current, parents).await?;
         }
@@ -447,7 +447,7 @@ impl ObjectStore {
         observed: Option<Option<&UserIdentity>>,
         source: Option<time::OffsetDateTime>,
         removed_at: Option<time::OffsetDateTime>,
-    ) -> Result<(time::OffsetDateTime, time::OffsetDateTime)> {
+    ) -> Result<time::OffsetDateTime> {
         validate_iam_record_name(name)?;
         if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
             return Err(Error::IAMActionNotAllowed);
@@ -500,7 +500,6 @@ impl ObjectStore {
             Err(error) => return Err(error),
         };
         let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
-        let groups_at = member_loss_stamp(deleted_at);
         let path = record_path(name);
         let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
         let (_, current) = read_enrollment_with_opts(self.api(), name, &mfa_opts).await?;
@@ -526,7 +525,7 @@ impl ObjectStore {
             return Err(Error::UserRevisionMismatch);
         }
         if let Some(identity) = revision {
-            Box::pin(self.retire_user_grants(name, &owner, transactions, groups_at)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at)).await?;
             if let EnrollmentRevision::Stored(enrollment) = enrollment {
                 if intent_tag.is_none() {
                     let intent = MfaRemoval {
@@ -596,7 +595,7 @@ impl ObjectStore {
                 );
             }
         }
-        Ok((deleted_at, groups_at))
+        Ok(deleted_at)
     }
 
     async fn finish_mfa_removal(
