@@ -9532,9 +9532,17 @@ impl Operation for SiteReplicationEditHandler {
                 // Settle only what this generation is entitled to: a newer
                 // edit that committed and failed its own delivery while this
                 // fan-out was in flight left a retry event that must survive.
-                for target in &delivered {
-                    dequeue_site_replication_retry_event_for_generation(target, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence)
+                // So must the event of an earlier edit of another record. Its
+                // replay sends every record, which a single one cannot stand for.
+                if ilm_expiry_override.is_some() {
+                    for target in &delivered {
+                        dequeue_site_replication_retry_event_for_generation(
+                            target,
+                            SITE_REPLICATION_PEER_EDIT_PATH,
+                            delivery_fence,
+                        )
                         .await;
+                    }
                 }
                 for (target, err) in &failures {
                     enqueue_site_replication_retry_event_for_generation(

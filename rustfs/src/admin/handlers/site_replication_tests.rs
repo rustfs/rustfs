@@ -5396,6 +5396,65 @@ fn an_overtaken_last_edit_of_an_add_is_not_acknowledged() {
     });
 }
 
+/// The entry of a missed edit stands for all records, and its replay sends them. A later edit that arrives says nothing
+/// about the records that it does not carry.
+#[test]
+#[serial]
+fn an_edit_of_one_record_keeps_the_retry_entry_of_an_earlier_one() {
+    run_site_add_test("site-edit-keeps-retry-entry", edit_of_one_record_keeps_the_retry_entry_inner);
+}
+
+async fn edit_of_one_record_keeps_the_retry_entry_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&[]).await;
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None)
+        .await
+        .expect("add");
+    let target = load_site_replication_state().await.expect("state").peers[&joining.site.peer.deployment_id].clone();
+    let offline = s3_error!(InternalError, "peer offline");
+    enqueue_site_replication_retry_event_for_generation(&target, SITE_REPLICATION_PEER_EDIT_PATH, &offline, Some(1)).await;
+    let missed = || async {
+        let state = load_site_replication_state().await.expect("state");
+        state
+            .retry_queue
+            .iter()
+            .any(|event| event.path == SITE_REPLICATION_PEER_EDIT_PATH)
+    };
+    assert!(missed().await);
+
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let root = context.action_credentials().get().expect("root credentials");
+    let edit = |query: &str, record: &PeerInfo| {
+        let uri = format!("/rustfs/admin/v3/site-replication/edit{query}");
+        let request = crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(serde_json::to_string(record).expect("edit request"))
+            .build();
+        async move { SiteReplicationEditHandler {}.call(request, Params::new()).await }
+    };
+    joining.site.take_edits();
+    let limited = PeerInfo {
+        default_bandwidth: BucketBandwidth {
+            limit: 1 << 30,
+            set: true,
+            updated_at: Some(OffsetDateTime::now_utc()),
+        },
+        ..target.clone()
+    };
+    edit("", &limited).await.expect("edit of one record");
+    assert_eq!(joining.site.take_edits(), [target.deployment_id.clone()]);
+    assert!(missed().await, "the site still lacks the earlier edit");
+
+    edit("?enableILMExpiryReplication=true", &PeerInfo::default())
+        .await
+        .expect("edit of all records");
+    assert!(!missed().await, "the site has every record now");
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
 #[test]
 #[serial]
 fn test_add_preflight_probes_sites_concurrently() {
