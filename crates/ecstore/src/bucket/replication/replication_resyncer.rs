@@ -10236,6 +10236,7 @@ mod tests {
                     endpoint: target.endpoint.trim_start_matches("http://").to_owned(),
                     target_bucket: target.client.bucket.clone(),
                     arn: target.client.arn.clone(),
+                    deployment_id: target.client.site_peer_deployment_id.clone(),
                     ..Default::default()
                 })
                 .to_vec(),
@@ -10312,6 +10313,51 @@ mod tests {
             assert!(left.is_err(), "{object}: {left:?}");
         }
         for target in [confirmed, returned, replacement] {
+            target.stop();
+        }
+    }
+
+    /// A site peer has confirmed a purge. Its address is edited, and the site that was away delivers the version to
+    /// it after that. It is still the same site, so the version has to go there too, as often as it takes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_follows_a_confirmed_site_peer_to_its_new_address() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (mut former, returned, mut moved) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        for peer in [&mut former, &mut moved] {
+            let client = Arc::get_mut(&mut peer.client).expect("unique client");
+            client.arn = format!("arn:minio:replication::peer-deployment:{}", client.bucket);
+            client.site_peer_deployment_id = "peer-deployment".to_owned();
+        }
+        let (_dirs, store) = install_owed_targets("source", &[&moved.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&moved, &returned]).await;
+
+        for (object, is_client_outdated) in [("current-client", false), ("outdated-client", true)] {
+            let version = Uuid::new_v4();
+            let held = version.to_string();
+            moved.holds(&[&held]);
+            returned.holds(&[&held]);
+            let source = write_and_purge(&store, object, version, [(&former, Complete), (&returned, Failed)]).await;
+            let record = purge_record(incarnation, object, &source, [&former, &returned]);
+
+            if is_client_outdated {
+                // The old address must not answer for the site. The purge is owed to the peer again, and the next
+                // replay has to recognise it as well.
+                register_test_target(&former.client).await;
+                assert!(!replay_one(&record, store.clone()).await.expect("replay"), "{object}: the record stays");
+                assert_eq!((former.asked(), returned.asked(), moved.asked()), (0, 1, 0), "{object}");
+                register_test_target(&moved.client).await;
+            }
+
+            assert!(replay_one(&record, store.clone()).await.expect("replay"), "{object}: the purge is over");
+            assert_eq!((former.asked(), returned.asked(), moved.asked()), (0, 1, 1), "{object}");
+            assert_eq!((returned.held(), moved.held()), (Vec::new(), Vec::new()), "{object}");
+            let left = read_source_delete_marker(&*store, "source", object, version).await;
+            assert!(left.is_err(), "{object}: {left:?}");
+        }
+        for target in [former, returned, moved] {
             target.stop();
         }
     }
