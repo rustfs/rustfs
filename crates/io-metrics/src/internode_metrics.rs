@@ -424,33 +424,8 @@ const REASON_LABEL: &str = "reason";
 const DIRECTION_LABEL: &str = "direction";
 const MESSAGE_LABEL: &str = "message";
 const CODEC_LABEL: &str = "codec";
-const INTERNODE_OPERATION_SENT_BYTES_TOTAL: &str = "rustfs_system_network_internode_operation_sent_bytes_total";
-const INTERNODE_OPERATION_RECV_BYTES_TOTAL: &str = "rustfs_system_network_internode_operation_recv_bytes_total";
-const INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL: &str = "rustfs_system_network_internode_operation_requests_outgoing_total";
-const INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL: &str = "rustfs_system_network_internode_operation_requests_incoming_total";
-const INTERNODE_OPERATION_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_errors_total";
-const INTERNODE_OPERATION_DURATION_MS: &str = "rustfs_system_network_internode_operation_duration_ms";
-const INTERNODE_OPERATION_SERVER_DURATION_MS: &str = "rustfs_system_network_internode_operation_server_duration_ms";
-const INTERNODE_RPC_ACTIVE: &str = "rustfs_system_network_internode_rpc_active";
-const INTERNODE_RPC_COMPLETIONS_TOTAL: &str = "rustfs_system_network_internode_rpc_completions_total";
-const INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL: &str = "rustfs_system_network_internode_channel_rebuild_attempts_total";
 #[cfg(feature = "diagnostic-internode-http2-ping")]
 const INTERNODE_HTTP2_PING_TIMEOUTS_TOTAL: &str = "rustfs_system_network_internode_http2_ping_timeouts_total";
-const INTERNODE_BULK_BODY_WAIT_DURATION_MS: &str = "rustfs_system_network_internode_bulk_body_wait_duration_ms";
-const INTERNODE_BULK_BODY_WAITERS: &str = "rustfs_system_network_internode_bulk_body_waiters";
-const INTERNODE_BULK_BODY_ACTIVE: &str = "rustfs_system_network_internode_bulk_body_active";
-const INTERNODE_BULK_BODY_ADMISSIONS_TOTAL: &str = "rustfs_system_network_internode_bulk_body_admissions_total";
-const INTERNODE_OPERATION_STAGE_DURATION_MS: &str = "rustfs_system_network_internode_operation_stage_duration_ms";
-const INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_classified_errors_total";
-const INTERNODE_OPERATION_RETRIES_TOTAL: &str = "rustfs_system_network_internode_operation_retries_total";
-const INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL: &str = "rustfs_system_network_internode_operation_retry_successes_total";
-const INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL: &str = "rustfs_system_network_internode_operation_http_versions_total";
-const INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL: &str = "rustfs_system_network_internode_operation_stall_timeouts_total";
-const INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL: &str =
-    "rustfs_system_network_internode_operation_write_shutdown_errors_total";
-const INTERNODE_RPC_AUTH_FAILURES_TOTAL: &str = "rustfs_system_network_internode_rpc_auth_failures_total";
-const INTERNODE_OPERATION_PAYLOAD_BYTES: &str = "rustfs_system_network_internode_operation_payload_bytes";
-const INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL: &str = "rustfs_system_network_internode_operation_large_payloads_total";
 const INTERNODE_MSGPACK_JSON_DECODE_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_total";
 const INTERNODE_MSGPACK_JSON_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_fallback_total";
 const INTERNODE_MSGPACK_JSON_DECODE_ERROR_TOTAL: &str = "rustfs_system_network_internode_msgpack_json_decode_error_total";
@@ -476,13 +451,6 @@ pub fn is_internode_http2_client_task() -> bool {
 }
 const INTERNODE_REPLAY_SCOPE_FALLBACK_TOTAL: &str = "rustfs_system_network_internode_replay_scope_fallback_total";
 const INTERNODE_REPLAY_CACHE_OVERFLOW_TOTAL: &str = "rustfs_system_network_internode_replay_cache_overflow_total";
-const INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL: &str =
-    "rustfs_system_network_internode_replay_cache_overflow_by_operation_total";
-const INTERNODE_REPLAY_CACHE_RECORDS_TOTAL: &str = "rustfs_system_network_internode_replay_cache_records_total";
-const INTERNODE_REPLAY_CACHE_ENTRIES: &str = "rustfs_system_network_internode_replay_cache_entries";
-const INTERNODE_REPLAY_CACHE_CAPACITY: &str = "rustfs_system_network_internode_replay_cache_capacity";
-const INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL: &str = "rustfs_system_network_internode_replay_cache_evictions_total";
-const ERASURE_WRITE_QUORUM_FAILURES_TOTAL: &str = "rustfs_system_storage_erasure_write_quorum_failures_total";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InternodeOperationMetricDescriptor {
@@ -506,128 +474,79 @@ const SERVER_LABELS: &[&str] = &[SERVER_LABEL];
 const SERVER_REASON_LABELS: &[&str] = &[SERVER_LABEL, REASON_LABEL];
 const SERVER_QUORUM_FAILURE_LABELS: &[&str] = &[SERVER_LABEL, STAGE_LABEL, DOMINANT_ERROR_LABEL];
 
-pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &[
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_SENT_BYTES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RECV_BYTES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_STAGE_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_STAGE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RETRIES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_HTTP_VERSION_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_AUTH_FAILURES_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_FAILURE_REASON_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_RPC_PATH_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_RECORDS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_RPC_PATH_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_ENTRIES,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_CAPACITY,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL,
-        labels: SERVER_REASON_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: ERASURE_WRITE_QUORUM_FAILURES_TOTAL,
-        labels: SERVER_QUORUM_FAILURE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_PAYLOAD_BYTES,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_OPERATION_SERVER_DURATION_MS,
-        labels: SERVER_OPERATION_BACKEND_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_ACTIVE,
-        labels: SERVER_OPERATION_BACKEND_SIDE_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_RPC_COMPLETIONS_TOTAL,
-        labels: SERVER_OPERATION_BACKEND_OUTCOME_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL,
-        labels: SERVER_CLASS_REASON_OUTCOME_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_WAIT_DURATION_MS,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_WAITERS,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_ACTIVE,
-        labels: SERVER_LABELS,
-    },
-    InternodeOperationMetricDescriptor {
-        name: INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
-        labels: SERVER_OUTCOME_LABELS,
-    },
-];
+// Keep the metric names used by recorders and the ordered public descriptor list together.
+macro_rules! operation_metrics {
+    ($($key:ident, $labels:ident => $name:literal;)+) => {
+        $(const $key: &str = $name;)+
+
+        pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &[
+            $(InternodeOperationMetricDescriptor { name: $key, labels: $labels },)+
+        ];
+    };
+}
+
+operation_metrics! {
+    INTERNODE_OPERATION_SENT_BYTES_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_sent_bytes_total";
+    INTERNODE_OPERATION_RECV_BYTES_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_recv_bytes_total";
+    INTERNODE_OPERATION_REQUESTS_OUTGOING_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_requests_outgoing_total";
+    INTERNODE_OPERATION_REQUESTS_INCOMING_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_requests_incoming_total";
+    INTERNODE_OPERATION_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_errors_total";
+    INTERNODE_OPERATION_DURATION_MS, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_duration_ms";
+    INTERNODE_OPERATION_STAGE_DURATION_MS, SERVER_OPERATION_BACKEND_STAGE_LABELS =>
+        "rustfs_system_network_internode_operation_stage_duration_ms";
+    INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_classified_errors_total";
+    INTERNODE_OPERATION_RETRIES_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_retries_total";
+    INTERNODE_OPERATION_RETRY_SUCCESSES_TOTAL, SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS =>
+        "rustfs_system_network_internode_operation_retry_successes_total";
+    INTERNODE_OPERATION_HTTP_VERSIONS_TOTAL, SERVER_OPERATION_BACKEND_HTTP_VERSION_LABELS =>
+        "rustfs_system_network_internode_operation_http_versions_total";
+    INTERNODE_OPERATION_STALL_TIMEOUTS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_stall_timeouts_total";
+    INTERNODE_OPERATION_WRITE_SHUTDOWN_ERRORS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_write_shutdown_errors_total";
+    INTERNODE_RPC_AUTH_FAILURES_TOTAL, SERVER_OPERATION_BACKEND_FAILURE_REASON_LABELS =>
+        "rustfs_system_network_internode_rpc_auth_failures_total";
+    INTERNODE_REPLAY_CACHE_OVERFLOW_BY_OPERATION_TOTAL, SERVER_OPERATION_BACKEND_RPC_PATH_LABELS =>
+        "rustfs_system_network_internode_replay_cache_overflow_by_operation_total";
+    INTERNODE_REPLAY_CACHE_RECORDS_TOTAL, SERVER_OPERATION_BACKEND_RPC_PATH_LABELS =>
+        "rustfs_system_network_internode_replay_cache_records_total";
+    INTERNODE_REPLAY_CACHE_ENTRIES, SERVER_LABELS =>
+        "rustfs_system_network_internode_replay_cache_entries";
+    INTERNODE_REPLAY_CACHE_CAPACITY, SERVER_LABELS =>
+        "rustfs_system_network_internode_replay_cache_capacity";
+    INTERNODE_REPLAY_CACHE_EVICTIONS_TOTAL, SERVER_REASON_LABELS =>
+        "rustfs_system_network_internode_replay_cache_evictions_total";
+    ERASURE_WRITE_QUORUM_FAILURES_TOTAL, SERVER_QUORUM_FAILURE_LABELS =>
+        "rustfs_system_storage_erasure_write_quorum_failures_total";
+    INTERNODE_OPERATION_PAYLOAD_BYTES, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_payload_bytes";
+    INTERNODE_OPERATION_LARGE_PAYLOADS_TOTAL, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_large_payloads_total";
+    INTERNODE_OPERATION_SERVER_DURATION_MS, SERVER_OPERATION_BACKEND_LABELS =>
+        "rustfs_system_network_internode_operation_server_duration_ms";
+    INTERNODE_RPC_ACTIVE, SERVER_OPERATION_BACKEND_SIDE_LABELS =>
+        "rustfs_system_network_internode_rpc_active";
+    INTERNODE_RPC_COMPLETIONS_TOTAL, SERVER_OPERATION_BACKEND_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_rpc_completions_total";
+    INTERNODE_CHANNEL_REBUILD_ATTEMPTS_TOTAL, SERVER_CLASS_REASON_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_channel_rebuild_attempts_total";
+    INTERNODE_BULK_BODY_WAIT_DURATION_MS, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_wait_duration_ms";
+    INTERNODE_BULK_BODY_WAITERS, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_waiters";
+    INTERNODE_BULK_BODY_ACTIVE, SERVER_LABELS =>
+        "rustfs_system_network_internode_bulk_body_active";
+    INTERNODE_BULK_BODY_ADMISSIONS_TOTAL, SERVER_OUTCOME_LABELS =>
+        "rustfs_system_network_internode_bulk_body_admissions_total";
+}
 
 static STABLE_SERVER_LABEL: OnceLock<String> = OnceLock::new();
 
