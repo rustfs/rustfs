@@ -3998,6 +3998,34 @@ fn test_add_to_a_group_keeps_the_stored_endpoint_of_the_local_site() {
     );
 }
 
+/// At one host and port `http://` and `https://` are one site, so a request that lists the local site over HTTP says nothing
+/// new about its address. Taking its spelling would drop TLS, and the settings for it, on every peer.
+#[test]
+fn test_add_does_not_downgrade_the_https_endpoint_of_the_local_site() {
+    let (http, https) = ("http://local.example.com:9000", "https://local.example.com:9000");
+    let loopback = "http://127.0.0.1:9000";
+    for (stored, known, addressed, listed, expected) in [
+        (Some(https), https, Some(https), http, https),
+        (Some(https), loopback, None, http, https),
+        (Some(http), https, Some(https), http, https),
+        (None, https, Some(https), http, https),
+        (None, loopback, Some(https), http, https),
+        // The request may turn TLS on, and a site without it stays as it is.
+        (Some(http), http, Some(http), https, https),
+        (Some(http), loopback, Some(http), http, http),
+    ] {
+        let sites = ["https://remote.example.com:9000", listed].map(|endpoint| PeerSite {
+            endpoint: endpoint.to_string(),
+            ..PeerSite::default()
+        });
+        assert_eq!(
+            add_local_endpoint(stored, known.to_string(), addressed.map(str::to_string), &sites),
+            expected,
+            "stored {stored:?}, known {known}, addressed {addressed:?}, listed {listed}"
+        );
+    }
+}
+
 #[test]
 fn test_site_replication_local_endpoint_rejects_forwarded_non_http_scheme() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();

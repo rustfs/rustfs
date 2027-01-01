@@ -939,34 +939,53 @@ pub fn site_replication_addressed_endpoint(
 /// The endpoint this site goes by in an `add` request that lists `sites`.
 ///
 /// `stored` is the endpoint under which the group knows this site, if it is in one, `known` the endpoint this server vouches
-/// for itself, and `addressed` the one the operator reached it at. The listed site that any of them names is this site.
+/// for itself, and `addressed` the one the operator reached it at. The listed site that any of them names is this site. It goes
+/// by the endpoint that the request lists, except that `http://` does not replace an `https://` endpoint at the same address.
 ///
 /// A request may leave this site out, as the console's does. Then the stored endpoint stays: every peer replicates to it, and
 /// how the operator reached this site today is no reason to change it. Otherwise the request is completed with the address the
 /// operator used, because the peers must be able to reach it. Neither may be a loopback address, which no peer reaches.
 pub fn add_local_endpoint(stored: Option<&str>, known: String, addressed: Option<String>, sites: &[PeerSite]) -> String {
     let listed = |endpoint: &str| sites.iter().find(|site| same_identity_endpoint(&site.endpoint, endpoint));
+    // The scheme is no part of the identity, and the peers would lose the TLS settings of this site together with it.
+    let without_downgrade = |site: &PeerSite| {
+        if is_https_endpoint(&site.endpoint) {
+            return site.endpoint.clone();
+        }
+        [stored, Some(known.as_str()), addressed.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|endpoint| is_https_endpoint(endpoint) && same_identity_endpoint(endpoint, &site.endpoint))
+            .unwrap_or(&site.endpoint)
+            .to_string()
+    };
     if let Some(site) = stored.and_then(listed) {
-        return site.endpoint.clone();
+        return without_downgrade(site);
     }
     if listed(&known).is_some() {
         return known;
     }
     let stored = stored.filter(|endpoint| !is_loopback_endpoint(endpoint));
-    let Some(addressed) = addressed else {
+    let Some(addressed) = addressed.as_deref() else {
         return stored.map_or(known, str::to_string);
     };
     // A proxy that terminates TLS passes `Host` on but not the scheme, and the scheme decides the default port.
-    let tls_terminated = Url::parse(&addressed)
+    let tls_terminated = Url::parse(addressed)
         .ok()
         .filter(|url| url.scheme() == "http" && url.port().is_none())
         .and_then(|url| url.host_str().map(|host| format!("https://{host}")));
-    listed(&addressed)
+    listed(addressed)
         .or_else(|| tls_terminated.as_deref().and_then(listed))
-        .map(|site| site.endpoint.clone())
+        .map(without_downgrade)
         .or_else(|| stored.map(str::to_string))
         // The operator may come through a tunnel, whose local end is no address for a peer either.
-        .unwrap_or_else(|| if is_loopback_endpoint(&addressed) { known } else { addressed })
+        .unwrap_or_else(|| {
+            if is_loopback_endpoint(addressed) {
+                known
+            } else {
+                addressed.to_string()
+            }
+        })
 }
 
 fn is_loopback_endpoint(endpoint: &str) -> bool {

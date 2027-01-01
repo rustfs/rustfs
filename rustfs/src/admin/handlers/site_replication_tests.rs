@@ -4754,6 +4754,50 @@ async fn test_add_to_a_group_sends_the_stored_endpoint_of_the_local_site() {
     assert_eq!(joined.peers[&local_id].endpoint, "https://s3-a.example.com");
 }
 
+// The no-downgrade rule of the join peers starts from the endpoint that the add has chosen for the local site, so it holds
+// only if that choice keeps HTTPS too.
+#[tokio::test]
+#[serial]
+async fn test_add_that_lists_the_local_site_over_http_keeps_its_https_endpoint_and_tls_modes() {
+    let _context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let local_id = current_deployment_id().expect("the store has a deployment id");
+    let https = "https://local.example.com:9000";
+    let custom_ca = valid_test_ca_pem("local.example.com");
+
+    for (skip_tls_verify, ca_cert_pem) in [(false, String::new()), (true, String::new()), (false, custom_ca)] {
+        let local = PeerInfo {
+            deployment_id: local_id.clone(),
+            skip_tls_verify,
+            ca_cert_pem: ca_cert_pem.clone(),
+            ..peer("local", https)
+        };
+        let remote = PeerInfo {
+            deployment_id: "remote-deployment".to_string(),
+            ..peer("remote", "https://remote.example.com:9000")
+        };
+        let state = SiteReplicationState {
+            name: "local".to_string(),
+            peers: [local, remote].map(|peer| (peer.deployment_id.clone(), peer)).into(),
+            ..Default::default()
+        };
+        let mut sites = vec![
+            named_site("local", "http://local.example.com:9000"),
+            named_site("remote", "https://remote.example.com:9000"),
+            named_site("new", "https://new.example.com:9000"),
+        ];
+
+        let endpoint = local_endpoint_for_add(&state, https.to_string(), Some(https.to_string()), &sites);
+        let local_peer = local_peer_for_add(endpoint, &state, &mut sites);
+        let joined = merge_add_sites(state, local_peer, sites, &[], "svc-ak".to_string(), "root".to_string(), false);
+
+        let local = &joined.peers[&local_id];
+        assert_eq!(local.endpoint, https);
+        assert_eq!(local.skip_tls_verify, skip_tls_verify);
+        assert_eq!(local.ca_cert_pem, ca_cert_pem);
+        assert_eq!(joined.peers.len(), 3, "the listed entry is no site of its own");
+    }
+}
+
 // Removal addresses sites by name, and naming the local site removes the whole configuration, so a
 // name shared by two sites would let a removal meant for a peer dissolve the topology.
 #[test]
