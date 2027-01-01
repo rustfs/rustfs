@@ -7125,12 +7125,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .read_table_with_etag_unlocked(&request.table_bucket, &namespace, &table)
                     .await?
                 else {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::NotFound(format!(
                             "table {}/{}/{}",
@@ -7139,12 +7134,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     );
                 };
                 if current.state != TableCatalogEntryState::Active {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::NotFound(format!(
                             "table {}/{}/{}",
@@ -7175,12 +7165,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if let (Some(existing), Some(indexed)) = (&existing_commit, &existing_idempotency_commit)
                     && !commit_logs_share_recovery_payload(existing, indexed)
                 {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Conflict(
                             "commit record and idempotency index contain different payloads".to_string(),
@@ -7190,23 +7175,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if let Some(existing) = existing_idempotency_commit.as_ref()
                     && !input.matches_log(existing, &current.table_id)
                 {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Conflict("idempotency key already exists".to_string())),
                     );
                 }
                 if existing_commit.is_none() && existing_idempotency_commit.is_some() {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Conflict(
                             "idempotency key exists without a recoverable commit record".to_string(),
@@ -7216,12 +7191,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 
                 if let Some(existing) = existing_commit.as_ref() {
                     if !input.matches_log(existing, &current.table_id) {
-                        return table_commit_result(
-                            &request.table_bucket,
-                            &request.namespace,
-                            &request.table,
-                            &request.commit_id,
-                            &request.operation,
+                        return request.record_result(
                             commit_started,
                             Err(TableCatalogStoreError::Conflict(format!(
                                 "commit id already exists: {}",
@@ -7230,23 +7200,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         );
                     }
                     if matches!(existing.status, CommitLogStatus::Failed) {
-                        return table_commit_result(
-                            &request.table_bucket,
-                            &request.namespace,
-                            &request.table,
-                            &request.commit_id,
-                            &request.operation,
+                        return request.record_result(
                             commit_started,
                             Err(TableCatalogStoreError::Conflict("failed commit record cannot be replayed".to_string())),
                         );
                     }
                     if matches!(existing.status, CommitLogStatus::Committed) && table_matches_staged_base(&current, existing) {
-                        return table_commit_result(
-                            &request.table_bucket,
-                            &request.namespace,
-                            &request.table,
-                            &request.commit_id,
-                            &request.operation,
+                        return request.record_result(
                             commit_started,
                             Err(TableCatalogStoreError::Conflict(
                                 "committed record still matches the pre-commit table state".to_string(),
@@ -7301,12 +7261,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                 vector_mutation_fence,
                             )
                             .await;
-                        return table_commit_result(
-                            &request.table_bucket,
-                            &request.namespace,
-                            &request.table,
-                            &request.commit_id,
-                            &request.operation,
+                        return request.record_result(
                             commit_started,
                             Ok(TableCommitResult {
                                 table: current,
@@ -7315,12 +7270,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         );
                     }
                     if !matches!(existing.status, CommitLogStatus::Staged) || !table_matches_staged_base(&current, existing) {
-                        return table_commit_result(
-                            &request.table_bucket,
-                            &request.namespace,
-                            &request.table,
-                            &request.commit_id,
-                            &request.operation,
+                        return request.record_result(
                             commit_started,
                             Err(TableCatalogStoreError::Conflict(
                                 "existing commit record does not match current table state".to_string(),
@@ -7330,23 +7280,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
 
                 if current.version_token != request.expected_version_token {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
-                        commit_started,
-                        Err(TableCatalogStoreError::version_token_conflict()),
-                    );
+                    return request.record_result(commit_started, Err(TableCatalogStoreError::version_token_conflict()));
                 }
                 if current.metadata_location != request.expected_metadata_location {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Conflict(
                             "current table metadata location does not match expected location".to_string(),
@@ -7428,12 +7365,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .warehouse_location()
                     .is_some_and(|warehouse_location| warehouse_location != current.warehouse_location);
                 if warehouse_relocation && !publication.holds_table_bucket(&request.table_bucket) {
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Internal(
                             "table warehouse relocation requires a table-bucket publication fence".to_string(),
@@ -7544,15 +7476,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if let Err(err) = staged_write_result {
                     self.rollback_table_warehouse_index_reservation(&next, reservation, "commit staging failed")
                         .await;
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
-                        commit_started,
-                        Err(err),
-                    );
+                    return request.record_result(commit_started, Err(err));
                 }
 
                 if !publication.holds_table(&request.table_bucket, &request.namespace, &request.table)
@@ -7560,12 +7484,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 {
                     self.rollback_table_warehouse_index_reservation(&next, reservation, "table publication fence lost")
                         .await;
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
+                    return request.record_result(
                         commit_started,
                         Err(TableCatalogStoreError::Internal(
                             "table commit publication fence was lost before pointer update".to_string(),
@@ -7601,15 +7520,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if let Err(err) = cas_result {
                     self.rollback_table_warehouse_index_reservation(&next, reservation, "table pointer CAS failed")
                         .await;
-                    return table_commit_result(
-                        &request.table_bucket,
-                        &request.namespace,
-                        &request.table,
-                        &request.commit_id,
-                        &request.operation,
-                        commit_started,
-                        Err(err),
-                    );
+                    return request.record_result(commit_started, Err(err));
                 }
                 if self.paths.scope == CatalogScope::Table {
                     self.delete_table_warehouse_index_if_changed(&current, &next).await;
@@ -7623,15 +7534,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .finalize_commit_log_with_fence(&commit_path, idempotency_path.as_deref(), &commit_log, vector_mutation_fence)
                     .await;
 
-                table_commit_result(
-                    &request.table_bucket,
-                    &request.namespace,
-                    &request.table,
-                    &request.commit_id,
-                    &request.operation,
-                    commit_started,
-                    Ok(TableCommitResult { table: next, commit_log }),
-                )
+                request.record_result(commit_started, Ok(TableCommitResult { table: next, commit_log }))
             }
             .boxed();
             publication_preparation(publication, operation).await
