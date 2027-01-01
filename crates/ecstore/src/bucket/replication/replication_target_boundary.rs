@@ -172,12 +172,13 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
 
 /// Bind the configured destination to the same endpoint representation as its live client.
 pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
+    let spec = RemoteS3EndpointSpec::from(target);
     DeleteRetryTarget {
         fingerprint: destination_fingerprint(
-            &RemoteS3EndpointSpec::from(target).endpoint_url(),
+            &spec.endpoint_url(),
             &target.target_bucket,
             target.deployment_id.trim(),
-            target.secure,
+            spec.secure,
         ),
         adopts_source_version: !target.deployment_id.trim().is_empty(),
     }
@@ -816,6 +817,25 @@ mod tests {
                 matches,
                 "record from {recorded}, target now {}",
                 live.endpoint
+            );
+        }
+    }
+
+    /// An endpoint that was stored with its scheme decides on TLS itself, for the client as for the identity.
+    #[test]
+    fn destination_identity_follows_the_scheme_of_the_stored_endpoint() {
+        for (endpoint, secure) in [("https://host.example", false), ("http://host.example", true)] {
+            let stored = BucketTarget {
+                endpoint: endpoint.to_owned(),
+                target_bucket: "target".to_owned(),
+                secure,
+                ..Default::default()
+            };
+            let spec = RemoteS3EndpointSpec::from(&stored);
+            let client = target_client_with_endpoint(spec.endpoint_url(), spec.secure);
+            assert!(
+                delete_retry_target_matches(&configured_delete_retry_target(&stored), &client),
+                "{endpoint}"
             );
         }
     }
