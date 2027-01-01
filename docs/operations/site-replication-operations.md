@@ -120,6 +120,8 @@ A decommissioned site that comes back still has its old configuration. Run `rc a
 
 An ordinary removal names the sites by deployment ID to the peers, so a peer that missed a rename still removes the right site. Each peer answers once the removal is on record, and then removes the rules and targets from all of its buckets. With many buckets that takes a while; `remove_cleanup_completed` in its log shows the end. If a peer cannot clean a bucket, it logs `remove_cleanup_failed` with the bucket name and tries again with each reconcile pass.
 
+An early release could store a peer under an ID that it made up from the endpoint: one that is not a UUID, or a UUID of version 5. A site that still lists a peer under such an ID has no management connection to it. Start the removal of that peer on a site that lists its real deployment ID. If it is started on the site with the made-up ID, it still reaches the other sites, but it stays pending for the peer that leaves, with the error `site replication peer management endpoint is not registered`.
+
 Do not re-add a site merely to hide this marker. First compare the topology on
 all reachable peers. If the same operation ID makes no progress for more than
 one heavyweight interval, collect `PeerErrors`, `RetryStats`, and the
