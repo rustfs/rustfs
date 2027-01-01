@@ -826,6 +826,12 @@ struct ForceDeleteRules {
 
 fn force_delete_rules(config: &PersistedReplicationConfiguration, prefix: &str) -> BTreeMap<String, ForceDeleteRules> {
     let role = effective_role_target_arn(config);
+    // A recursive delete follows path boundaries: it takes the key itself and what lies below it.
+    let descendants = if prefix.is_empty() || prefix.ends_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/")
+    };
     let mut selected = BTreeMap::<String, ForceDeleteRules>::new();
 
     for rule in &config.rules {
@@ -834,7 +840,7 @@ fn force_delete_rules(config: &PersistedReplicationConfiguration, prefix: &str) 
         }
 
         let rule_prefix = rule.prefix();
-        if !prefix.starts_with(rule_prefix) && !rule_prefix.starts_with(prefix) {
+        if !descendants.starts_with(rule_prefix) && !rule_prefix.starts_with(&descendants) {
             continue;
         }
 
@@ -2369,6 +2375,37 @@ mod tests {
             );
             config.rules.reverse();
         }
+    }
+
+    /// What a forced delete of `prefix` does to the only target of `config`: it is sent, it is not sent although a
+    /// rule replicates deletions, or no rule concerns it.
+    fn force_delete_outcome(config: &PersistedReplicationConfiguration, prefix: &str) -> &'static str {
+        let sent = config.filter_force_delete_target_arns(prefix);
+        let left_out = config.force_delete_targets_left_out(prefix);
+        match (sent.len(), left_out.len()) {
+            (1, 0) => "sent",
+            (0, 1) => "left out",
+            (0, 0) => "not concerned",
+            _ => panic!("one target has one outcome for {prefix}: {sent:?} {left_out:?}"),
+        }
+    }
+
+    #[test]
+    fn force_delete_ignores_the_rules_of_sibling_prefixes() {
+        let rule = |prefix, priority, deletions| delete_marker_rule("rule", "arn:target:a", prefix, priority, deletions);
+        let sibling_excludes = structure_config(vec![rule("", 1, true), rule("logs-archive/", 2, false)]);
+        let sibling_replicates = structure_config(vec![rule("logs-archive/", 1, true)]);
+        for prefix in ["logs", "logs/", "logs//"] {
+            assert_eq!(force_delete_outcome(&sibling_excludes, prefix), "sent", "{prefix}");
+            assert_eq!(force_delete_outcome(&sibling_replicates, prefix), "not concerned", "{prefix}");
+        }
+        for prefix in ["logs-archive", "logs-archive/", ""] {
+            assert_eq!(force_delete_outcome(&sibling_excludes, prefix), "left out", "{prefix}");
+            assert_eq!(force_delete_outcome(&sibling_replicates, prefix), "sent", "{prefix}");
+        }
+        // A rule need not end at a path boundary itself.
+        let partial_name = structure_config(vec![rule("lo", 1, true), rule("logs-", 2, false)]);
+        assert_eq!(force_delete_outcome(&partial_name, "logs"), "sent");
     }
 
     #[test]
