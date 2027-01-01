@@ -214,6 +214,7 @@ pub(crate) struct DeleteRetryFence {
     metadata: Arc<NamespaceLockGuard>,
     object: NamespaceLockGuard,
     targets: BTreeMap<String, DeleteRetryTarget>,
+    unchanged: BTreeMap<String, DeleteRetryTarget>,
     configured: HashSet<String>,
     previous_version: Option<Uuid>,
 }
@@ -225,6 +226,13 @@ impl DeleteRetryFence {
 
     pub(crate) fn target(&self, arn: &str) -> Option<&DeleteRetryTarget> {
         self.targets.get(arn)
+    }
+
+    /// The recorded targets that the delete may address, those that have
+    /// confirmed it included. An ARN that an operator has pointed at another
+    /// endpoint is not among them: that one never had the version.
+    pub(crate) fn unchanged(&self) -> &BTreeMap<String, DeleteRetryTarget> {
+        &self.unchanged
     }
 
     pub(crate) fn decision(&self) -> ReplicateDecision {
@@ -438,6 +446,21 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     Ok(true)
 }
 
+/// See [`DeleteRetryFence::unchanged`].
+fn unchanged_targets(
+    record: &DeleteRetryRecord,
+    configured: &HashSet<String>,
+    stored: impl Fn(&str) -> Option<DeleteRetryTarget>,
+) -> BTreeMap<String, DeleteRetryTarget> {
+    record
+        .targets
+        .iter()
+        .filter(|(arn, _)| configured.contains(*arn))
+        .filter(|(arn, target)| stored(arn).is_some_and(|current| current.fingerprint == target.fingerprint))
+        .map(|(arn, target)| (arn.clone(), target.clone()))
+        .collect()
+}
+
 /// The recorded targets that a replay of `delete` drives, and whether another
 /// one is still owed but cannot be driven: the target `stored` under its ARN is
 /// not the one the delete was admitted for.
@@ -548,6 +571,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
         metadata: metadata_guard,
         object,
         targets,
+        unchanged: unchanged_targets(record, &configured, |arn| stored_target(&metadata, arn)),
         configured,
         previous_version,
     };

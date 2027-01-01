@@ -101,7 +101,7 @@ use rustfs_utils::http::{
 };
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
 #[cfg(test)]
@@ -3912,8 +3912,8 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
 
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
             let expected_targets = if is_version_purge {
-                let from_journal = scoped.is_some();
-                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, purge_source.as_ref(), from_journal).await
+                let unchanged = scoped.as_ref().map(|replay| replay.fence.unchanged());
+                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, purge_source.as_ref(), unchanged).await
             } else {
                 expected_targets
             };
@@ -4517,9 +4517,11 @@ fn purges_to_confirm_again(recorded: &HashMap<String, VersionPurgeStatusType>, r
 /// failed, so the version stays on record here and the purge is retried. Returns how many targets
 /// were added to `rinfos`.
 ///
-/// A replay `from_journal` does not wait for a copy that may be on its way: one pass replays the deletes
-/// of the whole cluster. It leaves the targets that had nothing to remove pending, and the next pass asks
-/// them.
+/// A replay from the journal passes the recorded targets that are `unchanged`. Any other one stays as it is:
+/// the request would reach an endpoint that was never owed the purge, and a refusal there would keep the
+/// record forever. A replay does not wait for a copy that may be on its way either, as one pass replays the
+/// deletes of the whole cluster. It leaves the targets that had nothing to remove pending, and the next pass
+/// asks them.
 ///
 /// The id of a null version does not tell the purged one from one that was written since, so that one is
 /// not purged again.
@@ -4528,7 +4530,7 @@ fn confirm_purge_again<'a>(
     dobj: &'a DeletedObjectReplicationInfo,
     rinfos: &'a mut ReplicatedInfos,
     purge_source: Option<&'a Arc<VersionPurgeSource>>,
-    from_journal: bool,
+    unchanged: Option<&'a BTreeMap<String, DeleteRetryTarget>>,
 ) -> BoxFuture<'a, usize> {
     Box::pin(async move {
         let version = dobj.delete_object.version_id.or(dobj.delete_object.delete_marker_version_id);
@@ -4540,10 +4542,12 @@ fn confirm_purge_again<'a>(
         if again.is_empty() {
             return 0;
         }
-        if let Some(configured) = owed_replication_arns(bucket).await {
+        if let Some(unchanged) = unchanged {
+            again.retain(|arn| unchanged.contains_key(arn));
+        } else if let Some(configured) = owed_replication_arns(bucket).await {
             again.retain(|arn| configured.contains(arn));
         }
-        if from_journal {
+        if unchanged.is_some() {
             for result in rinfos.targets.iter_mut().filter(|result| result.purged_nothing) {
                 if let Some(position) = again.iter().position(|arn| *arn == result.arn) {
                     again.swap_remove(position);
@@ -4561,7 +4565,11 @@ fn confirm_purge_again<'a>(
         let results = futures::future::join_all(again.iter().map(|arn| {
             let purge = &purge;
             async move {
-                match ReplicationTargetStore::remote_target_client(bucket, arn).await {
+                let recorded = unchanged.and_then(|unchanged| unchanged.get(arn));
+                let client = ReplicationTargetStore::remote_target_client(bucket, arn)
+                    .await
+                    .filter(|client| recorded.is_none_or(|recorded| delete_retry_target_matches(recorded, client)));
+                match client {
                     Some(client) => replicate_delete_to_target(purge, client, purge_source.cloned()).await,
                     None => unavailable_delete_target_info(purge, arn),
                 }
@@ -10214,25 +10222,15 @@ mod tests {
         ids.iter().map(|id| (*id).to_owned()).collect()
     }
 
-    /// One pass of the journal replays the deletes of the whole cluster. A target that held no such version
-    /// is asked again by the next pass, instead of a wait in this one.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_replayed_purge_leaves_the_second_request_to_the_next_pass() {
-        use super::super::replication_delete_retry::replay_one;
-        use super::super::replication_event_sink::test_recorder;
+    /// Stores these definitions of the targets of `source`, and returns the incarnation of the bucket.
+    async fn define_purged_targets(store: &Arc<ReplicationObjectStore>, targets: [&PurgedTarget; 2]) -> Uuid {
         use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
-        use super::super::replication_resync_boundary::DeleteRetryRecord;
-        use VersionPurgeStatusType::{Complete, Pending};
 
-        test_recorder::install();
-        let (held, lacked) = (PurgedTarget::new(), PurgedTarget::new());
-        let (_dirs, store) = install_owed_targets("source", &[&held.client.arn, &lacked.client.arn]).await;
         let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
         let mut metadata = (*sys.read().await.get("source").await.expect("bucket metadata")).clone();
         let incarnation = metadata.bucket_incarnation_id;
         metadata.bucket_targets_config_json = serde_json::to_vec(&BucketTargets {
-            targets: [&held, &lacked]
+            targets: targets
                 .map(|target| BucketTarget {
                     source_bucket: "source".to_owned(),
                     endpoint: target.endpoint.trim_start_matches("http://").to_owned(),
@@ -10244,33 +10242,129 @@ mod tests {
         })
         .expect("encode targets");
         set_bucket_metadata_in(&store.ctx, metadata).await.expect("install targets");
-        register_test_target(&held.client).await;
-        register_test_target(&lacked.client).await;
+        for target in targets {
+            register_test_target(&target.client).await;
+        }
+        incarnation
+    }
+
+    /// The journal record of the purge of `source`, as it was owed to `targets`.
+    fn purge_record(
+        incarnation: Uuid,
+        object: &str,
+        source: &ObjectInfo,
+        targets: [&PurgedTarget; 2],
+    ) -> super::super::replication_resync_boundary::DeleteRetryRecord {
+        let delete = DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: object.to_owned(),
+                version_id: source.version_id,
+                delete_marker_mtime: source.mod_time,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let targets = targets.map(|target| {
+            let recorded = DeleteRetryTarget {
+                fingerprint: replication_destination_fingerprint(&target.client),
+                adopts_source_version: true,
+            };
+            (target.client.arn.clone(), recorded)
+        });
+        super::super::replication_resync_boundary::DeleteRetryRecord::from_admission(
+            incarnation,
+            delete.to_mrf_entry(),
+            targets.into_iter().collect(),
+        )
+        .expect("valid record")
+    }
+
+    /// An operator points the ARN of a target at another endpoint, after that target has confirmed a purge and
+    /// before the last one does. The new endpoint was never owed the purge, and cannot keep it from its end.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_is_not_sent_to_an_endpoint_that_replaced_a_confirmed_target() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (confirmed, returned, mut replacement) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        Arc::get_mut(&mut replacement.client).expect("unique client").arn = confirmed.client.arn.clone();
+        let (_dirs, store) = install_owed_targets("source", &[&confirmed.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&replacement, &returned]).await;
+
+        for (object, offline) in [("online", false), ("offline", true)] {
+            if offline {
+                ReplicationTargetStore::mark_target_offline_for_test(&replacement.client).await;
+            }
+            let version = Uuid::new_v4();
+            let held = version.to_string();
+            replacement.holds(&[&held]);
+            returned.holds(&[&held]);
+            let source = write_and_purge(&store, object, version, [(&confirmed, Complete), (&returned, Failed)]).await;
+            let record = purge_record(incarnation, object, &source, [&confirmed, &returned]);
+
+            assert!(replay_one(&record, store.clone()).await.expect("replay"), "{object}: the purge is over");
+
+            assert_eq!((confirmed.asked(), returned.asked(), replacement.asked()), (0, 1, 0), "{object}");
+            assert_eq!((returned.held(), replacement.held()), (Vec::new(), owned(&[&held])), "{object}");
+            let left = read_source_delete_marker(&*store, "source", object, version).await;
+            assert!(left.is_err(), "{object}: {left:?}");
+        }
+        for target in [confirmed, returned, replacement] {
+            target.stop();
+        }
+    }
+
+    /// The definition of a target that has confirmed is unchanged, but this node still has the client of
+    /// another endpoint under its ARN. The purge goes neither there nor out of the record.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_waits_for_the_client_of_a_confirmed_target() {
+        use super::super::replication_delete_retry::replay_one;
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let (confirmed, returned, mut outdated) = (PurgedTarget::new(), PurgedTarget::new(), PurgedTarget::new());
+        Arc::get_mut(&mut outdated.client).expect("unique client").arn = confirmed.client.arn.clone();
+        let (_dirs, store) = install_owed_targets("source", &[&confirmed.client.arn, &returned.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&confirmed, &returned]).await;
+        register_test_target(&outdated.client).await;
+        let version = Uuid::new_v4();
+        returned.holds(&[&version.to_string()]);
+        let source = write_and_purge(&store, "object", version, [(&confirmed, Complete), (&returned, Failed)]).await;
+        let record = purge_record(incarnation, "object", &source, [&confirmed, &returned]);
+
+        assert!(!replay_one(&record, store.clone()).await.expect("replay"), "the record stays");
+        assert_eq!((confirmed.asked(), returned.asked(), outdated.asked()), (0, 1, 0));
+
+        register_test_target(&confirmed.client).await;
+        assert!(replay_one(&record, store.clone()).await.expect("replay"), "the purge is over");
+        assert_eq!((confirmed.asked(), returned.asked(), outdated.asked()), (1, 0, 0));
+        for target in [confirmed, returned, outdated] {
+            target.stop();
+        }
+    }
+
+    /// One pass of the journal replays the deletes of the whole cluster. A target that held no such version
+    /// is asked again by the next pass, instead of a wait in this one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_purge_leaves_the_second_request_to_the_next_pass() {
+        use super::super::replication_delete_retry::replay_one;
+        use super::super::replication_event_sink::test_recorder;
+        use VersionPurgeStatusType::{Complete, Pending};
+
+        test_recorder::install();
+        let (held, lacked) = (PurgedTarget::new(), PurgedTarget::new());
+        let (_dirs, store) = install_owed_targets("source", &[&held.client.arn, &lacked.client.arn]).await;
+        let incarnation = define_purged_targets(&store, [&held, &lacked]).await;
 
         // Another site may deliver its copy before the next pass.
         for (object, arrives) in [("lacked", false), ("arrives-late", true)] {
             let version = Uuid::new_v4();
             held.holds(&[&version.to_string()]);
             let source = write_and_purge(&store, object, version, [(&held, Pending), (&lacked, Pending)]).await;
-            let delete = DeletedObjectReplicationInfo {
-                bucket: "source".to_owned(),
-                delete_object: ReplicationDeletedObject {
-                    object_name: object.to_owned(),
-                    version_id: Some(version),
-                    delete_marker_mtime: source.mod_time,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let recorded = |target: &PurgedTarget| {
-                let recorded = DeleteRetryTarget {
-                    fingerprint: replication_destination_fingerprint(&target.client),
-                    adopts_source_version: true,
-                };
-                (target.client.arn.clone(), recorded)
-            };
-            let targets = [recorded(&held), recorded(&lacked)].into_iter().collect();
-            let record = DeleteRetryRecord::from_admission(incarnation, delete.to_mrf_entry(), targets).expect("valid record");
+            let record = purge_record(incarnation, object, &source, [&held, &lacked]);
             let events = || -> Vec<String> {
                 test_recorder::recorded_for_bucket("source")
                     .into_iter()
