@@ -16,18 +16,18 @@
 //! thresholds so isolated client mistakes don't clutter the report.
 
 use super::super::model::{Matcher, Rule, Severity::*};
-use super::{all, any, base, contains, prefix, strings};
+use super::{Category, all, any, contains, prefix, strings};
 use crate::model::LogLevel;
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("iam");
     vec![
         Rule {
             anchors: strings(["SignatureDoesNotMatch"]),
             min_count: 10,
-            ..base(
+            ..category.rule(
                 "client-signature-mismatch",
                 P3ClientSide,
-                "iam",
                 "客户端签名不匹配",
                 any([
                     contains("SignatureDoesNotMatch"),
@@ -38,12 +38,10 @@ pub(super) fn rules() -> Vec<Rule> {
             )
         },
         Rule {
-            anchors: strings(["Access Key Id you provided does not exist"]),
             min_count: 5,
-            ..base(
+            ..category.rule(
                 "unknown-access-key",
                 P3ClientSide,
-                "iam",
                 "Access Key 不存在",
                 contains("Access Key Id you provided does not exist"),
                 "AK 不存在(凭证配错/已删除/打到错误集群)。",
@@ -52,12 +50,10 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             evidence_fields: strings(["access_key"]),
-            anchors: strings(["authenticate_request: authentication failed"]),
             min_count: 5,
-            ..base(
+            ..category.rule(
                 "admin-auth-failed",
                 P3ClientSide,
-                "iam",
                 "管理接口鉴权失败",
                 prefix("authenticate_request: authentication failed"),
                 "管理接口鉴权失败。",
@@ -67,10 +63,9 @@ pub(super) fn rules() -> Vec<Rule> {
         Rule {
             anchors: strings(["action not allowed"]),
             min_count: 50,
-            ..base(
+            ..category.rule(
                 "access-denied-burst",
                 P3ClientSide,
-                "iam",
                 "大量授权拒绝",
                 all([
                     Matcher::MinLevel(LogLevel::Warn),
@@ -82,10 +77,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["invalid access key length"]),
-            ..base(
+            ..category.rule(
                 "credential-format-invalid",
                 P3ClientSide,
-                "iam",
                 "凭证格式非法",
                 any([
                     contains("invalid access key length"),
@@ -98,27 +92,22 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["Invalid Keystone token"]),
-            ..base(
+            ..category.rule(
                 "keystone-auth-failed",
                 P3ClientSide,
-                "iam",
                 "Keystone 集成认证失败",
                 any([prefix("Invalid Keystone token"), contains("Keystone authentication requires")]),
                 "Keystone 集成认证失败。",
                 "检查 Keystone 服务与 token 有效期。",
             )
         },
-        Rule {
-            anchors: strings(["AssumeRole get policy failed"]),
-            ..base(
-                "assume-role-failed",
-                P3ClientSide,
-                "iam",
-                "STS AssumeRole 取策略失败",
-                prefix("AssumeRole get policy failed"),
-                "STS AssumeRole 取策略失败。",
-                "核对角色策略配置。",
-            )
-        },
+        category.rule(
+            "assume-role-failed",
+            P3ClientSide,
+            "STS AssumeRole 取策略失败",
+            prefix("AssumeRole get policy failed"),
+            "STS AssumeRole 取策略失败。",
+            "核对角色策略配置。",
+        ),
     ]
 }

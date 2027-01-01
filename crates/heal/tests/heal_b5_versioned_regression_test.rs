@@ -331,7 +331,7 @@ mod serial_tests {
             assert_eq!(originals[1].is_latest, !newer);
             let listed = enumerate_all_versions(&storage, &bucket).await;
             let (walked, _, truncated) = storage
-                .list_versions_for_heal_page_disk_walk(SET_DISK_ID, &bucket, "", None, false)
+                .list_versions_for_heal_page_disk_walk(SET_DISK_ID, &bucket, "", None, false, false)
                 .await
                 .expect("disk walk must enumerate null and UUID versions");
             assert!(!truncated);

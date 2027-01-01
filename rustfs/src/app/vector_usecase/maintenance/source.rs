@@ -4,6 +4,7 @@
 //! Bounded, read-only discovery of exact Catalog resources and maintenance inputs.
 
 use super::*;
+use crate::app::storage_api::managed::BucketHandle;
 use crate::table_catalog::*;
 use std::num::{NonZeroU16, NonZeroUsize};
 
@@ -25,6 +26,12 @@ pub(super) struct GcContinuation {
 
 #[async_trait::async_trait]
 impl VectorMaintenanceSource for MaintenanceSource {
+    fn on_bucket_retired(&self, bucket: &BucketHandle) {
+        if let Ok(binding) = VectorBucketBindingV1::from_handle(bucket) {
+            self.gc_scan.lock().take_if(|scan| scan.resource.bucket() == &binding);
+        }
+    }
+
     fn text_build_checkpoint(&self, head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(uuid::Uuid, u64)>> {
         let descriptor = CatalogFormatDescriptor::try_from(&head.binding().descriptor)?;
         LanceManifestAdapter::<super::super::Backend>::text_build_checkpoint(&descriptor)
@@ -164,18 +171,10 @@ impl MaintenanceSource {
             if !budget.try_start_call() {
                 break;
             }
-            let catalog = match Catalog::for_vector_scope(self.backend.clone(), active.bucket.clone()).await {
-                Ok(catalog) => catalog,
-                Err(_) => {
-                    failures.push(VectorMaintenanceDiscoveryFailure {
-                        bucket: active.bucket.clone(),
-                        category: VectorMaintenanceFailureCode::StorageUnavailable,
-                    });
-                    cursor.active_buckets.remove(index);
-                    continue;
-                }
+            let result = match Catalog::for_vector_scope(self.backend.clone(), active.bucket.clone()).await {
+                Ok(catalog) => self.advance_resource(&catalog, active, budget).await,
+                Err(error) => Err(error),
             };
-            let result = self.advance_resource(&catalog, active, budget).await;
             match result {
                 Ok(Advance::Target(target)) => {
                     let target = *target;
@@ -196,14 +195,17 @@ impl MaintenanceSource {
                     cursor.active_buckets.remove(index);
                 }
                 Err(error) => {
-                    failures.push(VectorMaintenanceDiscoveryFailure {
-                        bucket: active.bucket.clone(),
-                        category: if matches!(error, TableCatalogStoreError::Invalid(_)) {
-                            VectorMaintenanceFailureCode::CorruptRecord
-                        } else {
-                            VectorMaintenanceFailureCode::StorageUnavailable
-                        },
-                    });
+                    match Catalog::confirm_retired_vector_bucket(&self.backend, &active.bucket, error).await {
+                        Ok(()) => self.on_bucket_retired(&active.bucket),
+                        Err(error) => failures.push(VectorMaintenanceDiscoveryFailure {
+                            bucket: active.bucket.clone(),
+                            category: if matches!(error, TableCatalogStoreError::Invalid(_)) {
+                                VectorMaintenanceFailureCode::CorruptRecord
+                            } else {
+                                VectorMaintenanceFailureCode::StorageUnavailable
+                            },
+                        }),
+                    }
                     cursor.active_buckets.remove(index);
                 }
             }
@@ -262,6 +264,15 @@ impl MaintenanceSource {
         resource: &'a VectorMaintenanceResourceV1,
         actions: &'a [S3VectorsAction],
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        async move { self.authorized_resource(expected, resource, actions).await.map(|_| ()) }.boxed()
+    }
+
+    pub(super) fn authorized_resource<'a>(
+        &'a self,
+        expected: &'a VectorMaintenanceExecutionIdentityV1,
+        resource: &'a VectorMaintenanceResourceV1,
+        actions: &'a [S3VectorsAction],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceAuthorizationSnapshot>> {
         async move {
             self.check_admission(expected).await?;
             let identity = resource.identity()?;
@@ -269,16 +280,12 @@ impl MaintenanceSource {
             let namespace =
                 Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let name = CatalogName::parse(resource.name()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-            let catalog = Catalog::for_vector_scope(self.backend.clone(), bucket.clone()).await?;
-            let snapshot = catalog
-                .read_vector_maintenance_authorization(&identity, &namespace, &name)
+            let (snapshot, lifecycle) =
+                Catalog::read_vector_maintenance_authorization_for_worker(&self.backend, &bucket, &identity, &namespace, &name)
+                    .await?;
+            self.authorize_snapshot(expected, &snapshot, lifecycle.bucket_lifecycle_guard()?, actions)
                 .await?;
-            let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
-            let lifecycle = buckets
-                .acquire_bucket_handle_guard(&bucket)
-                .await
-                .map_err(|error| authorization_error(ApiError::other(error)))?;
-            self.authorize_snapshot(expected, &snapshot, &lifecycle, actions).await
+            Ok(snapshot)
         }
         .boxed()
     }

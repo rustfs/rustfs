@@ -1,58 +1,52 @@
 # Console Release Gate
 
-Read during Phase 0, before changing RustFS version files or tags. Follow the parent skill's release scope and authorization rules.
+Complete Phase 0 before changing RustFS version files or creating a RustFS tag. Follow the [parent skill](../SKILL.md) for authorization. An infrastructure retry uses the accepted frozen inputs without selecting a new Console.
 
-### Console release gate
+## Select the Console commit
 
-Complete this gate before changing any RustFS version file or creating any RustFS tag. Candidate creation resolves `repos/rustfs/console/releases/latest` once and freezes the exact asset for every build, so a successful Console build alone is insufficient. After freezing, later Console releases do not silently change or invalidate the accepted inputs.
+Use the target RustFS release branch or historical source when one exists. Otherwise prepare on main. Read its `.config/console.lock.json` and record the exact Console tag as `CONSOLE_TAG`. For a legacy source without a pin, establish a reviewed compatible tag before preparing a new candidate. Never select a release via `latest`.
 
-1. Read the latest published Console tag and compare it with Console `main`:
+- For a maintenance branch or resumed release, retain that branch's pairing unless a reviewed change requires a different Console. Check the selected tag's commit and proceed to asset verification. Do not import a newer pairing from RustFS or Console main.
+- For a new mainline release, compare the pinned tag with the exact Console main commit. Review the pending changes for API compatibility with the target RustFS source.
 
 ```bash
-CONSOLE_REPO="rustfs/console"
-CONSOLE_LATEST=$(gh api "repos/${CONSOLE_REPO}/releases/latest" --jq .tag_name)
-gh api "repos/${CONSOLE_REPO}/compare/${CONSOLE_LATEST}...main" \
+CONSOLE_REPO=rustfs/console
+CONSOLE_HASH=$(gh api "repos/$CONSOLE_REPO/commits/main" --jq .sha)
+gh api "repos/$CONSOLE_REPO/compare/$CONSOLE_TAG...$CONSOLE_HASH" \
   --jq '{status, ahead_by, behind_by, commits: [.commits[] | {sha, message: .commit.message}]}'
 ```
 
-- `ahead_by == 0`: no merged Console change is waiting for release. Still verify the current latest asset using step 4, then continue to Phase 1.
-- `ahead_by > 0` and `behind_by == 0`: publish Console before continuing. Report the merged commits and select the next unused `vX.Y.Z` tag. Default to the next patch version when the changes are fixes or backward-compatible UI work; stop for confirmation if a minor/major bump is plausible.
-- Any diverged history or `behind_by > 0`: stop and resolve the Console release baseline explicitly. Do not guess a range or publish RustFS.
+If the commits are identical, verify the existing asset. If main is strictly ahead, reuse or publish a release of the reviewed commit as described below. Stop on divergent or older main history, unresolved compatibility, or an ambiguous release baseline.
 
-2. Clone/fetch `rustfs/console` into a scratch directory and record its exact `main` commit. Before creating a tag, check for a `v*` tag or Release workflow already associated with that hash. If one is in progress, wait for it instead of creating another version:
+## Publish Console when needed
+
+Set `CONSOLE_DIR` to a checkout of `rustfs/console` and fetch main and tags. Check for a tag or a [Release workflow](https://github.com/rustfs/console/blob/main/.github/workflows/release.yml) already associated with the reviewed commit. Reuse a matching release or wait for an existing run.
 
 ```bash
-CONSOLE_SCRATCH=$(mktemp -d)
-gh repo clone "$CONSOLE_REPO" "$CONSOLE_SCRATCH/console"
-git -C "$CONSOLE_SCRATCH/console" fetch origin main --tags
-CONSOLE_HASH=$(git -C "$CONSOLE_SCRATCH/console" rev-parse origin/main)
-git -C "$CONSOLE_SCRATCH/console" tag --points-at "$CONSOLE_HASH" 'v*'
+git -C "$CONSOLE_DIR" fetch origin main --tags
+git -C "$CONSOLE_DIR" tag --points-at "$CONSOLE_HASH" 'v*'
 gh run list -R "$CONSOLE_REPO" --workflow release.yml --commit "$CONSOLE_HASH" --limit 5
 ```
 
-If no release exists or is running for `CONSOLE_HASH`, create the selected annotated tag at that exact hash and push it:
+If a release is needed, report the pending changes and choose the next unused `vX.Y.Z` as `CONSOLE_TAG`. Default to a patch for fixes or backward-compatible UI work. Confirm a possible major or minor bump. Only with Console publication authority, push the annotated tag for the reviewed commit and wait for its exact run.
 
 ```bash
-git -C "$CONSOLE_SCRATCH/console" tag -a "<console-tag>" -m "Release <console-tag>" "$CONSOLE_HASH"
-git -C "$CONSOLE_SCRATCH/console" push origin "<console-tag>"
-```
-
-Console tags include the `v` prefix. Pushing the tag triggers the Console repository's [release workflow](https://github.com/rustfs/console/blob/main/.github/workflows/release.yml) (`🚀 Release`). Remove the task-owned `CONSOLE_SCRATCH` after the gate completes.
-
-3. Find the exact tag run and wait for completion:
-
-```bash
-gh run list -R "$CONSOLE_REPO" --workflow release.yml --branch "<console-tag>" --limit 1
+git -C "$CONSOLE_DIR" tag -a "$CONSOLE_TAG" -m "Release $CONSOLE_TAG" "$CONSOLE_HASH"
+git -C "$CONSOLE_DIR" push origin "$CONSOLE_TAG"
+gh run list -R "$CONSOLE_REPO" --workflow release.yml --branch "$CONSOLE_TAG" --limit 1
 gh run watch -R "$CONSOLE_REPO" "<console-run-id>" --exit-status
 ```
 
-4. Block until the published Release is non-draft, the latest endpoint returns the expected tag, and `rustfs-console-<console-tag>.zip` is uploaded, non-empty, and carries a `sha256:` digest:
+## Verify the ZIP and prepare the pin
+
+Verify that the tag resolves to the selected commit and the stable release contains one uploaded, nonempty `rustfs-console-<tag>.zip` with a SHA-256 digest. From the RustFS preparation checkout, run the [pin command](../../../../docs/operations/release-pipeline.md#pin-the-bundled-console) and inspect the resulting diff.
 
 ```bash
-gh release view -R "$CONSOLE_REPO" "<console-tag>" --json isDraft,isPrerelease,assets,url
-test "$(gh api "repos/${CONSOLE_REPO}/releases/latest" --jq .tag_name)" = "<console-tag>"
-test "$(gh api "repos/${CONSOLE_REPO}/releases/tags/<console-tag>" \
-  --jq '[.assets[] | select(.name == "rustfs-console-<console-tag>.zip" and .state == "uploaded" and .size > 0 and (.digest | startswith("sha256:")))] | length')" -eq 1
+gh api "repos/rustfs/console/commits/$CONSOLE_TAG" --jq .sha
+gh release view -R rustfs/console "$CONSOLE_TAG" --json isDraft,isPrerelease,assets,url
+python3 scripts/release/candidate.py pin-console --tag "$CONSOLE_TAG"
+cat .config/console.lock.json
+git diff -- .config/console.lock.json
 ```
 
-Treat a missing/mismatched asset, digest, latest tag, or failed/cancelled workflow as BLOCKED. Do not start Phase 1 until the Console gate passes. Record `CONSOLE_TAG`, `CONSOLE_HASH`, the asset URL/SHA256, Console run URL, and Release URL for comparison with the inputs actually consumed by the RustFS builds and the final report.
+Block Phase 1 on a failed or cancelled release, missing ZIP, mismatched commit or digest, or changed bytes for an existing tag. Never refresh the digest to accept a replacement. Record the tag, commit, asset URL, verified SHA-256, workflow run and release URL. Include any pin change in the reviewed preparation PR for this branch.

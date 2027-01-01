@@ -15,16 +15,16 @@
 //! Process-level rules.
 
 use super::super::model::{Matcher, Rule, Severity::*};
-use super::{base, strings};
+use super::{Category, strings};
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("process");
     vec![Rule {
         evidence_fields: strings(["panic_location", "panic_thread"]),
         // Structural matcher — no message anchor to guard.
-        ..base(
+        ..category.rule(
             "process-panic",
             P1Unavailable,
-            "process",
             "进程发生 panic",
             Matcher::IsPanic,
             "进程发生 panic(可能随后重启/触发锁中毒)。",

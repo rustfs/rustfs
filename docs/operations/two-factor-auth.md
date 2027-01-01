@@ -1,6 +1,6 @@
 # Two-Factor Authentication
 
-**Use this when:** changing anything under `/rustfs/admin/v3/account/*`, `/v3/mfa/challenge`, `/v3/user/mfa`, or the `AssumeRole` login gate, or before "fixing" a 2FA boundary that looks like a gap. This is the design record of what the second factor protects and why.
+Use this guide when changing the Console login flow, V5 account security controls or the `AssumeRole` gate. Operators can inspect enrollment with `rc admin account mfa status local`. Administrator actions on a named user are a separate permission boundary.
 
 **Source of truth:** `crates/iam/src/mfa/` (`record.rs` `MAX_FAILED_ATTEMPTS`, `totp.rs` `TOTP_SKEW_STEPS`, `challenge.rs` `CHALLENGE_TTL_SECONDS`, `recovery.rs` `RECOVERY_CODE_COUNT` / `RECOVERY_CODE_ENTROPY_BITS`), `crates/credentials/src/credentials.rs` (root credential `OnceLock`), `crates/iam/src/root_credentials.rs` (`token_signing_key`), `rustfs/src/admin/route_policy.rs` (`CredentialOnly` routes).
 
@@ -14,7 +14,7 @@ When an identity has an active enrollment:
 access key + secret key
         │
         ▼
-GET /v3/mfa/challenge          (SigV4-signed; answers "is a factor needed?")
+Begin the V5 MFA challenge on the management listener (signed)
         │  required: true
         ▼
 POST /  Action=AssumeRole
@@ -47,7 +47,7 @@ RustFS is an S3 server. SigV4 requires the server to know the secret key itself 
 | At rest | `RUSTFS_IAM_MASTER_KEY` + `encrypt_stream_io` (Argon2id -> AES-GCM / ChaCha20-Poly1305) |
 | Length floor | `is_secret_key_valid` (`SECRET_KEY_MIN_LEN`) |
 | Maximum length | No credential-specific maximum; request and import resource limits still apply. |
-| Rotation | `POST /v3/account/password`, requiring the current secret |
+| Rotation | `rc admin account passwd`, requiring the current secret |
 | Session cleanup | Every STS session minted from the identity is revoked on rotation |
 
 For regular IAM users, the secret and its STS generation change in the same storage write. A node checks that generation against shared storage when using a session; it rejects the session if it cannot read the parent. A session created before generation tracking remains usable with its unversioned parent until rotation. An unchanged-secret user upsert preserves the generation.
@@ -62,15 +62,7 @@ Do not import IAM snapshots containing these long service-account secrets into a
 
 ## At-rest protection is mandatory for TOTP secrets
 
-A TOTP secret is credential-equivalent: anyone holding it can mint valid codes forever. Enrollment is therefore refused when `RUSTFS_IAM_MASTER_KEY` is not configured, rather than writing the secret in plaintext:
-
-```text
-POST /v3/account/mfa/enroll  →  501 NotImplemented
-"two-factor authentication requires RUSTFS_IAM_MASTER_KEY to be configured
- so the shared secret can be encrypted at rest"
-```
-
-IAM identities tolerate a missing master key for backward compatibility with existing deployments. A new feature has no such history to honour, and a second factor that can be lifted off a disk is worse than none because the user believes they have one. `GET /v3/account/mfa` reports `enrollment_available: false` with the reason, so the Console and `rc` explain the remedy instead of offering a control that fails.
+The TOTP secret is sufficient to mint valid codes. Enrollment requires `RUSTFS_IAM_MASTER_KEY` so the server can encrypt that secret at rest. Existing identities can remain readable for compatibility. Check the master-key configuration before enabling enrollment. Never record enrollment material in client logs.
 
 ## Root credentials cannot be changed at runtime
 
@@ -115,25 +107,25 @@ A challenge is `HMAC-SHA256(root_secret, "rustfs-mfa-challenge:v1" ‖ access_ke
 
 ## Authorization model
 
-| Route | Gate |
+| V5 action or client command | Gate |
 | --- | --- |
-| `GET /v3/account/info` | possession of the credential |
-| `POST /v3/account/password` | credential + knowledge of the current secret |
-| `GET /v3/account/mfa` | possession of the credential |
-| `POST /v3/account/mfa/enroll` | credential, and the credential kind must be mutable (not a service account, federated session, table storage session, or session-policy-restricted session); with a factor already active, also a valid code from it and the account password |
-| `POST /v3/account/mfa/activate` | credential + a valid code from the pending secret |
-| `POST /v3/account/mfa/disable` | credential + a valid code and the account password |
-| `POST /v3/account/mfa/recovery-codes` | credential + a valid code |
-| `GET /v3/mfa/challenge` | possession of the credential |
-| `GET /v3/user/mfa` | `admin:GetUser` |
-| `DELETE /v3/user/mfa` | `admin:EnableUser` |
-| `PUT /v3/set-user-secret-key` | `admin:CreateUser` |
+| `rc admin account info` | possession of the credential |
+| `rc admin account passwd` | credential + knowledge of the current secret |
+| `rc admin account mfa status` | possession of the credential |
+| `rc admin account mfa enroll` | credential, and the credential kind must be mutable (not a service account, federated session, table storage session, or session-policy-restricted session); with a factor already active, also a valid code from it and the account password |
+| `rc admin account mfa activate` | credential + a valid code from the pending secret |
+| `rc admin account mfa disable` | credential + a valid code and the account password |
+| `rc admin account mfa recovery-codes` | credential + a valid code |
+| `beginMfaChallenge` | possession of the credential |
+| `rc admin user mfa status` | `admin:GetUser` |
+| `rc admin user mfa reset` | `admin:EnableUser` |
+| `rc admin user passwd` | `admin:CreateUser` |
 
 Eligible callers need no explicit Allow to rotate their password or manage their MFA. A matching Deny on `admin:ChangeOwnPassword` or `admin:CreateUser` blocks self-rotation (including via `add-user`); a Deny on `admin:ManageOwnMFA` blocks enrollment, activation, disabling and recovery-code replacement. The checks use the signing credential, including its applicable session policy. Administrative reset routes still require their ordinary admin permission and also honor the self-service deny when targeting the caller's own identity. Allowing a self-service action grants no authority over another identity.
 
-`POST /v3/account/password` and `POST /v3/account/mfa/disable` require a proof-of-knowledge step because a signature only proves a credential was used. The Console signs with a short-lived session, so without it a hijacked browser tab could rewrite the account's credentials or strip its second factor; requiring the password makes disabling the factor as hard as the thing the factor protects. `POST /v3/account/mfa/enroll` on an identity whose factor is already active requires the same two proofs (`code` and `current_secret_key`): confirming the new secret replaces the active factor and its recovery codes, so starting a replacement without step-up would let a hijacked session displace the owner's authenticator.
+Password changes and disabling MFA require a proof-of-knowledge step because a signature only proves a credential was used. The Console signs with a short-lived session, so without it a hijacked browser tab could rewrite the account's credentials or strip its second factor; requiring the password makes disabling the factor as hard as the thing the factor protects. Starting a new enrollment on an identity whose factor is already active requires the same two proofs (`code` and `current_secret_key`): confirming the new secret replaces the active factor and its recovery codes, so starting a replacement without step-up would let a hijacked session displace the owner's authenticator.
 
-Break-glass: `DELETE /v3/user/mfa` clears another identity's factor, for a user who lost both their authenticator and their recovery codes. It is gated on `admin:EnableUser` rather than a bespoke action because that capability can already re-enable a disabled account, and anyone who can do that can already take the identity over. The record is deleted outright rather than disabled, so no stale lockout counter survives to block the user's next enrollment. The acting administrator is recorded in the audit entry.
+For account recovery, `rc admin user mfa reset` clears another identity's factor, for a user who lost both their authenticator and their recovery codes. It is gated on `admin:EnableUser` rather than a bespoke action because that capability can already re-enable a disabled account, and anyone who can do that can already take the identity over. The record is deleted outright rather than disabled, so no stale lockout counter survives to block the user's next enrollment. The acting administrator is recorded in the audit entry.
 
 ## Recovery codes
 

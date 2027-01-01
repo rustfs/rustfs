@@ -54,7 +54,7 @@ pub struct WarmBackendS3 {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RemoteBucketVersioning {
+pub(super) enum RemoteBucketVersioning {
     Disabled,
     Suspended,
     Enabled,
@@ -207,7 +207,7 @@ impl WarmBackendS3 {
         Ok((headers, reader))
     }
 
-    async fn remote_bucket_versioning(&self) -> Result<RemoteBucketVersioning, std::io::Error> {
+    pub(super) async fn remote_bucket_versioning(&self) -> Result<RemoteBucketVersioning, std::io::Error> {
         let config = self.client.get_bucket_versioning(&self.bucket).await?;
         remote_bucket_versioning_from_status(config.status.as_ref().map(|status| status.as_str()))
     }
@@ -461,7 +461,7 @@ impl TransitionCandidateVersions {
     clippy::items_after_test_module,
     reason = "keep parsing tests adjacent to the helpers they cover"
 )]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rustfs_s3_client::api_s3_datatypes::{ListVersionsResult, Version};
     use std::time::Duration;
@@ -677,7 +677,7 @@ mod tests {
         scripted_probe_fixture_for_tier(responses, "s3").await
     }
 
-    async fn scripted_probe_fixture_for_tier(
+    pub(in crate::services::tier) async fn scripted_probe_fixture_for_tier(
         responses: Vec<String>,
         tier_type: &str,
     ) -> Option<(WarmBackendS3, tokio::task::JoinHandle<Vec<String>>)> {

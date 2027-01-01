@@ -485,7 +485,11 @@ Malformed or unsupported bytes whose outer v1/v2 identity cannot be proven are i
 
 ### Admin and metrics contract
 
-The approved surface is single-record and uses a protocol-specific expected tuple; it does not reuse the legacy metadata-reconcile digest or create a bucket/prefix job:
+Use the [V5 recovery procedure](../operations/tier-ilm-debugging.md#inspect-and-disposition-retained-recovery-records). Read `recoveryRecords` with `pageSize` and `pageToken`. Inspect the exact record before selecting an action. Export and cleanup abandonment require a scoped observation receipt. A transition retry requires the control revision and source-generation digest.
+
+#### Legacy V3 recovery protocol
+
+The original surface is single-record and uses a protocol-specific expected tuple. It does not reuse the metadata-reconcile digest or create a bucket/prefix job.
 
 ```text
 GET  /rustfs/admin/v3/ilm/recovery/records?protocol=<protocol>&classification=<classification>&limit=<n>&marker=<opaque>
@@ -551,7 +555,11 @@ An explicitly persisted `unknown`, a malformed state, conflicting RustFS/MinIO c
 
 ### Approved single-record control surface
 
-The approved target is one synchronous, exact logical-version operation. It does not list a bucket or prefix and does not create a durable job:
+Follow the [V5 reconciliation procedure](../operations/tier-ilm-debugging.md#reconcile-legacy-transition-version-metadata). Inspect `transitionState` for the exact bucket, object and local version. Validate with the returned `etag` and `planId` before submitting the approved repair. Check the returned operation for an error before treating the repair as complete.
+
+#### Legacy V3 reconciliation protocol
+
+The original target is one synchronous, exact logical-version operation. It does not list a bucket or prefix and does not create a durable job.
 
 ```text
 GET  /rustfs/admin/v3/ilm/transition/state/reconcile?bucket=<bucket>&object=<object>&versionId=<local-version-id>

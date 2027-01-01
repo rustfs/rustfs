@@ -210,66 +210,20 @@ pub struct KmsConfigResponse {
 }
 
 pub fn register_kms_management_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/create-key").as_str(),
-        AdminOperation(&CreateKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/key/create").as_str(),
-        AdminOperation(&CreateKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/describe-key").as_str(),
-        AdminOperation(&DescribeKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/key/status").as_str(),
-        AdminOperation(&DescribeKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/list-keys").as_str(),
-        AdminOperation(&ListKeysHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/generate-data-key").as_str(),
-        AdminOperation(&GenerateDataKeyHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/status").as_str(),
-        AdminOperation(&KmsStatusHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/status").as_str(),
-        AdminOperation(&KmsStatusHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/config").as_str(),
-        AdminOperation(&KmsConfigHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/kms/clear-cache").as_str(),
-        AdminOperation(&KmsClearCacheHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::POST, "/v3/kms/create-key", AdminOperation(&CreateKeyHandler {})),
+        (Method::POST, "/v3/kms/key/create", AdminOperation(&CreateKeyHandler {})),
+        (Method::GET, "/v3/kms/describe-key", AdminOperation(&DescribeKeyHandler {})),
+        (Method::GET, "/v3/kms/key/status", AdminOperation(&DescribeKeyHandler {})),
+        (Method::GET, "/v3/kms/list-keys", AdminOperation(&ListKeysHandler {})),
+        (Method::POST, "/v3/kms/generate-data-key", AdminOperation(&GenerateDataKeyHandler {})),
+        (Method::GET, "/v3/kms/status", AdminOperation(&KmsStatusHandler {})),
+        (Method::POST, "/v3/kms/status", AdminOperation(&KmsStatusHandler {})),
+        (Method::GET, "/v3/kms/config", AdminOperation(&KmsConfigHandler {})),
+        (Method::POST, "/v3/kms/clear-cache", AdminOperation(&KmsClearCacheHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

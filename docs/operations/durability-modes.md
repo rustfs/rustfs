@@ -184,20 +184,7 @@ points, so no restart is needed.
 
 ### Configuration
 
-```bash
-# Set an override (admin credentials, ConfigUpdateAdminAction)
-curl -X PUT "http://<host>/rustfs/admin/v3/bucket-durability/<bucket>" \
-     -d '{"mode":"file-sync"}'   # strict | file-sync | relaxed | none
-
-# Read it back ("mode": null means the bucket inherits the global mode)
-curl "http://<host>/rustfs/admin/v3/bucket-durability/<bucket>"
-
-# Clear it (the bucket inherits the global mode again)
-curl -X DELETE "http://<host>/rustfs/admin/v3/bucket-durability/<bucket>"
-```
-
-`mc` integration is a follow-up; for now the admin API above is the
-configuration plane.
+On the management listener, inspect the bucket’s V5 `durability` resource. Record `mode`, `inherited` and `etag`. Check the [durability contract](../../rustfs/src/admin/openapi.v5.json) for the available modes. With configuration update permission, change only `mode` using the observed revision. To restore inheritance use the reset action with the current revision. Re-read the resource and verify both the mode and the inheritance flag.
 
 ### New-bucket default
 

@@ -457,54 +457,18 @@ fn current_usage_from_context(bucket: &str) -> BoxFuture<'_, Option<u64>> {
 }
 
 pub fn register_quota_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/set-bucket-quota").as_str(),
-        AdminOperation(&SetBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/get-bucket-quota").as_str(),
-        AdminOperation(&GetBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::PUT,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota/{bucket}").as_str(),
-        AdminOperation(&SetBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota/{bucket}").as_str(),
-        AdminOperation(&GetBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::DELETE,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota/{bucket}").as_str(),
-        AdminOperation(&ClearBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::GET,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota-stats/{bucket}").as_str(),
-        AdminOperation(&GetBucketQuotaStatsHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota-check/{bucket}").as_str(),
-        AdminOperation(&CheckBucketQuotaHandler {}),
-    )?;
-
-    r.insert(
-        Method::POST,
-        format!("{}{}", ADMIN_PREFIX, "/v3/quota-migration").as_str(),
-        AdminOperation(&MigrateBucketQuotaProtocolHandler {}),
-    )?;
-
+    for (method, path, operation) in [
+        (Method::PUT, "/v3/set-bucket-quota", AdminOperation(&SetBucketQuotaHandler {})),
+        (Method::GET, "/v3/get-bucket-quota", AdminOperation(&GetBucketQuotaHandler {})),
+        (Method::PUT, "/v3/quota/{bucket}", AdminOperation(&SetBucketQuotaHandler {})),
+        (Method::GET, "/v3/quota/{bucket}", AdminOperation(&GetBucketQuotaHandler {})),
+        (Method::DELETE, "/v3/quota/{bucket}", AdminOperation(&ClearBucketQuotaHandler {})),
+        (Method::GET, "/v3/quota-stats/{bucket}", AdminOperation(&GetBucketQuotaStatsHandler {})),
+        (Method::POST, "/v3/quota-check/{bucket}", AdminOperation(&CheckBucketQuotaHandler {})),
+        (Method::POST, "/v3/quota-migration", AdminOperation(&MigrateBucketQuotaProtocolHandler {})),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 

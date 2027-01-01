@@ -174,6 +174,19 @@ impl super::Erasure {
     where
         R: AsyncRead + Unpin + Send + Sync,
     {
+        self.heal_part(writers, readers, total_length, None).await
+    }
+
+    pub(crate) async fn heal_part<R>(
+        &self,
+        writers: &mut [Option<BitrotWriterWrapper>],
+        readers: Vec<Option<BitrotReader<R>>>,
+        total_length: usize,
+        expected_digest: Option<[u8; 16]>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send + Sync,
+    {
         trace!(
             event = EVENT_ERASURE_HEAL_STARTED,
             component = LOG_COMPONENT_ECSTORE,
@@ -202,6 +215,8 @@ impl super::Erasure {
         let mut writers = MultiWriter::new(writers, super::encode::ShardWritePolicy::object(write_quorum));
         let read_timeout = get_object_disk_read_timeout();
         let shard_file_size = self.shard_file_size(total_length as i64) as usize;
+        let mut digest = expected_digest.map(|expected| (expected, super::erasure::LegacyPartDigest::default()));
+        let mut exact_quorum = false;
 
         for block_index in start_block..end_block {
             let shard_offset = block_index * self.shard_size();
@@ -273,6 +288,21 @@ impl super::Erasure {
                 }
             }
 
+            // With only k sources even stale data can generate consistent new
+            // parity. Verify logical bytes (without padding) before publication.
+            if let Some((expected, hasher)) = &mut digest {
+                exact_quorum |= available_shards == self.data_shards;
+                let mut left = (total_length - block_index * self.block_size).min(self.block_size);
+                for shard in &shards[..self.data_shards] {
+                    let bytes = shard.as_ref().ok_or(Error::FileCorrupt)?;
+                    let take = left.min(bytes.len());
+                    hasher.update(&bytes[..take]);
+                    left -= take;
+                }
+                if left != 0 || (block_index + 1 == end_block && exact_quorum && !hasher.matches(*expected)) {
+                    return Err(Error::FileCorrupt);
+                }
+            }
             drop(_source_memory);
             let shards = owned_shards.into_bytes();
 

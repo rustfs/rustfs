@@ -434,6 +434,30 @@ impl FileMeta {
         )
     }
 
+    /// Whether any version still has readable metadata and required inline data.
+    /// Empty objects need no payload entry, but a malformed inline map may
+    /// still prevent an ordinary read from decoding the version.
+    pub fn has_recoverable_version(&self, bucket: &str, object: &str) -> bool {
+        self.versions.iter().any(|version| {
+            let Ok(file_info) = version.file_info_for_read(bucket, object) else {
+                return false;
+            };
+            if !file_info.inline_data() {
+                return true;
+            }
+            if file_info.size == 0 && Self::find_inline_data_slice(self.data.as_slice(), file_info.version_id).is_ok() {
+                return true;
+            }
+            let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+            InlineData::recoverable_slice_in_raw(
+                self.data.as_slice(),
+                data_key_for_version(file_info.version_id, &mut key_buffer),
+                legacy_data_key_for_version(file_info.version_id),
+            )
+            .is_some()
+        })
+    }
+
     // Find version
     pub fn find_version(&self, vid: Option<Uuid>) -> Result<(usize, FileMetaVersion)> {
         let index = self.find_version_index(vid).ok_or(Error::FileVersionNotFound)?;
@@ -3595,6 +3619,38 @@ mod test {
     }
 
     #[test]
+    fn has_recoverable_version_keeps_legacy_inline_sibling_when_later_entry_truncated() {
+        let mut fm = FileMeta::new();
+        let mut legacy = FileInfo::new("test", 2, 1);
+        legacy.mod_time = Some(OffsetDateTime::now_utc());
+        legacy.data = Some(Bytes::from_static(b"legacy-inline"));
+        legacy.set_inline_data();
+        fm.add_version(legacy).unwrap();
+
+        let current_key = NULL_VERSION_ID;
+        let legacy_key = legacy_data_key_for_version(Some(Uuid::nil())).unwrap();
+        let payload = fm.data.find(current_key).unwrap().unwrap();
+        fm.data.remove_key(current_key).unwrap();
+        fm.data.replace(legacy_key, payload).unwrap();
+
+        let mut later = FileInfo::new("test", 2, 1);
+        later.version_id = Some(Uuid::new_v4());
+        later.mod_time = Some(OffsetDateTime::now_utc());
+        later.data = Some(Bytes::from_static(b"later-inline"));
+        later.set_inline_data();
+        fm.add_version(later).unwrap();
+
+        let mut raw = fm.marshal_msg().expect("serialize metadata with two inline versions");
+        assert!(raw.len() > 2, "inline metadata must carry trailing payload");
+        raw.truncate(raw.len() - 2);
+        let loaded = FileMeta::load_without_inline_validation(&raw).expect("metadata CRC must remain valid");
+        assert!(
+            loaded.has_recoverable_version("bucket", "test"),
+            "an intact legacy inline payload must remain recoverable beside a truncated later entry"
+        );
+    }
+
+    #[test]
     fn test_error_handling_and_recovery() {
         // Test error handling and recovery
         let corrupted_data = create_corrupted_xlmeta();
@@ -4451,6 +4507,73 @@ mod test {
 
         // Verify integrity under normal conditions
         assert!(fm.validate_integrity().is_ok());
+    }
+
+    #[test]
+    fn load_without_inline_validation_reads_healthy_meta_beside_corrupt_trailing_inline_data() {
+        let mut fm = FileMeta::new();
+        let mut fi = FileInfo::new("bucket/object", 2, 2);
+        fi.version_id = Some(Uuid::from_u128(1));
+        fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp"));
+        fm.add_version(fi).expect("healthy version");
+        let raw = fm.marshal_msg().expect("serialize metadata");
+        let mut damaged = raw.clone();
+        damaged.extend_from_slice(&[1, 0xff]);
+
+        assert!(FileMeta::load(&damaged).is_err(), "damaged trailing inline data must fail validated load");
+        let decoded = FileMeta::load_without_inline_validation(&damaged).expect("meta block stays decodable");
+        assert_eq!(decoded.versions.len(), 1);
+        assert!(
+            decoded.has_recoverable_version("bucket", "object"),
+            "healthy external version metadata must remain visible to the corrupt-index check"
+        );
+
+        let mut bad_crc = raw;
+        bad_crc[8 + 5] ^= 0xff;
+        assert!(
+            FileMeta::load_without_inline_validation(&bad_crc).is_err(),
+            "a CRC mismatch must still fail the meta block check"
+        );
+    }
+
+    #[test]
+    fn missing_inline_entry_is_readable_only_for_an_empty_object() {
+        for size in [0, 64] {
+            let mut fm = FileMeta::new();
+            let mut fi = FileInfo::new("bucket/small", 1, 0);
+            fi.version_id = Some(Uuid::from_u128(2));
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
+            fi.set_inline_data();
+            fi.size = size;
+            fm.add_version(fi).unwrap();
+            assert_eq!(fm.has_recoverable_version("bucket", "small"), size == 0);
+        }
+    }
+
+    #[test]
+    fn inline_version_is_recoverable_only_with_an_intact_inline_payload_entry() {
+        let mut fm = FileMeta::new();
+        let mut fi = FileInfo::new("bucket/small", 2, 2);
+        fi.version_id = Some(Uuid::from_u128(2));
+        fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp"));
+        fi.data = Some(Bytes::from(vec![b'z'; 64]));
+        fi.set_inline_data();
+        fm.add_version(fi).expect("inline version");
+        let raw = fm.marshal_msg().expect("serialize inline metadata");
+        assert!(
+            FileMeta::load_without_inline_validation(&raw)
+                .expect("complete inline metadata")
+                .has_recoverable_version("bucket", "small"),
+            "an intact inline payload is recoverable"
+        );
+
+        let mut truncated = raw.clone();
+        truncated.truncate(raw.len() - 2);
+        let decoded = FileMeta::load_without_inline_validation(&truncated).expect("meta block CRC stays intact");
+        assert!(
+            !decoded.has_recoverable_version("bucket", "small"),
+            "a truncated inline payload must not authorize preserving a corrupt index"
+        );
     }
 
     #[test]

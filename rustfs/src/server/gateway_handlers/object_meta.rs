@@ -65,13 +65,9 @@ impl Served for dto::GetObjectTorrent {
         Box::pin(async { Ok(()) })
     }
 
-    fn execute(
-        _context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move { execute_get_object_torrent(request.into_input()).map(Resp::new) })
-    }
+    execute!(_context, _envelope, request, {
+        execute_get_object_torrent(request.into_input()).map(Resp::new)
+    });
 }
 
 impl Served for dto::GetObjectAcl {
@@ -85,19 +81,13 @@ impl Served for dto::GetObjectAcl {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_get_object_acl(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_get_object_acl(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+    });
 }
 
 impl Served for dto::PutObjectAcl {
@@ -115,19 +105,13 @@ impl Served for dto::PutObjectAcl {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_put_object_acl(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_put_object_acl(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+    });
 }
 
 // The Gateway retention and legal-hold fixtures share this exact 404 body text.
@@ -150,20 +134,14 @@ impl Served for dto::GetObjectLegalHold {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_get_object_legal_hold(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-                .map_err(object_lock_read_error)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_get_object_legal_hold(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+            .map_err(object_lock_read_error)
+    });
 }
 
 impl Served for dto::GetObjectRetention {
@@ -177,20 +155,14 @@ impl Served for dto::GetObjectRetention {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_get_object_retention(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-                .map_err(object_lock_read_error)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_get_object_retention(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+            .map_err(object_lock_read_error)
+    });
 }
 
 impl Served for dto::GetObjectTagging {
@@ -204,19 +176,13 @@ impl Served for dto::GetObjectTagging {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_get_object_tagging(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_get_object_tagging(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+    });
 }
 
 impl Served for dto::DeleteObjectTagging {
@@ -234,19 +200,13 @@ impl Served for dto::DeleteObjectTagging {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_delete_object_tagging(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_delete_object_tagging(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+    });
 }
 
 impl Served for dto::PutObjectTagging {
@@ -279,19 +239,13 @@ impl Served for dto::PutObjectTagging {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let usecase = ObjectMetaUsecase::with_context(context);
-            usecase
-                .execute_put_object_tagging(envelope, request.into_input())
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let usecase = ObjectMetaUsecase::with_context(context);
+        usecase
+            .execute_put_object_tagging(envelope, request.into_input())
+            .await
+            .map(Resp::new)
+    });
 }
 
 impl Served for dto::PutObjectLegalHold {
@@ -317,25 +271,19 @@ impl Served for dto::PutObjectLegalHold {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            ObjectMetaUsecase::with_context(context)
-                .put_object_legal_hold_fields(
-                    envelope,
-                    input.bucket.as_str(),
-                    input.key.as_str(),
-                    input.version_id,
-                    Some(RequestedObjectLegalHold(input.legal_hold.status.map(|status| status.as_str().to_owned()))),
-                )
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        ObjectMetaUsecase::with_context(context)
+            .put_object_legal_hold_fields(
+                envelope,
+                input.bucket.as_str(),
+                input.key.as_str(),
+                input.version_id,
+                Some(RequestedObjectLegalHold(input.legal_hold.status.map(|status| status.as_str().to_owned()))),
+            )
+            .await
+            .map(Resp::new)
+    });
 }
 
 fn retention_fields(request: &Req<dto::PutObjectRetention>) -> S3Result<RequestedObjectLockRetention> {
@@ -371,24 +319,12 @@ impl Served for dto::PutObjectRetention {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let retention = retention_fields(&request)?;
-            let input = request.into_input();
-            ObjectMetaUsecase::with_context(context)
-                .put_object_retention_fields(
-                    envelope,
-                    input.bucket.as_str(),
-                    input.key.as_str(),
-                    input.version_id,
-                    Some(retention),
-                )
-                .await
-                .map(Resp::new)
-        })
-    }
+    execute!(context, envelope, request, {
+        let retention = retention_fields(&request)?;
+        let input = request.into_input();
+        ObjectMetaUsecase::with_context(context)
+            .put_object_retention_fields(envelope, input.bucket.as_str(), input.key.as_str(), input.version_id, Some(retention))
+            .await
+            .map(Resp::new)
+    });
 }

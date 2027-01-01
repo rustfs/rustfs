@@ -21,9 +21,10 @@ use super::metadata_update::{CONTAINER_META_TAG_PREFIX, MetadataUpdate};
 use super::storage_api::container::{
     BucketInfo, BucketOperations, BucketOptions, DeleteBucketOptions, ListOperations as _, MakeBucketOptions,
 };
+use super::storage_api::require_object_store;
 use super::types::{Container, ContainerListingEntry};
 use super::{SwiftError, SwiftResult};
-use super::{get_swift_bucket_metadata, get_swift_bucket_usage, resolve_swift_object_store_handle, update_swift_bucket_tagging};
+use super::{get_swift_bucket_metadata, get_swift_bucket_usage, update_swift_bucket_tagging};
 use rustfs_credentials::Credentials;
 use rustfs_gateway_types::cors_tagging::{PersistedTag as Tag, PersistedTagging as Tagging};
 use sha2::{Digest, Sha256};
@@ -223,9 +224,7 @@ pub async fn list_containers(account: &str, credentials: &Credentials) -> SwiftR
     let mapper = ContainerMapper::default();
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // List all buckets
     let bucket_infos = store
@@ -278,22 +277,10 @@ pub async fn list_containers(account: &str, credentials: &Credentials) -> SwiftR
 /// - Returns 202 Accepted if container already exists
 /// - Returns 400 Bad Request for invalid container names
 pub async fn create_container(account: &str, container: &str, credentials: &Credentials) -> SwiftResult<bool> {
-    // Validate account access and extract project_id
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Validate container name
-    validate_container_name(container)?;
-
-    // Create mapper with default config (tenant prefixing enabled)
-    let mapper = ContainerMapper::default();
-
-    // Convert Swift container name to S3 bucket name
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Check if bucket already exists
     let bucket_exists = store.get_bucket_info(&bucket_name, &BucketOptions::default()).await.is_ok();
@@ -345,6 +332,27 @@ fn validate_container_name(container: &str) -> SwiftResult<()> {
     Ok(())
 }
 
+fn container_bucket_name(account: &str, container: &str, credentials: &Credentials) -> SwiftResult<String> {
+    let project_id = validate_account_access(account, credentials)?;
+    validate_container_name(container)?;
+    Ok(ContainerMapper::default().swift_to_s3_bucket(container, &project_id))
+}
+
+async fn read_container_info(
+    store: &impl BucketOperations,
+    bucket: &str,
+    container: &str,
+    operation: &'static str,
+) -> SwiftResult<BucketInfo> {
+    store.get_bucket_info(bucket, &BucketOptions::default()).await.map_err(|e| {
+        if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
+            SwiftError::NotFound(format!("Container '{}' not found", container))
+        } else {
+            sanitize_storage_error(operation, e)
+        }
+    })
+}
+
 /// Container metadata for HEAD response
 #[derive(Debug, Clone)]
 pub struct ContainerMetadata {
@@ -363,22 +371,9 @@ async fn get_container_metadata_base(
     container: &str,
     credentials: &Credentials,
 ) -> SwiftResult<(String, BucketInfo, std::collections::HashMap<String, String>)> {
-    let project_id = validate_account_access(account, credentials)?;
-    validate_container_name(container)?;
-    let bucket_name = ContainerMapper::default().swift_to_s3_bucket(container, &project_id);
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-    let bucket_info = store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container metadata retrieval", e)
-            }
-        })?;
+    let bucket_name = container_bucket_name(account, container, credentials)?;
+    let store = require_object_store()?;
+    let bucket_info = read_container_info(store.as_ref(), &bucket_name, container, "Container metadata retrieval").await?;
     let custom_metadata = get_swift_bucket_metadata(&bucket_name)
         .await
         .ok()
@@ -469,23 +464,12 @@ pub async fn update_container_metadata(
     let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify container exists. Checked before the empty-update shortcut below,
     // so a POST to a container that does not exist still answers 404 whether
     // or not it carried metadata.
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container metadata retrieval", e)
-            }
-        })?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container metadata retrieval").await?;
 
     // An update that names no item leaves stored metadata alone, so skip the
     // persisted write and the peer reload it triggers rather than rewriting
@@ -516,34 +500,13 @@ pub async fn update_container_metadata(
 /// - Returns 404 Not Found if container doesn't exist
 /// - Returns 409 Conflict if container is not empty
 pub async fn delete_container(account: &str, container: &str, credentials: &Credentials) -> SwiftResult<()> {
-    // Validate account access and extract project_id
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Validate container name
-    validate_container_name(container)?;
-
-    // Create mapper with default config (tenant prefixing enabled)
-    let mapper = ContainerMapper::default();
-
-    // Convert Swift container name to S3 bucket name
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify container exists first
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container info retrieval", e)
-            }
-        })?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container info retrieval").await?;
 
     // Delete the bucket
     store
@@ -664,9 +627,7 @@ pub(crate) async fn list_container_entries(
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify bucket exists
     store.get_bucket_info(&bucket, &BucketOptions::default()).await.map_err(|e| {
@@ -879,21 +840,10 @@ pub async fn enable_versioning(
     let archive_bucket_name = mapper.swift_to_s3_bucket(archive_container, &project_id);
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify container exists
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container verification", e)
-            }
-        })?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container verification").await?;
 
     // Verify archive container exists (do NOT auto-create for security)
     // Users must explicitly create the archive container before enabling versioning
@@ -942,35 +892,16 @@ pub async fn enable_versioning(
 /// * `container` - Container name to disable versioning on
 /// * `credentials` - Keystone credentials
 pub async fn disable_versioning(account: &str, container: &str, credentials: &Credentials) -> SwiftResult<()> {
-    // Validate account access
-    let project_id = validate_account_access(account, credentials)?;
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
-    // Validate container name
-    validate_container_name(container)?;
-
-    // Create mapper
-    let mapper = ContainerMapper::default();
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
-
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify container exists. Without this the rewrite below would persist a
     // fabricated default for a container that does not exist: the metadata
     // loader turns "no metadata on disk" into a fresh BucketMetadata, and
     // writing that creates an orphan .metadata.bin and caches a fabricated
     // default as authoritative.
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container verification", e)
-            }
-        })?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container verification").await?;
 
     // Rewrite the persisted tags: drop the versioning tag while preserving
     // all other tags. An empty result clears the tagging config.
@@ -1001,15 +932,7 @@ pub async fn disable_versioning(account: &str, container: &str, credentials: &Cr
 /// - Some(archive_container_name) if versioning is enabled
 /// - None if versioning is not enabled
 pub async fn get_versions_location(account: &str, container: &str, credentials: &Credentials) -> SwiftResult<Option<String>> {
-    // Validate account access
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Validate container name
-    validate_container_name(container)?;
-
-    // Create mapper
-    let mapper = ContainerMapper::default();
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
     // Load bucket metadata
     let bucket_meta = match get_swift_bucket_metadata(&bucket_name).await {
@@ -1079,32 +1002,13 @@ pub async fn set_container_acl(
         ContainerAcl::parse_write(write)?;
     }
 
-    // Validate account access
-    let project_id = validate_account_access(account, credentials)?;
-
-    // Validate container name
-    validate_container_name(container)?;
-
-    // Map container to S3 bucket
-    let mapper = ContainerMapper::default();
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify container exists
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container verification", e)
-            }
-        })?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container verification").await?;
 
     // Rewrite the persisted tags: replace the ACL tags with the new grants
     // while preserving all other tags. An empty result clears the tagging
@@ -1195,24 +1099,10 @@ pub(crate) async fn patch_container_acl(
         ContainerAcl::parse_write(write)?;
     }
 
-    let project_id = validate_account_access(account, credentials)?;
-    validate_container_name(container)?;
-    let mapper = ContainerMapper::default();
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
-    store
-        .get_bucket_info(&bucket_name, &BucketOptions::default())
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found") || e.to_string().contains("NoSuchBucket") {
-                SwiftError::NotFound(format!("Container '{}' not found", container))
-            } else {
-                sanitize_storage_error("Container verification", e)
-            }
-        })?;
+    let store = require_object_store()?;
+    read_container_info(store.as_ref(), &bucket_name, container, "Container verification").await?;
 
     update_swift_bucket_tagging(bucket_name, |current| {
         let mut tagging = current.cloned().unwrap_or_else(|| Tagging { tag_set: vec![] });
@@ -1257,17 +1147,10 @@ pub async fn get_container_acl(
     use super::acl::ContainerAcl;
 
     // Validate account access and container name
-    let project_id = validate_account_access(account, credentials)?;
-    validate_container_name(container)?;
-
-    // Map container to S3 bucket
-    let mapper = ContainerMapper::default();
-    let bucket_name = mapper.swift_to_s3_bucket(container, &project_id);
+    let bucket_name = container_bucket_name(account, container, credentials)?;
 
     // Verify container exists in storage before reading cached bucket metadata.
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
     store
         .get_bucket_info(&bucket_name, &BucketOptions::default())
         .await

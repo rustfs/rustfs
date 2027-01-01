@@ -9,6 +9,8 @@
         "reason": "STOP_PROPAGATION_FAILED"
       },
       "movedBytes": "2147483648",
+      "movedObjects": "0",
+      "movedVersions": "0",
       "pool": "pools/0000000000000000000000000000000000000000000000000000000000000001",
       "state": "STOPPING"
     },

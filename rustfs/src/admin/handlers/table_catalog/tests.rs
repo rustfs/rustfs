@@ -1372,6 +1372,28 @@ fn standard_rest_handlers_wire_strict_response_guards() {
 }
 
 #[test]
+fn enable_table_bucket_answers_accepted_while_enablement_is_pending() {
+    let src = table_catalog_handler_source();
+    let enable = operation_block(&src, "EnableTableBucketHandler");
+    let context = enable
+        .find("TableBucketEnablementContext::for_request(")
+        .expect("enable should run with the server's enablement context");
+    let response = enable
+        .find("enable_table_bucket_response(&enablement, &store, &publication, &warehouse).await?;")
+        .expect("enable should call the enablement use case");
+    let pending = enable
+        .find("let status = if response.enablement_pending {")
+        .expect("enable should branch on a pending enablement");
+    let accepted = enable[pending..]
+        .find("StatusCode::ACCEPTED")
+        .expect("a pending enablement answers 202");
+    let ok = enable[pending..]
+        .find("StatusCode::OK")
+        .expect("a finished enablement answers 200");
+    assert!(context < response && response < pending && accepted < ok);
+}
+
+#[test]
 fn table_bucket_handlers_resolve_state_from_the_request_context() {
     let src = table_catalog_handler_source();
     let enable = operation_block(&src, "EnableTableBucketHandler");
@@ -1916,6 +1938,28 @@ async fn private_backup_transfer_body(response: AdminResponse) -> Bytes {
     assert_eq!(headers.get(http::header::PRAGMA), Some(&HeaderValue::from_static("no-cache")));
     assert_eq!(headers.get(http::header::EXPIRES), Some(&HeaderValue::from_static("0")));
     body
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn catalog_backup_transfer_rejects_enabling_table_bucket_before_staging() {
+    let bucket = format!("pending-transfer-{}", Uuid::new_v4().simple());
+    let target = BackupTransferHandlerFixture::new(&bucket).await;
+    let mut entry = table_bucket_entry_from_metadata_marker(&bucket);
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    target.catalog.put_table_bucket(entry).await.expect("pending target");
+    let before = target.inventory().await;
+    for operation in ["import", "prepare"] {
+        let request = target.operator_request(TABLE_CATALOG_PREFIX, operation, Vec::new());
+        let result = if operation == "import" {
+            call_catalog_backup_import_handler(request).await
+        } else {
+            call_catalog_backup_prepare_handler(request).await
+        };
+        let error = result.expect_err("pending target must be rejected before parsing the body");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(target.inventory().await, before);
+    }
 }
 
 #[tokio::test]
@@ -2591,6 +2635,30 @@ async fn catalog_restore_handler_forwards_restore_id_and_replays_without_writes(
             .expect_err("reuse with different request options must conflict");
             assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
             assert_eq!(inventory().await, before, "request identity conflict mutated objects");
+
+            // Restore may repair damaged catalog bytes through the same ETag CAS.
+            let path = crate::table_catalog::TableCatalogObjectPaths::default().table_bucket_entry_path(&bucket);
+            backend
+                .put_object(
+                    crate::admin::storage_api::RUSTFS_META_BUCKET,
+                    &path,
+                    b"damaged-target".to_vec(),
+                    crate::table_catalog::TableCatalogPutPrecondition::Any,
+                )
+                .await
+                .expect("damage the restore target");
+            let repaired = call_catalog_restore_handler(request(serde_json::json!({
+                "backup-id": backup.backup_id,
+                "restore-id": "repair",
+                "allow-replace": true
+            })))
+            .await
+            .expect("repair a damaged entry");
+            assert_eq!(repaired.into_parts().0, StatusCode::OK);
+            assert_eq!(
+                catalog.get_table_bucket(&bucket).await.expect("load repaired catalog"),
+                Some(table_bucket_entry_from_metadata_marker(&bucket))
+            );
         },
     )
     .await;
@@ -2840,8 +2908,7 @@ async fn cleanup_empty_table_bucket_handler_enforces_request_object_permissions(
                 backend.clone(),
                 crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
             );
-            let metadata_objects =
-                create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+            let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
             let request = |prefix: &str| {
                 table_catalog_request_builder(
                     context.clone(),

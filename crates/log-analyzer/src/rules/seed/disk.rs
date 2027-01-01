@@ -15,17 +15,17 @@
 //! Disk health rules.
 
 use super::super::model::{Matcher, Rule, Severity::*};
-use super::{all, any, base, contains, field, strings};
+use super::{Category, all, any, contains, field, strings};
 
 pub(super) fn rules() -> Vec<Rule> {
+    let category = Category("disk");
     vec![
         Rule {
             evidence_fields: strings(["disk", "endpoint"]),
             anchors: strings(["Disk health check marked disk faulty"]),
-            ..base(
+            ..category.rule(
                 "disk-marked-faulty",
                 P2Degraded,
-                "disk",
                 "磁盘被标记为 faulty",
                 any([
                     field("reason", "faulty_disk"),
@@ -38,10 +38,9 @@ pub(super) fn rules() -> Vec<Rule> {
         Rule {
             evidence_fields: strings(["disk"]),
             anchors: strings(["rejected operation because disk is marked faulty"]),
-            ..base(
+            ..category.rule(
                 "disk-faulty-rejected",
                 P2Degraded,
-                "disk",
                 "请求被 faulty 盘保护性拒绝",
                 any([
                     field("reason", "disk_marked_faulty"),
@@ -54,10 +53,9 @@ pub(super) fn rules() -> Vec<Rule> {
         Rule {
             evidence_fields: strings(["peer", "host"]),
             anchors: strings(["Remote peer marked faulty", "Remote peer health check failed"]),
-            ..base(
+            ..category.rule(
                 "remote-peer-faulty",
                 P2Degraded,
-                "disk",
                 "远端节点被标记 faulty",
                 any([
                     contains("Remote peer marked faulty"),
@@ -69,10 +67,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["Storage inventory probe failed; current drive health is unknown"]),
-            ..base(
+            ..category.rule(
                 "peer-disks-offline",
                 P2Degraded,
-                "disk",
                 "peer 存储清单探测失败",
                 any([
                     contains("Storage inventory probe failed; current drive health is unknown"),
@@ -84,10 +81,9 @@ pub(super) fn rules() -> Vec<Rule> {
         },
         Rule {
             anchors: strings(["drive is faulty"]),
-            ..base(
+            ..category.rule(
                 "drive-faulty-error",
                 P2Degraded,
-                "disk",
                 "存储路径出现盘级 faulty 错误",
                 any([
                     contains("Faulty disk"),
@@ -103,10 +99,9 @@ pub(super) fn rules() -> Vec<Rule> {
             evidence_fields: strings(["bucket", "path", "state", "timeout_ms", "drive"]),
             anchors: strings(["Metacache listing quorum failed", "Metacache reader peek timed out"]),
             min_count: 2,
-            ..base(
+            ..category.rule(
                 "metacache-listing-timeout",
                 P2Degraded,
-                "disk",
                 "metacache listing 多盘等待超时",
                 any([
                     all([contains("Metacache listing quorum failed"), field("state", "quorum_failed")]),
@@ -116,24 +111,19 @@ pub(super) fn rules() -> Vec<Rule> {
                 "先确认是否存在宽前缀/慢盘/高延迟远端 reader;再参考 docs/operations/drive-timeout-tuning.md 调整 RUSTFS_DRIVE_WALKDIR_STALL_TIMEOUT_SECS、RUSTFS_DRIVE_WALKDIR_PEEK_TIMEOUT_SECS 或 RUSTFS_DRIVE_TIMEOUT_PROFILE=high_latency。",
             )
         },
-        Rule {
-            anchors: strings(["Unformatted disk"]),
-            ..base(
-                "unformatted-disk",
-                P2Degraded,
-                "disk",
-                "存在未格式化的盘",
-                contains("Unformatted disk"),
-                "盘未格式化(新盘/format.json 缺失)。",
-                "确认是否新换盘待 heal;检查该盘挂载点是否指向了空目录。",
-            )
-        },
+        category.rule(
+            "unformatted-disk",
+            P2Degraded,
+            "存在未格式化的盘",
+            contains("Unformatted disk"),
+            "盘未格式化(新盘/format.json 缺失)。",
+            "确认是否新换盘待 heal;检查该盘挂载点是否指向了空目录。",
+        ),
         Rule {
             anchors: strings(["disk access denied"]),
-            ..base(
+            ..category.rule(
                 "disk-access-denied",
                 P1Unavailable,
-                "disk",
                 "盘目录权限不可访问",
                 all([
                     Matcher::MinLevel(crate::model::LogLevel::Warn),
@@ -143,53 +133,37 @@ pub(super) fn rules() -> Vec<Rule> {
                 "检查数据目录属主/权限与 SELinux/AppArmor。",
             )
         },
-        Rule {
-            anchors: strings(["inconsistent drive found"]),
-            ..base(
-                "inconsistent-drive",
-                P2Degraded,
-                "disk",
-                "盘上格式与集群预期不一致",
-                contains("inconsistent drive found"),
-                "盘上格式/成员信息与集群预期不一致(错插盘/复用旧盘)。",
-                "核对该盘 format.json 与集群拓扑。",
-            )
-        },
-        Rule {
-            anchors: strings(["too many open files"]),
-            ..base(
-                "fd-exhausted",
-                P1Unavailable,
-                "disk",
-                "文件描述符耗尽",
-                contains("too many open files"),
-                "文件描述符耗尽,读写随机失败。",
-                "提高 `ulimit -n`(systemd 需配 LimitNOFILE),排查 fd 泄漏。",
-            )
-        },
-        Rule {
-            anchors: strings(["does not support O_DIRECT"]),
-            ..base(
-                "odirect-unsupported",
-                P1Unavailable,
-                "disk",
-                "后端文件系统不支持 O_DIRECT",
-                contains("does not support O_DIRECT"),
-                "后端文件系统不支持 O_DIRECT(常见:tmpfs/部分网络盘)。",
-                "更换数据目录所在文件系统。",
-            )
-        },
-        Rule {
-            anchors: strings(["Rename across devices not allowed"]),
-            ..base(
-                "rename-across-devices",
-                P1Unavailable,
-                "disk",
-                "数据目录跨设备,原子 rename 不可用",
-                contains("Rename across devices not allowed"),
-                "数据目录跨设备(挂载布局错误),原子 rename 不可用。",
-                "确保每个盘路径整体位于单一挂载点。",
-            )
-        },
+        category.rule(
+            "inconsistent-drive",
+            P2Degraded,
+            "盘上格式与集群预期不一致",
+            contains("inconsistent drive found"),
+            "盘上格式/成员信息与集群预期不一致(错插盘/复用旧盘)。",
+            "核对该盘 format.json 与集群拓扑。",
+        ),
+        category.rule(
+            "fd-exhausted",
+            P1Unavailable,
+            "文件描述符耗尽",
+            contains("too many open files"),
+            "文件描述符耗尽,读写随机失败。",
+            "提高 `ulimit -n`(systemd 需配 LimitNOFILE),排查 fd 泄漏。",
+        ),
+        category.rule(
+            "odirect-unsupported",
+            P1Unavailable,
+            "后端文件系统不支持 O_DIRECT",
+            contains("does not support O_DIRECT"),
+            "后端文件系统不支持 O_DIRECT(常见:tmpfs/部分网络盘)。",
+            "更换数据目录所在文件系统。",
+        ),
+        category.rule(
+            "rename-across-devices",
+            P1Unavailable,
+            "数据目录跨设备,原子 rename 不可用",
+            contains("Rename across devices not allowed"),
+            "数据目录跨设备(挂载布局错误),原子 rename 不可用。",
+            "确保每个盘路径整体位于单一挂载点。",
+        ),
     ]
 }

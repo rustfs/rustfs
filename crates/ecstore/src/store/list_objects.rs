@@ -492,13 +492,22 @@ where
     );
 }
 
-fn log_list_path_finished(
+fn finish_list_path(
     component: &'static str,
+    metric: &'static str,
     context: &ListPathLogContext,
-    elapsed_ms: f64,
-    candidate_count: usize,
-    has_error: bool,
-) {
+    started: std::time::Instant,
+    mut result: Result<ListPage>,
+) -> Result<ListPage> {
+    if let Ok(page) = &mut result {
+        page.entries.reuse = true;
+        page.entries.o.0.truncate(context.limit as usize);
+        rustfs_io_metrics::record_stage_duration(metric, started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let candidate_count = result.as_ref().map_or(0, |page| page.entries.o.0.iter().flatten().count());
+    let has_error = result.is_err();
     debug!(
         component,
         bucket = %context.bucket,
@@ -511,6 +520,7 @@ fn log_list_path_finished(
         elapsed_ms,
         "list_path finished"
     );
+    result
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1398,6 +1408,51 @@ fn version_marker_for_entries(
 }
 
 impl ListPathOptions {
+    /// Normalize a validated request before acquiring a read budget. No walk is needed for an exhausted page.
+    async fn prepare_walk(&self) -> Option<Self> {
+        let mut o = self.clone();
+        o.marker = o.marker.filter(|v| v >= &o.prefix);
+
+        // Nothing can match these requests; answer with an exhausted empty
+        // page instead of walking.
+        let marker_outside_prefix = o
+            .marker
+            .as_deref()
+            .is_some_and(|marker| !o.prefix.is_empty() && !marker.starts_with(&o.prefix));
+        if marker_outside_prefix || o.limit == 0 || o.prefix.starts_with(SLASH_SEPARATOR) {
+            return None;
+        }
+
+        let slash_separator = Some(SLASH_SEPARATOR.to_owned());
+
+        o.include_directories = o.separator == slash_separator;
+
+        if (o.separator == slash_separator || o.separator.is_none()) && !o.recursive {
+            o.recursive = o.separator != slash_separator;
+            o.separator = slash_separator;
+        } else {
+            o.recursive = true;
+        }
+
+        o.skip_hidden_prefix_check = o.authoritative || can_skip_hidden_prefix_check(&o).await;
+        o.hidden_entry_budget = if o.limit > 0 && !o.versioned && !o.incl_deleted {
+            usize::try_from(o.limit).unwrap_or_default().max(100)
+        } else {
+            0
+        };
+
+        if o.base_dir.is_empty() {
+            o.base_dir = base_dir_from_prefix(&o.prefix);
+        }
+
+        o.transient = o.transient || is_reserved_or_invalid_bucket(&o.bucket, false);
+        o.set_filter();
+        if o.transient {
+            o.create = false;
+        }
+        Some(o)
+    }
+
     pub fn set_filter(&mut self) {
         if METACACHE_SHARE_PREFIX {
             return;
@@ -2023,58 +2078,16 @@ impl ECStore {
     }
 
     pub async fn list_path(self: Arc<Self>, o: &ListPathOptions) -> Result<ListPage> {
-        // tracing::warn!("list_path opt {:?}", &o);
-
         let list_path_started = std::time::Instant::now();
 
         check_list_objs_args(&o.bucket, &o.prefix, &o.marker)?;
-        // if opts.prefix.ends_with(SLASH_SEPARATOR) {
-        //     return Err(Error::msg("eof"));
-        // }
 
-        let mut o = o.clone();
-        o.marker = o.marker.filter(|v| v >= &o.prefix);
-
-        // Nothing can match these requests; answer with an exhausted empty
-        // page instead of walking.
-        let marker_outside_prefix = o
-            .marker
-            .as_deref()
-            .is_some_and(|marker| !o.prefix.is_empty() && !marker.starts_with(&o.prefix));
-        if marker_outside_prefix || o.limit == 0 || o.prefix.starts_with(SLASH_SEPARATOR) {
+        let Some(mut o) = o.prepare_walk().await else {
             return Ok(ListPage {
                 entries: MetaCacheEntriesSorted::default(),
                 exhausted: true,
             });
-        }
-
-        let slash_separator = Some(SLASH_SEPARATOR.to_owned());
-
-        o.include_directories = o.separator == slash_separator;
-
-        if (o.separator == slash_separator || o.separator.is_none()) && !o.recursive {
-            o.recursive = o.separator != slash_separator;
-            o.separator = slash_separator;
-        } else {
-            o.recursive = true
-        }
-
-        o.skip_hidden_prefix_check = o.authoritative || can_skip_hidden_prefix_check(&o).await;
-        o.hidden_entry_budget = if o.limit > 0 && !o.versioned && !o.incl_deleted {
-            usize::try_from(o.limit).unwrap_or_default().max(100)
-        } else {
-            0
         };
-
-        if o.base_dir.is_empty() {
-            o.base_dir = base_dir_from_prefix(&o.prefix);
-        }
-
-        o.transient = o.transient || is_reserved_or_invalid_bucket(&o.bucket, false);
-        o.set_filter();
-        if o.transient {
-            o.create = false;
-        }
         o.read_budget = self
             .ctx
             .acquire_list_read_budget(self.list_read_fanout())
@@ -2092,31 +2105,8 @@ impl ECStore {
         opts.stop_disk_at_limit = true;
         let producer_cancel = cancel.clone();
         let producer = async move { store.list_merged(producer_cancel, opts, sender).await };
-        let mut page = match collect_list_path_results("store", &log_context, cancel, o.clone(), recv, producer).await {
-            Ok(page) => page,
-            Err(err) => {
-                log_list_path_finished("store", &log_context, list_path_started.elapsed().as_secs_f64() * 1000.0, 0, true);
-                return Err(err);
-            }
-        };
-
-        page.entries.reuse = true;
-        page.entries.o.0.truncate(o.limit as usize);
-
-        rustfs_io_metrics::record_stage_duration(
-            "store_list_objects_list_path",
-            list_path_started.elapsed().as_secs_f64() * 1000.0,
-        );
-
-        log_list_path_finished(
-            "store",
-            &log_context,
-            list_path_started.elapsed().as_secs_f64() * 1000.0,
-            page.entries.entries().len(),
-            false,
-        );
-
-        Ok(page)
+        let result = collect_list_path_results("store", &log_context, cancel, o.clone(), recv, producer).await;
+        finish_list_path("store", "store_list_objects_list_path", &log_context, list_path_started, result)
     }
 
     // Read all
@@ -3709,48 +3699,12 @@ impl SetDisks {
 
         let list_path_started = std::time::Instant::now();
 
-        let mut o = o.clone();
-        o.marker = o.marker.filter(|v| v >= &o.prefix);
-
-        // Nothing can match these requests; answer with an exhausted empty
-        // page instead of walking.
-        let marker_outside_prefix = o
-            .marker
-            .as_deref()
-            .is_some_and(|marker| !o.prefix.is_empty() && !marker.starts_with(&o.prefix));
-        if marker_outside_prefix || o.limit == 0 || o.prefix.starts_with(SLASH_SEPARATOR) {
+        let Some(mut o) = o.prepare_walk().await else {
             return Ok(ListPage {
                 entries: MetaCacheEntriesSorted::default(),
                 exhausted: true,
             });
-        }
-
-        let slash_separator = Some(SLASH_SEPARATOR.to_owned());
-        o.include_directories = o.separator == slash_separator;
-
-        if (o.separator == slash_separator || o.separator.is_none()) && !o.recursive {
-            o.recursive = o.separator != slash_separator;
-            o.separator = slash_separator;
-        } else {
-            o.recursive = true;
-        }
-
-        o.skip_hidden_prefix_check = o.authoritative || can_skip_hidden_prefix_check(&o).await;
-        o.hidden_entry_budget = if o.limit > 0 && !o.versioned && !o.incl_deleted {
-            usize::try_from(o.limit).unwrap_or_default().max(100)
-        } else {
-            0
         };
-
-        if o.base_dir.is_empty() {
-            o.base_dir = base_dir_from_prefix(&o.prefix);
-        }
-
-        o.transient = o.transient || is_reserved_or_invalid_bucket(&o.bucket, false);
-        o.set_filter();
-        if o.transient {
-            o.create = false;
-        }
         o.read_budget = self
             .instance_ctx()
             .acquire_list_read_budget(self.set_drive_count)
@@ -3774,31 +3728,8 @@ impl SetDisks {
                 set.list_path(producer_cancel, opts, sender).await
             }
         };
-        let mut page = match collect_list_path_results("set_disks", &log_context, cancel, o.clone(), recv, producer).await {
-            Ok(page) => page,
-            Err(err) => {
-                log_list_path_finished("set_disks", &log_context, list_path_started.elapsed().as_secs_f64() * 1000.0, 0, true);
-                return Err(err);
-            }
-        };
-
-        page.entries.reuse = true;
-        page.entries.o.0.truncate(o.limit as usize);
-
-        rustfs_io_metrics::record_stage_duration(
-            "sets_list_objects_list_path",
-            list_path_started.elapsed().as_secs_f64() * 1000.0,
-        );
-
-        log_list_path_finished(
-            "set_disks",
-            &log_context,
-            list_path_started.elapsed().as_secs_f64() * 1000.0,
-            page.entries.entries().len(),
-            false,
-        );
-
-        Ok(page)
+        let result = collect_list_path_results("set_disks", &log_context, cancel, o.clone(), recv, producer).await;
+        finish_list_path("set_disks", "sets_list_objects_list_path", &log_context, list_path_started, result)
     }
 
     fn resolve_authoritative_listed_entry(

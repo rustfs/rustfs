@@ -32,7 +32,7 @@ use url::Host;
 pub(in crate::admin::handlers) struct SaveBucketReplicationRuleV5Handler;
 
 impl PreparedDestination {
-    pub(super) async fn validate_target_change(&mut self, bucket: &str) -> S3Result<()> {
+    pub(super) async fn validate_target_change(&mut self, bucket: &str, admin_ca: Option<String>) -> S3Result<()> {
         let Self::Replace { targets, index } = self else {
             return Ok(());
         };
@@ -51,12 +51,14 @@ impl PreparedDestination {
             return Err(s3_error!(InvalidRequest, "a replication target cannot point to the source bucket"));
         }
         let targets = BucketTargetSys::get();
+        targets.validate_target(bucket, target).await.map_err(|error| match error {
+            crate::admin::storage_api::bucket::target_sys::BucketTargetError::BucketRemoteTargetObjectLockNotEnabled {
+                ..
+            } => super::super::replication::map_bucket_target_error(error),
+            _ => s3_error!(InvalidRequest, "the replication target could not be validated"),
+        })?;
         targets
-            .validate_target(bucket, target)
-            .await
-            .map_err(|_| s3_error!(InvalidRequest, "the replication target could not be validated"))?;
-        targets
-            .bind_replica_repair_endpoint(target)
+            .bind_replica_repair_endpoint_with_ca(target, admin_ca)
             .await
             .map_err(|_| s3_error!(InvalidRequest, "the replication target management endpoint could not be verified"))
     }
@@ -182,7 +184,7 @@ async fn save_rule(
     if let PreparedDestination::Replace { targets, index } = &plan.destination {
         check_target_not_owned_by_site(row.bucket_target_config.as_ref(), &targets.targets[*index]).await?;
     }
-    plan.destination.validate_target_change(bucket).await?;
+    plan.destination.validate_target_change(bucket, None).await?;
 
     authenticate_settings_request(req).await?;
     if caller_digest(req)? != request.caller_digest {
