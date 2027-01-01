@@ -20,7 +20,8 @@ from functional_case_report import generate_report
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rustfs-security-test.yml"
 CASE_ROW = "| IAM-101 | user CRUD lifecycle | PASS |"
-PERFORMANCE_REPORT_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
+PERFORMANCE_REPORT_STEP = "Render performance report"
+PERFORMANCE_UPLOAD_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
 DATA_ORIGIN = "secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || 'http://rustfs-node1:9000'"
 ADMIN_ORIGIN = "secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001'"
 
@@ -590,7 +591,7 @@ class FunctionalWorkflowTests(unittest.TestCase):
             source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text().splitlines()
             steps = named_steps(yaml_block(source, job_id, 2))
             verdict = steps["Enforce suite and report result"]
-            report_name = PERFORMANCE_REPORT_STEP if suite == "performance" else "Generate report"
+            report_name = PERFORMANCE_UPLOAD_STEP if suite == "performance" else "Generate report"
             report_id = next(line.split(": ", 1)[1] for line in steps[report_name] if line.startswith("        id: "))
             self.assertIn("          REPORT_OUTCOME: ${{ steps." + report_id + ".outcome }}", verdict)
             suite_id = "benchmark" if suite == "performance" else "pool_test" if suite == "pool-expand" else "test"
@@ -840,6 +841,7 @@ class FunctionalEvidenceTests(WorkflowSteps, unittest.TestCase):
         self.artifacts = self.directory / f"rustfs-{suite}-314159-2"
         self.env = {
             **os.environ, "GITHUB_ENV": str(self.directory / "github-env"), "RUNNER_TEMP": self.temp.name,
+            "GITHUB_OUTPUT": str(self.directory / "github-output"),
             "GITHUB_STEP_SUMMARY": str(self.directory / "summary.md"), "RUSTFS_NODES": "fixture-node",
             "RUSTFS_NIGHTLY_PACKAGE_URL": "https://example.invalid/package.deb", "CAPTURE_BODY": str(self.directory / "issue.md"),
         }
@@ -847,6 +849,7 @@ class FunctionalEvidenceTests(WorkflowSteps, unittest.TestCase):
             self.env[f"GITHUB_{key.upper()}"] = self.context[f"github.{key}"]
         (self.directory / "scripts").mkdir()
         (self.directory / "scripts/functional_case_report.py").symlink_to(ROOT / "scripts/functional_case_report.py")
+        (self.directory / "scripts/test_report_delivery.py").symlink_to(ROOT / "scripts/test_report_delivery.py")
         fake_bin = self.directory / "bin"
         fake_bin.mkdir()
         (fake_bin / "python3").symlink_to(sys.executable)
@@ -1217,6 +1220,7 @@ emit_step_result() {
         self.assertEqual(Path(self.env["VERSION_FILE"]).read_text(), "fixture-version\n")
         self.assertNotIn("rustfs/dashboard", self.source)
         self.assertIn("repos/rustfs/performance/contents/${REPORT_PATH}", self.source)
+        self.assertIn("scripts/test_report_delivery.py email", self.source)
         old_summary = self.directory / "old-results/summary.md"
         old_summary.parent.mkdir()
         old_summary.write_text("OLD RUN EVIDENCE")
@@ -1248,9 +1252,44 @@ emit_step_result() {
         for value in ("OLD RUN EVIDENCE", "## RustFS version", "rustfs-node", "10.1.2.3", "10.9.8.7", "结果",
                       "fixture-node"):
             self.assertNotIn(value, contents)
+        self.assertFalse(calls.exists())
+        output = Path(self.env["GITHUB_OUTPUT"]).read_text().splitlines()
+        self.context["steps.render_report.outputs.date"] = next(line.split("=", 1)[1] for line in output if line.startswith("date="))
+        upload = self.run_step(PERFORMANCE_UPLOAD_STEP)
+        self.assertEqual(upload.returncode, 0, upload.stderr)
         recorded = calls.read_text()
         self.assertIn("repos/rustfs/performance/contents/reports/", recorded)
         self.assertNotIn("dashboard", recorded)
+
+    def test_performance_email_depends_on_fresh_render_only(self):
+        self.prepare("performance")
+        self.run_step("Initialize functional evidence").check_returncode()
+        self.run_step("Collect RustFS version info").check_returncode()
+        results = Path(self.env["RUSTFS_RESULT_DIR"])
+        results.mkdir()
+        (results / "summary.md").write_text("CURRENT PERFORMANCE RESULTS\n")
+        self.context["env.PF_TESTING_GH_TOKEN"] = ""
+        self.run_step(PERFORMANCE_REPORT_STEP).check_returncode()
+        self.context["steps.render_report.outputs.date"] = "2026-12-31"
+        self.run_step(PERFORMANCE_UPLOAD_STEP).check_returncode()
+        self.context["env.PF_TESTING_GH_TOKEN"] = "fixture"
+        (self.directory / "bin/gh").write_text("#!/bin/sh\nexit 3\n")
+        self.assertNotEqual(self.run_step(PERFORMANCE_UPLOAD_STEP).returncode, 0)
+        mail = self.steps["Email performance report"]
+        self.assertIn("        if: ${{ !cancelled() && steps.render_report.outcome == 'success' }}", mail)
+        self.assertIn("        continue-on-error: true", mail)
+        for key in ("vars.TEST_REPORT_EMAIL_RECIPIENTS", "secrets.TEST_REPORT_EMAIL_FROM",
+                    "secrets.TEST_REPORT_SMTP_HOST", "secrets.TEST_REPORT_SMTP_PORT",
+                    "secrets.TEST_REPORT_SMTP_USERNAME", "secrets.TEST_REPORT_SMTP_PASSWORD"):
+            self.context[key] = "fixture"
+        stub = self.directory / "scripts/test_report_delivery.py"
+        stub.unlink()
+        stub.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert sys.argv[1] == 'email'\n"
+            "assert 'CURRENT PERFORMANCE RESULTS' in Path(sys.argv[sys.argv.index('--report-file')+1]).read_text()\n"
+        )
+        self.run_step("Email performance report").check_returncode()
 
     def test_performance_version_collection_reads_the_installed_binary(self):
         self.prepare("performance")

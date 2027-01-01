@@ -21,8 +21,8 @@ use crate::admin::handlers::{
     diagnostics::speed_v5 as speeds,
     ilm_transition::reconcile_v5 as transitions,
     object_data_cache::flush_v5 as flushes,
-    object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
-    pool_actions_v5 as reloads, quota_migration_v5 as quotas,
+    object_deletion_v5 as deletions, object_transfer_v5 as transfers, object_upload as uploads,
+    on_demand_migration as migrations, pool_actions_v5 as reloads, quota_migration_v5 as quotas,
     rebalance::start_v5 as rebalances,
     replication::legacy_repair as legacy,
     scanner::reset_v5 as resets,
@@ -118,6 +118,7 @@ enum Family {
     Quota,
     Deletion,
     Transfer,
+    Upload,
     Provision,
     Rebalance,
     TransitionState,
@@ -153,6 +154,7 @@ impl Family {
         match self {
             Self::DeleteServiceAccounts | Self::DeleteUsers | Self::ReplaceBindings => self.batch_kind().map(batch::Kind::target),
             Self::IamImport => Some("iamImports"),
+            Self::Upload => Some("objectUploads"),
             Self::Import => Some("bucketMetadataImports"),
             Self::CacheFlush => Some("objectDataCache"),
             Self::SpeedTest => Some("speedTests"),
@@ -215,6 +217,7 @@ fn receipt_families(cursor: Option<&ListCursor>, target: Option<&str>) -> impl I
             Family::Quota,
             Family::Deletion,
             Family::Transfer,
+            Family::Upload,
             Family::Provision,
             Family::Rebalance,
             Family::TransitionState,
@@ -513,6 +516,13 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = networks::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(id) = name
+            .strip_prefix("object-upload-")
+            .and_then(crate::admin::handlers::upload_v5::canonical_id)
+        {
+            let operation = uploads::visible(&req, &store, id, None).await?.ok_or_else(not_found)?;
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = transfers::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -659,6 +669,7 @@ impl Operation for ListOperationsV5Handler {
                     | "diagnosticReports"
                     | "profiles"
                     | "objectDataCache"
+                    | "objectUploads"
                     | "speedTests"
                     | "rebalance"
                     | "tiers"
@@ -678,7 +689,10 @@ impl Operation for ListOperationsV5Handler {
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
-        let principal_batch = matches!(standalone, Some("users" | "serviceAccounts" | "policyBindings" | "iamImports"));
+        let principal_batch = matches!(
+            standalone,
+            Some("users" | "serviceAccounts" | "policyBindings" | "iamImports" | "objectUploads")
+        );
         let group_owner = if principal_batch || (bucket.is_none() && standalone.is_none()) {
             match batch::owner(&req).await {
                 Ok(owner) => Some(owner),
@@ -724,7 +738,7 @@ impl Operation for ListOperationsV5Handler {
             {
                 continue;
             }
-            let Some(owner) = (if family.batch_kind().is_some() || family == Family::IamImport {
+            let Some(owner) = (if family.batch_kind().is_some() || matches!(family, Family::IamImport | Family::Upload) {
                 group_owner
             } else {
                 Some(caller_digest)
@@ -771,6 +785,7 @@ impl Operation for ListOperationsV5Handler {
                     Family::SpeedTest => speeds::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Upload => uploads::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Backfill => migrations::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Provision | Family::Resume => {
@@ -823,6 +838,7 @@ impl Operation for ListOperationsV5Handler {
                         Family::SpeedTest => speeds::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Upload => uploads::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Backfill => migrations::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Provision | Family::Resume => {
@@ -970,6 +986,7 @@ mod tests {
             (Family::SiteRepair, "siteReplication/repairStatus", "siteReplication"),
             (Family::Replication, "buckets/source/replication", "buckets/source/replication"),
             (Family::Backfill, "buckets/source/backfill", "buckets/source/backfill"),
+            (Family::Upload, "objectUploads/id", "objectUploads"),
             (Family::Deletion, "buckets/source", "buckets/source"),
         ] {
             let operation = json!({"metadata": {"target": resource}});

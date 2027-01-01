@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
-};
+use crate::admin::handlers::operation_claims_v5::read_bounded_operation_record;
+use crate::storage::storage_api::contract::object::HTTPPreconditions;
 use rustfs_s3_types::s3_error;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -96,24 +95,13 @@ impl Record {
         if store.id.is_nil() {
             return Err(unavailable());
         }
-        let (data, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &path(store.id, id),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &path(store.id, id), MAX_RECORD_BYTES, unavailable, |record: &Self| {
+            if record.version != 1 || record.deployment != store.id || record.id != id {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(result) => result,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let record: Self = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-        if record.version != 1 || record.deployment != store.id || record.id != id {
-            return Err(unavailable());
-        }
-        let etag = info.etag.filter(|value| !value.is_empty()).ok_or_else(unavailable)?;
-        Ok(Some((record, etag)))
     }
 
     pub(super) async fn admit(&self, store: &Arc<ECStore>, lock: &WriteCommitGuard) -> S3Result<String> {

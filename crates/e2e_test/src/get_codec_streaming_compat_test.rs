@@ -52,6 +52,8 @@
 //!   * Missing object: a GET for an absent key is compared across both phases
 //!     to prove the error semantics (HTTP status + S3 error code) are identical
 //!     — the codec env must not perturb the NoSuchKey negative path.
+//!   * On EC 2+2 a separate auto-rollout GET checks that explicit lockstep
+//!     rejects an unverified first stripe before returning any object bytes.
 //!
 //! Topology: single-node 4-disk EC set via the in-process `DiskFaultHarness`
 //! (see `chaos.rs`), run twice: EC 2+2 (the default; 1 MiB blocks split into
@@ -71,7 +73,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::error::Error;
-    use tokio::time::{Duration, sleep};
+    use tokio::time::{Duration, sleep, timeout};
     use tracing::info;
 
     type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -319,6 +321,78 @@ mod tests {
     #[tokio::test]
     async fn codec_streaming_matches_legacy_duplex_with_padded_shards() -> TestResult {
         assert_codec_streaming_matches_legacy(&EC_3_1).await
+    }
+
+    async fn assert_lockstep_rejects_unverified_first_stripe(harness: &mut DiskFaultHarness) -> TestResult {
+        use std::io::{Read, Seek, Write};
+
+        harness.kill_server();
+        let log = format!("{}/codec-lockstep.log", harness.env.temp_dir);
+        harness.env.capture_log_path = Some(log.clone());
+        harness.set_env("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", "auto");
+        harness.set_env("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", "true");
+        harness.set_env("RUSTFS_SHARD_INTEGRITY_WRITE", "false");
+        harness.set_env("RUSTFS_OBJECT_DATA_CACHE_ENABLE", "false");
+        harness.restart_server().await?;
+
+        let client = harness.env.create_s3_client();
+        let key = "lockstep-64mib";
+        let data = payload(64 * MIB, 7);
+        put_plain(&client, key, &data).await?;
+        let healthy = client.get_object().bucket(BUCKET).key(key).send().await?;
+        assert_eq!(healthy.content_length(), Some(64 * 1024 * 1024));
+        assert!(healthy.body.collect().await?.into_bytes().as_ref() == data);
+
+        // Preserve shard lengths and successful opens. Damage the first frame
+        // on one data shard and one parity shard, using their actual placement.
+        let mut damaged = Vec::new();
+        for disk in 0..4 {
+            let dir = harness.disk_path(disk).join(BUCKET).join(key);
+            let meta = rustfs_filemeta::FileMeta::load(&std::fs::read(dir.join("xl.meta"))?)?;
+            let fi = meta.into_fileinfo(BUCKET, key, "", true, false, true)?;
+            assert_eq!((fi.erasure.data_blocks, fi.erasure.parity_blocks), (2, 2));
+            assert_eq!(fi.parts.len(), 1);
+            assert!(fi.parts[0].integrity.is_none());
+            if matches!(fi.erasure.index, 1 | 3) {
+                let path = dir
+                    .join(fi.data_dir.ok_or("missing shard directory")?.to_string())
+                    .join("part.1");
+                let mut file = std::fs::File::options().read(true).write(true).open(path)?;
+                let mut first = [0];
+                file.read_exact(&mut first)?;
+                file.rewind()?;
+                file.write_all(&[first[0] ^ 1])?;
+                damaged.push(fi.erasure.index);
+            }
+        }
+        damaged.sort_unstable();
+        assert_eq!(damaged, [1, 3]);
+
+        // The server may abort before the SDK receives headers. Require its
+        // specific rejection as well, so a transport failure cannot pass.
+        timeout(Duration::from_secs(90), async {
+            if let Ok(mut response) = client.get_object().bucket(BUCKET).key(key).send().await {
+                assert!(
+                    matches!(response.body.next().await, Some(Err(_))),
+                    "lockstep GET must fail before the first object byte"
+                );
+            }
+        })
+        .await?;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                for line in std::fs::read_to_string(&log)?.lines().filter(|line| line.contains(key)) {
+                    assert!(!line.contains(DUPLEX_MARKER), "auto GET fell back to legacy duplex");
+                    if line.contains("insufficient source shards") {
+                        return Ok::<_, std::io::Error>(());
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| "missing lockstep reconstruction failure in server log")??;
+        Ok(())
     }
 
     async fn assert_codec_streaming_matches_legacy(topology: &Topology) -> TestResult {
@@ -588,6 +662,9 @@ mod tests {
         // Best-effort cleanup of the capture logs.
         let _ = std::fs::remove_file(&base_log);
         let _ = std::fs::remove_file(&codec_log);
+        if topology.data_blocks == 2 {
+            assert_lockstep_rejects_unverified_first_stripe(&mut harness).await?;
+        }
         harness.finish_live_removable_test()?;
         Ok(())
     }

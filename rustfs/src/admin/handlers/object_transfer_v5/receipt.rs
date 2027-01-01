@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, write_operation_record,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
+    write_operation_record,
 };
-use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_config::com};
 use base64_simd::URL_SAFE_NO_PAD;
 use time::format_description::well_known::Rfc3339;
 
@@ -18,9 +18,7 @@ pub(super) struct Key {
     pub(super) id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/{METHOD}/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, METHOD);
 
 impl Key {
     pub(super) fn new(req: &AdminRequest, store: &ECStore, id: Uuid) -> S3Result<Self> {
@@ -34,30 +32,13 @@ impl Key {
         })
     }
 
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
-    }
-
     pub(super) fn lock(self) -> String {
         format!("{}:attempt", self.path())
     }
 
     pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
-        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
-        .await
-        {
-            Ok(values) => values,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let row: Receipt = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        row.validate(self)?;
-        Ok(Some((row, info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?)))
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |row: &Receipt| row.validate(self))
+            .await
     }
 }
 
@@ -103,15 +84,76 @@ mod digest {
 mod stored_plan {
     use super::*;
 
+    // Preserve legacy records byte-for-byte. Only the new bound form needs
+    // compact fields to keep two maximal keys and all conditions below 4 KiB.
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Bound(
+            (String, String, Option<String>),
+            (String, String),
+            Mode,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        Legacy(Plan),
+    }
+
     pub(super) fn serialize<S: serde::Serializer>(plan: &Plan, serializer: S) -> Result<S::Ok, S::Error> {
         let mut encoded = plan.clone();
         encoded.source.object = URL_SAFE_NO_PAD.encode_to_string(&plan.source.object);
         encoded.destination.object = URL_SAFE_NO_PAD.encode_to_string(&plan.destination.object);
-        encoded.serialize(serializer)
+        if encoded.source_revision.is_none() && encoded.destination_bucket_etag.is_none() {
+            return encoded.serialize(serializer);
+        }
+        Stored::Bound(
+            (encoded.source.bucket, encoded.source.object, encoded.source.version_id),
+            (encoded.destination.bucket, encoded.destination.object),
+            encoded.mode,
+            encoded
+                .expected_source_content_etag
+                .map(|tag| URL_SAFE_NO_PAD.encode_to_string(tag)),
+            encoded.source_revision,
+            encoded.destination_bucket_etag,
+        )
+        .serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Plan, D::Error> {
-        let mut plan = Plan::deserialize(decoder)?;
+        let mut plan = match Stored::deserialize(decoder)? {
+            Stored::Legacy(plan) => plan,
+            Stored::Bound(
+                (bucket, object, version_id),
+                (target_bucket, target),
+                mode,
+                etag,
+                source_revision,
+                destination_bucket_etag,
+            ) => Plan {
+                source: ObjectRef {
+                    bucket,
+                    object,
+                    version_id,
+                },
+                destination: ObjectRef {
+                    bucket: target_bucket,
+                    object: target,
+                    version_id: None,
+                },
+                mode,
+                expected_source_content_etag: etag
+                    .map(|value| -> Result<String, D::Error> {
+                        let bytes = URL_SAFE_NO_PAD
+                            .decode_to_vec(value.as_bytes())
+                            .map_err(serde::de::Error::custom)?;
+                        String::from_utf8(bytes).map_err(serde::de::Error::custom)
+                    })
+                    .transpose()?,
+                source_revision,
+                destination_bucket_etag,
+            },
+        };
         for item in [&mut plan.source, &mut plan.destination] {
             let bytes = URL_SAFE_NO_PAD
                 .decode_to_vec(item.object.as_bytes())
@@ -176,11 +218,7 @@ impl Receipt {
         if guard.is_lock_lost() || store.id != self.key.deployment {
             return Err(unavailable());
         }
-        let conditions = HTTPPreconditions {
-            if_none_match: revision.is_none().then(|| "*".to_owned()),
-            if_match: revision,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(revision);
         write_operation_record(store.clone(), &self.key.path(), self, conditions)
             .await
             .map_err(|_| unavailable())?;
@@ -295,14 +333,4 @@ pub(in crate::admin::handlers) async fn visible(
         return Ok(None);
     }
     row.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }

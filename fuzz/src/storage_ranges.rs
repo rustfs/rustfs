@@ -26,7 +26,7 @@ use std::ops::Range;
 
 const MAX_PARTS: usize = 8;
 const MAX_OBJECT_BYTES: usize = 2048;
-const ERASURE_LAYOUTS: [(usize, usize); 5] = [(1, 0), (2, 1), (3, 3), (4, 2), (12, 4)];
+const ERASURE_LAYOUTS: [(usize, usize); 6] = [(1, 0), (2, 1), (3, 3), (4, 2), (12, 4), (2, 2)];
 
 fn assert_part_range(file: &FileInfo, locations: &[(usize, usize)], range: HTTPRangeSpec, expected: Range<usize>) {
     let (start, len) = range.get_offset_length(file.size).expect("nonempty satisfiable range");
@@ -243,7 +243,8 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
         let (written, error) = erasure
             .decode(&mut output, readers(&shards, missing, position), offset, length, payload.len())
             .await;
-        if requires_surplus && missing & data_mask != 0 && missing.count_ones() == parity_count {
+        let short_of_surplus = requires_surplus && missing & data_mask != 0 && missing.count_ones() == parity_count;
+        if short_of_surplus {
             assert_eq!(error.expect("reconstruction needs a surplus source").kind(), io::ErrorKind::InvalidData);
             assert_eq!(written, 0);
             assert!(output.is_empty());
@@ -297,27 +298,54 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
         // decode engine whose code matches the format (the rustfs engine
         // implements only the modern code), including layouts whose shards
         // carry padding.
+        // Replay an older, locally valid frame at the same coding index.
+        // The parity streams stop after stripe 1, leaving only the part digest.
+        let stale = if parity_shards > 0 && payload.len() >= 2 * block_size {
+            let frame = block_positions[1];
+            let mut second = shards[0].to_vec();
+            if second[..frame] == second[frame..2 * frame] {
+                None
+            } else {
+                second.copy_within(..frame, frame);
+                let mut late = shards.clone();
+                late[0] = Bytes::from(second);
+                for parity in &mut late[data_shards..] {
+                    parity.truncate(frame);
+                }
+                Some(late)
+            }
+        } else {
+            None
+        };
+        let digest = rustfs_utils::hash::FastMd5::digest(payload);
         let engines: &[bool] = if legacy { &[false] } else { &[false, true] };
         for &rustfs_engine in engines {
             for single_inflight in [true, false] {
+                output.clear();
                 let object = fuzz_read_object_with_codec_streaming(
                     readers(&shards, missing, 0),
                     erasure.clone(),
                     payload.len(),
                     rustfs_engine,
                     single_inflight,
+                    None,
+                    &mut output,
                 )
                 .await;
-                match object {
-                    Ok(object) => assert_eq!(
-                        object, payload,
-                        "codec-streaming GET differs from original object bytes: layout={layout}, legacy={legacy}, \
-                         missing={missing:#018b}, rustfs_engine={rustfs_engine}, single_inflight={single_inflight}"
-                    ),
-                    Err(error) => panic!(
-                        "recoverable codec-streaming GET failed: layout={layout}, legacy={legacy}, missing={missing:#018b}, \
-                         rustfs_engine={rustfs_engine}, single_inflight={single_inflight}, {error:?}"
-                    ),
+                if short_of_surplus {
+                    assert_eq!(object.expect_err("missing verification source").kind(), io::ErrorKind::InvalidData);
+                    assert!(output.is_empty());
+                } else {
+                    assert_eq!(object.expect("recoverable codec GET"), payload.len());
+                    assert_eq!(output, payload, "layout={layout}, missing={missing:#018b}, rustfs_engine={rustfs_engine}, single_inflight={single_inflight}");
+                }
+                if let Some(stale) = &stale {
+                    output.clear();
+                    let error = fuzz_read_object_with_codec_streaming(
+                        readers(stale, 0, 0), erasure.clone(), payload.len(), rustfs_engine, single_inflight, Some(digest), &mut output,
+                    ).await.expect_err("stale frame reached a successful EOF");
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert!(output.len() < payload.len());
                 }
             }
         }

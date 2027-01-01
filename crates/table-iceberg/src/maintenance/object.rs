@@ -269,6 +269,76 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
 }
 
+fn start_maintenance_job(
+    job: &mut TableMetadataMaintenanceJob,
+    worker_id: Option<String>,
+    started_at: String,
+    effective: &TableMaintenanceEffectiveConfig,
+) {
+    job.status = TableMetadataMaintenanceJobStatus::Running;
+    job.failure_reason = None;
+    job.config_source = effective.source;
+    job.worker_id = worker_id;
+    job.lease_id = Uuid::new_v4().to_string();
+    job.attempt = 1;
+    job.max_retry_attempts = effective.config.max_retry_attempts;
+    job.next_retry_after = None;
+    job.quarantine_enabled = effective.config.quarantine_enabled;
+    job.quarantine_retention_seconds = effective.config.quarantine_retention_seconds;
+    job.heartbeat_at = Some(started_at.clone());
+    job.started_at = Some(started_at);
+    job.finished_at = None;
+}
+
+fn fail_maintenance_job(
+    report: &mut TableMetadataMaintenanceReport,
+    config: &TableMaintenanceConfig,
+    error: impl std::fmt::Display,
+) {
+    let finished_at = OffsetDateTime::now_utc();
+    let before_status = Some(report.job.status.clone());
+    let before_quarantined_object_count = Some(report.job.quarantined_object_count);
+    let reason = error.to_string();
+    report.job.status = TableMetadataMaintenanceJobStatus::Failed;
+    report.job.failure_reason = Some(reason.clone());
+    apply_maintenance_retry_after(&mut report.job, config, finished_at);
+    report.job.finished_at = Some(maintenance_timestamp(finished_at));
+    refresh_table_maintenance_report_recommended_actions(report);
+    push_table_maintenance_audit_event(
+        report,
+        finished_at,
+        TableMaintenanceAuditActor::Worker,
+        TableMaintenanceAuditAction::WorkerFailed,
+        Some(reason),
+        before_status,
+        before_quarantined_object_count,
+    );
+}
+
+fn complete_maintenance_job(report: &mut TableMetadataMaintenanceReport, operation: TableMetadataMaintenanceOperation) {
+    let finished_at = OffsetDateTime::now_utc();
+    let (before_status, before_count) = match operation {
+        TableMetadataMaintenanceOperation::DryRun => {
+            let previous = (report.job.status.clone(), report.job.quarantined_object_count);
+            report.job.status = TableMetadataMaintenanceJobStatus::Successful;
+            previous
+        }
+        // Deletion already updated the report. Its audit event starts from the running job.
+        TableMetadataMaintenanceOperation::Delete => (TableMetadataMaintenanceJobStatus::Running, 0),
+    };
+    report.job.finished_at = Some(maintenance_timestamp(finished_at));
+    refresh_table_maintenance_report_recommended_actions(report);
+    push_table_maintenance_audit_event(
+        report,
+        finished_at,
+        TableMaintenanceAuditActor::Worker,
+        TableMaintenanceAuditAction::WorkerSucceeded,
+        None,
+        Some(before_status),
+        Some(before_count),
+    );
+}
+
 impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTableCatalogStore<B> {
     fn plan_table_snapshot_expiration<'a>(
         &'a self,
@@ -930,19 +1000,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             } else {
                 TableMetadataMaintenanceOperation::DryRun
             };
-            report.job.status = TableMetadataMaintenanceJobStatus::Running;
-            report.job.failure_reason = None;
-            report.job.config_source = effective.source;
-            report.job.worker_id = worker_id;
-            report.job.lease_id = Uuid::new_v4().to_string();
-            report.job.attempt = 1;
-            report.job.max_retry_attempts = effective.config.max_retry_attempts;
-            report.job.next_retry_after = None;
-            report.job.quarantine_enabled = effective.config.quarantine_enabled;
-            report.job.quarantine_retention_seconds = effective.config.quarantine_retention_seconds;
-            report.job.heartbeat_at = Some(started_at.clone());
-            report.job.started_at = Some(started_at);
-            report.job.finished_at = None;
+            start_maintenance_job(&mut report.job, worker_id, started_at, &effective);
             refresh_table_maintenance_report_recommended_actions(&mut report);
             push_table_maintenance_audit_event(
                 &mut report,
@@ -973,23 +1031,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let mut report = report;
             let delete = report.job.operation == TableMetadataMaintenanceOperation::Delete;
             if delete && !effective.config.delete_enabled {
-                let finished_at = OffsetDateTime::now_utc();
-                let before_status = Some(report.job.status.clone());
-                let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-                report.job.status = TableMetadataMaintenanceJobStatus::Failed;
-                report.job.failure_reason = Some(TABLE_MAINTENANCE_DELETE_DISABLED_REASON.to_string());
-                apply_maintenance_retry_after(&mut report.job, &effective.config, finished_at);
-                report.job.finished_at = Some(maintenance_timestamp(finished_at));
-                refresh_table_maintenance_report_recommended_actions(&mut report);
-                push_table_maintenance_audit_event(
-                    &mut report,
-                    finished_at,
-                    TableMaintenanceAuditActor::Worker,
-                    TableMaintenanceAuditAction::WorkerFailed,
-                    Some(TABLE_MAINTENANCE_DELETE_DISABLED_REASON.to_string()),
-                    before_status,
-                    before_quarantined_object_count,
-                );
+                fail_maintenance_job(&mut report, &effective.config, TABLE_MAINTENANCE_DELETE_DISABLED_REASON);
                 self.put_table_metadata_maintenance_report_unfenced(&report).await?;
                 return Ok(report);
             }
@@ -1008,62 +1050,18 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 {
                     Ok(report) => report,
                     Err(err) => {
-                        let finished_at = OffsetDateTime::now_utc();
                         let mut failed = running_report;
-                        let before_status = Some(failed.job.status.clone());
-                        let before_quarantined_object_count = Some(failed.job.quarantined_object_count);
-                        let reason = err.to_string();
-                        failed.job.status = TableMetadataMaintenanceJobStatus::Failed;
-                        failed.job.failure_reason = Some(reason.clone());
-                        apply_maintenance_retry_after(&mut failed.job, &effective.config, finished_at);
-                        failed.job.finished_at = Some(maintenance_timestamp(finished_at));
-                        refresh_table_maintenance_report_recommended_actions(&mut failed);
-                        push_table_maintenance_audit_event(
-                            &mut failed,
-                            finished_at,
-                            TableMaintenanceAuditActor::Worker,
-                            TableMaintenanceAuditAction::WorkerFailed,
-                            Some(reason),
-                            before_status,
-                            before_quarantined_object_count,
-                        );
+                        fail_maintenance_job(&mut failed, &effective.config, &err);
                         self.put_table_metadata_maintenance_report_unfenced(&failed).await?;
                         return Err(err);
                     }
                 };
-                let finished_at = OffsetDateTime::now_utc();
-                let before_status = Some(TableMetadataMaintenanceJobStatus::Running);
-                let before_quarantined_object_count = Some(0);
-                deleted.job.finished_at = Some(maintenance_timestamp(finished_at));
-                refresh_table_maintenance_report_recommended_actions(&mut deleted);
-                push_table_maintenance_audit_event(
-                    &mut deleted,
-                    finished_at,
-                    TableMaintenanceAuditActor::Worker,
-                    TableMaintenanceAuditAction::WorkerSucceeded,
-                    None,
-                    before_status,
-                    before_quarantined_object_count,
-                );
+                complete_maintenance_job(&mut deleted, TableMetadataMaintenanceOperation::Delete);
                 self.put_table_metadata_maintenance_report_unfenced(&deleted).await?;
                 return Ok(deleted);
             }
 
-            let finished_at = OffsetDateTime::now_utc();
-            let before_status = Some(report.job.status.clone());
-            let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-            report.job.status = TableMetadataMaintenanceJobStatus::Successful;
-            report.job.finished_at = Some(maintenance_timestamp(finished_at));
-            refresh_table_maintenance_report_recommended_actions(&mut report);
-            push_table_maintenance_audit_event(
-                &mut report,
-                finished_at,
-                TableMaintenanceAuditActor::Worker,
-                TableMaintenanceAuditAction::WorkerSucceeded,
-                None,
-                before_status,
-                before_quarantined_object_count,
-            );
+            complete_maintenance_job(&mut report, TableMetadataMaintenanceOperation::DryRun);
             self.put_table_metadata_maintenance_report_unfenced(&report).await?;
             Ok(report)
         })
@@ -1081,23 +1079,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
         Box::pin(async move {
             let mut report = report;
             if delete && !effective.config.delete_enabled {
-                let finished_at = OffsetDateTime::now_utc();
-                let before_status = Some(report.job.status.clone());
-                let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-                report.job.status = TableMetadataMaintenanceJobStatus::Failed;
-                report.job.failure_reason = Some(TABLE_MAINTENANCE_DELETE_DISABLED_REASON.to_string());
-                apply_maintenance_retry_after(&mut report.job, &effective.config, finished_at);
-                report.job.finished_at = Some(maintenance_timestamp(finished_at));
-                refresh_table_maintenance_report_recommended_actions(&mut report);
-                push_table_maintenance_audit_event(
-                    &mut report,
-                    finished_at,
-                    TableMaintenanceAuditActor::Worker,
-                    TableMaintenanceAuditAction::WorkerFailed,
-                    Some(TABLE_MAINTENANCE_DELETE_DISABLED_REASON.to_string()),
-                    before_status,
-                    before_quarantined_object_count,
-                );
+                fail_maintenance_job(&mut report, &effective.config, TABLE_MAINTENANCE_DELETE_DISABLED_REASON);
                 self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
                     .await?;
                 return Ok(report);
@@ -1111,25 +1093,8 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 {
                     Ok(report) => report,
                     Err(err) => {
-                        let finished_at = OffsetDateTime::now_utc();
                         let mut failed = running_report;
-                        let before_status = Some(failed.job.status.clone());
-                        let before_quarantined_object_count = Some(failed.job.quarantined_object_count);
-                        let reason = err.to_string();
-                        failed.job.status = TableMetadataMaintenanceJobStatus::Failed;
-                        failed.job.failure_reason = Some(reason.clone());
-                        apply_maintenance_retry_after(&mut failed.job, &effective.config, finished_at);
-                        failed.job.finished_at = Some(maintenance_timestamp(finished_at));
-                        refresh_table_maintenance_report_recommended_actions(&mut failed);
-                        push_table_maintenance_audit_event(
-                            &mut failed,
-                            finished_at,
-                            TableMaintenanceAuditActor::Worker,
-                            TableMaintenanceAuditAction::WorkerFailed,
-                            Some(reason),
-                            before_status,
-                            before_quarantined_object_count,
-                        );
+                        fail_maintenance_job(&mut failed, &effective.config, &err);
                         self.put_table_metadata_maintenance_report_for_entry_with_publication(&failed, entry, publication)
                             .await?;
                         return Err(err);
@@ -1141,40 +1106,13 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                     deleted.cleanup_object_candidate_locations = running_report.cleanup_object_candidate_locations;
                     deleted.deletable_object_locations = running_report.deletable_object_locations;
                 }
-                let finished_at = OffsetDateTime::now_utc();
-                let before_status = Some(TableMetadataMaintenanceJobStatus::Running);
-                let before_quarantined_object_count = Some(0);
-                deleted.job.finished_at = Some(maintenance_timestamp(finished_at));
-                refresh_table_maintenance_report_recommended_actions(&mut deleted);
-                push_table_maintenance_audit_event(
-                    &mut deleted,
-                    finished_at,
-                    TableMaintenanceAuditActor::Worker,
-                    TableMaintenanceAuditAction::WorkerSucceeded,
-                    None,
-                    before_status,
-                    before_quarantined_object_count,
-                );
+                complete_maintenance_job(&mut deleted, TableMetadataMaintenanceOperation::Delete);
                 self.put_table_metadata_maintenance_report_for_entry_with_publication(&deleted, entry, publication)
                     .await?;
                 return Ok(deleted);
             }
 
-            let finished_at = OffsetDateTime::now_utc();
-            let before_status = Some(report.job.status.clone());
-            let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-            report.job.status = TableMetadataMaintenanceJobStatus::Successful;
-            report.job.finished_at = Some(maintenance_timestamp(finished_at));
-            refresh_table_maintenance_report_recommended_actions(&mut report);
-            push_table_maintenance_audit_event(
-                &mut report,
-                finished_at,
-                TableMaintenanceAuditActor::Worker,
-                TableMaintenanceAuditAction::WorkerSucceeded,
-                None,
-                before_status,
-                before_quarantined_object_count,
-            );
+            complete_maintenance_job(&mut report, TableMetadataMaintenanceOperation::DryRun);
             self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
                 .await?;
             Ok(report)
@@ -1982,19 +1920,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                         TableMetadataMaintenanceOperation::DryRun
                     };
                 }
-                report.job.status = TableMetadataMaintenanceJobStatus::Running;
-                report.job.failure_reason = None;
-                report.job.config_source = effective.source;
-                report.job.worker_id = Some(worker_id);
-                report.job.lease_id = Uuid::new_v4().to_string();
-                report.job.attempt = 1;
-                report.job.max_retry_attempts = effective.config.max_retry_attempts;
-                report.job.next_retry_after = None;
-                report.job.quarantine_enabled = effective.config.quarantine_enabled;
-                report.job.quarantine_retention_seconds = effective.config.quarantine_retention_seconds;
-                report.job.heartbeat_at = Some(started_at.clone());
-                report.job.started_at = Some(started_at);
-                report.job.finished_at = None;
+                start_maintenance_job(&mut report.job, Some(worker_id), started_at, &effective);
                 refresh_table_maintenance_report_recommended_actions(&mut report);
                 push_table_maintenance_audit_event(
                     &mut report,

@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::storage::storage_api::{
-    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
-};
+use crate::admin::handlers::operation_claims_v5::{read_bounded_operation_record, record_write_preconditions};
 use rustfs_s3_types::s3_error;
 
 // The raw key ID can occupy 2048 bytes before JSON escaping. Never persist
@@ -37,22 +35,7 @@ impl Attempt {
         if self.deployment.is_nil() || store.id != self.deployment {
             return Err(unavailable());
         }
-        let (data, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_BYTES,
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let row: Record = serde_json::from_slice(&data).map_err(|_| unavailable())?;
-        row.validate(self)?;
-        let etag = info.etag.filter(|v| !v.is_empty()).ok_or_else(unavailable)?;
-        Ok(Some((row, etag)))
+        read_bounded_operation_record(store, &self.path(), MAX_BYTES, unavailable, |row: &Record| row.validate(self)).await
     }
 }
 
@@ -127,11 +110,7 @@ impl Record {
         {
             return Err(unavailable());
         }
-        let conditions = HTTPPreconditions {
-            if_none_match: etag.is_none().then(|| "*".to_owned()),
-            if_match: etag,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(etag);
         write_bounded_operation_record(store.clone(), &self.attempt.path(), self, conditions, MAX_BYTES)
             .await
             .map_err(|_| unavailable())?;

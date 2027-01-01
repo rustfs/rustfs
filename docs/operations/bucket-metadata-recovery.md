@@ -1,8 +1,8 @@
 # Bucket metadata diagnostics and recovery
 
-`GET /rustfs/admin/v3/export-bucket-metadata` exports the supported bucket configurations as a backup. If any selected configuration is unreadable or changes between validation and export, the request fails instead of returning an archive with missing settings. Serialization and archive-writing failures also fail the request. The optional `bucket` query selects one bucket; omitting it selects all buckets.
+`rc admin bucket-metadata export local --file bucket-meta.zip` exports the supported bucket configurations as a backup. If any selected configuration is unreadable or changes between validation and export, the request fails instead of returning an archive with missing settings. Serialization and archive-writing failures also fail the request. Use `--bucket` to limit the export to the selected buckets. Omitting it selects all buckets.
 
-To collect a shareable support artifact that identifies the failures without carrying parser detail, use the same authenticated endpoint with `?diagnostic=true`. This requires the existing `ExportBucketMetadataAction` permission. A successful response has:
+If a historical support bundle was collected in diagnostic mode, identify it before attempting any restore. The following markers distinguish that older diagnostic format from a V5 backup.
 
 - Filename `bucket-meta-diagnostic.zip` and header `x-rustfs-bucket-metadata-export: diagnostic`.
 - Readable entries under `_diagnostic/<bucket>/<config>`; target credentials remain redacted.
@@ -18,12 +18,10 @@ RustFS currently accepts the documented `{"targets": [...]}` object format. It c
 
 1. Inspect the diagnostic manifest to identify affected buckets. Preserve a separate backup of the original source configuration and any credentials needed for recovery.
 2. Prepare a ZIP containing `<bucket>/bucket-targets.json` with a valid RustFS replacement, whose top-level shape is `{"targets": [...]}`. Supply the intended target settings and credentials; exported credentials are redacted. Use `{"targets": []}` only when intentionally clearing all targets, and reconcile any replication rules that reference removed targets.
-3. Submit the ZIP to the existing authenticated `PUT /rustfs/admin/v3/import-bucket-metadata` endpoint with `ImportBucketMetadataAction` permission. Import accepts only an empty `bucket=` query selector (sent by whole-cluster `mc admin cluster bucket import` clients); a non-empty `bucket=<name>`, duplicate selectors, and any other query parameters are rejected before mutation, so the archive must contain only the buckets to restore. Import validates the replacement and persists it against the bucket incarnation; it does not need to parse the old target payload successfully.
+3. Validate the reviewed ZIP with `rc admin bucket-metadata import local --file reviewed.zip --conflict fail --dry-run` under an identity with import permission. Stop on unreadable input, missing credentials or unexpected conflicts. Review the plan and choose the conflict policy explicitly before committing an approved import. Revalidate if the source archive or destination changes.
 4. Verify target listing and the intended replication configuration. Retry the ordinary metadata export and confirm it succeeds.
 
-Alternatively, use `PUT /rustfs/admin/v3/set-remote-target?bucket=<bucket>&replace-unreadable=true` with a complete target-create payload, including the endpoint, target bucket, target type, and credentials. This mode cannot be combined with `update=true`. Both `update` and `replace-unreadable` accept only a single `true` or `false` value; duplicate parameters and other values are rejected before any configuration write.
-
-RustFS validates the replacement target, then reads and updates the latest persisted target set under the bucket metadata transaction lock. The flag authorizes discarding that set only if it is still unreadable at this point. A readable set, including a repair already committed by another node, is preserved and merged using the ordinary target-create identity and conflict checks. Success is returned after persistence, and an actual discard is audited after the commit. Without this opt-in, target writes retain the unreadable-configuration refusal.
+For a legacy recovery record, `replace-unreadable` identified an explicit replacement of an unreadable target set. Do not treat an ordinary V5 replication-target update as consent to discard that configuration. Preserve a trusted copy of the original and verify the replacement in isolation before applying it.
 
 Do not submit the diagnostic archive itself to the import endpoint. Copy only reviewed replacement entries into an ordinary import archive.
 
@@ -31,11 +29,7 @@ Do not submit the diagnostic archive itself to the import endpoint. Copy only re
 
 Removing bucket directories directly from storage disks bypasses bucket deletion, including its lifecycle fences and durable incarnation-retirement record. S3 `DeleteBucket` does not repair this state. If an old incarnation sidecar remains while the bucket is absent by quorum, ordinary `CreateBucket` refuses to create a replacement until an administrator reconciles the orphan.
 
-After confirming that the bucket's data was intentionally removed, call the authenticated `POST /rustfs/admin/v3/recover-orphaned-bucket/{bucket}` endpoint with the dedicated `RecoverOrphanedBucketAction` permission and a JSON body:
-
-```json
-{"expectedIncarnationId":"<non-nil bucket incarnation UUID>"}
-```
+After independently confirming that the bucket data was intentionally removed, use the V5 orphaned-bucket recovery operation with the dedicated `RecoverOrphanedBucketAction` permission. The operation requires the exact prior identity as `expectedIncarnationId`. A bucket name alone is insufficient.
 
 Supply the exact old incarnation UUID from the bucket incarnation sidecar or a trusted metadata backup. The operation checks every configured disk in every pool. A remaining volume, offline disk, unreadable retirement metadata, missing identity, or identity mismatch stops recovery. Once all disks confirm absence, RustFS publishes durable retirement evidence before cleaning usage state, bucket metadata, table-catalog metadata, and deleted-bucket markers. Repeating the request after an interrupted cleanup is safe when the same identity is supplied.
 

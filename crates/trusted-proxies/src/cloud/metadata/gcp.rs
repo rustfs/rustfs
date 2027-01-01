@@ -392,25 +392,7 @@ impl GcpMetadataFetcher {
             "2c0f:fb50::/32",
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "public_ip_ranges",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default GCP ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "gcp", operation = "public_ip_ranges", label = "GCP")
     }
 
     /// Returns a set of default GCP VPC ranges as a fallback.
@@ -422,24 +404,6 @@ impl GcpMetadataFetcher {
             "100.64.0.0/10",  // GCP reserved range
         ];
 
-        let networks: Result<Vec<_>, _> = ranges.into_iter().map(ipnetwork::IpNetwork::from_str).collect();
-
-        match networks {
-            Ok(networks) => {
-                debug!(
-                    event = "trusted_proxies.cloud_metadata",
-                    component = "trusted_proxies",
-                    subsystem = "gcp_metadata",
-                    provider = "gcp",
-                    operation = "network_cidrs",
-                    result = "fallback",
-                    source = "default_ranges",
-                    range_count = networks.len(),
-                    "trusted proxy cloud metadata fallback applied"
-                );
-                Ok(networks)
-            }
-            Err(e) => Err(AppError::cloud(format!("Failed to parse default GCP network ranges: {}", e))),
-        }
+        parse_default_ranges!(ranges, provider = "gcp", operation = "network_cidrs", label = "GCP network")
     }
 }

@@ -67,24 +67,18 @@ impl Served for dto::ListObjectsV2 {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_list_objects_v2(context.as_deref(), &target, request.into_input()).await;
-            }
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::list_objects_v2(&bound, request.into_input()).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_list_objects_v2(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_list_objects_v2(context.as_deref(), &target, request.into_input()).await;
+        }
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::list_objects_v2(&bound, request.into_input()).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_list_objects_v2(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::ListObjects {
@@ -96,21 +90,15 @@ impl Served for dto::ListObjects {
         )
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-                return bucket_engine::list_objects(&bound, request.into_input()).await;
-            }
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_list_objects(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::list_objects(&bound, request.into_input()).await;
+        }
+        let output = DefaultBucketUsecase::with_context(context)
+            .execute_list_objects(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::ListObjectVersions {
@@ -122,23 +110,17 @@ impl Served for dto::ListObjectVersions {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let headers = listing_deployment_headers(envelope.headers(), || {
-                context.as_ref().and_then(|context| context.deployment_id().get())
-            })?;
-            let (output, positions) = DefaultBucketUsecase::with_context(context)
-                .execute_ordered_list_object_versions(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output)
-                .with_extra_headers(headers)
-                .with_delete_marker_positions(positions))
-        })
-    }
+    execute!(context, envelope, request, {
+        let headers = listing_deployment_headers(envelope.headers(), || {
+            context.as_ref().and_then(|context| context.deployment_id().get())
+        })?;
+        let (output, positions) = DefaultBucketUsecase::with_context(context)
+            .execute_ordered_list_object_versions(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output)
+            .with_extra_headers(headers)
+            .with_delete_marker_positions(positions))
+    });
 }
 
 pub(super) use rustfs_site_replication::admin_endpoint::EXPECTED_DEPLOYMENT_ID;
@@ -183,22 +165,15 @@ impl Served for dto::ListMultipartUploads {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_list_multipart_uploads(context.as_deref(), &target, request.into_input())
-                    .await;
-            }
-            let output = DefaultMultipartUsecase::with_context(context)
-                .execute_list_multipart_uploads(envelope, request.into_input())
-                .await?;
-            Ok(Resp::new(output))
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_list_multipart_uploads(context.as_deref(), &target, request.into_input()).await;
+        }
+        let output = DefaultMultipartUsecase::with_context(context)
+            .execute_list_multipart_uploads(envelope, request.into_input())
+            .await?;
+        Ok(Resp::new(output))
+    });
 }
 
 impl Served for dto::ListParts {
@@ -212,31 +187,25 @@ impl Served for dto::ListParts {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_list_parts(context.as_deref(), &target, input).await;
-            }
-            let fields = ListPartsFields {
-                target: ListPartsTarget::Gateway {
-                    bucket: input.bucket,
-                    key: input.key,
-                    upload_id: input.upload_id,
-                },
-                part_number_marker: input.part_number_marker,
-                max_parts: input.max_parts,
-            };
-            let page = DefaultMultipartUsecase::with_context(context)
-                .execute_list_parts(envelope, fields)
-                .await?;
-            Ok(Resp::new(list_parts_output(page)?))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_list_parts(context.as_deref(), &target, input).await;
+        }
+        let fields = ListPartsFields {
+            target: ListPartsTarget::Gateway {
+                bucket: input.bucket,
+                key: input.key,
+                upload_id: input.upload_id,
+            },
+            part_number_marker: input.part_number_marker,
+            max_parts: input.max_parts,
+        };
+        let page = DefaultMultipartUsecase::with_context(context)
+            .execute_list_parts(envelope, fields)
+            .await?;
+        Ok(Resp::new(list_parts_output(page)?))
+    });
 }
 
 fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
@@ -326,18 +295,12 @@ impl Served for dto::GetPart {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let answered = DefaultMultipartUsecase::with_context(context)
-                .execute_get_part(envelope, request.into_input())
-                .await?;
-            Ok(resp::<Self>(answered))
-        })
-    }
+    execute!(context, envelope, request, {
+        let answered = DefaultMultipartUsecase::with_context(context)
+            .execute_get_part(envelope, request.into_input())
+            .await?;
+        Ok(resp::<Self>(answered))
+    });
 }
 
 impl Served for dto::CreateMultipartUpload {
@@ -363,62 +326,56 @@ impl Served for dto::CreateMultipartUpload {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
-                return super::s3_express::execute_create_multipart_upload(
-                    context.as_deref(),
-                    envelope,
-                    &target,
-                    request.into_input(),
-                )
-                .await;
-            }
-            let version = request_version_id(&envelope);
-            let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
-            let input = request.into_input();
-            let fields = CreateMultipartUploadFields {
-                bucket: input.bucket.as_str().to_owned(),
-                key: input.key.as_str().to_owned(),
-                metadata: Some(input.metadata.into_iter().collect()),
-                tagging: input.tagging,
-                storage_class: input.storage_class.map(|value| value.as_str().to_owned()),
-                server_side_encryption: input.server_side_encryption.map(|value| value.as_str().to_owned()),
-                sse_customer_algorithm: input.sse_customer_algorithm,
-                sse_customer_key: input.sse_customer_key.map(|value| value.expose_secret().to_owned()),
-                sse_customer_key_md5: input.sse_customer_key_md5,
-                ssekms_key_id: input.ssekms_key_id,
-                bucket_key_enabled: input.bucket_key_enabled,
-                object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
-                object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),
-                object_lock_retain_until_date: retain_until_with_offset(
-                    input.object_lock_retain_until_date.as_ref(),
-                    retain_until_offset,
-                )?,
-            };
-            let output = DefaultMultipartUsecase::with_context(context)
-                .execute_create_multipart_upload(envelope, fields, version)
-                .await?;
-            let response = Resp::new(dto::CreateMultipartUploadOutput {
-                bucket: input.bucket,
-                key: input.key,
-                upload_id: output.upload_id,
-                version_id: output.version_id,
-                server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
-                sse_customer_algorithm: output.sse_customer_algorithm,
-                sse_customer_key_md5: output.sse_customer_key_md5,
-                ssekms_key_id: output.ssekms_key_id,
-                checksum_algorithm: output.checksum_algorithm.map(dto::ChecksumAlgorithm::custom),
-                checksum_type: output.checksum_type.map(dto::ChecksumType::custom),
-                ..Default::default()
-            });
-            Ok(response.with_extra_headers(output.response_headers))
-        })
-    }
+    execute!(context, envelope, request, {
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+            return super::s3_express::execute_create_multipart_upload(
+                context.as_deref(),
+                envelope,
+                &target,
+                request.into_input(),
+            )
+            .await;
+        }
+        let version = request_version_id(&envelope);
+        let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+        let input = request.into_input();
+        let fields = CreateMultipartUploadFields {
+            bucket: input.bucket.as_str().to_owned(),
+            key: input.key.as_str().to_owned(),
+            metadata: Some(input.metadata.into_iter().collect()),
+            tagging: input.tagging,
+            storage_class: input.storage_class.map(|value| value.as_str().to_owned()),
+            server_side_encryption: input.server_side_encryption.map(|value| value.as_str().to_owned()),
+            sse_customer_algorithm: input.sse_customer_algorithm,
+            sse_customer_key: input.sse_customer_key.map(|value| value.expose_secret().to_owned()),
+            sse_customer_key_md5: input.sse_customer_key_md5,
+            ssekms_key_id: input.ssekms_key_id,
+            bucket_key_enabled: input.bucket_key_enabled,
+            object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
+            object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),
+            object_lock_retain_until_date: retain_until_with_offset(
+                input.object_lock_retain_until_date.as_ref(),
+                retain_until_offset,
+            )?,
+        };
+        let output = DefaultMultipartUsecase::with_context(context)
+            .execute_create_multipart_upload(envelope, fields, version)
+            .await?;
+        let response = Resp::new(dto::CreateMultipartUploadOutput {
+            bucket: input.bucket,
+            key: input.key,
+            upload_id: output.upload_id,
+            version_id: output.version_id,
+            server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+            sse_customer_algorithm: output.sse_customer_algorithm,
+            sse_customer_key_md5: output.sse_customer_key_md5,
+            ssekms_key_id: output.ssekms_key_id,
+            checksum_algorithm: output.checksum_algorithm.map(dto::ChecksumAlgorithm::custom),
+            checksum_type: output.checksum_type.map(dto::ChecksumType::custom),
+            ..Default::default()
+        });
+        Ok(response.with_extra_headers(output.response_headers))
+    });
 }
 
 impl Served for dto::AbortMultipartUpload {
@@ -432,27 +389,21 @@ impl Served for dto::AbortMultipartUpload {
         })
     }
 
-    fn execute(
-        context: Option<Arc<AppContext>>,
-        envelope: RequestEnvelope,
-        request: Req<Self>,
-    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
-        Box::pin(async move {
-            let input = request.into_input();
-            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
-                return super::s3_express::execute_abort_multipart_upload(context.as_deref(), &target, input).await;
-            }
-            let target = reject_abort_capabilities(&envelope).map(|()| AbortMultipartUploadTarget::Gateway {
-                bucket: input.bucket,
-                key: input.key,
-                upload_id: input.upload_id,
-            });
-            DefaultMultipartUsecase::with_context(context)
-                .execute_abort_multipart_upload(envelope, target)
-                .await?;
-            Ok(Resp::new(dto::AbortMultipartUploadOutput::default()))
-        })
-    }
+    execute!(context, envelope, request, {
+        let input = request.into_input();
+        if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+            return super::s3_express::execute_abort_multipart_upload(context.as_deref(), &target, input).await;
+        }
+        let target = reject_abort_capabilities(&envelope).map(|()| AbortMultipartUploadTarget::Gateway {
+            bucket: input.bucket,
+            key: input.key,
+            upload_id: input.upload_id,
+        });
+        DefaultMultipartUsecase::with_context(context)
+            .execute_abort_multipart_upload(envelope, target)
+            .await?;
+        Ok(Resp::new(dto::AbortMultipartUploadOutput::default()))
+    });
 }
 
 /// The server context a generation guard is read through; the gateway envelope always has one.

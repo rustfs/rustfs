@@ -102,8 +102,8 @@ async fn real_catalog_backend_preserves_native_shared_guard_identity_rejections(
         Err(error) => error,
         Ok(_) => panic!("native backend must reject the mismatched identity"),
     };
-    assert!(matches!(&direct_error, TableCatalogStoreError::Internal(message)
-        if message.contains("validate managed bucket identity") && message.contains("bucket identity changed")));
+    assert!(matches!(&direct_error, TableCatalogStoreError::Conflict(message)
+        if message == "managed bucket identity changed"));
     let backend = RealCatalogBackend::new(native.clone());
     let wrapped_error = match backend
         .reuse_bucket_lifecycle_read(&changed_incarnation, fixture.guard.clone())

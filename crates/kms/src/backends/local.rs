@@ -26,7 +26,7 @@ use crate::encryption::{
     generate_key_material,
 };
 use crate::error::{KmsError, Result};
-use crate::persisted_observability::{BoundedUnknownFieldName, UnknownFieldSummary};
+use crate::persisted_observability::UnknownFieldSummary;
 use crate::types::*;
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
@@ -37,11 +37,9 @@ use async_trait::async_trait;
 use base64_simd::STANDARD as BASE64;
 use jiff::ZonedDateTime;
 use rand::RngExt;
-use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -617,183 +615,26 @@ pub(crate) fn stored_master_key_format_version(record: &[u8]) -> serde_json::Res
     Ok(serde_json::from_slice::<FormatProbe>(record)?.format_version)
 }
 
-impl<'de> Deserialize<'de> for StoredMasterKey {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        enum Field {
-            FormatVersion,
-            KeyId,
-            Version,
-            Algorithm,
-            Usage,
-            Status,
-            Description,
-            Metadata,
-            CreatedAt,
-            RotatedAt,
-            CreatedBy,
-            DeletionDate,
-            EncryptedKeyMaterial,
-            Nonce,
-            AtRestProtection,
-            Unknown(BoundedUnknownFieldName),
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("a Local KMS key record field name")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match value {
-                            "format_version" => Field::FormatVersion,
-                            "key_id" => Field::KeyId,
-                            "version" => Field::Version,
-                            "algorithm" => Field::Algorithm,
-                            "usage" => Field::Usage,
-                            "status" => Field::Status,
-                            "description" => Field::Description,
-                            "metadata" => Field::Metadata,
-                            "created_at" => Field::CreatedAt,
-                            "rotated_at" => Field::RotatedAt,
-                            "created_by" => Field::CreatedBy,
-                            "deletion_date" => Field::DeletionDate,
-                            "encrypted_key_material" => Field::EncryptedKeyMaterial,
-                            "nonce" => Field::Nonce,
-                            "at_rest_protection" => Field::AtRestProtection,
-                            _ => Field::Unknown(BoundedUnknownFieldName::new(value)),
-                        })
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        #[derive(Deserialize)]
-        struct ZonedValue(#[serde(with = "crate::time_serde::zoned")] ZonedDateTime);
-
-        #[derive(Deserialize)]
-        struct OptionalZonedValue(#[serde(with = "crate::time_serde::option_zoned")] Option<ZonedDateTime>);
-
-        struct StoredMasterKeyVisitor;
-
-        impl<'de> Visitor<'de> for StoredMasterKeyVisitor {
-            type Value = StoredMasterKey;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a Local KMS key record")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                macro_rules! read_field {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                let mut format_version = None;
-                let mut key_id = None;
-                let mut version = None;
-                let mut algorithm = None;
-                let mut usage = None;
-                let mut status = None;
-                let mut description = None;
-                let mut metadata = None;
-                let mut created_at: Option<ZonedValue> = None;
-                let mut rotated_at: Option<OptionalZonedValue> = None;
-                let mut created_by = None;
-                let mut deletion_date: Option<OptionalZonedValue> = None;
-                let mut encrypted_key_material = None;
-                let mut nonce = None;
-                let mut at_rest_protection = None;
-                let mut unknown_fields = UnknownFieldSummary::default();
-
-                while let Some(field) = map.next_key()? {
-                    match field {
-                        Field::FormatVersion => read_field!(format_version, "format_version"),
-                        Field::KeyId => read_field!(key_id, "key_id"),
-                        Field::Version => read_field!(version, "version"),
-                        Field::Algorithm => read_field!(algorithm, "algorithm"),
-                        Field::Usage => read_field!(usage, "usage"),
-                        Field::Status => read_field!(status, "status"),
-                        Field::Description => read_field!(description, "description"),
-                        Field::Metadata => read_field!(metadata, "metadata"),
-                        Field::CreatedAt => read_field!(created_at, "created_at"),
-                        Field::RotatedAt => read_field!(rotated_at, "rotated_at"),
-                        Field::CreatedBy => read_field!(created_by, "created_by"),
-                        Field::DeletionDate => read_field!(deletion_date, "deletion_date"),
-                        Field::EncryptedKeyMaterial => read_field!(encrypted_key_material, "encrypted_key_material"),
-                        Field::Nonce => read_field!(nonce, "nonce"),
-                        Field::AtRestProtection => read_field!(at_rest_protection, "at_rest_protection"),
-                        Field::Unknown(field) => {
-                            let _: IgnoredAny = map.next_value()?;
-                            unknown_fields.observe(field);
-                        }
-                    }
-                }
-
-                let key = StoredMasterKey {
-                    format_version: format_version.unwrap_or_else(default_stored_master_key_format_version),
-                    key_id: key_id.ok_or_else(|| de::Error::missing_field("key_id"))?,
-                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
-                    algorithm: algorithm.ok_or_else(|| de::Error::missing_field("algorithm"))?,
-                    usage: usage.ok_or_else(|| de::Error::missing_field("usage"))?,
-                    status: status.ok_or_else(|| de::Error::missing_field("status"))?,
-                    description: description.unwrap_or(None),
-                    metadata: metadata.ok_or_else(|| de::Error::missing_field("metadata"))?,
-                    created_at: created_at.ok_or_else(|| de::Error::missing_field("created_at"))?.0,
-                    rotated_at: rotated_at.map(|value: OptionalZonedValue| value.0).unwrap_or(None),
-                    created_by: created_by.unwrap_or(None),
-                    deletion_date: deletion_date.map(|value: OptionalZonedValue| value.0).unwrap_or(None),
-                    encrypted_key_material: encrypted_key_material
-                        .ok_or_else(|| de::Error::missing_field("encrypted_key_material"))?,
-                    nonce: nonce.ok_or_else(|| de::Error::missing_field("nonce"))?,
-                    at_rest_protection: at_rest_protection.unwrap_or_default(),
-                };
-                unknown_fields.record_for_local_key();
-                Ok(key)
-            }
-        }
-
-        const FIELDS: &[&str] = &[
-            "format_version",
-            "key_id",
-            "version",
-            "algorithm",
-            "usage",
-            "status",
-            "description",
-            "metadata",
-            "created_at",
-            "rotated_at",
-            "created_by",
-            "deletion_date",
-            "encrypted_key_material",
-            "nonce",
-            "at_rest_protection",
-        ];
-        deserializer.deserialize_struct("StoredMasterKey", FIELDS, StoredMasterKeyVisitor)
+crate::persisted_record::deserialize_record! {
+    StoredMasterKey,
+    "a Local KMS key record",
+    "a Local KMS key record field name",
+    record_for_local_key {
+        FormatVersion => format_version = default_stored_master_key_format_version(),
+        KeyId => key_id,
+        Version => version,
+        Algorithm => algorithm,
+        Usage => usage,
+        Status => status,
+        Description => description = None,
+        Metadata => metadata,
+        CreatedAt => created_at via crate::time_serde::ZonedValue,
+        RotatedAt => rotated_at via crate::time_serde::OptionalZonedValue = None,
+        CreatedBy => created_by = None,
+        DeletionDate => deletion_date via crate::time_serde::OptionalZonedValue = None,
+        EncryptedKeyMaterial => encrypted_key_material,
+        Nonce => nonce,
+        AtRestProtection => at_rest_protection = Default::default(),
     }
 }
 

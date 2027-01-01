@@ -450,13 +450,13 @@ impl PreparedUserChange<'_> {
         self.commit_inner(changed, None).await
     }
 
-    /// Delete the verified, unbound identity with an extra site state fence.
+    /// Commit a status change or delete an unbound user under the site lease.
     ///
     /// # Errors
-    /// Rejects status changes, loss of ownership or an unconfirmed deletion.
+    /// Rejects loss of ownership or an unconfirmed identity revision.
     pub async fn commit_fenced(self, changed: &mut bool, site: &WriteCommitGuard) -> Result<Option<[u8; 16]>> {
         *changed = false;
-        if !matches!(self.change, UserChange::Delete) {
+        if site.is_lock_lost() || site.lock_lost_signal().is_none() {
             return Err(Error::IAMActionNotAllowed);
         }
         self.commit_inner(changed, Some(site)).await
@@ -493,11 +493,13 @@ impl PreparedUserChange<'_> {
         }
         self.current.credentials.status = status.to_owned();
         self.current.update_at = Some(OffsetDateTime::now_utc());
-        self.edit.save(&self.current, false).await?;
+        self.edit.save_with_assignments(&self.current, false, site.as_slice()).await?;
         *changed = true;
         cache.add_or_update_user(self.name, &self.current, OffsetDateTime::now_utc());
         let (published, revision) = self.edit.current(self.name).await?;
-        if revision == self.revision || published.credentials.status != status {
+        self.edit.ensure_live()?;
+        if revision == self.revision || published.credentials.status != status || site.is_some_and(WriteCommitGuard::is_lock_lost)
+        {
             return Err(Error::other("unconfirmed user status"));
         }
         Ok(Some(revision))

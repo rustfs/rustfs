@@ -217,13 +217,7 @@ impl ObjectOptions {
                     ));
                 }
                 if guard.is_lock_lost() {
-                    return Err(Error::NamespaceLockQuorumUnavailable {
-                        mode: "put_object_outer_lock",
-                        bucket: bucket.to_owned(),
-                        object: object.to_owned(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(Error::namespace_lock_unavailable("put_object_outer_lock", bucket, object));
                 }
                 borrowed = true;
             }
@@ -258,13 +252,7 @@ impl ObjectOptions {
             };
             if covers_lock {
                 if guard.is_lock_lost() {
-                    return Err(Error::NamespaceLockQuorumUnavailable {
-                        mode: "put_object_metadata_commit",
-                        bucket: bucket.to_owned(),
-                        object: object.to_owned(),
-                        required: 1,
-                        achieved: 0,
-                    });
+                    return Err(Error::namespace_lock_unavailable("put_object_metadata_commit", bucket, object));
                 }
                 return Ok(true);
             }

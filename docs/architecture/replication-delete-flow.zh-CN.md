@@ -146,7 +146,7 @@ flowchart TD
 
 ### 源端暂不可用
 
-这一支针对内存 worker 队列里的删除。拿不到复制锁或读不到源端状态时，worker 不碰目标（`process_replication_operation`）。
+这一支针对内存 worker 队列里的删除。拿不到复制锁或读不到源端状态时，worker 不碰目标（`process_replication_operation_with_retry`）。
 
 - 删除标记先在内存里快速重试几次（`SOURCE_DEFERRED_FAST_RETRY_MAX`、`spawn_fast_delete_retry`），之后写入 `mrf.bin`。
 - 版本删除立即写入 `mrf.bin`，崩溃也不会丢。

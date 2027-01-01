@@ -17,6 +17,7 @@
 //! borrows shared state through [`super::ctx::SetDisksCtx`]; the storage-api
 //! contract impls stay `for SetDisks`, so contract bounds are unchanged.
 
+mod admin_publication;
 pub(crate) mod bitrot_self_verify;
 pub(crate) mod bucket;
 pub(crate) mod delete_recovery;
