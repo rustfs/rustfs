@@ -18,26 +18,23 @@ const SERVER_LABEL: &str = "server";
 const DRIVE_LABEL: &str = "drive";
 
 metric_descriptors! {
-    MetricSubsystem::new("/node");
+    MetricSubsystem::new("/node"), &[SERVER_LABEL, DRIVE_LABEL];
 
     /// Total disk capacity in bytes
     NODE_DISK_TOTAL_BYTES_MD = new_gauge_md(
         "disk_total_bytes",
         "Total disk capacity in bytes",
-        &[SERVER_LABEL, DRIVE_LABEL],
     );
 
     /// Used disk space in bytes
     NODE_DISK_USED_BYTES_MD = new_gauge_md(
         "disk_used_bytes",
         "Used disk space in bytes",
-        &[SERVER_LABEL, DRIVE_LABEL],
     );
 
     /// Free disk space in bytes
     NODE_DISK_FREE_BYTES_MD = new_gauge_md(
         "disk_free_bytes",
         "Free disk space in bytes",
-        &[SERVER_LABEL, DRIVE_LABEL],
     );
 }
