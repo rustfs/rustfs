@@ -11589,8 +11589,9 @@ async fn test_proxied_tag_change_waits_for_a_target_that_goes_offline() -> TestR
     Ok(())
 }
 
-/// A target that closes the connection instead of answering may have applied the tag change. No
-/// other target gets it then, and the client is not told that the object is missing.
+/// A target that closes the connection instead of answering may have applied the tag change, and so
+/// may one whose gateway answers in its place. No other target gets it then, and the client is not
+/// told that the object is missing.
 #[tokio::test]
 async fn test_proxied_tag_change_without_an_answer_reaches_no_other_target() -> TestResult {
     init_logging();
@@ -11599,17 +11600,30 @@ async fn test_proxied_tag_change_without_an_answer_reaches_no_other_target() -> 
     for target in &lab.targets {
         target.seed(TAG_PROXY_PUT_KEY, &version).await?;
         target.seed(TAG_PROXY_DELETE_KEY, &version).await?;
-        for operation in [
-            FakeTargetOperation::PutObjectTagging,
-            FakeTargetOperation::DeleteObjectTagging,
-        ] {
-            target.fake.inject(operation, FakeTargetFault::DisconnectAfterResponse, 100);
-        }
     }
 
-    for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
-        assert_eq!(error.as_deref(), Some("ServiceUnavailable"), "{operation:?}");
-        assert_eq!(lab.targets_asked(operation, key), 1, "{operation:?} must not reach a second target");
+    for fault in [
+        FakeTargetFault::DisconnectAfterResponse,
+        FakeTargetFault::Status(StatusCode::BAD_GATEWAY),
+    ] {
+        for target in &lab.targets {
+            target.fake.clear_faults();
+            target.fake.take_requests();
+            for operation in [
+                FakeTargetOperation::PutObjectTagging,
+                FakeTargetOperation::DeleteObjectTagging,
+            ] {
+                target.fake.inject(operation, fault.clone(), 100);
+            }
+        }
+        for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+            assert_eq!(error.as_deref(), Some("ServiceUnavailable"), "{operation:?} after {fault:?}");
+            assert_eq!(
+                lab.targets_asked(operation, key),
+                1,
+                "{operation:?} must not reach a second target after {fault:?}"
+            );
+        }
     }
     Ok(())
 }
