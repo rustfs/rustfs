@@ -45,7 +45,7 @@ use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
     get_heal_replicate_object_info, owed_replication_arns, persist_pending_replication_status_writeback,
     replicate_delete_attempt, replicate_delete_with_outcome, replicate_object_with_claims, replicate_object_with_outcome,
-    update_resync_status_cas,
+    stored_target_clients, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -617,13 +617,14 @@ pub(super) fn replay_force_delete_intents<S: ReplicationStorage>(storage: &Arc<S
                     );
                 }
             }
+            let clients = stored_target_clients(&entry.bucket, &entry.target_arns).await;
             let mut reachable = Vec::with_capacity(entry.target_arns.len());
             for arn in std::mem::take(&mut entry.target_arns) {
-                match ReplicationTargetStore::remote_target_client(&entry.bucket, &arn).await {
-                    // The targets of a bucket load some time after the start.
+                match clients.get(&arn) {
+                    // The targets of a bucket load some time after the start, and after an edit by another node.
                     None => pending = true,
                     // Its return starts a pass of its own.
-                    Some(client) if ReplicationTargetStore::target_is_offline(&client).await => {}
+                    Some(client) if ReplicationTargetStore::target_is_offline(client).await => {}
                     Some(_) => reachable.push(arn),
                 }
             }

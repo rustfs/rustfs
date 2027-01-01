@@ -30,7 +30,7 @@ use super::replication_logging::{
     EVENT_REPLICATION_FORCE_DELETE_SKIPPED, EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE,
     LOG_SUBSYSTEM_REPLICATION_RESYNC,
 };
-use super::replication_metadata_boundary::ReplicationMetadataStore;
+use super::replication_metadata_boundary::{ReplicationMetadataStore, load_bucket_metadata_parse_with_presence};
 #[cfg(test)]
 use super::replication_msgp_boundary::ReplicationMsgpCodec;
 use super::replication_object_config::{ReplicationConfig, get_replication_config, must_replicate};
@@ -4583,8 +4583,9 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
             let mut all_succeeded = true;
             let mut target_infos = Vec::with_capacity(tgt_arns.len());
 
+            let clients = stored_target_clients(bucket, &tgt_arns).await;
             for arn in tgt_arns {
-                let Some(tgt_client) = ReplicationTargetStore::remote_target_client(bucket, &arn).await else {
+                let Some(tgt_client) = clients.get(&arn).cloned() else {
                     all_succeeded = false;
                     target_infos.push(force_delete_target_info(
                         dobj.op_type,
@@ -4925,6 +4926,50 @@ pub(super) fn owed_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSe
             Ok(None) => Some(HashSet::new()),
             Err(_) => None,
         }
+    })
+}
+
+/// The clients that lead to where the bucket's stored definitions place the
+/// targets `arns`. A forced delete that completes anywhere else is lost: the
+/// target keeps the prefix, and nothing records any more that it owes it.
+///
+/// A node that missed an edit has both the former client and the former
+/// definition, so the definitions come from the store and not from the metadata
+/// cache. A target has no entry when it has no client, when its client leads
+/// elsewhere, or when the definitions cannot be read right now.
+pub(super) fn stored_target_clients<'a>(
+    bucket: &'a str,
+    arns: &'a [String],
+) -> BoxFuture<'a, HashMap<String, Arc<TargetClient>>> {
+    Box::pin(async move {
+        let mut clients = HashMap::new();
+        let Some(store) = runtime_sources::object_store_handle() else {
+            return clients;
+        };
+        let defined = match load_bucket_metadata_parse_with_presence(store, bucket, true).await {
+            Ok((metadata, _)) => metadata.bucket_target_config.unwrap_or_default().targets,
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    reason = "target_definitions_unreadable",
+                    error = %error,
+                    "Skipping replication force-delete"
+                );
+                return clients;
+            }
+        };
+        for target in defined.iter().filter(|target| arns.contains(&target.arn)) {
+            let stored = super::replication_target_boundary::configured_delete_retry_target(target);
+            if let Some(client) = ReplicationTargetStore::remote_target_client(bucket, &target.arn).await
+                && delete_retry_target_matches(&stored, &client)
+            {
+                clients.insert(target.arn.clone(), client);
+            }
+        }
+        clients
     })
 }
 
@@ -10157,6 +10202,37 @@ mod tests {
         ReplicationTargetStore::register_test_target(target).await;
     }
 
+    /// The stored definition that leads to the same place as `client`.
+    fn target_definition(client: &TargetClient) -> BucketTarget {
+        BucketTarget {
+            arn: client.arn.clone(),
+            endpoint: client.endpoint.clone(),
+            target_bucket: client.bucket.clone(),
+            secure: client.secure,
+            deployment_id: client.site_peer_deployment_id.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Store the definitions of `targets` for the bucket `source` and register the targets as the clients of this node.
+    async fn define_test_targets(store: &Arc<ReplicationObjectStore>, targets: &[&Arc<TargetClient>]) {
+        use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
+
+        let definitions = BucketTargets {
+            targets: targets.iter().map(|target| target_definition(target)).collect(),
+        };
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let mut metadata = (*sys.read().await.get("source").await.expect("bucket metadata")).clone();
+        metadata.bucket_targets_config_json = serde_json::to_vec(&definitions).expect("encode the target definitions");
+        set_bucket_metadata_in(&store.ctx, metadata)
+            .await
+            .expect("store the target definitions");
+        // Storing them publishes clients of its own.
+        for target in targets {
+            register_test_target(target).await;
+        }
+    }
+
     const DRIFTED_ASSIGNED_VERSION_ID: &str = "001788697733811332140-fR6j6uXKV-";
     const DRIFTED_ETAG: &str = "9a0364b9e99bb480dd25e1f0284c8555";
 
@@ -13517,7 +13593,7 @@ mod tests {
         });
         let target = test_target_client(endpoint.clone());
         let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
-        register_test_target(&target).await;
+        define_test_targets(&store, &[&target]).await;
 
         for (prefix, op_type, removed) in [
             (
@@ -13558,7 +13634,7 @@ mod tests {
         let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |_| empty_response("204 No Content"));
         let target = test_target_client(endpoint.clone());
         let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
-        register_test_target(&target).await;
+        define_test_targets(&store, &[&target]).await;
 
         let mut untargeted = forced_delete("logs/", ReplicationType::Delete, &target.arn);
         untargeted.delete_object.force_delete_target_arns.clear();
@@ -13580,7 +13656,7 @@ mod tests {
         let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |_| empty_response("204 No Content"));
         let target = test_target_client(endpoint.clone());
         let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
-        register_test_target(&target).await;
+        define_test_targets(&store, &[&target]).await;
 
         for target_arns in [Vec::new(), vec![target.arn.clone()]] {
             let entry = MrfReplicateEntry {
@@ -13728,7 +13804,7 @@ mod tests {
         });
         let target = test_target_client(endpoint.clone());
         let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
-        register_test_target(&target).await;
+        define_test_targets(&store, &[&target]).await;
 
         let operation = Uuid::new_v4();
         let deleted_at = OffsetDateTime::parse("2026-09-06T10:00:01Z", &Rfc3339).expect("time of the deletion");
@@ -13781,8 +13857,7 @@ mod tests {
         let online = test_target_client(endpoint.clone());
         let away = test_target_client(endpoint.clone());
         let (_dirs, store) = install_owed_targets("source", &[&online.arn, &away.arn]).await;
-        register_test_target(&online).await;
-        register_test_target(&away).await;
+        define_test_targets(&store, &[&online, &away]).await;
         ReplicationTargetStore::mark_target_offline_for_test(&away).await;
 
         let operation = Uuid::new_v4();
@@ -13823,6 +13898,100 @@ mod tests {
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("test HTTP server should finish");
         assert_eq!(seen.len(), 1, "only the target that is online is asked, and only once: {seen:?}");
+    }
+
+    /// A node that missed the edit of a target has the former definition and the client for the former address. Another
+    /// store may answer there. A forced delete that it completes is still owed at the new address.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_forced_delete_waits_for_the_client_of_a_target_that_moved() {
+        use super::super::replication_config_store::ReplicationConfigStore;
+        use super::super::replication_filemeta_boundary::MrfOpKind;
+        use super::super::replication_metadata_boundary::bucket_metadata_sys_of;
+        use super::super::replication_pool::{
+            commit_force_delete_intent, persist_force_delete_intent, replay_force_delete_intents,
+        };
+        use super::super::replication_resync_boundary::decode_mrf_file;
+
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            if line.starts_with("GET ") {
+                prefix_listing_response(false, "", &[])
+            } else {
+                empty_response("204 No Content")
+            }
+        });
+        let target = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
+        define_test_targets(&store, &[&target]).await;
+
+        // Another node writes to the store, which changes neither the cached metadata nor the client here.
+        let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let cached = (*sys.read().await.get("source").await.expect("bucket metadata")).clone();
+        let store_definitions = async |definitions: Vec<u8>| {
+            let mut metadata = cached.clone();
+            metadata.bucket_targets_config_json = definitions;
+            Box::pin(metadata.save_with_store(store.clone()))
+                .await
+                .expect("store the target definitions");
+        };
+        let encode = |definition| {
+            serde_json::to_vec(&BucketTargets {
+                targets: vec![definition],
+            })
+            .expect("encode the target definitions")
+        };
+
+        let operation = Uuid::new_v4();
+        let mut delete = forced_delete("logs/", ReplicationType::Delete, &target.arn);
+        delete.delete_object.force_delete_id = Some(operation);
+        let intent = MrfReplicateEntry {
+            bucket: "source".to_owned(),
+            object: "logs/".to_owned(),
+            target_arns: vec![target.arn.clone()],
+            force_delete_id: Some(operation),
+            delete_marker_mtime: Some(1_700_000_000_000_000_000),
+            op: MrfOpKind::Delete,
+            ..Default::default()
+        };
+        persist_force_delete_intent(store.clone(), intent)
+            .await
+            .expect("record the forced delete");
+        commit_force_delete_intent(store.clone(), operation)
+            .await
+            .expect("commit the forced delete");
+        let owed = async || -> Vec<Vec<String>> {
+            let intents = ReplicationConfigStore::read(store.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
+                .await
+                .expect("read the intents");
+            let intents = decode_mrf_file(&intents).expect("decode the intents");
+            intents.into_iter().map(|intent| intent.target_arns).collect()
+        };
+
+        let moved = BucketTarget {
+            endpoint: "http://moved.example:9000".to_owned(),
+            ..target_definition(&target)
+        };
+        for (case, definitions) in [
+            ("moved", encode(moved)),
+            ("not defined", Vec::new()),
+            ("unreadable", b"{not-json".to_vec()),
+        ] {
+            store_definitions(definitions).await;
+            assert!(!replicate_force_delete_to_targets(&delete, store.clone()).await, "{case}");
+            assert!(replay_force_delete_intents(&store).await, "the next pass must come soon: {case}");
+            assert_eq!(owed().await, [[target.arn.clone()]], "{case}");
+        }
+
+        store_definitions(encode(target_definition(&target))).await;
+        assert!(!replay_force_delete_intents(&store).await, "nothing is left for another pass");
+        assert!(owed().await.is_empty());
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert!(
+            seen.len() == 1 && seen[0].starts_with("GET "),
+            "only the last replay reaches the target: {seen:?}"
+        );
     }
 
     fn version_purge_dobj(arn: &str) -> DeletedObjectReplicationInfo {
