@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{LocalMutationTarget, NodeService};
+use super::{LocalMutationTarget, NodeService, parse_bucket_incarnation};
 use crate::storage::directory_publication::DirectoryPublicationSource as _;
 use crate::storage::storage_api::ecstore_disk::{
     DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
@@ -248,6 +248,18 @@ disk_failure_responses! {
     WriteAllResponse {},
     CompareAndUpdateFileResponse { outcome: CompareAndUpdateFileOutcome::CompareAndUpdateFileUnspecified as i32 },
     ReadAllResponse { data: Bytes::new() },
+}
+
+macro_rules! disk_mutation_response {
+    ($response:ident, $result:expr $(,)?) => {
+        match $result {
+            Ok(()) => Response::new($response {
+                success: true,
+                error: None,
+            }),
+            Err(err) => $response::failed(err),
+        }
+    };
 }
 
 fn snapshot_lease_response(result: Result<SnapshotLeaseToken, DiskError>) -> Response<SnapshotLeaseResponse> {
@@ -879,13 +891,10 @@ impl NodeService {
             return Ok(DeleteVolumeResponse::failed(err));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.delete_volume(&request.volume, request.force).await {
-                Ok(_) => Ok(Response::new(DeleteVolumeResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(DeleteVolumeResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                DeleteVolumeResponse,
+                disk.delete_volume(&request.volume, request.force).await
+            ))
         } else {
             Ok(DeleteVolumeResponse::missing_disk())
         }
@@ -1199,10 +1208,7 @@ impl NodeService {
             ));
         }
         let result = if !request.bucket_incarnation_id.is_empty() {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+            let expected = parse_bucket_incarnation(&request.bucket_incarnation_id)?;
             let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                 return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
             };
@@ -1407,10 +1413,7 @@ impl NodeService {
         let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
         if !request.bucket_incarnation_id.is_empty() {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+            let expected = parse_bucket_incarnation(&request.bucket_incarnation_id)?;
             let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                 return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
             };
@@ -1427,10 +1430,7 @@ impl NodeService {
             let result = store
                 .write_local_metadata_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
                 .await;
-            return Ok(Response::new(WriteMetadataResponse {
-                success: result.is_ok(),
-                error: result.err().map(Into::into),
-            }));
+            return Ok(disk_mutation_response!(WriteMetadataResponse, result));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
@@ -1447,13 +1447,10 @@ impl NodeService {
                 request_id.as_deref(),
             )
             .await;
-            match disk.write_metadata("", &request.volume, &request.path, file_info).await {
-                Ok(_) => Ok(Response::new(WriteMetadataResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(WriteMetadataResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                WriteMetadataResponse,
+                disk.write_metadata("", &request.volume, &request.path, file_info).await
+            ))
         } else {
             Ok(WriteMetadataResponse::missing_disk())
         }
@@ -1486,13 +1483,10 @@ impl NodeService {
                 }
             };
 
-            match disk.update_metadata(&request.volume, &request.path, file_info, &opts).await {
-                Ok(_) => Ok(Response::new(UpdateMetadataResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(UpdateMetadataResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                UpdateMetadataResponse,
+                disk.update_metadata(&request.volume, &request.path, file_info, &opts).await
+            ))
         } else {
             Ok(UpdateMetadataResponse::missing_disk())
         }
@@ -1699,13 +1693,10 @@ impl NodeService {
             return Ok(DeletePathsResponse::failed(err));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.delete_paths(&request.volume, &request.paths).await {
-                Ok(_) => Ok(Response::new(DeletePathsResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(DeletePathsResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                DeletePathsResponse,
+                disk.delete_paths(&request.volume, &request.paths).await
+            ))
         } else {
             Ok(DeletePathsResponse::missing_disk())
         }
@@ -1776,13 +1767,7 @@ impl NodeService {
         )?;
         let request = request.into_inner();
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.make_volume(&request.volume).await {
-                Ok(_) => Ok(Response::new(MakeVolumeResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(MakeVolumeResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(MakeVolumeResponse, disk.make_volume(&request.volume).await))
         } else {
             Ok(MakeVolumeResponse::missing_disk())
         }
@@ -1799,13 +1784,10 @@ impl NodeService {
         )?;
         let request = request.into_inner();
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.make_volumes(request.volumes.iter().map(|s| &**s).collect()).await {
-                Ok(_) => Ok(Response::new(MakeVolumesResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(MakeVolumesResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                MakeVolumesResponse,
+                disk.make_volumes(request.volumes.iter().map(|s| &**s).collect()).await
+            ))
         } else {
             Ok(MakeVolumesResponse::missing_disk())
         }
@@ -1889,10 +1871,7 @@ impl NodeService {
         let bucket_incarnation = if request.bucket_incarnation_id.is_empty() {
             None
         } else {
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+            let expected = parse_bucket_incarnation(&request.bucket_incarnation_id)?;
             if !request.scanner_publication_lease_token.is_empty() {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_SERVICE_BEFORE_HANDLER,
@@ -2350,8 +2329,9 @@ impl NodeService {
                 request_id.as_deref(),
             )
             .await;
-            match disk
-                .rename_part(
+            Ok(disk_mutation_response!(
+                RenamePartResponse,
+                disk.rename_part(
                     &request.src_volume,
                     &request.src_path,
                     &request.dst_volume,
@@ -2359,13 +2339,7 @@ impl NodeService {
                     request.meta,
                 )
                 .await
-            {
-                Ok(_) => Ok(Response::new(RenamePartResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(RenamePartResponse::failed(err)),
-            }
+            ))
         } else {
             Ok(RenamePartResponse::missing_disk())
         }
@@ -2382,8 +2356,9 @@ impl NodeService {
         )?;
         let request = request.into_inner();
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk
-                .prepare_part_transaction(
+            Ok(disk_mutation_response!(
+                PreparePartTransactionResponse,
+                disk.prepare_part_transaction(
                     &request.src_volume,
                     &request.src_path,
                     &request.dst_volume,
@@ -2391,13 +2366,7 @@ impl NodeService {
                     request.meta,
                 )
                 .await
-            {
-                Ok(()) => Ok(Response::new(PreparePartTransactionResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(PreparePartTransactionResponse::failed(err)),
-            }
+            ))
         } else {
             Ok(PreparePartTransactionResponse::missing_disk())
         }
@@ -2739,13 +2708,10 @@ impl NodeService {
             } else {
                 PartTransactionAction::Commit
             };
-            match disk.settle_part_transaction(&request.volume, &request.path, action).await {
-                Ok(()) => Ok(Response::new(SettlePartTransactionResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(SettlePartTransactionResponse::failed(err)),
-            }
+            Ok(disk_mutation_response!(
+                SettlePartTransactionResponse,
+                disk.settle_part_transaction(&request.volume, &request.path, action).await
+            ))
         } else {
             Ok(SettlePartTransactionResponse::missing_disk())
         }
@@ -2864,10 +2830,7 @@ impl NodeService {
             if !request.scanner_publication_lease_token.is_empty() {
                 return Err(Status::invalid_argument("heal incarnation and scanner lease cannot be combined"));
             }
-            let expected = Uuid::from_slice(&request.bucket_incarnation_id)
-                .ok()
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| Status::invalid_argument("bucket incarnation must be a non-nil UUID"))?;
+            let expected = parse_bucket_incarnation(&request.bucket_incarnation_id)?;
             let LocalMutationTarget::Ready(store) = self.local_mutation_target() else {
                 return Err(Status::failed_precondition("bucket heal requires a ready storage instance"));
             };
@@ -2884,10 +2847,7 @@ impl NodeService {
             let result = store
                 .delete_local_path_at_incarnation(&request.disk, (&request.volume, &request.path), value, expected)
                 .await;
-            return Ok(Response::new(DeleteResponse {
-                success: result.is_ok(),
-                error: result.err().map(Into::into),
-            }));
+            return Ok(disk_mutation_response!(DeleteResponse, result));
         }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             let options = match serde_json::from_str::<DeleteOptions>(&request.options) {
@@ -2931,8 +2891,9 @@ impl NodeService {
                 request_id.as_deref(),
             )
             .await;
-            match disk
-                .delete_with_scanner_publication_lease_and_guard(
+            Ok(disk_mutation_response!(
+                DeleteResponse,
+                disk.delete_with_scanner_publication_lease_and_guard(
                     &request.volume,
                     &request.path,
                     options,
@@ -2940,13 +2901,7 @@ impl NodeService {
                     scanner_publication_lease_guard,
                 )
                 .await
-            {
-                Ok(_) => Ok(Response::new(DeleteResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => Ok(DeleteResponse::failed(err)),
-            }
+            ))
         } else {
             Ok(DeleteResponse::missing_disk())
         }
@@ -2968,19 +2923,12 @@ impl NodeService {
             data_len,
         );
         if let Some(disk) = self.find_disk(&request.disk).await? {
-            match disk.write_all(&request.volume, &request.path, request.data).await {
-                Ok(_) => Ok(Response::new(WriteAllResponse {
-                    success: true,
-                    error: None,
-                })),
-                Err(err) => {
-                    metrics.record_error_for_operation_and_backend(
-                        INTERNODE_OPERATION_GRPC_WRITE_ALL,
-                        INTERNODE_TRANSPORT_BACKEND_GRPC,
-                    );
-                    Ok(WriteAllResponse::failed(err))
-                }
+            let result = disk.write_all(&request.volume, &request.path, request.data).await;
+            if result.is_err() {
+                metrics
+                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
             }
+            Ok(disk_mutation_response!(WriteAllResponse, result))
         } else {
             metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
             Ok(WriteAllResponse::missing_disk())
@@ -3013,17 +2961,10 @@ impl NodeService {
         let result = target
             .write_local_format_control(&request.disk, &request.path, request.data)
             .await;
-        match result {
-            Ok(()) => Ok(Response::new(WriteAllResponse {
-                success: true,
-                error: None,
-            })),
-            Err(error) => {
-                metrics
-                    .record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
-                Ok(WriteAllResponse::failed(error))
-            }
+        if result.is_err() {
+            metrics.record_error_for_operation_and_backend(INTERNODE_OPERATION_GRPC_WRITE_ALL, INTERNODE_TRANSPORT_BACKEND_GRPC);
         }
+        Ok(disk_mutation_response!(WriteAllResponse, result))
     }
 
     pub(super) async fn handle_compare_and_update_file(
