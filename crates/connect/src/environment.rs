@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::{Uuid, Variant, Version};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::encoding::{hex_lower, is_lower_hex};
 use super::{DeviceIdentity, inventory::InventorySnapshot};
 
 pub const ENVIRONMENT_CAPABILITY: &str = "inventory.environment@1";
@@ -285,8 +286,8 @@ pub fn sign_environment_inventory(
         || !request
             .device_name
             .starts_with(&(request.cluster_name.clone() + "/clusterDevices/"))
-        || !lower_hex(&request.source_commit, 40)
-        || !lower_hex(&request.executable_sha256, 64)
+        || !is_lower_hex(&request.source_commit, 40)
+        || !is_lower_hex(&request.executable_sha256, 64)
         || !version(&request.rustfs_version)
         || request.build_features.len() > 64
         || !request.build_features.iter().all(|feature| build_feature(feature))
@@ -446,10 +447,6 @@ fn timestamp(unix: i64) -> Result<String, EnvironmentError> {
 fn uuid7(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|u| u.get_version() == Some(Version::SortRand) && u.get_variant() == Variant::RFC4122)
 }
-fn lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn version(value: &str) -> bool {
     if value.is_empty()
         || value.len() > 64
@@ -477,16 +474,6 @@ fn build_feature(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
 }
-fn hex_lower(bytes: &[u8]) -> String {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(H[(b >> 4) as usize] as char);
-        out.push(H[(b & 15) as usize] as char);
-    }
-    out
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvironmentSource {
     Filesystem,
