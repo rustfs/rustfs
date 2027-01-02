@@ -6,6 +6,7 @@
 
 use super::{PAGE_NODE_BUDGET, QUERY_TIMEOUT, Route, Target};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::pagination_v5::FilteredPageQuery as Query;
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body},
     bucket_settings_v5::present_value,
@@ -177,14 +178,6 @@ pub(super) fn valid_page(page: &MrfRevisionPage, after: Option<Uuid>, limit: usi
         previous = Some(row.id);
     }
     page.next_cursor.is_none() || (!page.rows.is_empty() && page.next_cursor == previous)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
 }
 
 fn filter_state(expression: &str) -> S3Result<String> {

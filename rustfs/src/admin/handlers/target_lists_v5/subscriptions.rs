@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::pagination_v5::FilteredPageQuery as Query;
 use crate::admin::handlers::{
     admin_v5::single_node_deployment,
     bucket_notifications_v5::revision,
@@ -38,14 +39,6 @@ pub(in crate::admin::handlers) struct ListTargetSubscriptionsV5Handler;
 
 const MAX_BUCKETS_PER_PAGE: usize = 50;
 const GET_RULES: S3Action = S3Action::GetBucketNotificationAction;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 #[derive(Serialize)]
 enum Filter {

@@ -7,7 +7,7 @@ use super::{
     admin_v5::{read_json_body, read_json_body_with_validated_query},
     mutation_receipt_v5::{Admission, Request},
     operation_claims_v5::credential_digest,
-    pagination_v5::{PageScope, page_size, parse_query},
+    pagination_v5::{FilteredPageQuery as ListQuery, PageQuery as EventsQuery, PageScope, page_size, parse_query},
     plugin_delegation::{authorized_owner, owner, response, storage_error},
     plugin_delegations_v5::{VersionedObject, named_fields, now, present_string, valid_delegation_id},
 };
@@ -67,21 +67,6 @@ struct Replay {
 struct Cancel {
     #[serde(default, deserialize_with = "present_string")]
     request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ListQuery {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct EventsQuery {
-    page_size: Option<String>,
-    page_token: Option<String>,
 }
 
 fn parse_id(raw: &str) -> S3Result<Uuid> {

@@ -6,7 +6,7 @@
 use super::admin_v5::read_json_body_with_validated_query;
 use super::mutation_receipt_v5::{Admission, Request};
 use super::mutation_v5::present_request_id;
-use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use super::pagination_v5::{FilteredPageQuery as ListQuery, PageScope, invalid_page_token, page_size, parse_query};
 use super::pool_inventory_v5::{Inventory, inventory};
 use super::recovery_identity;
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
@@ -39,14 +39,6 @@ pub(super) struct ListDeleteResiduesV5Handler;
 pub(super) struct InspectDeleteResidueV5Handler;
 pub(super) struct GetDeleteResidueV5Handler;
 pub(super) struct DiscardDeleteResidueV5Handler;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ListQuery {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

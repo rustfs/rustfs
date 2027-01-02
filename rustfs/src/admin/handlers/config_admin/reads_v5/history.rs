@@ -6,7 +6,7 @@
 use super::super::{history_restore_id_from_name, parse_config_directives};
 use super::{authorize, defaults, invalid, selector, unavailable};
 use crate::admin::handlers::{
-    pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
+    pagination_v5::{FilteredPageQuery as Query, PageScope, invalid_page_token, page_size, parse_query},
     upload_v5::canonical_id,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -31,14 +31,6 @@ pub(in crate::admin::handlers) struct ListConfigRevisionsV5Handler;
 // Bound each history read, allowing both display and recovery data, escaped
 // values and the encrypted envelope around them.
 const MAX_SNAPSHOT: usize = 8 * MAX_ADMIN_REQUEST_BODY_SIZE;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 #[derive(Deserialize, Serialize)]
 struct Cursor {
