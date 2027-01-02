@@ -10,6 +10,9 @@ const LOG_COMPONENT_TABLE_CATALOG: &str = "table_catalog";
 const LOG_SUBSYSTEM_PUBLICATION: &str = "publication";
 const EVENT_TABLE_METADATA_DELETE: &str = "table_metadata_delete";
 
+mod purge;
+pub(crate) use purge::purge_table_in_store;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TableMetadataMaintenanceRequest {
@@ -1317,6 +1320,7 @@ where
         )
         .map_err(|_| S3Error::from(ApiError::invalid_request("table property values must be strings")))?;
         let mut entry = crate::table_catalog::TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: None,
             vector_maintenance_binding: None,

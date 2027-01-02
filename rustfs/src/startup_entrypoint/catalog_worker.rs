@@ -500,6 +500,7 @@ impl Session {
         TableEntry {
             vector_index_definition: None,
             vector_maintenance_binding: None,
+            purge: None,
             vector_head_binding: None,
             version: 2,
             table_bucket: self.bucket().into(),

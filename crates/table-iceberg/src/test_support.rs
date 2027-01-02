@@ -934,6 +934,7 @@ impl IcebergCatalogCommit for NoopTableCatalogStore {
         let table = TableEntry {
             vector_maintenance_binding: None,
             vector_index_definition: None,
+            purge: None,
             vector_head_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: request.table_bucket,

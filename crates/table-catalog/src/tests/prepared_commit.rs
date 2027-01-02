@@ -155,6 +155,7 @@ async fn prepared_fixture() -> PreparedFixture {
         updated_at: None,
         vector_maintenance_binding: None,
         vector_index_definition: None,
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &initial, &initial_descriptor).unwrap()),
     };
     store.create_table(entry.clone()).await.unwrap();
@@ -3303,6 +3304,7 @@ pub(crate) async fn build_native_vector_index_fixture(
             effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
             tags: BTreeMap::new(),
         }),
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &metadata, &descriptor).unwrap()),
     };
     let store = ObjectTableCatalogStore::for_vector_scope(

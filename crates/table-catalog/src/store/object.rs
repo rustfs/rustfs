@@ -2893,7 +2893,7 @@ where
             else {
                 return Ok(false);
             };
-            if table.state != TableCatalogEntryState::Active {
+            if !table.reserves_warehouse() {
                 return Ok(false);
             }
             let current_prefix = table_warehouse_object_prefix(&table)?;
@@ -3009,7 +3009,7 @@ where
                 )
                 .await?
             {
-                if existing.state != TableCatalogEntryState::Active {
+                if !existing.reserves_warehouse() {
                     continue;
                 }
                 if existing.table_id == candidate.table_id {
@@ -3183,7 +3183,7 @@ where
                     .fail_closed_for_broken_warehouse_index(index_object, &index, "referenced table entry is missing")
                     .await;
             };
-            if table.state != TableCatalogEntryState::Active {
+            if !table.reserves_warehouse() {
                 if repair_index {
                     self.delete_stale_table_warehouse_index(index_object, &index, "referenced table is inactive")
                         .await?;
@@ -3551,7 +3551,7 @@ where
                 )
                 .await?
             {
-                if table.state != TableCatalogEntryState::Active {
+                if !table.reserves_warehouse() {
                     continue;
                 }
                 let warehouse_object_prefix = table_warehouse_object_prefix(&table)?;
@@ -4400,6 +4400,32 @@ where
             }
         }
         Ok(Some(protected))
+    }
+
+    /// Only committed metadata locations belong to a table. Prefix membership
+    /// alone cannot distinguish a previous registration or an unrelated object.
+    pub async fn committed_metadata_keys(&self, entry: &TableEntry) -> TableCatalogStoreResult<BTreeSet<String>> {
+        let mut keys = BTreeSet::new();
+        let mut include = |location: &str| -> TableCatalogStoreResult<()> {
+            let key = table_catalog_object_key_from_location(&entry.table_bucket, location)
+                .filter(|key| is_valid_table_metadata_location_for_entry(entry, key))
+                .ok_or_else(|| TableCatalogStoreError::Conflict("metadata is outside the managed table directory".into()))?;
+            keys.insert(key);
+            Ok(())
+        };
+        include(&entry.metadata_location)?;
+        let logs = self.read_table_commit_logs(entry).await?;
+        let history = TableCommitHistoryIndex::new(entry, logs.iter().map(|(_, log)| log));
+        for (_, log) in &logs {
+            // A successful pointer CAS can outlive a failed receipt finalization.
+            if log.status == CommitLogStatus::Committed
+                || (log.status == CommitLogStatus::Staged && history.proves_committed(log))
+            {
+                include(&log.previous_metadata_location)?;
+                include(&log.new_metadata_location)?;
+            }
+        }
+        Ok(keys)
     }
 
     pub(super) fn read_table_commit_logs<'a>(
@@ -5708,6 +5734,227 @@ where
     }
 }
 
+impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
+    pub async fn drop_table_with_purge(
+        &self,
+        table_bucket: &str,
+        namespace: &str,
+        table: &str,
+        purge: Option<&dyn TablePurgePlanner>,
+    ) -> TableCatalogStoreResult<()> {
+        let publication = TableCommitLockPublication::new(&self.backend, &self.paths);
+        let namespace = parse_namespace_for_store(namespace)?;
+        let table = parse_table_for_store(table)?;
+        let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+        publication.begin_table_bucket(table_bucket).await?;
+        self.recover_active_table_rename(table_bucket, &publication).await?;
+        let namespace_path = self.paths.namespace_entry_path(table_bucket, &namespace);
+        let _namespace_guard = self
+            .backend
+            .acquire_write_lock(self.catalog_bucket(), &namespace_path)
+            .await?;
+        let object = self.paths.table_entry_path(table_bucket, &namespace, &table);
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        publication
+            .prepare(table_bucket, &namespace.public_name(), table.as_str())
+            .await?;
+        if !publication.holds_table_bucket(table_bucket)
+            || !publication.holds_table(table_bucket, &namespace.public_name(), table.as_str())
+        {
+            return Err(TableCatalogStoreError::Internal(
+                "table drop requires table-bucket and table publication fences".to_string(),
+            ));
+        }
+        let _publication_completion = TableCommitPublicationCompletion::new(&publication);
+        let Some((mut entry, etag)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+            return Err(table_not_found(table_bucket, &namespace, table.as_str()));
+        };
+        let mutation_fence = publication.object_mutation_fence().unwrap_or_default();
+        let resuming = entry.state == TableCatalogEntryState::Deleting && entry.purge.is_some();
+        if resuming && purge.is_none() {
+            return Err(TableCatalogStoreError::Conflict("explicit purge must be resumed".into()));
+        }
+        if purge.is_some()
+            && (self.paths.scope != CatalogScope::Table || (entry.state != TableCatalogEntryState::Active && !resuming))
+        {
+            return Err(TableCatalogStoreError::Conflict("only an active Iceberg table can start a purge".into()));
+        }
+        // A rename source tombstone can still share its table ID with a live destination.
+        let history = if entry.state == TableCatalogEntryState::Active || resuming {
+            self.prepare_dropped_table_commit_cleanup(&entry).await?
+        } else {
+            Vec::new()
+        };
+        if let Some(planner) = purge {
+            // The publication fence keeps ownership stable. Reject conflicting
+            // index records before touching any object, including on resume.
+            let mut expected = table_warehouse_index_entry(&entry)?;
+            let path = self
+                .paths
+                .warehouse_index_entry_path(table_bucket, &expected.warehouse_object_prefix);
+            if let Some((index, _)) = self
+                .read_entry::<TableWarehouseIndexEntry>(self.catalog_bucket(), &path)
+                .await?
+            {
+                validate_table_warehouse_index_entry_object(&self.paths, &path, &index)?;
+                if resuming && index.state == TableCatalogEntryState::Deleted {
+                    expected.state = TableCatalogEntryState::Deleted;
+                }
+                if index != expected {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "table warehouse index owner changed before purge".into(),
+                    ));
+                }
+            }
+            let incarnation = self.backend.read_table_bucket_incarnation(table_bucket).await?;
+            if incarnation.is_nil()
+                || entry
+                    .purge
+                    .as_ref()
+                    .is_some_and(|plan| plan.bucket_incarnation != incarnation)
+            {
+                return Err(TableCatalogStoreError::Conflict("table bucket identity changed during purge".into()));
+            }
+            let remaining = planner.prepare(&entry).await?;
+            mutation_fence.ensure_held()?;
+            if !resuming {
+                if remaining.is_empty() {
+                    return Err(TableCatalogStoreError::Conflict("missing table purge inventory".into()));
+                }
+                // Atomically take the table offline and pin every approved object
+                // before the first delete. A retry can only shrink this set.
+                entry.state = TableCatalogEntryState::Deleting;
+                entry.purge = Some(TablePurgeInventory {
+                    bucket_incarnation: incarnation,
+                    objects: remaining.clone(),
+                });
+                self.write_entry_unlocked_with_fence(
+                    self.catalog_bucket(),
+                    &object,
+                    &entry,
+                    TableCatalogPutPrecondition::IfMatch(etag),
+                    _guard.write_commit_guards(),
+                    Some(&mutation_fence),
+                )
+                .await?;
+            } else if remaining
+                .iter()
+                .any(|(key, etag)| entry.purge.as_ref().and_then(|plan| plan.objects.get(key)) != Some(etag))
+            {
+                return Err(TableCatalogStoreError::Conflict("purge inventory changed".into()));
+            }
+            let mut object_fence = mutation_fence.clone();
+            object_fence.expected_bucket_incarnation = Some(incarnation);
+            for (key, expected) in remaining {
+                // A new PUT with identical bytes can reuse the ETag. Check the
+                // generation under the same namespace guard as the deletion.
+                let owner = self.backend.acquire_write_lock(table_bucket, &key).await?;
+                let current = self
+                    .backend
+                    .object_metadata_unlocked(table_bucket, &key)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::Conflict("purge object disappeared".into()))?;
+                if current.body_revision != Some(expected.body_revision) {
+                    return Err(TableCatalogStoreError::Conflict("purge object was replaced".into()));
+                }
+                object_fence.ensure_held()?;
+                self.backend
+                    .delete_object_unlocked_if_match_fenced(
+                        table_bucket,
+                        &key,
+                        &expected.etag,
+                        owner.write_commit_guards(),
+                        &object_fence,
+                    )
+                    .await?;
+            }
+            if !planner.prepare(&entry).await?.is_empty()
+                || self.backend.read_table_bucket_incarnation(table_bucket).await? != incarnation
+            {
+                return Err(TableCatalogStoreError::Conflict("table purge did not finish".into()));
+            }
+        }
+        mutation_fence.ensure_held()?;
+        if purge.is_some() {
+            // Keep the deleting entry and its identity through the last fallible
+            // cleanup step. A retry must not resolve the name to a new table.
+            self.finish_dropped_table_cleanup(&entry, &history, &mutation_fence).await?;
+        }
+        self.tombstone_table_warehouse_index_for_drop(&entry, false).await?;
+        if !publication.holds_table_bucket(table_bucket)
+            || !publication.holds_table(table_bucket, &namespace.public_name(), table.as_str())
+        {
+            self.restore_table_warehouse_index_after_failed_drop(&entry, &object, "table publication fence lost")
+                .await;
+            return Err(TableCatalogStoreError::Internal(
+                "table drop publication fence was lost before catalog update".to_string(),
+            ));
+        }
+        if let Err(err) = self
+            .backend
+            .delete_object_unlocked_fenced(self.catalog_bucket(), &object, _guard.write_commit_guards(), &mutation_fence)
+            .await
+        {
+            match self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await {
+                Ok(None) => {}
+                Ok(Some((current, _))) if current == entry => {
+                    self.restore_table_warehouse_index_after_failed_drop(&entry, &object, "table entry delete failed")
+                        .await;
+                    return Err(err);
+                }
+                Ok(Some(_)) => {
+                    return Err(TableCatalogStoreError::Internal(format!(
+                        "table {table_bucket}/{}/{} changed identity while its drop result was ambiguous",
+                        namespace.public_name(),
+                        table.as_str()
+                    )));
+                }
+                Err(read_err) => {
+                    tracing::warn!(
+                        table_bucket,
+                        namespace = %namespace.public_name(),
+                        table = %table.as_str(),
+                        error = %read_err,
+                        "failed to verify table state after an ambiguous table entry delete"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        if purge.is_none() {
+            self.finish_dropped_table_cleanup(&entry, &history, &mutation_fence).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_dropped_table_cleanup(
+        &self,
+        entry: &TableEntry,
+        history: &[(String, String)],
+        mutation_fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        let namespace = parse_namespace_for_store(&entry.namespace)?;
+        let table = parse_table_for_store(&entry.table)?;
+        let config_path = self
+            .paths
+            .table_maintenance_config_path(&entry.table_bucket, &namespace, &table, &entry.table_id);
+        if let Some(config) = self.backend.object_metadata(self.catalog_bucket(), &config_path).await? {
+            let etag = config
+                .etag
+                .ok_or_else(|| TableCatalogStoreError::Conflict("table maintenance config has no ETag".to_string()))?;
+            self.backend
+                .delete_object_if_match_fenced(self.catalog_bucket(), &config_path, &etag, mutation_fence)
+                .await?;
+        }
+        for (key, etag) in history {
+            self.backend
+                .delete_object_if_match_fenced(self.catalog_bucket(), key, etag, mutation_fence)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl<B> TableCatalogStore for ObjectTableCatalogStore<B>
 where
@@ -6227,6 +6474,26 @@ where
         .await
     }
 
+    async fn purge_target_table_id(
+        &self,
+        table_bucket: &str,
+        namespace: &str,
+        table: &str,
+    ) -> TableCatalogStoreResult<Option<String>> {
+        self.with_catalog_restore_read(table_bucket, async {
+            let read_version = self.table_rename_read_version(table_bucket).await?;
+            let entry = self.load_table_entry(table_bucket, namespace, table).await?;
+            self.finish_table_rename_read(table_bucket, read_version.as_deref()).await?;
+            Ok(entry
+                .filter(|entry| {
+                    entry.state == TableCatalogEntryState::Active
+                        || (entry.state == TableCatalogEntryState::Deleting && entry.purge.is_some())
+                })
+                .map(|entry| entry.table_id))
+        })
+        .await
+    }
+
     async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>> {
         self.with_catalog_restore_read(table_bucket, async {
             let read_version = self.table_rename_read_version(table_bucket).await?;
@@ -6566,99 +6833,7 @@ where
     }
 
     async fn drop_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<()> {
-        let publication = TableCommitLockPublication::new(&self.backend, &self.paths);
-        let namespace = parse_namespace_for_store(namespace)?;
-        let table = parse_table_for_store(table)?;
-        let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
-        publication.begin_table_bucket(table_bucket).await?;
-        self.recover_active_table_rename(table_bucket, &publication).await?;
-        let namespace_path = self.paths.namespace_entry_path(table_bucket, &namespace);
-        let _namespace_guard = self
-            .backend
-            .acquire_write_lock(self.catalog_bucket(), &namespace_path)
-            .await?;
-        let object = self.paths.table_entry_path(table_bucket, &namespace, &table);
-        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
-        publication
-            .prepare(table_bucket, &namespace.public_name(), table.as_str())
-            .await?;
-        if !publication.holds_table_bucket(table_bucket)
-            || !publication.holds_table(table_bucket, &namespace.public_name(), table.as_str())
-        {
-            return Err(TableCatalogStoreError::Internal(
-                "table drop requires table-bucket and table publication fences".to_string(),
-            ));
-        }
-        let _publication_completion = TableCommitPublicationCompletion::new(&publication);
-        let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
-            return Err(table_not_found(table_bucket, &namespace, table.as_str()));
-        };
-        let mutation_fence = publication.object_mutation_fence().unwrap_or_default();
-        // A rename source tombstone can still share its table ID with a live destination.
-        let history = if entry.state == TableCatalogEntryState::Active {
-            self.prepare_dropped_table_commit_cleanup(&entry).await?
-        } else {
-            Vec::new()
-        };
-        mutation_fence.ensure_held()?;
-        self.tombstone_table_warehouse_index_for_drop(&entry, false).await?;
-        if !publication.holds_table_bucket(table_bucket)
-            || !publication.holds_table(table_bucket, &namespace.public_name(), table.as_str())
-        {
-            self.restore_table_warehouse_index_after_failed_drop(&entry, &object, "table publication fence lost")
-                .await;
-            return Err(TableCatalogStoreError::Internal(
-                "table drop publication fence was lost before catalog update".to_string(),
-            ));
-        }
-        if let Err(err) = self
-            .backend
-            .delete_object_unlocked_fenced(self.catalog_bucket(), &object, _guard.write_commit_guards(), &mutation_fence)
-            .await
-        {
-            match self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await {
-                Ok(None) => {}
-                Ok(Some((current, _))) if current == entry => {
-                    self.restore_table_warehouse_index_after_failed_drop(&entry, &object, "table entry delete failed")
-                        .await;
-                    return Err(err);
-                }
-                Ok(Some(_)) => {
-                    return Err(TableCatalogStoreError::Internal(format!(
-                        "table {table_bucket}/{}/{} changed identity while its drop result was ambiguous",
-                        namespace.public_name(),
-                        table.as_str()
-                    )));
-                }
-                Err(read_err) => {
-                    tracing::warn!(
-                        table_bucket,
-                        namespace = %namespace.public_name(),
-                        table = %table.as_str(),
-                        error = %read_err,
-                        "failed to verify table state after an ambiguous table entry delete"
-                    );
-                    return Err(err);
-                }
-            }
-        }
-        let config_path = self
-            .paths
-            .table_maintenance_config_path(table_bucket, &namespace, &table, &entry.table_id);
-        if let Some(config) = self.backend.object_metadata(self.catalog_bucket(), &config_path).await? {
-            let etag = config
-                .etag
-                .ok_or_else(|| TableCatalogStoreError::Conflict("table maintenance config has no ETag".to_string()))?;
-            self.backend
-                .delete_object_if_match_fenced(self.catalog_bucket(), &config_path, &etag, &mutation_fence)
-                .await?;
-        }
-        for (key, etag) in history {
-            self.backend
-                .delete_object_if_match_fenced(self.catalog_bucket(), &key, &etag, &mutation_fence)
-                .await?;
-        }
-        Ok(())
+        self.drop_table_with_purge(table_bucket, namespace, table, None).await
     }
 
     async fn create_view(&self, entry: ViewEntry) -> TableCatalogStoreResult<()> {
@@ -8252,6 +8427,7 @@ fn initial_vector_entry(
         properties: BTreeMap::new(),
         created_at: Some(intent.created_at.clone()),
         updated_at: Some(intent.created_at.clone()),
+        purge: None,
         vector_head_binding: Some(VectorHeadBindingV1::try_new(&resource, &metadata, &descriptor)?),
         vector_maintenance_binding: None,
         vector_index_definition: Some(intent.definition.clone()),

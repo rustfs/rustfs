@@ -3232,6 +3232,7 @@ mod listing_tests {
                         version_token: "token-v1".into(),
                         generation: 1,
                         state: TableCatalogEntryState::Active,
+                        purge: None,
                         vector_head_binding: None,
                         vector_index_definition: None,
                         vector_maintenance_binding: None,
