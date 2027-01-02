@@ -16,12 +16,14 @@
 
 use arbitrary::Unstructured;
 use http::Method;
-use rustfs_s3vectors_protocol::Route;
+use rustfs_s3vectors_protocol::dto::{GetOutputVector, GetVectorsOutput};
 use rustfs_s3vectors_protocol::gateway::serves;
 use rustfs_s3vectors_protocol::pagination::{
     PaginationSession, ParsedToken, QUERY_PAGE_SIZE, SESSION_TTL_SECONDS, SessionBinding, SessionResults, SessionState,
     StoredMatch, digest, digest_session_state,
 };
+use rustfs_s3vectors_protocol::{Request, Response, Route};
+use serde_json::{Value, json};
 
 const MAX_BYTES: usize = 32 * 1024;
 
@@ -59,6 +61,10 @@ pub fn fuzz_s3vectors_protocol(data: &[u8]) {
     let selector = usize::from(capped[0]);
     let body = &capped[1..];
 
+    if let [shape, rank, flags, coordinates @ ..] = body {
+        check_vector_batch(*shape, *rank, *flags, coordinates);
+    }
+
     // 1. Exercise known S3 Vectors route recognition + strict JSON DTO decoding & domain validation.
     let (ref method, raw_path) = KNOWN_VECTOR_ROUTES[selector % KNOWN_VECTOR_ROUTES.len()];
     let route = Route::recognize(method, raw_path).expect("known S3 Vectors route must be recognized");
@@ -79,6 +85,120 @@ pub fn fuzz_s3vectors_protocol(data: &[u8]) {
     // 2. Differential & cryptographic tamper-resistance invariants on RFSVPG01 PaginationSession.
     let mut u = Unstructured::new(body);
     exercise_pagination_differential_and_roundtrip(&mut u);
+}
+
+fn parse_request(path: &str, body: &Value) -> Request {
+    let bytes = serde_json::to_vec(body).expect("encode vector request");
+    Route::recognize(&Method::POST, path)
+        .expect("vector route")
+        .parse(None, &bytes, "us-east-1")
+        .expect("valid generated request")
+}
+
+fn check_vector_batch(shape: u8, rank: u8, flags: u8, coordinates: &[u8]) {
+    let rows = usize::from(shape % 6) + 1;
+    let dimensions = usize::from(shape / 16) + 1;
+    let mut source = coordinates.iter().copied().cycle();
+    let mut vectors = Vec::with_capacity(rows);
+    for row in 0..rows {
+        // Dyadic fractions keep JSON and float32 comparisons exact. Each row is nonzero.
+        let mut values = vec![f32::from(u8::try_from(row + 1).expect("small batch"))];
+        for _ in 1..dimensions {
+            values.push((f32::from(source.next().unwrap_or(128)) - 128.0) / 8.0);
+        }
+        let mut vector = json!({"key": format!("item-{row}"), "data": {"float32": values}});
+        match (usize::from(flags) + row) % 3 {
+            0 => {}
+            1 => vector["metadata"] = json!({}),
+            _ => vector["metadata"] = json!({"group": row % 2, "labels": ["red", "blue"]}),
+        }
+        vectors.push(vector);
+    }
+    let put = json!({"vectorBucketName": "sample-bucket", "indexName": "docs", "vectors": vectors});
+    let Request::PutVectors(batch) = parse_request("/PutVectors", &put) else {
+        panic!("expected PutVectors");
+    };
+    assert_eq!(serde_json::to_value(&batch).expect("encode PutVectors"), put);
+
+    // Exercise the actual read response encoder with the decoded batch, without a storage backend.
+    let output = Response::GetVectors(GetVectorsOutput {
+        vectors: batch
+            .vectors
+            .into_iter()
+            .map(|item| GetOutputVector {
+                key: item.key,
+                data: Some(item.data),
+                metadata: item.metadata,
+            })
+            .collect(),
+    });
+    let body: Value = serde_json::from_slice(&output.body_bytes().expect("encode GetVectors")).expect("response JSON");
+    assert_eq!(body, json!({"vectors": vectors}));
+
+    let mut query = json!({
+        "vectorBucketName": "sample-bucket", "indexName": "docs",
+        "topK": u16::from(rank) + 1, "queryVector": vectors[usize::from(rank) % rows]["data"],
+        "returnDistance": flags & 1 != 0, "returnMetadata": flags & 2 != 0
+    });
+    if flags & 4 != 0 {
+        query["filter"] = json!({"group": {"$eq": rank % 2}});
+    }
+    let Request::QueryVectors(input) = parse_request("/QueryVectors", &query) else {
+        panic!("expected QueryVectors");
+    };
+    assert_eq!(serde_json::to_value(&input).expect("encode QueryVectors"), query);
+}
+
+#[test]
+fn randomized_vector_batches() {
+    check_vector_batch(0, 0, 0, &[]);
+    check_vector_batch(0xfb, 100, 7, &[0, 128, 255]);
+    for [shape, rank, flags, coordinates @ ..] in crate::protocol_cases() {
+        check_vector_batch(shape, rank, flags, &coordinates);
+    }
+}
+
+fn check_restored_page(before: &SessionState<u64>, after: &SessionState<u64>) {
+    assert_eq!(after.snapshot_version, before.snapshot_version);
+    match (&before.results, &after.results) {
+        (SessionResults::List, SessionResults::List) => {}
+        (SessionResults::Query { matches: expected }, SessionResults::Query { matches: actual }) => {
+            assert_eq!(actual, expected, "query order, row locators and scores must survive storage");
+        }
+        _ => panic!("restoring a page changed its operation"),
+    }
+}
+
+#[test]
+fn randomized_vector_page_recovery() {
+    for [extra, offset, scores @ ..] in crate::protocol_cases() {
+        let count = QUERY_PAGE_SIZE + 1 + usize::from(extra);
+        let matches = (0..count)
+            .map(|i| StoredMatch {
+                key: format!("row-{i}"),
+                locator: u64::from(offset) + (count - i) as u64,
+                distance_bits: Some((i as f64 + f64::from(scores[i % scores.len()]) / 256.0).to_bits()),
+                bm25_bits: Vec::new(),
+                fused_bits: None,
+            })
+            .collect();
+        let session = PaginationSession::new(SessionState {
+            binding: SessionBinding {
+                resource: [1; 32],
+                principal: [2; 32],
+                request: [3; 32],
+            },
+            snapshot_version: 1 + u64::from(offset),
+            snapshot_digest: [4; 32],
+            issued_at: 1000,
+            expires_at: 1000 + SESSION_TTL_SECONDS,
+            results: SessionResults::Query { matches },
+        })
+        .expect("valid query page");
+        let encoded = session.encode().expect("save query page");
+        let restored = PaginationSession::decode(&encoded, &session.id()).expect("restore query page");
+        check_restored_page(&session.state, &restored.state);
+    }
 }
 
 fn exercise_pagination_differential_and_roundtrip(u: &mut Unstructured<'_>) {
@@ -140,6 +260,7 @@ fn exercise_pagination_differential_and_roundtrip(u: &mut Unstructured<'_>) {
     let session_id = session.id();
     let encoded = session.encode().expect("PaginationSession::encode");
     let decoded = PaginationSession::<u64>::decode(&encoded, &session_id).expect("PaginationSession::decode");
+    check_restored_page(&session.state, &decoded.state);
 
     let valid_pos = if item_count == 0 {
         0

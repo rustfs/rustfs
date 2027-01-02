@@ -67,9 +67,9 @@ mod s3_express;
 mod s3_headers_governance;
 #[cfg(feature = "s3-select")]
 mod s3_select;
-#[cfg(feature = "core")]
+#[cfg(feature = "s3-protocols")]
 mod s3tables_iceberg_rest;
-#[cfg(feature = "core")]
+#[cfg(feature = "s3-protocols")]
 mod s3vectors;
 #[cfg(feature = "core")]
 mod sse_and_tls;
@@ -141,9 +141,9 @@ pub use s3_express::{
 pub use s3_headers_governance::fuzz_s3_headers_tagging_and_governance;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
-#[cfg(feature = "core")]
+#[cfg(feature = "s3-protocols")]
 pub use s3tables_iceberg_rest::fuzz_s3tables_and_iceberg_rest;
-#[cfg(feature = "core")]
+#[cfg(feature = "s3-protocols")]
 pub use s3vectors::fuzz_s3vectors_protocol;
 #[cfg(feature = "core")]
 pub use sse_and_tls::fuzz_sse_and_tls_material;
@@ -163,6 +163,18 @@ pub use usage_observation::fuzz_usage_observation;
 
 use std::sync::OnceLock;
 
+#[cfg(all(test, feature = "s3-protocols"))]
+fn protocol_cases() -> impl Iterator<Item = [u8; 96]> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    (0..256).map(|seed| {
+        let mut bytes = [0; 96];
+        StdRng::seed_from_u64(seed).fill_bytes(&mut bytes);
+        eprintln!("protocol case seed {seed}");
+        bytes
+    })
+}
+
 pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -173,7 +185,7 @@ pub(crate) fn shared_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-#[cfg(any(feature = "core", feature = "s3-select"))]
+#[cfg(any(feature = "s3-protocols", feature = "s3-select"))]
 pub(crate) fn clamp_utf8(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;

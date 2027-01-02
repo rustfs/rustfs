@@ -101,6 +101,23 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 
 ## Usage
 
+### Seeded S3 Tables and S3 Vectors tests
+
+Run the four in-memory property tests on stable Rust from the repository root. The `s3-protocols` feature is included in `core` and can also build these two targets independently of the other storage engines.
+
+```bash
+cargo test --locked --manifest-path fuzz/Cargo.toml --no-default-features --features s3-protocols --lib randomized_
+```
+
+Each test repeats seeds 0 through 255. The last seed in a failed test's captured output identifies the case. The existing `fuzz_s3tables_and_iceberg_rest` and `fuzz_s3vectors_protocol` targets also exercise these checks with their input bytes.
+
+- Tables checks snapshot selection against generated histories with branches and tags, then checks cursor continuity across changing page sizes.
+- Vectors checks batch decoding, read response encoding, query parameters and the order, locators and scores of restored query results.
+
+These checks exercise the protocol crates in memory. Storage commits and nearest-neighbor quality require separate engine tests.
+
+### Running targets
+
 Run a single target:
 
 ```bash
