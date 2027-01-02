@@ -606,6 +606,30 @@ async fn authorize_operation(envelope: &mut RequestEnvelope, input: &EngineOpera
     Ok(AuthorizedOperation { bound, spec })
 }
 
+/// The Console can only ask the native key-authorized prefix query on
+/// the generation selected by its KV overview.
+#[cfg(feature = "bucket-engines")]
+pub(crate) async fn console_prefix_query(
+    envelope: &mut RequestEnvelope,
+    bucket: BucketName,
+    body: Bytes,
+    expected: &Arc<BoundBucket>,
+) -> S3Result<Bytes> {
+    let input = EngineOperationInput {
+        bucket,
+        operation: "prefix-query".into(),
+        body,
+    };
+    let authorized = authorize_operation(envelope, &input).await?;
+    if !Arc::ptr_eq(expected, &authorized.bound) {
+        return Err(s3_error!(PreconditionFailed));
+    }
+    call_operation_with_resolved(input, envelope.headers(), authorized)
+        .await?
+        .into_output()
+        .ok_or_else(|| s3_error!(InternalError))
+}
+
 async fn call_operation_with_resolved(
     input: EngineOperationInput,
     headers: &HeaderMap,

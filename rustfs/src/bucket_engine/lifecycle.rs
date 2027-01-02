@@ -73,7 +73,24 @@ pub(crate) fn create_bucket_binding(
 /// unless the delete is forced; the engine's data for the bucket is then
 /// purged on every node.
 pub(crate) async fn before_delete_bucket(registry: &EngineRegistry, bucket: &str, force: bool) -> S3Result<()> {
-    match registry.route(bucket) {
+    before_delete_checked(registry, bucket, force, None).await
+}
+
+/// An explicit engine deletion must never fall through to ordinary bucket
+/// deletion, even when the caller chose force and the engine is unavailable.
+pub(crate) async fn before_delete_checked(
+    registry: &EngineRegistry,
+    bucket: &str,
+    force: bool,
+    expected: Option<&std::sync::Arc<super::BoundBucket>>,
+) -> S3Result<()> {
+    let route = registry.route(bucket);
+    if let Some(expected) = expected
+        && !matches!(&route, EngineRoute::Engine(current) if std::sync::Arc::ptr_eq(expected, current))
+    {
+        return Err(s3_error!(PreconditionFailed));
+    }
+    match route {
         EngineRoute::Object => Ok(()),
         EngineRoute::Engine(bound) => {
             if !force
@@ -172,6 +189,34 @@ mod tests {
             code(create_bucket_binding(&registry, &headers(MEMORY_ENGINE), true)),
             S3ErrorCode::InvalidRequest
         );
+    }
+
+    #[tokio::test]
+    async fn console_delete_preserves_data_after_a_binding_replacement_even_with_force() {
+        let registry = registry();
+        let binding = br#"{"engine":"memory","config_version":1}"#;
+        registry.publish("kv", Some((binding, 7))).unwrap().await.unwrap();
+        let EngineRoute::Engine(first) = registry.route("kv") else { panic!("missing original engine") };
+        registry.publish("kv", None).unwrap().await.unwrap();
+        assert_eq!(
+            code(before_delete_checked(&registry, "kv", true, Some(&first)).await),
+            S3ErrorCode::PreconditionFailed
+        );
+        registry.publish("kv", Some((binding, 8))).unwrap().await.unwrap();
+        let EngineRoute::Engine(next) = registry.route("kv") else { panic!("missing replacement") };
+        next.engine
+            .put_object(&next.context, "new", Bytes::from_static(b"value"), ObjectWriteMeta::default())
+            .await
+            .unwrap();
+        for force in [true, false] {
+            assert_eq!(
+                code(before_delete_checked(&registry, "kv", force, Some(&first)).await),
+                S3ErrorCode::PreconditionFailed
+            );
+            assert!(next.engine.holds_data(&next.context).await.unwrap());
+        }
+        before_delete_checked(&registry, "kv", true, Some(&next)).await.unwrap();
+        assert!(!next.engine.holds_data(&next.context).await.unwrap());
     }
 
     #[tokio::test]

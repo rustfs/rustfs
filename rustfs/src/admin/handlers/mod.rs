@@ -43,6 +43,11 @@ mod bucket_usage_v5;
 pub mod cluster_snapshot;
 pub(crate) mod cluster_v5;
 pub mod config_admin;
+mod console_api;
+pub(crate) const CONSOLE_KV_BODY_LIMIT: usize = (1 << 20) + 1024;
+#[cfg(feature = "bucket-engines")]
+mod console_kv;
+mod console_sessions;
 mod decommission_v5;
 mod delete_residue_v5;
 pub mod diagnostics;

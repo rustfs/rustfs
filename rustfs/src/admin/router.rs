@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::route_table::{
-    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, is_management_path, is_object_api_path,
+    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, is_console_api_path, is_management_path,
     route_key, route_key_canonical,
 };
 use super::storage_api::config::read_admin_config_without_migrate;
@@ -1382,7 +1382,7 @@ impl<T> S3Router<T> {
             }
         };
         if is_management_path(path) {
-            if is_object_api_path(path) && (!self.management_listener || !path.starts_with("/rustfs/admin/")) {
+            if is_console_api_path(path) && (!self.management_listener || !path.starts_with("/rustfs/admin/")) {
                 return Err(access_denied("Management listener required"));
             }
             if is_v5_oidc_request(method, path) || is_object_zip_download_token_path(method, uri) {
@@ -1485,7 +1485,7 @@ fn dispatch_with_v5_errors<T: OwnedOperation>(
     preserve_v5_refusal: bool,
 ) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
     Box::pin(async move {
-        if is_object_api_path(envelope.uri().path()) {
+        if is_console_api_path(envelope.uri().path()) {
             let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
             request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
             let result = match &router.object_routes {

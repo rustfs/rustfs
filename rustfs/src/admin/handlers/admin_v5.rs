@@ -854,7 +854,7 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
     error_details(code, status, reason, message)
 }
 
-fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) -> Bytes {
+pub(super) fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) -> Bytes {
     Bytes::from(
         json!({"error": {
             "code": code.as_u16(), "status": status, "message": message,
@@ -1839,6 +1839,25 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             matches!(
                 *method,
                 "GetApiCapabilities"
+                    | "GetBucketSettings"
+                    | "GetBucketLifecycle"
+                    | "ListNotificationTargets"
+                    | "ListReplicationTargets"
+                    | "GetBucketNotifications"
+                    | "GetBucketQuota"
+                    | "UpdateBucketSettings"
+                    | "ClearBucketSetting"
+                    | "RemoveBucketLifecycleRule"
+                    | "SaveBucketLifecycleRule"
+                    | "RemoveBucketNotificationRule"
+                    | "SaveBucketNotificationRule"
+                    | "DeleteBucket"
+                    | "UpdateBucketQuota"
+                    | "ClearBucketQuota"
+                    | "RemoveBucketReplicationRule"
+                    | "DeleteReplicationTarget"
+                    | "GetKvOverview"
+                    | "VerifyKvEntryRead"
                     | "BeginMfaChallenge"
                     | "GetKms"
                     | "ReloadKms"
@@ -2273,6 +2292,17 @@ async fn deployment_offer(req: &AdminRequest, store: &ECStore, objects: Option<&
                         | "CreateTransitionJob"
                         | "CancelTransitionJob"
                         | "ReloadKms"
+                        | "UpdateBucketSettings"
+                        | "ClearBucketSetting"
+                        | "RemoveBucketLifecycleRule"
+                        | "SaveBucketLifecycleRule"
+                        | "RemoveBucketNotificationRule"
+                        | "SaveBucketNotificationRule"
+                        | "DeleteBucket"
+                        | "UpdateBucketQuota"
+                        | "ClearBucketQuota"
+                        | "RemoveBucketReplicationRule"
+                        | "DeleteReplicationTarget"
                         | "ImportServerLicense"
                 )
         });
@@ -2650,6 +2680,61 @@ mod tests {
     }
 
     #[test]
+    fn cluster_console_bucket_methods_require_all_peers_and_honor_disables() {
+        let methods = cluster_methods(&[]);
+        let full = peer_capabilities(&methods);
+        let offer = render_capabilities(intersect_peer_methods(methods.clone(), std::slice::from_ref(&full)), false, false);
+        assert!(offer["features"].as_array().unwrap().contains(&json!("CANDIDATE_PAGING")));
+        assert!(offer["supportedViews"].as_array().unwrap().iter().any(|item| {
+            item["method"] == "ListNotificationTargets" && item["views"].as_array().unwrap().contains(&json!("ARN"))
+        }));
+        for name in [
+            "GetBucketSettings",
+            "GetBucketLifecycle",
+            "ListNotificationTargets",
+            "ListReplicationTargets",
+            "GetBucketNotifications",
+            "GetBucketQuota",
+            "UpdateBucketSettings",
+            "ClearBucketSetting",
+            "RemoveBucketLifecycleRule",
+            "SaveBucketLifecycleRule",
+            "RemoveBucketNotificationRule",
+            "SaveBucketNotificationRule",
+            "DeleteBucket",
+            "UpdateBucketQuota",
+            "ClearBucketQuota",
+            "RemoveBucketReplicationRule",
+            "DeleteReplicationTarget",
+        ] {
+            let other = cluster_methods(&[name.into()]);
+            let partial = peer_capabilities(&other);
+            assert!(!other.contains(&name), "{name}");
+            assert!(
+                intersect_peer_methods(methods.clone(), std::slice::from_ref(&full)).contains(&name),
+                "{name}"
+            );
+            assert!(
+                !intersect_peer_methods(methods.clone(), &[full.clone(), partial]).contains(&name),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "bucket-engines")]
+    #[test]
+    fn cluster_kv_reads_require_support_from_every_member() {
+        let methods = cluster_methods(&[]);
+        let full = peer_capabilities(&methods);
+        let old = peer_capabilities(&cluster_methods(&["GetKvOverview".into(), "VerifyKvEntryRead".into()]));
+        for name in ["GetKvOverview", "VerifyKvEntryRead"] {
+            assert!(intersect_peer_methods(methods.clone(), std::slice::from_ref(&full)).contains(&name));
+            assert!(!intersect_peer_methods(methods.clone(), &[full.clone(), old.clone()]).contains(&name));
+        }
+        assert!(!methods.contains(&"CreateObjectDeletion"));
+    }
+
+    #[test]
     fn object_discovery_intersects_the_management_contract_independently_of_legacy_writes() {
         let methods = cluster_methods(&[]);
         let full = management_peer_capabilities(&methods, &[]);
@@ -2728,25 +2813,22 @@ mod tests {
     }
 
     #[test]
-    fn bucket_engine_methods_require_cluster_agreement_and_preserve_console_fallback() {
+    fn bucket_engine_and_settings_methods_negotiate_independently() {
         let all = cluster_methods(&[]);
         let current = peer_capabilities(&all);
         let negotiate = |peer| render_capabilities(intersect_peer_methods(all.clone(), &[peer]), false, false);
         let full = negotiate(current.clone());
         let methods = full["methods"].as_array().unwrap();
-        assert!(!methods.contains(&json!("GetBucketSettings")));
         assert!(methods.contains(&json!("ListBucketSummaries")));
-        for (method, other) in [
-            ("GetBucketEngine", "ListBucketEngines"),
-            ("ListBucketEngines", "GetBucketEngine"),
-        ] {
-            assert!(methods.contains(&json!(method)));
-            let limited = negotiate(peer_capabilities(&cluster_methods(&[method.to_string()])));
-            let methods = limited["methods"].as_array().unwrap();
-            assert!(!methods.contains(&json!(method)));
-            assert!(methods.contains(&json!(other)));
-            assert!(methods.contains(&json!("ListBucketSummaries")));
-            assert!(!methods.contains(&json!("GetBucketSettings")));
+        let independent = ["GetBucketEngine", "ListBucketEngines", "GetBucketSettings"];
+        for disabled in independent {
+            assert!(methods.contains(&json!(disabled)));
+            let limited = negotiate(peer_capabilities(&cluster_methods(&[disabled.to_owned()])));
+            let offered = limited["methods"].as_array().unwrap();
+            assert!(offered.contains(&json!("ListBucketSummaries")));
+            for method in independent {
+                assert_eq!(offered.contains(&json!(method)), method != disabled, "{method} with {disabled} disabled");
+            }
         }
         let mut old = current;
         old.contract_revision.clear();

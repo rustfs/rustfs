@@ -54,9 +54,13 @@ fn bucket_create_and_delete_use_admitted_fresh_tasks() {
         "bucket creation must run its mutation inside the admitted task"
     );
     {
-        let method = "execute_delete_bucket";
+        assert!(
+            usecase_method_source(source, "execute_delete_bucket")
+                .contains("execute_delete_bucket_with_binding(envelope, input, None).await")
+        );
+        let method = "execute_delete_bucket_with_binding";
         let operation = "bucket deletion";
-        let inner_call = "execute_delete_bucket_inner(envelope, input).await";
+        let inner_call = "execute_delete_bucket_inner(envelope, input, binding).await";
         let body = usecase_method_source(source, method);
         assert!(
             body.contains(&format!("await_bucket_usecase_on_fresh_task(\"{operation}\"")),
@@ -64,6 +68,15 @@ fn bucket_create_and_delete_use_admitted_fresh_tasks() {
         );
         assert!(body.contains(inner_call), "{method} must run its mutation inside the admitted task");
     }
+    // The peer queue may refuse a reservation before any destructive work.
+    let deletion = usecase_method_source(source, "execute_delete_bucket_inner");
+    let reserve = deletion.find("prepare_site_replication_delete_bucket(").unwrap();
+    let purge = deletion.find("before_delete_checked(").unwrap();
+    let remove = deletion
+        .find("delete_bucket_with_notification_under_publication_lock(")
+        .unwrap();
+    assert!(reserve < purge && purge < remove);
+    assert!(deletion[remove..].contains("cancel_site_replication_delete_bucket(intent).await"));
     let create_body = usecase_method_source(source, "execute_create_bucket_inner");
     assert!(
         create_body.contains("notify_bucket_metadata_reload_with_context("),
