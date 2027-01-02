@@ -3184,6 +3184,45 @@ mod tests {
         assert!(info.delete_marker);
     }
 
+    /// A write during a rebalance goes to another pool than the versions that are not moved yet. Once it
+    /// is deleted by its id, the current version is the one in the old pool.
+    #[test]
+    fn resolve_latest_object_info_candidates_passes_over_a_version_that_is_being_purged() {
+        use VersionPurgeStatusType::{Empty, Failed, Pending};
+
+        let candidate = |idx: usize, unix_ts: i64, delete_marker: bool, version_purge_status: VersionPurgeStatusType| {
+            LatestObjectInfoCandidate {
+                info: Some(ObjectInfo {
+                    version_purge_status,
+                    ..object_info_with_identity(unix_ts, delete_marker, Uuid::from_u128(unix_ts as u128), None)
+                }),
+                idx,
+                err: None,
+            }
+        };
+        let latest = ObjectOptions::default();
+        let explicit = ObjectOptions {
+            version_id: Some(Uuid::from_u128(20).to_string()),
+            ..Default::default()
+        };
+        for (case, first, second, opts, expected) in [
+            ("an older version is left", (10, false, Empty), (20, true, Pending), &latest, Some(0)),
+            ("a target refused the purge", (10, false, Empty), (20, true, Failed), &latest, Some(0)),
+            ("the key was deleted before", (10, true, Empty), (20, true, Pending), &latest, Some(0)),
+            ("the key was written since", (30, false, Empty), (20, true, Pending), &latest, Some(0)),
+            ("nothing is left", (10, true, Pending), (20, true, Pending), &latest, Some(1)),
+            ("the version was asked for", (10, false, Empty), (20, true, Pending), &explicit, Some(1)),
+            ("a copy in the other pool", (20, false, Empty), (20, true, Pending), &latest, None),
+        ] {
+            let candidates = vec![
+                candidate(0, first.0, first.1, first.2),
+                candidate(1, second.0, second.1, second.2),
+            ];
+            let resolved = resolve_latest_object_info_candidates(candidates, "bucket", "object", opts);
+            assert_eq!(resolved.ok().map(|(_, idx)| idx), expected, "{case}");
+        }
+    }
+
     #[test]
     fn resolve_latest_object_info_candidates_prefers_higher_pool_idx_on_equal_mod_time_for_equivalent_candidates() {
         let candidates = vec![
