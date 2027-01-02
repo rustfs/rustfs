@@ -51,6 +51,9 @@ pub(super) struct RetryConfig {
     registry_reads: Arc<AtomicU64>,
     tls_builds: Arc<AtomicU64>,
     pub(super) edit_received: Option<Arc<AtomicBool>>,
+    /// The buckets of this site. The metadata of none can be read.
+    unreadable_buckets: Option<Vec<BucketSummary>>,
+    deployment_id: Option<String>,
 }
 
 impl RetryConfig {
@@ -147,7 +150,7 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     fn current_deployment_id(&self) -> Option<String> {
-        None
+        RETRY_CONFIG.try_with(|config| config.deployment_id.clone()).ok().flatten()
     }
 
     fn current_runtime_port(&self) -> u16 {
@@ -244,7 +247,10 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn load_raw_iam_credentials(&self) -> S3Result<RawIamCredentials> {
-        Err(s3_error!(InternalError, "Not init"))
+        match RETRY_CONFIG.try_with(|config| config.unreadable_buckets.is_some()) {
+            Ok(true) => Ok(RawIamCredentials::default()),
+            _ => Err(s3_error!(InternalError, "Not init")),
+        }
     }
 
     async fn load_iam_info_snapshot(&self) -> S3Result<Option<SiteReplicationIamInfoSnapshot>> {
@@ -252,7 +258,11 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn list_buckets(&self) -> S3Result<Vec<BucketSummary>> {
-        Err(s3_error!(InternalError, "Not init"))
+        let buckets = RETRY_CONFIG
+            .try_with(|config| config.unreadable_buckets.clone())
+            .ok()
+            .flatten();
+        buckets.ok_or_else(|| s3_error!(InternalError, "Not init"))
     }
 
     async fn get_bucket_info(&self, _bucket: &str) -> S3Result<Option<BucketSummary>> {
@@ -844,6 +854,7 @@ fn drain_event(peer: &str, path: &str, retry_count: u32, updated_at: Option<Offs
         edit_generation: None,
         peer_unreachable: false,
         deletions_recorded: false,
+        ..Default::default()
     }
 }
 
@@ -1674,6 +1685,7 @@ fn test_retry_drain_bounds_each_peer_round_to_one_small_request_chain() {
             r#type: "tags".to_string(),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let make = RetryDrainAction::BucketOpReplay {
         operation: SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING.to_string(),
@@ -1788,7 +1800,7 @@ fn test_lightweight_bucket_retry_plan_orders_real_metadata_and_counts_it() {
 }
 
 #[test]
-fn test_delete_bucket_broadcast_fences_target_membership_through_delivery() {
+fn test_delete_bucket_broadcast_resolves_its_target_under_the_state_lock_and_sends_after_it() {
     let hooks = include_str!("hooks.rs");
     let delete_broadcast = hooks
         .split("async fn broadcast_site_replication_delete_bucket")
@@ -1798,11 +1810,18 @@ fn test_delete_bucket_broadcast_fences_target_membership_through_delivery() {
     assert!(
         delete_broadcast.contains("with_site_replication_state_read_lock(host, move |state| async move {")
             && delete_broadcast.contains("state.peers.get(&fallback_peer.deployment_id)")
-            && delete_broadcast.contains("site_replicator_service_account_secret(host, &state.service_account_access_key)")
-            && delete_broadcast.contains(
-                "PeerAdminRequest::put(host, &transport.connection, &delivery_path, &state.service_account_access_key)"
-            ),
+            && delete_broadcast.contains("site_replicator_service_account_secret(host, &state.service_account_access_key)"),
         "a destructive bucket delivery must resolve current topology and credentials under the distributed state read lock"
+    );
+    // The members can change before the request arrives. A peer that left the group meanwhile refuses it
+    // because its site replication is off, one that stays refuses it if this site has left.
+    let (_, after_lock) = delete_broadcast
+        .split_once("Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))")
+        .expect("the locked part should end with the resolved target");
+    assert!(
+        after_lock.contains("let wire_path = bucket_op_wire_path(host, &request_path);")
+            && after_lock.contains("PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)"),
+        "a peer that does not answer must not hold the state lock that every other failure needs to be recorded"
     );
     assert!(
         delete_broadcast.contains("enqueue_site_replication_retry_event(host, &current_peer, &request_path, &err).await"),
@@ -2179,7 +2198,7 @@ fn test_deferred_site_replication_retry_events_partition() {
     // Escalated marker: not replayable, never probed.
     let mut escalated = drain_event(
         "remote",
-        SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH,
+        SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH,
         3,
         Some(now - time::Duration::seconds(700)),
     );
@@ -2874,6 +2893,157 @@ fn test_site_replication_bootstrap_plan_emits_timestamped_lifecycle_delete() {
     assert!(item.expiry_lc_config.is_none(), "delete items carry no config body");
     assert_eq!(item.expiry_updated_at, Some(deleted_at));
     assert_eq!(item.updated_at, Some(deleted_at));
+}
+
+/// A peer that missed the removal of a bucket config learns about it from every replay and from a
+/// repair, while a config that never existed says nothing.
+#[test]
+fn a_removed_bucket_config_travels_with_its_time() {
+    let created = OffsetDateTime::from_unix_timestamp(1_600_000_000).expect("timestamp");
+    let removed_at = created + time::Duration::seconds(100);
+    let mut metadata = BucketMetadataSnapshot::new("photos");
+    metadata.created = created;
+    metadata.policy_config_updated_at = removed_at;
+    metadata.cors_config_updated_at = removed_at;
+    // Never configured: the store backfills the creation time.
+    metadata.tagging_config_updated_at = created;
+    // Still there, although this version cannot read it.
+    metadata.quota_config_json = b"not json".to_vec();
+    metadata.quota_config_updated_at = removed_at;
+    // Neither can be removed.
+    metadata.versioning_config_updated_at = removed_at;
+    metadata.object_lock_config_updated_at = removed_at;
+    let removed = removed_bucket_configs(&metadata);
+    assert_eq!(removed, vec![("policy", removed_at), ("cors-config", removed_at)]);
+
+    let bucket = SRBucketInfo {
+        bucket: "photos".to_string(),
+        removed_configs: removed,
+        ..Default::default()
+    };
+    let plan = site_replication_bucket_retry_plan_from_info(&bucket, true).expect("retry plan");
+    let items: Vec<_> = plan
+        .bucket_items
+        .iter()
+        .map(|item| (item.r#type.as_str(), item.updated_at, item.policy.is_some() || item.cors.is_some()))
+        .collect();
+    assert_eq!(items, vec![("policy", Some(removed_at), false), ("cors-config", Some(removed_at), false)]);
+    assert!(
+        !serde_json::to_string(&bucket).expect("serialize bucket").contains("cors"),
+        "a report does not carry the removals"
+    );
+}
+
+/// An entry that an older version left behind as "snapshot replayed" is replayed once more.
+#[test]
+fn a_bucket_metadata_entry_never_ends_as_a_marker() {
+    let mut event = drain_event("remote", SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH, 3, None);
+    event.last_error = SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER.to_string();
+    assert_eq!(
+        classify_site_replication_retry_event(&event),
+        Some(RetryDrainAction::BucketMetadataSnapshot)
+    );
+}
+
+/// Nothing else creates a missed bucket on a peer, so a full queue keeps owing them as one entry.
+#[test]
+fn a_full_retry_queue_keeps_owing_the_missed_buckets() {
+    let missed = PeerInfo {
+        deployment_id: "missed".to_string(),
+        ..peer("missed", "https://missed.example.com")
+    };
+    let mut queue = Vec::new();
+    for index in 0..SITE_REPLICATION_RETRY_QUEUE_LIMIT + 10 {
+        let path = make_with_versioning_bucket_op_path(&format!("bucket-{index}"), None, false);
+        let evicted = upsert_site_replication_retry_event(&mut queue, &missed, &path, "peer offline", None).expect("record");
+        assert!(evicted.is_empty(), "no missed bucket may be dropped");
+    }
+    assert!(queue.len() <= SITE_REPLICATION_RETRY_QUEUE_LIMIT);
+    let snapshots: Vec<_> = queue
+        .iter()
+        .filter(|event| event.path == SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH)
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].peer_deployment_id, "missed");
+    let Some(RetryDrainAction::BucketsSnapshot {
+        buckets: Some(mut buckets),
+    }) = classify_site_replication_retry_event(snapshots[0])
+    else {
+        panic!("the entry should be replayable");
+    };
+    let single = queue
+        .iter()
+        .filter(|event| event.path != SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH);
+    buckets.extend(single.filter_map(|event| retry_bucket_name(&event.path)));
+    for index in 0..SITE_REPLICATION_RETRY_QUEUE_LIMIT + 10 {
+        assert!(buckets.contains(&format!("bucket-{index}")), "bucket-{index} is owed to no peer");
+    }
+}
+
+/// The metadata snapshot covers every bucket, so the peer must have caught up on the buckets first.
+#[test]
+fn bucket_metadata_is_replayed_after_the_buckets_themselves() {
+    let make = make_with_versioning_bucket_op_path("photos", None, false);
+    let configure = bootstrap_bucket_op_path("photos", SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
+    let mut paths = [
+        SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH,
+        &configure,
+        &make,
+        SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH,
+    ];
+    paths.sort_by_key(|path| retry_replay_order(&drain_event("remote", path, 1, None)));
+    assert_eq!(
+        paths,
+        [
+            SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH,
+            &make,
+            &configure,
+            SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH,
+        ]
+    );
+}
+
+/// A repair sends the current state, so a recorded deletion is still owed after it.
+#[test]
+fn a_repair_leaves_a_recorded_iam_deletion_to_the_drain() {
+    let target = PeerInfo {
+        deployment_id: "remote-dep".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let mut state = deletion_replay_state(&target);
+    record_failed_iam_delivery(&mut state, &target, &user_delete_item("alice"), "peer offline").expect("record failure");
+    settle_repaired_site_replication_retry_events(&mut state, &target, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, false);
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(
+        classify_site_replication_retry_event(&state.retry_queue[0]),
+        Some(RetryDrainAction::IamSnapshot)
+    );
+
+    // The node that removed bob has stopped before it could record the deletion. The drain does that first.
+    state.iam_deletion_replays.clear();
+    state.pending_iam_removal = Some(PendingIamRemoval {
+        user: "bob".to_string(),
+        principal: [1; 16],
+        mapping: None,
+        started: OffsetDateTime::UNIX_EPOCH,
+    });
+    settle_repaired_site_replication_retry_events(&mut state, &target, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, false);
+    assert_eq!(state.retry_queue.len(), 1);
+
+    state.pending_iam_removal = None;
+    settle_repaired_site_replication_retry_events(&mut state, &target, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, false);
+    assert!(state.retry_queue.is_empty());
+}
+
+#[test]
+fn only_the_peers_own_answer_lets_a_replay_go_on() {
+    assert!(peer_answered_request(
+        "peer request to https://remote.example.com/x failed with 404 Not Found: NoSuchBucket"
+    ));
+    assert!(!peer_answered_request(
+        "peer request to https://remote.example.com/x failed (timeout): 10 s"
+    ));
+    assert!(!peer_answered_request("read peer response failed: connection reset"));
 }
 
 /// What each local lifecycle state contributes to the SRInfo entry:
@@ -3689,7 +3859,10 @@ fn retry_identity_isolates_iam_deletion_replay_and_settlement() {
     let due = actionable_site_replication_retry_events(&state, OffsetDateTime::now_utc() + time::Duration::days(2));
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].peer_deployment_id, replacement.deployment_id);
-    clear_iam_deletion_replays_for_peer(&mut state, &replacement);
+    let settled = iam_deletion_replays_for_peer(&state, &replacement);
+    state
+        .iam_deletion_replays
+        .retain(|record| settled.iter().all(|settled| settled.id != record.id));
     assert_eq!(
         dequeue_site_replication_retry_events_including_escalated(
             &mut state.retry_queue,
@@ -4294,6 +4467,181 @@ fn test_site_replication_state_does_not_serialize_service_account_secret() {
     assert!(json.get("service_account_access_key").is_some());
 }
 
+/// The peer may have deleted other buckets while it could not be reached. Sending it every bucket of
+/// this site would bring those back.
+#[test]
+fn an_entry_for_many_buckets_sends_only_the_owed_ones() {
+    let owed = SiteReplicationRetryEvent {
+        path: SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH.to_string(),
+        owed_buckets: ["new".to_string()].into(),
+        ..Default::default()
+    };
+    let make = |bucket: &str| make_with_versioning_bucket_op_path(bucket, None, false);
+    let configure = |bucket: &str| bootstrap_bucket_op_path(bucket, SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
+    let plan = SiteReplicationBootstrapPlan {
+        bucket_make_ops: vec![make("new"), make("deleted-there")],
+        bucket_configure_ops: vec![configure("new"), configure("deleted-there")],
+        ..Default::default()
+    };
+    let sent = |event: &SiteReplicationRetryEvent| {
+        let action = classify_site_replication_retry_event(event).expect("replayable");
+        match RetrySnapshot::from_plan(&action, &plan) {
+            Some(RetrySnapshot::Buckets {
+                make_ops, configure_ops, ..
+            }) => (make_ops, configure_ops),
+            _ => panic!("expected a bucket snapshot"),
+        }
+    };
+    assert_eq!(sent(&owed), (vec![make("new")], vec![configure("new")]));
+    let unknown = SiteReplicationRetryEvent {
+        owed_buckets: Default::default(),
+        ..owed
+    };
+    assert_eq!(classify_site_replication_retry_event(&unknown), None);
+    let all = SiteReplicationRetryEvent {
+        owes_all_buckets: true,
+        ..unknown
+    };
+    assert_eq!(sent(&all).0.len(), 2);
+}
+
+/// A node of a version that does not know the names of the owed buckets drops them when it writes the state. Sending
+/// all buckets then would bring back what the peer has deleted.
+#[test]
+fn an_entry_that_lost_its_buckets_waits_for_a_repair() {
+    let target = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([(target.deployment_id.clone(), target.clone())]),
+        retry_queue: vec![SiteReplicationRetryEvent {
+            owed_buckets: ["new".to_string()].into(),
+            ..drain_event("remote", SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH, 1, None)
+        }],
+        ..Default::default()
+    };
+    let mut written = serde_json::to_value(&state).expect("state");
+    let entry = written["retry_queue"][0].as_object_mut().expect("entry");
+    entry.remove("owed_buckets").expect("the names are stored");
+    let mut state = parse_site_replication_state(&serde_json::to_vec(&written).expect("json")).expect("parse");
+    let later = OffsetDateTime::now_utc() + time::Duration::days(2);
+    assert!(actionable_site_replication_retry_events(&state, later).is_empty());
+    let reported = |state: &SiteReplicationState| {
+        let stats = retry_stats_for_state(state).expect("the operator sees the entry");
+        assert!(stats.last_error.contains("run site replication repair"), "{}", stats.last_error);
+        stats.failed
+    };
+    assert_eq!(reported(&state), 1);
+
+    // What the peer misses from now on is known, and is replayed.
+    for index in 0..SITE_REPLICATION_RETRY_QUEUE_LIMIT {
+        let path = make_with_versioning_bucket_op_path(&format!("bucket-{index}"), None, false);
+        upsert_site_replication_retry_event(&mut state.retry_queue, &target, &path, "peer offline", None).expect("record");
+    }
+    let stored = serde_json::to_vec(&state).expect("json");
+    let state = parse_site_replication_state(&stored).expect("parse");
+    let owed = state
+        .retry_queue
+        .iter()
+        .find_map(|event| match classify_site_replication_retry_event(event) {
+            Some(RetryDrainAction::BucketsSnapshot { buckets }) => buckets,
+            _ => None,
+        });
+    assert!(owed.is_some_and(|buckets| buckets.contains("bucket-0") && !buckets.contains("new")));
+    assert!(
+        state
+            .retry_queue
+            .iter()
+            .any(|event| event.path == SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH && event.failed)
+    );
+
+    // A repair that sent the peer everything makes up for both entries, and no other repair does.
+    let settled = |succeeded: usize, failed: usize, bucket_scoped: bool| {
+        let family = SiteReplicationRepairFamilyStatus {
+            planned: 2,
+            succeeded,
+            failed,
+            ..Default::default()
+        };
+        let site = SiteReplicationRepairSiteStatus {
+            families: BTreeMap::from([(SITE_REPLICATION_REPAIR_BUCKET_FAMILY.to_string(), family)]),
+            ..Default::default()
+        };
+        let operation = SiteReplicationRepairOperation {
+            binding: Some(SiteRepairBinding {
+                deployment: Uuid::nil(),
+                owner: [0; 32],
+                request_id: Uuid::nil(),
+                digest: [0; 32],
+                bucket_scoped,
+            }),
+            sites: BTreeMap::from([(target.deployment_id.clone(), site)]),
+            ..Default::default()
+        };
+        let entries = repaired_bucket_entries(&state, &operation);
+        entries
+            .into_iter()
+            .map(|(_, event)| event.path.as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        settled(2, 0, false),
+        BTreeSet::from([
+            SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH,
+            SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH
+        ])
+    );
+    assert!(settled(2, 0, true).is_empty(), "it sent only some buckets");
+    assert!(settled(1, 1, false).is_empty(), "a task has failed");
+    assert!(settled(2, 1, false).is_empty(), "a bucket could not be read");
+}
+
+/// The buckets that a peer misses must survive the merge of two entries. One that owes all covers the other.
+#[test]
+fn merged_entries_owe_the_buckets_of_both() {
+    let entry = |buckets: &[&str], seconds: i64| SiteReplicationRetryEvent {
+        owed_buckets: buckets.iter().map(|bucket| bucket.to_string()).collect(),
+        owes_all_buckets: buckets.is_empty(),
+        ..drain_event(
+            "b",
+            SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH,
+            1,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).ok(),
+        )
+    };
+    let merged = |mut queue: Vec<SiteReplicationRetryEvent>| {
+        assert!(normalize_collapsed_retry_queue_paths(&mut queue));
+        assert_eq!(queue.len(), 1);
+        let merged = queue.remove(0);
+        (!merged.owes_all_buckets).then(|| merged.owed_buckets.into_iter().collect::<Vec<_>>())
+    };
+    let both = Some(vec!["x".to_string(), "y".to_string()]);
+    assert_eq!(merged(vec![entry(&["x"], 1), entry(&["y"], 2)]), both);
+    assert_eq!(merged(vec![entry(&["x"], 2), entry(&["y"], 1)]), both);
+    assert_eq!(merged(vec![entry(&["x"], 1), entry(&[], 2)]), None);
+    assert_eq!(merged(vec![entry(&[], 1), entry(&["y"], 2)]), None);
+}
+
+/// The settings of such a bucket are missing in the plan and must not look removed.
+#[test]
+fn a_plan_names_the_buckets_that_could_not_be_read() {
+    let bucket = |name: &str, metadata_unreadable| {
+        let info = SRBucketInfo {
+            bucket: name.to_string(),
+            metadata_unreadable,
+            ..Default::default()
+        };
+        (name.to_string(), info)
+    };
+    let info = SRInfo {
+        buckets: [bucket("readable", false), bucket("unreadable", true)].into(),
+        ..Default::default()
+    };
+    let plan = site_replication_bootstrap_plan(&info, &Default::default()).expect("plan");
+    assert_eq!(plan.unreadable_buckets.into_iter().collect::<Vec<_>>(), ["unreadable"]);
+}
+
 #[test]
 fn test_pending_rotation_serializes_temporary_secret_until_cleanup() {
     let state = SiteReplicationState {
@@ -4855,6 +5203,252 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
         receiver_write_acquired.load(Ordering::SeqCst),
         "the receiver must take its state write transaction while the sender delivers"
     );
+}
+
+/// A group of this site and `target`, with a stored state that a test can change and read again.
+fn stored_retry_state(
+    target: &PeerInfo,
+    retry_queue: Vec<SiteReplicationRetryEvent>,
+) -> (SiteReplicationState, Arc<StubStateLockProbe>) {
+    let local = PeerInfo {
+        deployment_id: Uuid::new_v4().to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: [local, target.clone()].map(|peer| (peer.deployment_id.clone(), peer)).into(),
+        retry_queue,
+        ..Default::default()
+    };
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: std::sync::Mutex::new(serde_json::to_vec(&state).expect("serialize state")),
+        writes: AtomicU64::new(0),
+    });
+    (state, probe)
+}
+
+fn installed_state(probe: &StubStateLockProbe) -> SiteReplicationState {
+    parse_site_replication_state(&probe.state_json.lock().expect("state lock")).expect("parse state")
+}
+
+/// Spawns an HTTP peer that answers 200 to every request and keeps the request lines.
+async fn spawn_recording_peer() -> (String, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind recording peer");
+    let endpoint = format!("http://{}", listener.local_addr().expect("recording peer address"));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&request);
+            recorded
+                .lock()
+                .expect("recorded requests")
+                .push(head.lines().next().unwrap_or_default().to_string());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    (endpoint, requests, server)
+}
+
+/// This site can have left the group before the request arrives, and only its id tells the peer. The
+/// queue matches its entries by path, so they are recorded without it.
+#[tokio::test]
+#[serial]
+async fn a_bucket_deletion_names_its_sender_on_the_wire_only() {
+    let (endpoint, requests, server) = spawn_recording_peer().await;
+    let target = retry_peer();
+    let local = current_local_runtime_peer(&TEST_HOST, &SiteReplicationState::default());
+    let state = SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: [local.clone(), target.clone()]
+            .map(|peer| (peer.deployment_id.clone(), peer))
+            .into(),
+        ..Default::default()
+    };
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: std::sync::Mutex::new(serde_json::to_vec(&state).expect("serialize state")),
+        writes: AtomicU64::new(0),
+    });
+    let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), Some(server));
+    let make = make_with_versioning_bucket_op_path("photos", None, false);
+    let deliver = async {
+        let intent = prepare_site_replication_delete_bucket(&TEST_HOST, "photos", false)
+            .await
+            .expect("reserve the deletion")
+            .expect("a peer is owed the deletion");
+        let recorded = installed_state(&probe).retry_queue[0].path.clone();
+
+        // The stub has no IAM, so the secret comes from the state as an older version wrote it.
+        let mut stored: Value = serde_json::from_slice(&probe.state_json.lock().expect("state lock")).expect("stored state");
+        stored["service_account_secret_key"] = serde_json::json!("site-replicator-secret");
+        *probe.state_json.lock().expect("state lock") = serde_json::to_vec(&stored).expect("serialize state");
+        broadcast_site_replication_delete_bucket(&TEST_HOST, &intent)
+            .await
+            .expect("first delivery");
+
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
+        for path in [&recorded, &make] {
+            let body = serde_json::json!({});
+            let sent = send_retry_request_if_peer_current(&TEST_HOST, &target, &transport, path, "access", "secret", body).await;
+            assert!(sent.expect("replay"), "the peer is a member");
+        }
+        recorded
+    };
+    let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
+    let config = RetryConfig {
+        deployment_id: Some(local.deployment_id.clone()),
+        ..retry_config(&target, &endpoint, 1)
+    };
+    let recorded = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, deliver)).await;
+
+    assert!(!recorded.contains("origin="), "{recorded}");
+    let deletion = format!("PUT {recorded}&origin={} HTTP/1.1", local.deployment_id);
+    assert_eq!(
+        *requests.lock().expect("recorded requests"),
+        [deletion.clone(), deletion, format!("PUT {make} HTTP/1.1")]
+    );
+}
+
+/// A site that was removed under another name can have dropped only itself from its member list. It is the
+/// sender that the remaining sites have to refuse, and they can only if it names itself.
+#[tokio::test]
+#[serial]
+async fn a_site_missing_from_its_own_member_list_names_itself_too() {
+    let (endpoint, requests, server) = spawn_recording_peer().await;
+    let target = retry_peer();
+    let id = Uuid::new_v4().to_string();
+    let config = RetryConfig {
+        deployment_id: Some(id.clone()),
+        ..retry_config(&target, &endpoint, 1)
+    };
+    let replay = async {
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
+        retry_send(&target, &transport).await
+    };
+    let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
+    let sent = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, replay)).await;
+    server.abort();
+
+    assert!(sent.expect("replay"), "the peer is a member");
+    assert_eq!(
+        *requests.lock().expect("recorded requests"),
+        [format!("PUT {BROADCAST_PROBE_DELETE_BUCKET_PATH}&origin={id} HTTP/1.1")]
+    );
+}
+
+/// Such a replay sends all other buckets. Unless it counts as an attempt, every pass of every node does so again.
+#[tokio::test]
+#[serial]
+async fn a_replay_that_leaves_out_an_unreadable_bucket_backs_off() {
+    let target = retry_peer();
+    let observed = SiteReplicationRetryEvent {
+        last_error: "peer offline".to_string(),
+        ..drain_event(&target.deployment_id, SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH, 1, None)
+    };
+    let (state, probe) = stored_retry_state(&target, vec![observed.clone()]);
+    let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), None);
+    let runtime = SiteReplicationRuntime {
+        state,
+        local_peer: peer("local", "http://127.0.0.1:9"),
+        service_account_secret_key: "test-secret".to_string(),
+    };
+    let config = RetryConfig {
+        unreadable_buckets: Some(vec![BucketSummary {
+            name: "damaged".to_string(),
+            ..Default::default()
+        }]),
+        ..retry_config(&target, "http://127.0.0.1:9", 1)
+    };
+    let replay = async {
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
+        let action = classify_site_replication_retry_event(&observed).expect("replayable");
+        let plan = SiteReplicationBootstrapPlan::default();
+        drain_one_site_replication_retry_event(&TEST_HOST, &runtime, &target, &transport, &observed, action, Some(&plan)).await
+    };
+    let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
+    let result = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, replay)).await;
+    assert!(result.is_err(), "the peer has not received everything");
+
+    let state = installed_state(&probe);
+    let [entry] = state.retry_queue.as_slice() else {
+        panic!("the entry stays");
+    };
+    assert_eq!(entry.retry_count, 2);
+    assert!(entry.last_error.contains("cannot be read on this site: damaged"), "{}", entry.last_error);
+    let recorded = entry.updated_at.expect("time of the attempt");
+    let soon = recorded + time::Duration::seconds(2 * SITE_REPLICATION_RETRY_DRAIN_BASE_BACKOFF_SECS - 1);
+    assert!(!site_replication_retry_backoff_elapsed(entry, soon));
+    assert!(
+        deferred_site_replication_retry_events(&state, soon).is_empty(),
+        "a peer that answers does not make the bucket readable"
+    );
+}
+
+/// The entry of an initial sync that broke off names the buckets, or says that it means all.
+#[tokio::test]
+#[serial]
+async fn an_initial_sync_that_broke_off_never_owes_unknown_buckets() {
+    let target = retry_peer();
+    // The entry for many buckets of a full queue is made on the way.
+    let missed = (1..SITE_REPLICATION_RETRY_QUEUE_LIMIT)
+        .map(|index| make_with_versioning_bucket_op_path(&format!("missed-{index}"), None, false));
+    let full: Vec<_> = std::iter::once(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH.to_string())
+        .chain(missed)
+        .map(|path| drain_event(&target.deployment_id, &path, 1, None))
+        .collect();
+    for retry_queue in [Vec::new(), full] {
+        for listed in [true, false] {
+            let missed_before = !retry_queue.is_empty();
+            let (_, probe) = stored_retry_state(&target, retry_queue.clone());
+            let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), None);
+            let config = RetryConfig {
+                unreadable_buckets: listed.then(|| {
+                    vec![BucketSummary {
+                        name: "photos".to_string(),
+                        ..Default::default()
+                    }]
+                }),
+                ..Default::default()
+            };
+            let error = s3_error!(InternalError, "peer offline");
+            RETRY_CONFIG
+                .scope(config, enqueue_site_replication_full_snapshot(&TEST_HOST, &target, &error))
+                .await;
+            let actions: Vec<_> = installed_state(&probe)
+                .retry_queue
+                .iter()
+                .filter(|event| {
+                    [
+                        SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH,
+                        SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH,
+                    ]
+                    .contains(&event.path.as_str())
+                })
+                .map(classify_site_replication_retry_event)
+                .collect();
+            let [Some(RetryDrainAction::BucketsSnapshot { buckets })] = actions.as_slice() else {
+                panic!("expected one entry for the buckets: {actions:?}");
+            };
+            assert_eq!(buckets.is_some(), listed);
+            assert!(buckets.as_ref().is_none_or(|buckets| buckets.contains("photos")));
+            assert!(
+                buckets
+                    .as_ref()
+                    .is_none_or(|buckets| buckets.contains("missed-1") == missed_before)
+            );
+        }
+    }
 }
 
 #[test]

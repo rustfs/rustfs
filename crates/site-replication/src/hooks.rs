@@ -24,6 +24,9 @@ pub const SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING: &str = "make-with-ver
 
 pub const SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION: &str = "configure-replication";
 
+/// Names the sending site on a bucket operation that can delete.
+pub const SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY: &str = "origin";
+
 pub static SITE_REPLICATION_BUCKET_OP_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
 
 const SITE_REPLICATION_BUCKET_MUTATION_LOCK_PREFIX: &str = "config/site-replication/bucket-mutation";
@@ -39,6 +42,8 @@ pub struct SiteReplicationBootstrapPlan {
     pub bucket_make_ops: Vec<String>,
     pub bucket_items: Vec<SRBucketMeta>,
     pub bucket_configure_ops: Vec<String>,
+    /// Buckets whose metadata could not be read, so their items are missing here.
+    pub unreadable_buckets: BTreeSet<String>,
 }
 
 pub fn bootstrap_bucket_op_path(bucket: &str, operation: &str) -> String {
@@ -57,6 +62,32 @@ pub fn with_site_replication_bootstrap_token(path: &str, token: &str) -> String 
         .append_pair("bootstrapToken", token)
         .finish();
     format!("{path}{separator}{query}")
+}
+
+/// Whether a peer that carries out `operation` can lose a bucket. An unknown operation counts too.
+pub fn bucket_operation_is_destructive(operation: &str) -> bool {
+    !matches!(
+        operation,
+        SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING | SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION
+    )
+}
+
+/// The path to request for the recorded `path`. A bucket operation that can delete names this site on
+/// the wire: it can have left the group by the time the request arrives, no lock of this site covers a
+/// removal that another site started, and the shared credentials stay valid. The queue matches its
+/// entries by path, so the origin is not part of what is recorded.
+///
+/// The member list of this site has no say in it. A site that was removed under another name can have
+/// dropped only itself from that list, and then does not know that it has left.
+pub(crate) fn bucket_op_wire_path(host: &dyn SiteReplicationHost, path: &str) -> String {
+    let destructive = retry_bucket_operation(path).is_some_and(|operation| bucket_operation_is_destructive(&operation));
+    let Some(origin) = host.current_deployment_id().filter(|_| destructive) else {
+        return path.to_string();
+    };
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair(SITE_REPLICATION_BUCKET_OP_ORIGIN_QUERY, &origin)
+        .finish();
+    format!("{path}&{query}")
 }
 
 /// Query for a peer `make-with-versioning` bucket op. `versioningEnabled`
@@ -235,7 +266,34 @@ pub fn append_bootstrap_bucket_items(
             item.cors = Some(value);
             Ok(())
         },
-    )
+    )?;
+    // An item without a body is a delete, judged by its time like any other item: a peer that
+    // changed the config after the removal keeps its own.
+    plan.bucket_items.extend(
+        bucket
+            .removed_configs
+            .iter()
+            .map(|(item_type, removed_at)| bootstrap_bucket_meta_item(bucket, item_type, Some(*removed_at))),
+    );
+    Ok(())
+}
+
+/// The configs `metadata` records as removed. The store keeps the time of the last write when it
+/// drops a document and backfills `created` for a config that was never written, so only a later
+/// time is a removal. Versioning and Object Lock cannot be removed, replication rules are merged
+/// per site, and lifecycle has its own axis ([`lifecycle_expiry_statement`]).
+pub(crate) fn removed_bucket_configs(metadata: &BucketMetadataSnapshot) -> Vec<(&'static str, OffsetDateTime)> {
+    [
+        ("policy", &metadata.policy_config_json, metadata.policy_config_updated_at),
+        ("tags", &metadata.tagging_config_xml, metadata.tagging_config_updated_at),
+        ("sse-config", &metadata.encryption_config_xml, metadata.encryption_config_updated_at),
+        ("quota-config", &metadata.quota_config_json, metadata.quota_config_updated_at),
+        ("cors-config", &metadata.cors_config_xml, metadata.cors_config_updated_at),
+    ]
+    .into_iter()
+    .filter(|(_, document, updated_at)| document.is_empty() && *updated_at > metadata.created)
+    .map(|(item_type, _, updated_at)| (item_type, updated_at))
+    .collect()
 }
 
 pub fn group_status_from_desc(status: &str) -> GroupStatus {
@@ -380,8 +438,24 @@ pub fn build_site_replication_bootstrap_plan<'a>(
 ) -> BoxFuture<'a, S3Result<SiteReplicationBootstrapPlan>> {
     Box::pin(async move {
         let credentials = build_sr_iam_credentials(host).await?;
-        site_replication_bootstrap_plan(info, &credentials)
+        let plan = site_replication_bootstrap_plan(info, &credentials)?;
+        warn_about_unreadable_buckets(&plan);
+        Ok(plan)
     })
+}
+
+pub(crate) fn warn_about_unreadable_buckets(plan: &SiteReplicationBootstrapPlan) {
+    if !plan.unreadable_buckets.is_empty() {
+        warn!(
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            result = "bucket_metadata_unreadable",
+            bucket_count = plan.unreadable_buckets.len(),
+            first_bucket = plan.unreadable_buckets.first().map(String::as_str),
+            "site replication plan leaves out buckets"
+        );
+    }
 }
 
 pub fn site_replication_bootstrap_plan(
@@ -490,6 +564,11 @@ pub fn site_replication_bootstrap_plan(
     }
 
     for bucket in info.buckets.values() {
+        if bucket.metadata_unreadable {
+            // Not even its creation: whether the bucket has object lock is in the metadata.
+            plan.unreadable_buckets.insert(bucket.bucket.clone());
+            continue;
+        }
         plan.bucket_make_ops.push(bootstrap_bucket_make_op_path(bucket));
         append_bootstrap_bucket_items(&mut plan, bucket, replicate_ilm_expiry)?;
         plan.bucket_configure_ops
@@ -851,7 +930,7 @@ pub fn cancel_site_replication_delete_bucket(
     })
 }
 
-async fn broadcast_site_replication_delete_bucket(
+pub(crate) async fn broadcast_site_replication_delete_bucket(
     host: &'static dyn SiteReplicationHost,
     intent: &SiteReplicationDeleteBucketIntent,
 ) -> S3Result<()> {
@@ -860,7 +939,6 @@ async fn broadcast_site_replication_delete_bucket(
         async move {
             let fallback_peer = reservation.peer.clone();
             let observed = reservation.observed.clone();
-            let delivery_path = request_path.clone();
             let delivery = with_site_replication_state_read_lock(host, move |state| async move {
                 let Some(current_peer) = state.peers.get(&fallback_peer.deployment_id).cloned() else {
                     return Ok(None);
@@ -883,17 +961,28 @@ async fn broadcast_site_replication_delete_bucket(
                             secret
                         }
                     };
-                let result = async {
-                    let transport = PeerTransport::for_runtime_peer(host, &current_peer).await?;
-                    PeerAdminRequest::put(host, &transport.connection, &delivery_path, &state.service_account_access_key)
-                        .with_client(&transport.client)
-                        .send(&service_account_secret_key, &serde_json::json!({}))
-                        .await
-                }
-                .await;
-                Ok(Some((current_peer, result)))
+                Ok(Some((current_peer, state.service_account_access_key.clone(), service_account_secret_key)))
             })
             .await;
+            // The request runs without the state lock: a peer that does not answer would keep every
+            // other failure of this site from being recorded meanwhile. This site can leave the group
+            // before the request arrives; the peer refuses it then by the origin in the path.
+            let delivery = match delivery {
+                Ok(Some((current_peer, access_key, secret_key))) => {
+                    let wire_path = bucket_op_wire_path(host, &request_path);
+                    let result = async {
+                        let transport = PeerTransport::for_runtime_peer(host, &current_peer).await?;
+                        PeerAdminRequest::put(host, &transport.connection, &wire_path, &access_key)
+                            .with_client(&transport.client)
+                            .send(&secret_key, &serde_json::json!({}))
+                            .await
+                    }
+                    .await;
+                    Ok(Some((current_peer, result)))
+                }
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            };
             match delivery {
                 Ok(Some((current_peer, Ok(_)))) => {
                     dequeue_observed_site_replication_retry_event(host, &current_peer, &observed).await;
@@ -944,7 +1033,9 @@ pub async fn commit_site_replication_delete_bucket(
         reservations: intent.reservations.clone(),
         displaced: Vec::new(),
     };
-    let op: ConfigWriteLockOp = Box::new(move |_write_tx| {
+    // Shared: a repair or a retry pass must not create the bucket again from an older snapshot, but
+    // other deletes can go on while a peer keeps this one waiting.
+    let op: ConfigReadLockOp = Box::new(move |_read_tx| {
         async move {
             broadcast_site_replication_delete_bucket(host, &delivery_intent).await?;
             Ok(Box::new(()) as BoxedAny)
@@ -952,7 +1043,7 @@ pub async fn commit_site_replication_delete_bucket(
         .boxed()
     });
     match host
-        .with_config_write_lock(SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(), op)
+        .with_config_read_lock(SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(), op)
         .await
     {
         Ok(result) => result.map(|_| ()),
@@ -1136,6 +1227,7 @@ fn populate_sr_bucket_info_from_metadata<'a>(
         // out-rank a newer real expiry edit on a third site.
         entry.expiry_lc_config_updated_at = expiry_statement.map(|(_, axis)| axis);
         entry.cors_config_updated_at = maybe_time(metadata.cors_config_updated_at);
+        entry.removed_configs = removed_bucket_configs(metadata);
         entry.replication_targets_online =
             Some(site_replication_targets_online(host, &entry.bucket, &metadata.replication_config_xml).await);
     })
@@ -1176,8 +1268,9 @@ pub fn build_sr_info<'a>(
                 ..Default::default()
             };
 
-            if let Some(metadata) = metadata {
-                populate_sr_bucket_info_from_metadata(host, &mut entry, &metadata).await;
+            match metadata {
+                Some(metadata) => populate_sr_bucket_info_from_metadata(host, &mut entry, &metadata).await,
+                None => entry.metadata_unreadable = true,
             }
 
             info.buckets.insert(bucket.name, entry);

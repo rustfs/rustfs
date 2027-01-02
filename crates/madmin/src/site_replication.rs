@@ -600,6 +600,14 @@ pub struct SRBucketInfo {
     /// `None` means the peer predates this field: treat it as "unknown", never as a fault.
     #[serde(rename = "replicationTargetsOnline", default, skip_serializing_if = "Option::is_none")]
     pub replication_targets_online: Option<bool>,
+    /// Bucket metadata item types this site has removed, with the time of the removal. A report
+    /// leaves them out: a missing config reads the same there whether or not it ever existed. Only
+    /// the site that built this entry uses them, to tell a peer that missed the removal.
+    #[serde(skip)]
+    pub removed_configs: Vec<(&'static str, OffsetDateTime)>,
+    /// The site that built this entry could not read the bucket's metadata, so the configs are unknown.
+    #[serde(skip)]
+    pub metadata_unreadable: bool,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
 }

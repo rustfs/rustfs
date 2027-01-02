@@ -136,6 +136,7 @@ impl Operation for SiteRemovalV2Handler {
                 probe_removal_peers(&plan, &state).await?;
                 let planned = plan.clone();
                 let local_id = local.deployment_id;
+                let _bucket_mutations = acquire_bucket_mutation_fence().await?;
                 update_site_replication_topology(move |state| admit_site_removal(state, planned, &local_id, true)).await?;
             }
             let errors = drive_site_removal_v2_locked(&plan.id).await?;
@@ -237,6 +238,7 @@ impl Operation for SiteRemovalV2PeerHandler {
                 }
                 let plan = input.plan.clone();
                 let local_id = local.deployment_id;
+                let _bucket_mutations = acquire_bucket_mutation_fence().await?;
                 update_site_replication_topology(move |state| admit_site_removal(state, plan, &local_id, false)).await?;
             }
             admin_endpoint::registered_peers().await?;

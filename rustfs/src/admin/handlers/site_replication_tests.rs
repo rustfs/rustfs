@@ -581,6 +581,264 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// Ids as sites give them to themselves. A group that lists a member under another kind of id cannot tell who has left.
+const SITE_A_ID: &str = "5a1f0c3e-8d27-4b96-a1c4-0e7d93b2f6a1";
+const SITE_B_ID: &str = "c47e92d0-1b58-4f3a-8e6d-52a90c7b14e2";
+const SITE_C_ID: &str = "e90b6d14-73fa-4c82-b5d9-3f18a6e0c753";
+
+/// Puts this site in a group. A test acts as a peer of it with the credentials.
+async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "site-peer-root".to_owned(),
+        secret_key: "site-peer-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let root = context.action_credentials().get().expect("root credentials");
+    let replicator = root.access_key.clone();
+    seed_two_peer_state_for_iam_apply().await;
+    update_site_replication_state(move |state| {
+        state.service_account_access_key = replicator;
+        for (name, id) in [("site-a", SITE_A_ID), ("site-b", SITE_B_ID)] {
+            let mut member = state.peers.remove(name).expect("seeded member");
+            member.deployment_id = id.to_string();
+            state.peers.insert(id.to_string(), member);
+        }
+        Ok(())
+    })
+    .await
+    .expect("let the test act as a peer");
+    root
+}
+
+/// Lets a third site, `site-c`, join the group of [`join_group_as_seen_by_a_peer`].
+async fn add_third_site_to_the_group() {
+    update_site_replication_state(|state| {
+        let third = PeerInfo {
+            deployment_id: SITE_C_ID.to_string(),
+            ..peer("site-c", "https://c.example:9000")
+        };
+        state.peers.insert(third.deployment_id.clone(), third);
+        Ok(())
+    })
+    .await
+    .expect("third site");
+}
+
+fn peer_request(peer: &rustfs_credentials::Credentials, route: &str, body: String) -> AdminRequest {
+    let uri = format!("/rustfs/admin/peer/v5/siteReplication/{route}");
+    crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
+        .credentials(&peer.access_key, &peer.secret_key, None)
+        .body(body)
+        .build()
+}
+
+/// The request of another site that removes the one of [`add_third_site_to_the_group`].
+fn third_site_removal(peer: &rustfs_credentials::Credentials) -> AdminRequest {
+    let request = SRRemoveReq {
+        site_names: vec!["site-c".to_string()],
+        ..Default::default()
+    };
+    peer_request(peer, "remove", serde_json::to_string(&request).expect("removal request"))
+}
+
+async fn third_site_is_member() -> bool {
+    let state = load_site_replication_state().await.expect("state");
+    state.peers.contains_key(SITE_C_ID)
+}
+
+/// Another node shares only the distributed locks with this one. The deletion holds them until the sender is used.
+async fn begin_bucket_deletion_on_another_node() -> (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let (started, deleting) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let deletion = tokio::spawn(async move {
+        with_site_replication_bucket_mutation_lock(store, "deleted-on-another-node", move || async move {
+            let _ = started.send(());
+            let _ = finished.await;
+        })
+        .await
+        .expect("deletion");
+    });
+    deleting.await.expect("the deletion holds its locks");
+    (finish, deletion)
+}
+
+/// Lets the removal run until it waits for the deletion of [`begin_bucket_deletion_on_another_node`].
+async fn poll_removal_until_it_waits(removal: &mut (impl Future<Output = S3Result<AdminResponse>> + Unpin)) {
+    let begun = || SiteReplicationLifecycleGuard::try_acquire().is_none();
+    for _ in 0..100 {
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut *removal).await.is_err());
+        if begun() {
+            break;
+        }
+    }
+    assert!(begun(), "the removal waits for the deletion");
+}
+
+/// The removal of another site, as another node of this site applies it.
+async fn remove_third_site_on_another_node() {
+    update_site_replication_topology(|state| {
+        let removal = SRRemoveReq {
+            site_names: vec!["site-c".to_string()],
+            ..Default::default()
+        };
+        *state = remove_sites(std::mem::take(state), removal);
+        Ok(())
+    })
+    .await
+    .expect("removal on another node");
+}
+
+/// The removal keeps the shared credentials and leaves the other sites in an enabled group, so only the
+/// origin tells that the deletion comes from a site that has left.
+#[tokio::test]
+#[serial]
+async fn a_bucket_deletion_of_a_site_that_has_left_the_group_is_refused() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let deletion = |operation: &str, bucket: &str, origin: Option<&str>| {
+        let origin = origin.map(|origin| format!("&origin={origin}")).unwrap_or_default();
+        let route = format!("bucketOperations?bucket={bucket}&operation={operation}{origin}");
+        let request = peer_request(&credentials, &route, "{}".to_string());
+        async move { SRPeerBucketOpsHandler {}.call(request, Params::new()).await }
+    };
+
+    for operation in ["delete-bucket", "force-delete-bucket", "purge-deleted-bucket"] {
+        add_third_site_to_the_group().await;
+        let bucket = format!("sender-left-{operation}");
+        let options = MakeBucketOptions::default();
+        store.make_bucket(&bucket, &options).await.expect("bucket");
+        remove_third_site_on_another_node().await;
+
+        let err = deletion(operation, &bucket, Some(SITE_C_ID))
+            .await
+            .expect_err("the sender is no longer a member");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{operation}");
+        store
+            .get_bucket_info(&bucket, &BucketOptions::default())
+            .await
+            .expect("the bucket stays");
+
+        deletion(operation, &bucket, Some(SITE_B_ID))
+            .await
+            .expect("a member deletes the bucket");
+        assert!(store.get_bucket_info(&bucket, &BucketOptions::default()).await.is_err());
+        store.make_bucket(&bucket, &options).await.expect("bucket again");
+        deletion(operation, &bucket, None)
+            .await
+            .expect("a member of an older version names no origin");
+        assert!(store.get_bucket_info(&bucket, &BucketOptions::default()).await.is_err());
+    }
+    clear_seeded_state().await;
+}
+
+/// A member that an early version joined can be listed here under an id made from its endpoint, and it names its
+/// real one. It cannot be told from a site that has left. In a group without such a member an unknown sender has left.
+/// Up to 1.0.0-rc.3 the made id was a hash and no UUID.
+#[test]
+fn a_member_listed_under_a_placeholder_can_delete_buckets() {
+    let local = current_local_runtime_peer(&SiteReplicationState::default()).deployment_id;
+    let (member, sender) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let check = |third_id: &str, operation: &str| {
+        let state = SiteReplicationState {
+            peers: [local.as_str(), member.as_str(), third_id]
+                .map(|id| {
+                    let listed = PeerInfo {
+                        deployment_id: id.to_string(),
+                        ..peer(id, "https://c.example:9000")
+                    };
+                    (id.to_string(), listed)
+                })
+                .into(),
+            ..Default::default()
+        };
+        require_destructive_bucket_op_from_member(&state, operation, Some(&sender))
+    };
+    for operation in ["delete-bucket", "force-delete-bucket"] {
+        for listed in [
+            deployment_id_for_endpoint("https://c.example:9000"),
+            deployment_id_for_endpoint("https://c-before-an-edit.example:9000"),
+            "0f3c9a51e7d2b864".to_string(),
+        ] {
+            check(&listed, operation).expect("the sender can be this member");
+        }
+        let err = check(&Uuid::new_v4().to_string(), operation).expect_err("every member has its real id");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        check(&sender, operation).expect("a member");
+    }
+}
+
+/// A peer of an older version ignores the origin. So a removal must not take effect before the deletions that other
+/// nodes of this site still deliver have ended.
+#[tokio::test]
+#[serial]
+async fn a_removal_waits_for_a_bucket_deletion_of_another_node() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
+    let handler = SRPeerRemoveHandler {};
+    let mut removal = handler.call(third_site_removal(&credentials), Params::new());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut removal).await.is_err(),
+        "the deletion goes to the members that it has read before"
+    );
+    assert!(third_site_is_member().await);
+
+    let _ = finish.send(());
+    deletion.await.expect("deletion task");
+    removal.await.expect("removal");
+    assert!(!third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The sender gives up before the removal does. If that ended the removal, a site that is always creating a
+/// bucket would never apply it.
+#[tokio::test]
+#[serial]
+async fn a_removal_goes_on_when_its_sender_stops_waiting() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
+    let handler = SRPeerRemoveHandler {};
+    let mut removal = handler.call(third_site_removal(&credentials), Params::new());
+    poll_removal_until_it_waits(&mut removal).await;
+    drop(removal);
+
+    let _ = finish.send(());
+    deletion.await.expect("deletion task");
+    let _ended = SiteReplicationLifecycleGuard::acquire().await.expect("the removal ends");
+    assert!(!third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The next attempt of the sender reaches another node, which does not wait for this one. Without a later add the
+/// site is gone as requested, and the sender must not see a failure.
+#[tokio::test]
+#[serial]
+async fn a_removal_that_waited_does_not_undo_a_later_add() {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    for added_again in [false, true] {
+        add_third_site_to_the_group().await;
+        let (finish, deletion) = begin_bucket_deletion_on_another_node().await;
+        let handler = SRPeerRemoveHandler {};
+        let mut removal = handler.call(third_site_removal(&credentials), Params::new());
+        poll_removal_until_it_waits(&mut removal).await;
+        remove_third_site_on_another_node().await;
+        if added_again {
+            add_third_site_to_the_group().await;
+        }
+
+        let _ = finish.send(());
+        deletion.await.expect("deletion task");
+        let refused = removal.await.err().map(|err| err.code().clone());
+        assert_eq!(refused, added_again.then_some(S3ErrorCode::OperationAborted));
+        assert_eq!(third_site_is_member().await, added_again);
+    }
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {
@@ -9511,6 +9769,7 @@ fn site_replication_info_reports_failing_peer_deliveries() {
             edit_generation: None,
             peer_unreachable: false,
             deletions_recorded: false,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -9861,6 +10120,7 @@ async fn durable_iam_state_test_missed_pending_clear_must_not_rewrite_the_state_
             edit_generation: None,
             peer_unreachable: false,
             deletions_recorded: false,
+            ..Default::default()
         }],
         ..Default::default()
     };

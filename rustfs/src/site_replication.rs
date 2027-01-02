@@ -87,12 +87,13 @@ pub(crate) use rustfs_site_replication::{
     iam_group_member_deletion_mark_entity, iam_item_deletion_mark_entities, iam_policy_deletion_mark_entity,
     iam_policy_mapping_deletion_mark_entity, iam_user_deletion_mark_entity, infer_site_name, is_derived_site_replication_rule,
     legacy_site_replicator_state_secret, lifecycle_rule_has_expiry, next_peer_edit_generation, next_site_removal_timestamp,
-    normalize_peer_info, normalize_peer_map_by_identity, parse_endpoint_refresh_status, peer_capability_response_supported,
-    peer_edit_path_with_fence, pending_endpoint_refresh, plan_site_removal, record_iam_deletion_marks, required_removal_peers,
-    retry_event_replayed_by_bootstrap, retry_stats_for_state, runtime_peer_connection, site_removal_digest,
-    site_removal_preflight_token, site_removal_status, site_replication_repair_operation_response,
-    site_replication_repair_preflight_token, site_replication_repair_sites, site_replication_state_replicates_ilm_expiry,
-    strip_site_local_lifecycle_fields, summarize_peer_error_detail, validate_removal_plan, with_site_replication_bootstrap_token,
+    normalize_peer_info, normalize_peer_map_by_identity, parse_endpoint_refresh_status, peer_answered_request,
+    peer_capability_response_supported, peer_edit_path_with_fence, pending_endpoint_refresh, plan_site_removal,
+    record_iam_deletion_marks, required_removal_peers, retry_event_replayed_by_bootstrap, retry_stats_for_state,
+    runtime_peer_connection, site_removal_digest, site_removal_preflight_token, site_removal_status,
+    site_replication_repair_operation_response, site_replication_repair_preflight_token, site_replication_repair_sites,
+    site_replication_state_replicates_ilm_expiry, strip_site_local_lifecycle_fields, summarize_peer_error_detail,
+    validate_removal_plan, with_site_replication_bootstrap_token,
 };
 
 #[cfg(test)]
@@ -641,8 +642,14 @@ impl SiteReplicationHost for RustfsSiteReplicationHost {
     }
 
     async fn get_bucket_metadata(&self, bucket: &str) -> S3Result<BucketMetadataSnapshot> {
-        let metadata = metadata_sys::get(bucket).await.map_err(ApiError::from)?;
-        Ok(metadata_to_snapshot(&metadata))
+        match metadata_sys::get(bucket).await {
+            Ok(metadata) => Ok(metadata_to_snapshot(&metadata)),
+            // This node may not have loaded the bucket yet.
+            Err(_) => {
+                let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+                Ok(metadata_to_snapshot(&metadata))
+            }
+        }
     }
 
     async fn is_remote_target_client_online(&self, bucket: &str, arn: &str) -> bool {
@@ -973,6 +980,36 @@ pub(crate) fn acquire_site_removal_read_admission(
         lock.get_read_lock(get_lock_acquire_timeout())
             .await
             .map_err(|error| S3Error::with_message(S3ErrorCode::SlowDown, format!("site removal admission unavailable: {error}")))
+    })
+}
+
+/// Enough for the delivery of one bucket to a peer that does not answer. Such a peer could not be
+/// removed otherwise while buckets are sent to it one after the other.
+const BUCKET_MUTATION_FENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keep every node of this site from creating and deleting buckets while the guard lives. A
+/// transaction in which members leave the group commits under it: a node that deletes a bucket sends
+/// the deletion to the members it has read before, and a peer that does not check the origin of a
+/// deletion would still carry it out. Take it before [`SITE_REPLICATION_BUCKET_OP_LOCK`].
+///
+/// A delivery that outlasts the wait fails the removal, which can be repeated.
+pub(crate) fn acquire_bucket_mutation_fence() -> BoxFuture<'static, S3Result<rustfs_lock::NamespaceLockGuard>> {
+    Box::pin(async move {
+        let store = current_object_store_handle()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is unavailable"))?;
+        let lock = store
+            .new_ns_lock(
+                RUSTFS_META_BUCKET,
+                rustfs_site_replication::SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        lock.get_write_lock(BUCKET_MUTATION_FENCE_TIMEOUT).await.map_err(|error| {
+            S3Error::with_message(
+                S3ErrorCode::SlowDown,
+                format!("a bucket is being created or deleted on this site, try the removal again: {error}"),
+            )
+        })
     })
 }
 
@@ -1601,6 +1638,10 @@ pub(crate) fn enqueue_site_replication_retry_event_for_generation<'a>(
     generation: Option<u64>,
 ) -> BoxFuture<'a, ()> {
     rustfs_site_replication::enqueue_site_replication_retry_event_for_generation(&HOST, peer, path, error, generation)
+}
+
+pub(crate) fn enqueue_site_replication_full_snapshot<'a>(peer: &'a PeerInfo, error: &'a S3Error) -> BoxFuture<'a, ()> {
+    rustfs_site_replication::enqueue_site_replication_full_snapshot(&HOST, peer, error)
 }
 
 pub(crate) fn enqueue_site_replication_iam_snapshot(reason: &str) -> BoxFuture<'_, S3Result<()>> {

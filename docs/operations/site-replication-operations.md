@@ -79,6 +79,14 @@ no peer error, no failed retry escalation, required bucket/IAM state is in sync,
 and queue/error counters are stable or falling. Counters are cumulative; alert on
 their rate and on a backlog that does not drain, not merely on a non-zero total.
 
+### What a peer receives after an outage
+
+Bucket creations are replayed by the lightweight drain, everything else except bucket deletions by the next heavyweight pass. That pass sends the current IAM and bucket metadata of the site. A bucket policy, tag set, encryption, quota or CORS configuration that was removed meanwhile is sent as a removal with its time. An item that the peer rejects does not hold back the others; its error stays in `retryStats.lastError`.
+
+A bucket whose metadata this site cannot read is left out of that pass. The entry stays, `retryStats.lastError` names the bucket, and the next attempts follow the backoff, at most one day apart. Once the metadata can be read again, run a repair or wait for the next attempt.
+
+If a peer missed more buckets than the queue can list, one entry names all of them. A node of an older version drops these names when it writes the state. No node replays such an entry, because sending all buckets would bring back those that the peer has deleted meanwhile. It counts as failed, and its error says that it is no longer known which buckets the peer has missed. Compare the buckets of both sites, then run a repair that is not limited to some buckets. It sends the peer every bucket of this site and settles the entry.
+
 ## Pending operations and recovery
 
 `pendingOperation` contains `operation`, an opaque `id`, `pendingPeers`, and
@@ -95,6 +103,12 @@ or the remote endpoint.
 ### `remove`
 
 The original topology and each peer acknowledgement are persisted before the operation finalizes. Ordinary removal requires every original remote peer to acknowledge, including the removed peer. Repeating ordinary removal, including with `--all`, resumes the recorded operation and does not bypass that acknowledgement requirement.
+
+A removal first waits up to 30 seconds for the bucket creations and deletions that the nodes of the site are still sending to the peers. Meanwhile new ones wait and can be refused. If a delivery takes longer, because a peer does not answer, the removal changes nothing and fails with `SlowDown`; run it again. The remaining sites wait in the same way when they are told about the removal. They go on with it even if the site that started it has stopped waiting for their answer. That site then reports the removal as partial, and its next attempt completes it. If the group has changed during the wait, a remaining site applies nothing and asks for another attempt, so a removal that waited does not undo a later `replicate add` of the same site.
+
+A site refuses a bucket deletion from a site that is no longer a member. Sites of an older version do not check this, so upgrade them before relying on it for a removal that another site starts. A site also does not check it while it lists another member under an ID that an early version made from its endpoint, because it cannot tell that member from a site that has left. A later `replicate add` replaces such an ID.
+
+Do not delete buckets on a new site before the `replicate add` for it has returned. The site that runs the add commits the new member last, so it still refuses the deletion, and the initial sync can bring the bucket back.
 
 For a permanently retired peer, use durable decommissioning after upgrading every node in the surviving sites to support the v2 removal protocol:
 
@@ -314,8 +328,9 @@ mark, so verify it explicitly after a prolonged split. A successful drain
 clears replay bodies; removing the peer prunes its bodies. For an escalated IAM
 retry, use the site-replication repair workflow for the affected peer and IAM
 family, then verify users, service accounts, groups, policies, and mappings on
-both sides. Repair is the operator's explicit accountability transfer and
-clears the saved deletion bodies only after the IAM repair succeeds.
+both sides. A repair sends the current state only. Deletions that are still
+saved for the peer stay queued and are replayed by the next heavyweight pass,
+so `retryStats` empties a little later than the repair reports success.
 
 A group's status converges in one direction. An explicit disable is applied
 everywhere, including through a snapshot, but a membership change never

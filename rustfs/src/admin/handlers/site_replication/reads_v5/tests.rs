@@ -3,7 +3,10 @@
 
 use super::*;
 use proptest::prelude::*;
-use rustfs_site_replication::{SiteReplicationRepairFamilyStatus, SiteReplicationRepairSiteStatus};
+use rustfs_site_replication::{
+    SITE_REPLICATION_REPAIR_BUCKET_METADATA_FAMILY, SiteReplicationRepairFamilyStatus, SiteReplicationRepairSiteStatus,
+    prepare_site_replication_repair_retry, report_buckets_left_out,
+};
 
 const FIRST: &str = "008b651e-ebaf-4c32-8388-2ef4451e57b3";
 const SECOND: &str = "98a90c19-e001-460f-8119-983fb0015627";
@@ -138,6 +141,43 @@ fn repair_progress_is_scoped_and_omits_raw_task_errors_and_tokens() {
     let disabled = repair_status(false, Some(&op), None).unwrap();
     assert_eq!(disabled["progress"]["state"], "DISABLED");
     assert!(disabled.get("operation").is_none());
+}
+
+/// A bucket whose metadata cannot be read has no task, so it is in no plan. The other sites may have got all the rest.
+#[test]
+fn a_repair_that_left_buckets_out_is_partial_and_stays_readable() {
+    let unreadable = std::collections::BTreeSet::from(["private-bucket".to_string()]);
+    for family in ["buckets", SITE_REPLICATION_REPAIR_BUCKET_METADATA_FAMILY] {
+        let mut op = repair(FIRST, "success");
+        op.sites.remove("west");
+        let site = op.sites.get_mut("east").unwrap();
+        let delivered = site.families.remove("buckets").unwrap();
+        site.families.insert(family.into(), delivered);
+        report_buckets_left_out(&mut op, &unreadable);
+        let stored = serde_json::to_vec(&op).unwrap();
+        let mut op: SiteReplicationRepairOperation = serde_json::from_slice(&stored).unwrap();
+
+        let result = render_operation(&op).unwrap();
+        assert_eq!(result["metadata"]["state"], "PARTIAL", "{family}");
+        assert_eq!(
+            (&result["response"]["completed"], &result["response"]["failed"]),
+            (&json!("2"), &json!("1"))
+        );
+        let row = &site_rows(&op, false).unwrap()[0];
+        assert_eq!(
+            (&row["state"], &row["planned"], &row["failed"]),
+            (&json!("PARTIAL"), &json!("3"), &json!("1"))
+        );
+        for site in [None, Some("east")] {
+            let status = repair_status(true, Some(&op), site).unwrap();
+            assert_eq!(status["progress"]["state"], "PARTIAL");
+            assert_eq!(status["progress"]["total"], "3");
+            assert!(!status.to_string().contains("private"));
+        }
+        prepare_site_replication_repair_retry(&mut op);
+        let retried = Totals::read(&op, None).unwrap();
+        assert_eq!((retried.planned, retried.failed), (2, 0), "the next attempt counts them again");
+    }
 }
 
 #[test]
