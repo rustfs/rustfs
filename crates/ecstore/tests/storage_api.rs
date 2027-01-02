@@ -1,9 +1,7 @@
 #![allow(unused_imports)]
 
 pub(crate) use rustfs_ecstore::api::bitrot::create_bitrot_reader;
-pub(crate) use rustfs_ecstore::api::disk::{
-    DiskAPI, DiskOption, DiskStore, STORAGE_FORMAT_FILE, WalkDirOptions, endpoint::Endpoint, new_disk,
-};
+pub(crate) use rustfs_ecstore::api::disk::{DiskAPI, DiskOption, DiskStore, STORAGE_FORMAT_FILE, endpoint::Endpoint, new_disk};
 pub(crate) use rustfs_ecstore::api::erasure::Erasure;
 pub(crate) use rustfs_ecstore::api::object::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
 pub(crate) use rustfs_ecstore::api::{error::Error, set_disk::SetDisks, storage::ECStore};
@@ -64,6 +62,11 @@ pub(crate) mod minio_generated_read {
     pub(crate) use super::{
         DiskAPI, DiskOption, Endpoint, Erasure, GetObjectReader, ObjectInfo, ObjectOptions, create_bitrot_reader, new_disk,
     };
+}
+
+pub(crate) mod listing_metadata_index {
+    pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
+    pub(crate) use rustfs_ecstore::api::disk::WalkDirOptions;
 }
 
 pub(crate) mod cleanup_isolation {

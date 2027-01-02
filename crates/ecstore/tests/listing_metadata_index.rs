@@ -25,7 +25,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use storage_api::{DiskAPI, DiskOption, Endpoint, WalkDirOptions, new_disk};
+use storage_api::listing_metadata_index::{DiskAPI, DiskOption, Endpoint, WalkDirOptions, new_disk};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
