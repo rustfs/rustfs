@@ -9,6 +9,7 @@ use super::{
     NamespaceLocking, ObjectOperations, ObjectStore, PolicyDoc, Result, WriteCommitGuard, get_lock_acquire_timeout,
     get_policy_doc_path, read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
 };
+use crate::error::undecodable;
 use crate::store::Store;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -81,7 +82,7 @@ async fn read(api: Arc<IamStore>, path: &str, opts: &IamObjectOptions) -> Result
             Error::ConfigNotFound => Error::NoSuchPolicy,
             other => other,
         })?;
-    let mut doc = PolicyDoc::try_from(ObjectStore::decrypt_data_with_source(&data)?.plain)?;
+    let mut doc = PolicyDoc::try_from(ObjectStore::decrypt_data_with_source(&data)?.plain).map_err(undecodable)?;
     if doc.version == 0 {
         doc.create_date = metadata.mod_time;
         doc.update_date = metadata.mod_time;

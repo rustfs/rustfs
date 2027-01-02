@@ -20,7 +20,7 @@ pub(crate) mod service_edit;
 pub(crate) mod user_edit;
 
 use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
-use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group};
+use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group, is_err_undecodable, undecodable};
 use crate::storage_api::object_store::WriteCommitGuard;
 use crate::{
     IAM_CONFIG_ROOT_PREFIX, IamStorageError, IamStore, classify_iam_system_path_failure_reason, delete_iam_config,
@@ -36,7 +36,10 @@ use crate::{
 use arc_swap::ArcSwap;
 use futures::future::join_all;
 use rustfs_io_metrics::record_system_path_failure;
-use rustfs_policy::{auth::UserIdentity, policy::PolicyDoc};
+use rustfs_policy::{
+    auth::UserIdentity,
+    policy::{Policy, PolicyDoc},
+};
 use rustfs_utils::{
     MaskedAccessKey,
     path::{SLASH_SEPARATOR, path_join_buf},
@@ -948,7 +951,7 @@ impl ObjectStore {
 
     fn decode_iam_config_strict<Item: DeserializeOwned>(data: &[u8]) -> Result<Item> {
         let outcome = Self::decrypt_data_with_source(data)?;
-        Ok(serde_json::from_slice(&outcome.plain)?)
+        serde_json::from_slice(&outcome.plain).map_err(undecodable)
     }
 
     async fn read_group_record(api: Arc<IamStore>, name: &str, opts: &IamObjectOptions) -> Result<GroupRecord> {
@@ -1516,7 +1519,8 @@ impl Store for ObjectStore {
         }
         if user_type == UserType::Reg {
             let mut identity = user_identity;
-            self.upsert_regular_user(name, &mut identity, true).await?;
+            let updated_at = identity.update_at;
+            self.upsert_regular_user(name, &mut identity, updated_at, true).await?;
             return Ok(());
         }
         if self.distributed() {
@@ -1596,8 +1600,14 @@ impl Store for ObjectStore {
         self.cached_owner_references(name, &cache.snapshot()).await
     }
 
-    async fn delete_shared_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
-        self.delete_referenced_user(name, observed).await
+    async fn delete_shared_user_at(
+        &self,
+        name: &str,
+        observed: Option<Option<&UserIdentity>>,
+        source: Option<time::OffsetDateTime>,
+        removed_at: Option<time::OffsetDateTime>,
+    ) -> Result<time::OffsetDateTime> {
+        self.delete_referenced_user(name, observed, source, removed_at).await
     }
 
     async fn delete_user_identity(&self, name: &str, user_type: UserType) -> Result<()> {
@@ -1750,12 +1760,66 @@ impl Store for ObjectStore {
         let path = get_policy_doc_path(name)?;
         self.save_iam_config(policy_doc, path).await
     }
+    async fn edit_policy_doc(
+        &self,
+        name: &str,
+        policy: Policy,
+        source: Option<time::OffsetDateTime>,
+        deleted_at: Option<time::OffsetDateTime>,
+        cached: Option<&PolicyDoc>,
+    ) -> Result<PolicyDoc> {
+        let edit = self.lock_policy(name).await?;
+        let stored = match edit.current().await {
+            Ok(record) => Some(record.doc),
+            Err(Error::NoSuchPolicy) => None,
+            Err(err) if source.is_none() || is_err_undecodable(&err) => cached.cloned(),
+            Err(err) => return Err(err),
+        };
+        #[cfg(test)]
+        if let Ok(barrier) = POLICY_EDIT_BARRIER.try_with(Arc::clone) {
+            barrier.0.notify_one();
+            barrier.1.notified().await;
+        }
+        let (doc, changed) = super::apply_policy_edit(stored, policy, source, deleted_at);
+        if changed {
+            edit.save(&doc, false, None).await?;
+        }
+        Ok(doc)
+    }
+    async fn delete_policy_doc_at(&self, name: &str, deleted_at: time::OffsetDateTime) -> Result<bool> {
+        let edit = self.lock_policy(name).await?;
+        let stored = match edit.current().await {
+            Ok(record) => record.doc.update_date,
+            // Another node may hold the key that this one lacks.
+            Err(err) if is_err_undecodable(&err) && !self.distributed() => None,
+            Err(err) => return Err(err),
+        };
+        if matches!(super::order_write(stored, Some(deleted_at)), super::WriteOrder::Superseded(_)) {
+            return Ok(false);
+        }
+        if self.distributed() {
+            self.ensure_policy_unbound(name).await?;
+        }
+        edit.delete(None).await?;
+        Ok(true)
+    }
+    async fn take_policy_doc(&self, name: &str) -> Result<Option<time::OffsetDateTime>> {
+        let edit = self.lock_policy(name).await?;
+        let removed_at = match edit.current().await {
+            Ok(record) => record.doc.update_date,
+            // What a single node cannot read goes as well. Another node may hold the key that this one lacks.
+            Err(err) if !self.distributed() && !matches!(err, Error::NoSuchPolicy) => None,
+            Err(err) => return Err(err),
+        };
+        if self.distributed() {
+            self.ensure_policy_unbound(name).await?;
+        }
+        edit.delete(None).await?;
+        Ok(removed_at)
+    }
     async fn delete_policy_doc(&self, name: &str) -> Result<()> {
         if self.distributed() {
-            let edit = self.lock_policy(name).await?;
-            edit.current().await?;
-            self.ensure_policy_unbound(name).await?;
-            return edit.delete(None).await;
+            return self.take_policy_doc(name).await.map(|_| ());
         }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {
@@ -1798,6 +1862,15 @@ impl Store for ObjectStore {
         }
         let _ = ctx.cancel();
         Ok(())
+    }
+
+    async fn stored_mapping(&self, name: &str, kind: UserType, group: bool) -> Result<Option<MappedPolicy>> {
+        let path = get_mapped_policy_path(name, kind, group);
+        match self.load_iam_config_strict::<MappedPolicy>(path).await {
+            Ok(mapping) => Ok(Some(mapping)),
+            Err(err) if is_err_config_not_found(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn publish_mapping(&self, name: &str, kind: UserType, group: bool, mapping: MappedPolicy, cache: &Cache) -> Result<()> {
@@ -2178,6 +2251,7 @@ fn map_delete_user_identity_error(name: &str, err: Error) -> Error {
 #[cfg(test)]
 tokio::task_local! {
     static LOAD_ALL_COMMIT_BARRIER: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+    static POLICY_EDIT_BARRIER: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
     static OWNER_EPOCH_INIT_BARRIER: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
     static OWNER_EPOCH_INIT_READBACK_BARRIER: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 }
@@ -2991,7 +3065,8 @@ mod tests {
         store.save_regular_user_revision(id, &identity, None).await.unwrap();
         let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         iam.create_group(id, vec![]).await.unwrap();
-        let fixed = time::OffsetDateTime::UNIX_EPOCH;
+        // Not older than the assignment that it replaces, or the write would be ignored.
+        let fixed = time::OffsetDateTime::now_utc() + time::Duration::days(1);
         for group in [false, true] {
             let empty = iam.policy_binding_record(id, group).await.unwrap();
             assert!(empty.mapping_revision.is_none() && empty.policies.is_empty());
@@ -4984,7 +5059,7 @@ mod tests {
         // Corrupt on-disk service-account record must fail revision read, but unrestricted admin delete cleans it up.
         let corrupt_key = "corrupt-sa-record";
         crate::save_iam_config(
-            env.ecstore,
+            env.ecstore.clone(),
             &super::get_user_identity_path(corrupt_key, UserType::Svc),
             b"{corrupt-service-account".to_vec(),
         )
@@ -5018,6 +5093,51 @@ mod tests {
                 .await
                 .expect_err("corrupt mapped policy must be removed")
         ));
+
+        // The same for a deletion that another site sends: one that fails would be sent again and again. A record that
+        // can be decoded but is no service account, or whose token was signed with a lost key, is not different.
+        let mut unsigned = test_service_account_identity(corrupt_key, "alice", "aliceServiceSecret123");
+        unsigned.credentials.secret_key = "otherServiceSecret123".to_owned();
+        let unsigned = serde_json::to_vec(&unsigned).expect("encode service account");
+        let orphan = test_service_account_identity(corrupt_key, "", "aliceServiceSecret123");
+        let orphan = serde_json::to_vec(&orphan).expect("encode service account");
+        for record in [
+            b"{corrupt-service-account".as_slice(),
+            br#"{"version":1}"#,
+            &unsigned,
+            &orphan,
+        ] {
+            crate::save_iam_config(
+                env.ecstore.clone(),
+                &super::get_user_identity_path(corrupt_key, UserType::Svc),
+                record.to_vec(),
+            )
+            .await
+            .expect("seed corrupt service account bytes");
+            store
+                .save_mapped_policy(corrupt_key, UserType::Svc, false, MappedPolicy::new("readonly"), None)
+                .await
+                .expect("seed corrupt service account policy");
+            assert!(store.service_account_revision(corrupt_key).await.is_err());
+            assert!(
+                iam.delete_service_account_at(corrupt_key, time::OffsetDateTime::now_utc())
+                    .await
+                    .expect("a replicated deletion should clean up the corrupt record")
+            );
+            assert!(
+                store
+                    .service_account_revision(corrupt_key)
+                    .await
+                    .expect("check cleaned corrupt record")
+                    .is_none()
+            );
+            assert!(crate::error::is_err_no_such_policy(
+                &store
+                    .load_mapped_policy(corrupt_key, UserType::Svc, false, &mut leftover_policies)
+                    .await
+                    .expect_err("corrupt mapped policy must be removed")
+            ));
+        }
     }
 
     #[test]

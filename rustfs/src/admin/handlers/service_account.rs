@@ -586,6 +586,7 @@ impl Operation for AddServiceAccount {
         let response_secret = cred.secret_key.clone();
         let replication_expiration = opts.expiration;
         let create = async move {
+            crate::site_replication::recall_iam_deletions().await;
             let create_result = if self_scoped {
                 iam_store
                     .new_service_account_from_caller(&target_user, target_groups, opts, &cred)

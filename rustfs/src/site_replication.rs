@@ -45,7 +45,7 @@ use http::{HeaderMap, Uri};
 use hyper::StatusCode;
 use rustfs_config::{DEFAULT_CONSOLE_ADDRESS, ENV_RUSTFS_CONSOLE_ADDRESS};
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
-use rustfs_iam::store::{MappedPolicy, UserType, sr_wire_user_type};
+use rustfs_iam::store::{DeletedRecord, MappedPolicy, UserType, sr_wire_user_type};
 use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
 use rustfs_madmin::{
     AccountStatus, PeerInfo, SITE_REPL_API_VERSION, SRBucketMeta, SRIAMItem, SRIAMPolicy, SRInfo, SRPolicyMapping,
@@ -1193,13 +1193,15 @@ pub(crate) async fn lock_site_replication_for_iam(
         if distributed && guard.lock_lost_signal().is_none() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        if let Some(state) = read_iam_site_state(store.clone(), true).await?
-            && (state.removal_pending()
+        if let Some(state) = read_iam_site_state(store.clone(), true).await? {
+            if state.removal_pending()
                 || state.pending_endpoint_refresh.is_some()
                 || state.pending_rotation.is_some()
-                || (state.enabled() && !replicated_write))
-        {
-            return Err(s3_error!(ServiceUnavailable));
+                || (state.enabled() && !replicated_write)
+            {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            tell_iam_of_deletions(&state);
         }
         if guard.is_lock_lost() {
             return Err(s3_error!(ServiceUnavailable));
@@ -1208,6 +1210,55 @@ pub(crate) async fn lock_site_replication_for_iam(
         Ok(guard)
     })
     .await
+}
+
+/// Before an administrator makes a record or attaches a policy: what is made again has to be later than its deletion or that of
+/// its owner, or the peers that know of the deletion ignore it. Only the site state tells of deletions made through other nodes
+/// or before a restart.
+pub(crate) fn recall_iam_deletions() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return;
+        };
+        match read_iam_site_state(store, false).await {
+            Ok(Some(state)) => tell_iam_of_deletions(&state),
+            Ok(None) => {}
+            Err(err) => warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "iam_deletions_not_recalled",
+                error = ?err,
+                "admin site replication state"
+            ),
+        }
+    })
+}
+
+fn tell_iam_of_deletions(state: &SiteReplicationState) {
+    let Some(iam) = current_iam_handle() else {
+        return;
+    };
+    let now = time::OffsetDateTime::now_utc();
+    for (entity, deleted_at) in state.iam_deletion_marks.iter().filter(|(_, deleted_at)| **deleted_at >= now) {
+        if let Some(record) = deleted_iam_record(entity) {
+            iam.remember_deletion(record, *deleted_at);
+        }
+    }
+}
+
+/// The record that a deletion mark of the site state stands for. The marks of mappings and group members are none: an empty
+/// mapping stays on record with its time, and members are ordered by their group.
+fn deleted_iam_record(entity: &str) -> Option<DeletedRecord> {
+    let (kind, name) = entity.split_once(':')?;
+    let name = name.to_owned();
+    match kind {
+        "policy" => Some(DeletedRecord::Policy(name)),
+        "iam-user" => Some(DeletedRecord::User(name)),
+        "svc-acc" => Some(DeletedRecord::ServiceAccount(name)),
+        "group" => Some(DeletedRecord::Group(name)),
+        _ => None,
+    }
 }
 
 /// Queue a snapshot before an IAM edit. The state lock stays held

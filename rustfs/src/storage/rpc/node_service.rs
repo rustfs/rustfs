@@ -2526,7 +2526,7 @@ impl Node for NodeService {
             return Ok(notification_reply!(DeletePolicyResponse, not_initialized));
         };
 
-        let resp = iam_sys.delete_policy(&policy, false).await;
+        let resp = iam_sys.delete_policy(&policy, false).await.map(|_| ());
         Ok(notification_reply!(DeletePolicyResponse, result = resp))
     }
 

@@ -341,7 +341,7 @@ impl Change {
                     return (if unchanged { Outcome::Applied } else { Outcome::Failed }, false);
                 }
                 if policy.is_empty() {
-                    iam.delete_policy(name, true).await
+                    iam.delete_policy(name, true).await.map(|_| ())
                 } else {
                     iam.set_policy(name, *policy).await.map(|_| ())
                 }

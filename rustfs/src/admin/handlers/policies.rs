@@ -223,6 +223,7 @@ impl Operation for AddCannedPolicy {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
+        crate::site_replication::recall_iam_deletions().await;
         let updated_at = iam_store.set_policy(&query.name, policy.clone()).await.map_err(|e| {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
@@ -349,7 +350,7 @@ impl Operation for RemoveCannedPolicy {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        iam_store.delete_policy(&query.name, true).await.map_err(|e| {
+        let deleted_at = iam_store.delete_policy(&query.name, true).await.map_err(|e| {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_POLICY,
@@ -367,7 +368,7 @@ impl Operation for RemoveCannedPolicy {
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
             name: query.name.clone(),
-            updated_at: Some(OffsetDateTime::now_utc()),
+            updated_at: Some(deleted_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
             ..Default::default()
         })
@@ -432,6 +433,7 @@ impl Operation for SetPolicyForUserOrGroup {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
+        crate::site_replication::recall_iam_deletions().await;
         let binding_target = iam_store
             .lock_binding_target(&query.user_or_group, query.is_group)
             .await
@@ -942,6 +944,7 @@ pub(crate) fn handle_builtin_policy_association(
         } else {
             &assoc_req.user
         };
+        crate::site_replication::recall_iam_deletions().await;
         let binding_target = iam_store
             .lock_binding_target(target, assoc_req.user.is_empty())
             .await
@@ -1929,6 +1932,58 @@ mod tests {
                 .is_none(),
             "rejected service-account policy must not write a mapping"
         );
+    }
+
+    /// A user was deleted and made again. Only the site state knows that the deletion is ahead of the clock here, and the peers
+    /// ignore a policy of the new user that is not later.
+    #[test]
+    #[serial_test::serial]
+    fn an_attached_policy_is_later_than_the_deletion_of_an_earlier_user() {
+        use crate::site_replication::{SiteReplicationState, iam_user_deletion_mark_entity, save_site_replication_state};
+
+        crate::app::gating_test_env::run_large_stack_test("attach-after-deletion", || async {
+            let (root, secret) = ("recall-root-access", "recall-root-secret");
+            let (first, second) = ("recall-set-user", "recall-associated-user");
+            let fixture = service_account_admin_fixture(root, secret, first, "recall-service", "recall-service-secret").await;
+            let request = AddOrUpdateUserReq {
+                secret_key: "recall-user-secret".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            };
+            fixture.iam.create_user(second, &request).await.expect("create user");
+            let ahead = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+            let state = SiteReplicationState {
+                iam_deletion_marks: [first, second]
+                    .map(|user| (iam_user_deletion_mark_entity(user), ahead))
+                    .into(),
+                ..Default::default()
+            };
+
+            crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                save_site_replication_state(&state).await.expect("seed state");
+                let uri =
+                    format!("/rustfs/admin/v3/set-user-or-group-policy?policyName=readonly&userOrGroup={first}&isGroup=false");
+                let request = TestRequest::new(Method::PUT, uri.as_str())
+                    .credentials(root, secret, None)
+                    .build();
+                SetPolicyForUserOrGroup {}
+                    .call(request, Params::new())
+                    .await
+                    .expect("set policy");
+                let body = serde_json::json!({"policies": ["readonly"], "user": second});
+                let request = TestRequest::new(Method::POST, Uri::from_static("/rustfs/admin/v3/idp/builtin/policy/attach"))
+                    .credentials(root, secret, None)
+                    .body(serde_json::to_vec(&body).expect("serialize association"))
+                    .build();
+                handle_builtin_policy_association(request, true).await.expect("attach policy");
+            })
+            .await;
+            for user in [first, second] {
+                let mapping = fixture.iam.get_mapped_policy_record(user, UserType::Reg, false).await;
+                let attached_at = mapping.expect("attached policy").update_at;
+                assert!(attached_at > ahead, "{user}: {attached_at}");
+            }
+        });
     }
 
     #[tokio::test]

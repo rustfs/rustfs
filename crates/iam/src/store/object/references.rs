@@ -13,8 +13,10 @@ use super::{
 };
 use super::{IamObjectInfo, NamespaceLocking, ObjectOperations, get_lock_acquire_timeout, user_edit::UserEdit};
 use crate::cache::CacheState;
+use crate::error::is_err_undecodable;
 use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
-use crate::store::CachedOwnerReferences;
+use crate::storage_api::local_edit_stamp;
+use crate::store::{CachedOwnerReferences, Store as _};
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
 use tokio::sync::mpsc;
@@ -196,17 +198,24 @@ impl ObjectStore {
     }
 
     pub(crate) async fn durable_memberships(&self, name: &str) -> Result<Vec<String>> {
+        self.dated_memberships(name).await.map(|(groups, _)| groups)
+    }
+
+    // Also returns when one of these groups was last changed.
+    async fn dated_memberships(&self, name: &str) -> Result<(Vec<String>, Option<time::OffsetDateTime>)> {
         let mut groups = Vec::new();
+        let mut changed_at = None;
         let opts = LoadMode::BootstrapNoLock.read_opts();
         let mut walk = self.reference_items(&IAM_CONFIG_GROUPS_PREFIX, IAM_GROUP_MEMBERS_FILE).await;
         while let Some(group) = walk.next().await? {
             let record = Self::read_group_record(self.api(), &group, &opts).await?;
             if record.group.members.iter().any(|member| member == name) {
+                changed_at = changed_at.max(record.group.update_at);
                 groups.push(group);
             }
         }
         groups.sort_unstable();
-        Ok(groups)
+        Ok((groups, changed_at))
     }
 
     pub(crate) async fn ensure_no_references(&self, name: &str) -> Result<()> {
@@ -359,6 +368,7 @@ impl ObjectStore {
         name: &str,
         owner: &UserEdit,
         transactions: super::initial_access::GroupTransactions,
+        deleted_at: time::OffsetDateTime,
     ) -> Result<()> {
         let parents = if distributed(&self.api()) {
             std::slice::from_ref(&owner.guard)
@@ -368,7 +378,8 @@ impl ObjectStore {
         for (group, mut edit) in transactions.0 {
             let mut current = edit.lock_record(&group).await?.group;
             current.members.retain(|member| member != name);
-            current.update_at = Some(time::OffsetDateTime::now_utc());
+            // Never backwards: a change older than the last one of the group must stay stale.
+            current.update_at = current.update_at.max(Some(deleted_at));
             owner.ensure_live()?;
             edit.save_with_parents(&current, parents).await?;
         }
@@ -430,7 +441,13 @@ impl ObjectStore {
         self.finish_mfa_removal(name, owner, &target, opts, enrollment, tag).await
     }
 
-    pub(super) async fn delete_referenced_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
+    pub(super) async fn delete_referenced_user(
+        &self,
+        name: &str,
+        observed: Option<Option<&UserIdentity>>,
+        source: Option<time::OffsetDateTime>,
+        removed_at: Option<time::OffsetDateTime>,
+    ) -> Result<time::OffsetDateTime> {
         validate_iam_record_name(name)?;
         if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
             return Err(Error::IAMActionNotAllowed);
@@ -463,16 +480,26 @@ impl ObjectStore {
         let enrollment = enrollment.ok_or(Error::UserRevisionMismatch)?;
         let transactions = self.lock_initial_groups(&groups).await?;
         let owner = self.lock_user(name).await?;
-        match owner.current(name).await {
-            Ok((_, current)) if Some(current) == revision => {
-                if self.durable_memberships(name).await? != groups {
+        // Nothing here can change any more: the locks of the groups and of the user are held.
+        let removed_at = match owner.current(name).await {
+            Ok((identity, current)) if Some(current) == revision => {
+                let (members_of, changed_at) = self.dated_memberships(name).await?;
+                if members_of != groups {
                     return Err(Error::UserRevisionMismatch);
                 }
+                let mapped_at = match self.mapping_updated_at(name, UserType::Reg, false).await {
+                    Ok(mapped_at) => mapped_at,
+                    // It has no time and is removed all the same.
+                    Err(error) if is_err_undecodable(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                removed_at.max(identity.update_at).max(changed_at).max(mapped_at)
             }
-            Err(Error::NoSuchUser(_)) if revision.is_none() => {}
+            Err(Error::NoSuchUser(_)) if revision.is_none() => removed_at,
             Ok(_) | Err(Error::NoSuchUser(_)) => return Err(Error::UserRevisionMismatch),
             Err(error) => return Err(error),
-        }
+        };
+        let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
         let path = record_path(name);
         let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
         let (_, current) = read_enrollment_with_opts(self.api(), name, &mfa_opts).await?;
@@ -498,7 +525,7 @@ impl ObjectStore {
             return Err(Error::UserRevisionMismatch);
         }
         if let Some(identity) = revision {
-            Box::pin(self.retire_user_grants(name, &owner, transactions)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at)).await?;
             if let EnrollmentRevision::Stored(enrollment) = enrollment {
                 if intent_tag.is_none() {
                     let intent = MfaRemoval {
@@ -568,7 +595,7 @@ impl ObjectStore {
                 );
             }
         }
-        Ok(())
+        Ok(deleted_at)
     }
 
     async fn finish_mfa_removal(

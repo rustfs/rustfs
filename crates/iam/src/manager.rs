@@ -16,18 +16,21 @@ mod policy_snapshot;
 
 pub use policy_snapshot::UserPolicySnapshot;
 
-use crate::error::{Error, Result, is_err_config_not_found};
+use crate::error::{Error, Result, is_err_config_not_found, is_err_undecodable, undecodable};
 use crate::is_iam_first_cluster_node_local;
 use crate::sys::{
     get_claims_from_token_with_secret, get_claims_from_token_with_secret_allow_expired,
     get_claims_from_token_with_secret_allow_missing_exp,
 };
 use crate::{
-    cache::{Cache, CacheEntity, LockedCache, MutationLockState},
+    cache::{Cache, CacheEntity, CacheState, LockedCache, MutationLockState},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
+    storage_api::local_edit_stamp,
     store::{
-        GroupChange, GroupEdit, GroupInfo, MappedPolicy, Store, UserType,
+        DeletedRecord, GroupChange, GroupEdit, GroupInfo, MappedPolicy, RegularUserWrite, Store, UserType, WriteOrder,
+        mapping_rank,
         object::{IAM_CONFIG_PREFIX, validate_iam_policy_name},
+        order_edit, order_write,
     },
     sys::{
         MAX_SVCSESSION_POLICY_SIZE, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED, SITE_REPLICATOR_CLAIM,
@@ -579,14 +582,37 @@ where
     }
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
+        self.delete_policy_unless_newer(name, is_from_notify, None).await.map(|_| ())
+    }
+
+    /// `source` is the time of a replicated deletion. Returns when the policy was deleted, or nothing if it stays because
+    /// it was edited after that.
+    pub(crate) async fn delete_policy_unless_newer(
+        &self,
+        name: &str,
+        is_from_notify: bool,
+        source: Option<OffsetDateTime>,
+    ) -> Result<Option<OffsetDateTime>> {
         if !is_from_notify && self.api.distributed() {
             // A delayed eviction must preserve any replacement already stored
             // and acknowledged by a newer writer.
-            return self.policy_notification_handler(name).await;
+            self.policy_notification_handler(name).await?;
+            return Ok(Some(OffsetDateTime::now_utc()));
         }
         validate_iam_policy_name(name)?;
         let _policies = self.cache.policy_edit.read().await;
 
+        let _mutation_guard = if is_from_notify {
+            Some(self.cache.policy_mutation_lock().lock().await)
+        } else {
+            None
+        };
+        let stored = self.cache.snapshot().policy_docs.get(name).and_then(|doc| doc.update_date);
+        if source.is_some() && matches!(order_write(stored, source), WriteOrder::Superseded(_)) {
+            return Ok(None);
+        }
+
+        let mut removed_at = None;
         if is_from_notify {
             let cache = self.cache.snapshot();
             let user_policy_cache = Arc::clone(&cache.user_policies);
@@ -626,7 +652,18 @@ where
                 return Err(Error::PolicyInUse);
             }
 
-            if let Err(err) = self.api.delete_policy_doc(name).await {
+            let deleted = match source {
+                Some(source) => self.api.delete_policy_doc_at(name, source).await,
+                None => self.api.take_policy_doc(name).await.map(|changed_at| {
+                    removed_at = changed_at;
+                    true
+                }),
+            };
+            if matches!(deleted, Ok(false)) {
+                // Another node has stored a newer document that is not in this cache yet.
+                return Ok(None);
+            }
+            if let Err(err) = deleted {
                 // A real backend failure (disk IO, insufficient quorum, etc.) means the on-disk
                 // policy was NOT removed: propagate the error so callers do not report a phantom
                 // success and evict a policy that is still persisted (it would reappear on the
@@ -640,13 +677,19 @@ where
             }
         }
 
+        // A peer that has the document keeps it unless the deletion is later.
+        let deleted_at = source.unwrap_or_else(|| local_edit_stamp(stored.max(removed_at)));
         self.cache.delete_policy_doc(name, OffsetDateTime::now_utc());
+        if is_from_notify {
+            self.cache
+                .remember_deletion(DeletedRecord::Policy(name.to_owned()), deleted_at);
+        }
 
-        Ok(())
+        Ok(Some(deleted_at))
     }
 
     pub async fn set_policy(&self, name: &str, policy: Policy) -> Result<OffsetDateTime> {
-        self.set_policy_at(name, policy, OffsetDateTime::now_utc()).await
+        self.write_policy(name, policy, None).await
     }
 
     /// [`Self::set_policy`] stamping the document with `updated_at` instead
@@ -657,29 +700,28 @@ where
     /// local stamp would reject a newer source edit that was merely delivered
     /// later (backlog#2291). The returned stamp is the one persisted.
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        self.write_policy(name, policy, Some(updated_at)).await
+    }
+
+    async fn write_policy(&self, name: &str, policy: Policy, source: Option<OffsetDateTime>) -> Result<OffsetDateTime> {
         validate_iam_policy_name(name)?;
         let _policies = self.cache.policy_edit.read().await;
         if policy.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
-        let cache = self.cache.snapshot();
-        let policy_doc = cache
-            .policy_docs
-            .get(name)
-            .map(|v| {
-                let mut p = v.clone();
-                p.update_at(policy.clone(), updated_at);
-                p
-            })
-            .unwrap_or_else(|| PolicyDoc::new_at(policy, updated_at));
-
-        self.api.save_policy_doc(name, policy_doc.clone()).await?;
+        let _mutation_guard = self.cache.policy_mutation_lock().lock().await;
+        let cached = self.cache.snapshot().policy_docs.get(name).cloned();
+        let deleted_at = self.cache.deletion_ahead(&DeletedRecord::Policy(name.to_owned()));
+        let policy_doc = self
+            .api
+            .edit_policy_doc(name, policy, source, deleted_at, cached.as_ref())
+            .await?;
 
         self.cache
             .add_or_update_policy_doc(name, &policy_doc, OffsetDateTime::now_utc());
 
-        Ok(updated_at)
+        Ok(policy_doc.update_date.unwrap_or_else(OffsetDateTime::now_utc))
     }
 
     pub async fn list_policies(&self, bucket_name: &str) -> Result<HashMap<String, Policy>> {
@@ -982,7 +1024,7 @@ where
         {
             return Ok(false);
         }
-        let (_, deleted) = self.remove_identity_locked(key, UserType::Sts).await?;
+        let deleted = self.remove_identity_locked(key, UserType::Sts).await?;
         Ok(deleted)
     }
 
@@ -1032,18 +1074,26 @@ where
 
     /// create a service account and update cache
     pub async fn add_service_account(&self, cred: Credentials) -> Result<OffsetDateTime> {
-        self.add_service_account_at(cred, OffsetDateTime::now_utc()).await
+        self.create_service_account(cred, None).await
     }
 
     /// [`Self::add_service_account`] stamping the identity with `updated_at`
     /// instead of the local clock; see [`Self::set_policy_at`] (backlog#2291).
     pub async fn add_service_account_at(&self, cred: Credentials, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        self.create_service_account(cred, Some(updated_at)).await
+    }
+
+    pub(crate) async fn create_service_account(
+        &self,
+        cred: Credentials,
+        source: Option<OffsetDateTime>,
+    ) -> Result<OffsetDateTime> {
         if cred.access_key.is_empty() || cred.parent_user.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
         let _mutation_guard = self.cache.service_account_mutation_lock().lock().await;
-        self.save_new_service_account_locked(cred, updated_at).await
+        self.save_new_service_account_locked(cred, source).await
     }
 
     /// Order a cross-user issue with changes to either identity. Parent locks
@@ -1105,17 +1155,24 @@ where
             return Err(Error::IAMActionNotAllowed);
         }
         drop(snapshot);
-        self.save_new_service_account_locked(cred.clone(), OffsetDateTime::now_utc())
-            .await
+        self.save_new_service_account_locked(cred.clone(), None).await
     }
 
-    /// The caller holds the service-account mutation lock through cache publication.
-    async fn save_new_service_account_locked(&self, cred: Credentials, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+    /// The caller holds the service-account mutation lock through cache publication. An account made here is later than the
+    /// deletion of an earlier one, which may have gone with its parent.
+    async fn save_new_service_account_locked(&self, cred: Credentials, source: Option<OffsetDateTime>) -> Result<OffsetDateTime> {
         let cache = self.cache.snapshot();
         if cache.users.contains_key(&cred.access_key) || cache.sts_accounts.contains_key(&cred.access_key) {
             return Err(Error::AccessKeyAlreadyExists);
         }
         drop(cache);
+        let updated_at = source.unwrap_or_else(|| {
+            let deleted_at = self
+                .cache
+                .deletion_ahead(&DeletedRecord::ServiceAccount(cred.access_key.clone()));
+            let parent_deleted_at = self.cache.owner_deletion_ahead(&cred.parent_user, false);
+            local_edit_stamp(deleted_at.max(parent_deleted_at))
+        });
 
         let mut u = UserIdentity::new(cred);
         u.update_at = Some(updated_at);
@@ -1130,7 +1187,7 @@ where
     }
 
     pub async fn update_service_account(&self, name: &str, opts: UpdateServiceAccountOpts) -> Result<OffsetDateTime> {
-        self.update_service_account_at(name, opts, OffsetDateTime::now_utc()).await
+        self.update_service_account_inner(name, opts, None, false).await
     }
 
     /// [`Self::update_service_account`] stamping the identity with
@@ -1142,7 +1199,7 @@ where
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
-        self.update_service_account_inner(name, opts, updated_at, false).await
+        self.update_service_account_inner(name, opts, Some(updated_at), false).await
     }
 
     /// Replicated service-account upsert with the source site's write stamp. A peer may apply a
@@ -1155,14 +1212,14 @@ where
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
-        self.update_service_account_inner(name, opts, updated_at, true).await
+        self.update_service_account_inner(name, opts, Some(updated_at), true).await
     }
 
     async fn update_service_account_inner(
         &self,
         name: &str,
-        opts: UpdateServiceAccountOpts,
-        updated_at: OffsetDateTime,
+        mut opts: UpdateServiceAccountOpts,
+        source: Option<OffsetDateTime>,
         allow_past_expiration: bool,
     ) -> Result<OffsetDateTime> {
         let _mutation_guard = self.cache.service_account_mutation_lock().lock().await;
@@ -1175,6 +1232,14 @@ where
             return Err(Error::NoSuchServiceAccount(name.to_string()));
         }
         drop(cache);
+        let updated_at = match order_write(ui.update_at, source) {
+            WriteOrder::Write(updated_at) => updated_at,
+            WriteOrder::Superseded(stored) => return Ok(stored),
+        };
+        // With equal times what arrives is taken, see `order_edit`. Only a disabled account stays disabled.
+        if source.is_some() && ui.update_at == source && ui.credentials.status == auth::ACCOUNT_OFF {
+            opts.status = None;
+        }
 
         let u = Self::updated_service_account(name, ui.credentials.clone(), opts, updated_at, allow_past_expiration)?;
         self.api
@@ -1548,8 +1613,7 @@ where
         Ok((policies.into_iter().collect(), update_at))
     }
     pub async fn policy_db_set(&self, name: &str, user_type: UserType, is_group: bool, policy: &str) -> Result<OffsetDateTime> {
-        self.policy_db_set_at(name, user_type, is_group, policy, OffsetDateTime::now_utc())
-            .await
+        self.write_policy_mapping(name, user_type, is_group, policy, None).await
     }
 
     /// [`Self::policy_db_set`] stamping the mapping with `updated_at` instead
@@ -1562,10 +1626,57 @@ where
         policy: &str,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        self.write_policy_mapping(name, user_type, is_group, policy, Some(updated_at))
+            .await
+    }
+
+    async fn write_policy_mapping(
+        &self,
+        name: &str,
+        user_type: UserType,
+        is_group: bool,
+        policy: &str,
+        source: Option<OffsetDateTime>,
+    ) -> Result<OffsetDateTime> {
         let _policies = self.cache.policy_edit.read().await;
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
+
+        let _mutation_guard = self.cache.policy_mutation_lock().lock().await;
+        let stored = match self.api.stored_mapping(name, user_type, is_group).await {
+            Ok(stored) => stored,
+            // A record that cannot be decoded has no time, so the cached one decides. If the read failed, nothing shows
+            // whether a replicated edit is newer.
+            Err(err) if source.is_none() || is_err_undecodable(&err) => None,
+            Err(err) => return Err(err),
+        };
+        let cache = self.cache.snapshot();
+        let mappings = if is_group {
+            &cache.group_policies
+        } else if user_type == UserType::Sts {
+            &cache.sts_policies
+        } else {
+            &cache.user_policies
+        };
+        let cached = mappings.get(name).cloned();
+        let stored = [stored, cached]
+            .into_iter()
+            .flatten()
+            .reduce(|stored, cached| if cached.update_at > stored.update_at { cached } else { stored });
+        drop(cache);
+        // A mapping made here is also later than the deletion of an earlier owner, which took the earlier mapping along.
+        let deleted_at = self.cache.owner_deletion_ahead(name, is_group).filter(|_| source.is_none());
+        let replaced = stored.as_ref().map(|mapping| mapping.update_at).max(deleted_at);
+        let stored_wins = || {
+            stored
+                .as_ref()
+                .is_some_and(|stored| mapping_rank(&stored.policies) > mapping_rank(policy))
+        };
+        let updated_at = match order_edit(replaced, source, stored_wins) {
+            WriteOrder::Write(updated_at) => updated_at,
+            WriteOrder::Superseded(stored) => return Ok(stored),
+        };
 
         if policy.is_empty() {
             let result = if user_type == UserType::Reg {
@@ -1801,7 +1912,9 @@ where
     }
 
     pub async fn add_user(&self, access_key: &str, args: &AddOrUpdateUserReq) -> Result<OffsetDateTime> {
-        self.add_user_at(access_key, args, OffsetDateTime::now_utc()).await
+        self.add_user_at_with_secret_change(access_key, args, None, true)
+            .await
+            .map(|(updated_at, _, _guard)| updated_at)
     }
 
     /// [`Self::add_user`] stamping the identity with `updated_at` instead of
@@ -1812,17 +1925,18 @@ where
         args: &AddOrUpdateUserReq,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
-        self.add_user_at_with_secret_change(access_key, args, updated_at, true)
+        self.add_user_at_with_secret_change(access_key, args, Some(updated_at), true)
             .await
             .map(|(updated_at, _, _guard)| updated_at)
     }
 
     /// Return whether this write replaced a different regular-user secret.
+    /// `source` is the time of a replicated edit, `None` for an edit made here.
     pub(crate) async fn add_user_at_with_secret_change(
         &self,
         access_key: &str,
         args: &AddOrUpdateUserReq,
-        updated_at: OffsetDateTime,
+        source: Option<OffsetDateTime>,
         allow_status_change: bool,
     ) -> Result<(OffsetDateTime, bool, tokio::sync::OwnedMutexGuard<crate::cache::MutationLockState>)> {
         if is_virtual_parent_id(access_key) {
@@ -1882,12 +1996,25 @@ where
             status: status.to_owned(),
             ..Default::default()
         });
-        user_entry.update_at = Some(updated_at);
+        user_entry.update_at = self.cache.deletion_ahead(&DeletedRecord::User(access_key.to_owned()));
 
-        let secret_changed = self
+        let (updated_at, secret_changed) = match self
             .api
-            .upsert_observed_user(access_key, &mut user_entry, allow_status_change, observed.as_ref().map(Option::as_ref))
-            .await?;
+            .upsert_observed_user(
+                access_key,
+                &mut user_entry,
+                source,
+                allow_status_change,
+                observed.as_ref().map(Option::as_ref),
+            )
+            .await?
+        {
+            RegularUserWrite::Written {
+                updated_at,
+                secret_changed,
+            } => (updated_at, secret_changed),
+            RegularUserWrite::Superseded(stored) => return Ok((stored, false, parent_guard)),
+        };
 
         if matches!(observed, Some(None)) {
             // Only a confirmed create can discard orphan grants. Publish
@@ -1903,9 +2030,20 @@ where
         Ok((updated_at, secret_changed, parent_guard))
     }
 
-    pub async fn delete_user(&self, access_key: &str, utype: UserType) -> Result<()> {
-        self.delete_user_with_revision(access_key, utype).await?;
-        Ok(())
+    pub async fn delete_user(&self, access_key: &str, utype: UserType) -> Result<OffsetDateTime> {
+        let deleted_at = self.delete_user_with_revision(access_key, utype, None).await?;
+        Ok(deleted_at.unwrap_or_else(OffsetDateTime::now_utc))
+    }
+
+    /// [`Self::delete_user`] stamping the groups that lose the user with `updated_at`, the source
+    /// time of a replicated deletion. The local clock would make them newer than changes that the
+    /// source made to the same groups after the deletion and that arrive next.
+    ///
+    /// Returns whether the user was deleted: it stays if it was edited after `updated_at`.
+    pub async fn delete_user_at(&self, access_key: &str, utype: UserType, updated_at: OffsetDateTime) -> Result<bool> {
+        self.delete_user_with_revision(access_key, utype, Some(updated_at))
+            .await
+            .map(|deleted_at| deleted_at.is_some())
     }
 
     pub async fn service_account_revision(&self, access_key: &str) -> Result<Option<(UserIdentity, String)>> {
@@ -1929,21 +2067,24 @@ where
         }
 
         let _service_account_guard = self.cache.service_account_mutation_lock().lock().await;
-        match self.api.service_account_revision(access_key).await? {
+        let removed_at = match self.api.service_account_revision(access_key).await? {
             None => return Err(Error::NoSuchServiceAccount(access_key.to_owned())),
             Some((current, current_rev)) => {
                 if current.credentials.parent_user != expected_parent || current_rev != expected_revision {
                     return Err(Error::IAMActionNotAllowed);
                 }
+                current.update_at
             }
-        }
+        };
 
         self.api
             .delete_service_account_revision(access_key, expected_revision)
             .await?;
 
-        let deleted_at = OffsetDateTime::now_utc();
+        let deleted_at = local_edit_stamp(removed_at);
         self.forget_service_account(access_key, expected_parent, deleted_at);
+        self.cache
+            .remember_deletion(DeletedRecord::ServiceAccount(access_key.to_owned()), deleted_at);
         Ok(deleted_at)
     }
 
@@ -1962,10 +2103,15 @@ where
     }
 
     pub async fn delete_service_account_with_revision(&self, access_key: &str) -> Result<OffsetDateTime> {
-        self.delete_user_with_revision(access_key, UserType::Svc).await
+        self.delete_user(access_key, UserType::Svc).await
     }
 
-    async fn delete_user_with_revision(&self, access_key: &str, utype: UserType) -> Result<OffsetDateTime> {
+    async fn delete_user_with_revision(
+        &self,
+        access_key: &str,
+        utype: UserType,
+        source: Option<OffsetDateTime>,
+    ) -> Result<Option<OffsetDateTime>> {
         if access_key.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -1986,23 +2132,106 @@ where
             None
         };
 
-        if utype == UserType::Reg && self.api.owns_user_cascade() {
-            let observed = self.cache.snapshot().users.get(access_key).cloned();
-            self.api.delete_shared_user(access_key, Some(observed.as_ref())).await?;
-            let now = OffsetDateTime::now_utc();
-            self.cache
-                .with_write_lock(|cache| self.forget_regular_user(cache, access_key, now));
-            return Ok(now);
+        let cached = self.cache.snapshot();
+        let stored = cached.users.get(access_key).and_then(|user| user.update_at);
+        if source.is_some() && matches!(order_write(stored, source), WriteOrder::Superseded(_)) {
+            return Ok(None);
+        }
+        // The last change of what this deletion removes, as far as this cache knows.
+        let removed_at = if utype == UserType::Reg {
+            last_change_of_user(&cached, access_key)
+        } else {
+            stored
+        };
+        drop(cached);
+
+        if utype == UserType::Svc {
+            let mut attempts = 0;
+            let removed = loop {
+                // Another node may have changed the account since it was read into this cache.
+                match self.api.service_account_revision(access_key).await {
+                    Ok(Some((current, revision))) => {
+                        if matches!(order_write(current.update_at, source), WriteOrder::Superseded(_)) {
+                            return Ok(None);
+                        }
+                        match self.api.delete_service_account_revision(access_key, &revision).await {
+                            Ok(()) | Err(Error::NoSuchServiceAccount(_)) => break Some(current.update_at),
+                            // It was changed once more. A deletion made here is meant for that account as well, and has to
+                            // be later than this change.
+                            Err(Error::IAMActionNotAllowed) if source.is_none() && attempts < 3 => attempts += 1,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(None) if source.is_some() => break Some(None),
+                    // What is stored is no valid service account, so there is no time to compare. It goes without a
+                    // condition: an error would hold up all that the source sends after this deletion.
+                    Err(err) if source.is_some() && !is_err_undecodable(&err) && !matches!(err, Error::IAMActionNotAllowed) => {
+                        return Err(err);
+                    }
+                    Ok(None) | Err(_) => break None,
+                }
+            };
+            if let Some(changed_at) = removed {
+                let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at.max(changed_at)));
+                let now = OffsetDateTime::now_utc();
+                self.cache.with_write_lock(|cache| {
+                    cache.delete_user_policy(access_key, now);
+                    cache.delete_user(access_key, now);
+                });
+                self.cache
+                    .remember_deletion(DeletedRecord::ServiceAccount(access_key.to_owned()), deleted_at);
+                return Ok(Some(deleted_at));
+            }
         }
 
+        if utype == UserType::Reg && self.api.owns_user_cascade() {
+            let cached = self.cache.snapshot();
+            let observed = cached.users.get(access_key).cloned();
+            let member_of = cached.user_group_memberships.get(access_key).cloned().unwrap_or_default();
+            drop(cached);
+            let deleted_at = self
+                .api
+                .delete_shared_user_at(access_key, Some(observed.as_ref()), source, removed_at)
+                .await?;
+            let now = OffsetDateTime::now_utc();
+            self.cache.with_write_lock(|cache| {
+                self.forget_regular_user(cache, access_key, now);
+                for name in &member_of {
+                    if let Some(mut group) = cache.state().groups.get(name).cloned() {
+                        group.update_at = group.update_at.max(Some(deleted_at));
+                        cache.add_or_update_group(name, &group, now);
+                    }
+                }
+            });
+            self.cache
+                .remember_deletion(DeletedRecord::User(access_key.to_owned()), deleted_at);
+            return Ok(Some(deleted_at));
+        }
+
+        let deleted_at = source.unwrap_or_else(|| local_edit_stamp(removed_at));
         if utype == UserType::Reg {
             let cache = self.cache.snapshot();
             let member_of = cache.user_group_memberships.get(access_key).cloned();
             drop(cache);
             if let Some(member_of) = member_of {
                 for member in member_of.iter() {
+                    // The node that deleted the user has changed the group already and told this one. Writing it again
+                    // would stamp it with the time of this node.
+                    let mut stored = HashMap::new();
+                    if self.api.load_group(member, &mut stored).await.is_ok()
+                        && let Some(group) = stored.get(member)
+                        && !group.members.iter().any(|name| name == access_key)
+                    {
+                        let updated_at = group.update_at.unwrap_or(deleted_at);
+                        self.remove_members_from_group_at(member, vec![access_key.to_string()], true, updated_at)
+                            .await?;
+                        continue;
+                    }
+                    // Never backwards: a change older than the group's last one must stay stale.
+                    let current = self.get_group_info(member).await.and_then(|group| group.update_at);
+                    let updated_at = current.map_or(deleted_at, |current| current.max(deleted_at));
                     let _ = self
-                        .remove_members_from_group(member, vec![access_key.to_string()], false)
+                        .remove_members_from_group_at(member, vec![access_key.to_string()], false, updated_at)
                         .await?;
                 }
             }
@@ -2057,12 +2286,18 @@ where
             self.cache.delete_user_policy(access_key, OffsetDateTime::now_utc());
         }
 
-        self.remove_identity_locked(access_key, utype)
-            .await
-            .map(|(deleted_at, _)| deleted_at)
+        self.remove_identity_locked(access_key, utype).await?;
+        let record = match utype {
+            UserType::Reg => DeletedRecord::User(access_key.to_owned()),
+            UserType::Svc => DeletedRecord::ServiceAccount(access_key.to_owned()),
+            UserType::Sts | UserType::None => return Ok(Some(deleted_at)),
+        };
+        self.cache.remember_deletion(record, deleted_at);
+        Ok(Some(deleted_at))
     }
 
-    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<(OffsetDateTime, bool)> {
+    /// Returns whether this call deleted the identity.
+    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<bool> {
         // An already absent identity still needs cache cleanup, but this call did not delete it.
         let deleted = match self.api.delete_user_identity(access_key, utype).await {
             Ok(()) => true,
@@ -2087,7 +2322,7 @@ where
             }
         });
 
-        Ok((deleted_at, deleted))
+        Ok(deleted)
     }
 
     pub async fn update_user_secret_key(&self, access_key: &str, secret_key: &str) -> Result<(OffsetDateTime, AccountStatus)> {
@@ -2186,9 +2421,11 @@ where
         } else {
             AccountStatus::Disabled
         };
+        let stored = u.update_at;
         let mut u = UserIdentity::from(cred);
         u.sts_generation = Some(rand::random());
-        let updated_at = u.update_at.unwrap_or_else(OffsetDateTime::now_utc);
+        let updated_at = local_edit_stamp(stored);
+        u.update_at = Some(updated_at);
 
         self.api.save_regular_user_revision(access_key, &u, Some(&revision)).await?;
 
@@ -2219,7 +2456,7 @@ where
     }
 
     pub async fn set_user_status(&self, access_key: &str, status: AccountStatus) -> Result<OffsetDateTime> {
-        self.set_user_status_at(access_key, status, OffsetDateTime::now_utc()).await
+        self.write_user_status(access_key, status, None).await
     }
 
     /// [`Self::set_user_status`] stamping the identity with `updated_at`
@@ -2229,6 +2466,15 @@ where
         access_key: &str,
         status: AccountStatus,
         updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.write_user_status(access_key, status, Some(updated_at)).await
+    }
+
+    async fn write_user_status(
+        &self,
+        access_key: &str,
+        status: AccountStatus,
+        source: Option<OffsetDateTime>,
     ) -> Result<OffsetDateTime> {
         if access_key.is_empty() {
             return Err(Error::InvalidArgument);
@@ -2249,12 +2495,16 @@ where
         if u.credentials.is_temp() || u.credentials.is_service_account() {
             return Err(Error::IAMActionNotAllowed);
         }
-
         let status = {
             match status {
                 AccountStatus::Enabled => auth::ACCOUNT_ON,
                 _ => auth::ACCOUNT_OFF,
             }
+        };
+        let stays_disabled = || u.credentials.status != auth::ACCOUNT_ON && status == auth::ACCOUNT_ON;
+        let updated_at = match order_edit(u.update_at, source, stays_disabled) {
+            WriteOrder::Write(updated_at) => updated_at,
+            WriteOrder::Superseded(stored) => return Ok(stored),
         };
 
         let mut user_entry = UserIdentity::from(Credentials {
@@ -2352,7 +2602,12 @@ where
             return Err(Error::GroupAlreadyExists);
         }
         self.validate_group_members(&members).await?;
-        self.save_group_and_publish(group, &*edit, GroupInfo::new(members)).await
+        let deleted_at = self.cache.deletion_ahead(&DeletedRecord::Group(group.to_owned()));
+        let created = GroupInfo {
+            update_at: Some(local_edit_stamp(deleted_at)),
+            ..GroupInfo::new(members)
+        };
+        self.save_group_and_publish(group, &*edit, created).await
     }
 
     pub(crate) async fn update_group_if_revision(
@@ -2397,7 +2652,7 @@ where
                 current.status = if enable { STATUS_ENABLED } else { STATUS_DISABLED }.to_owned();
             }
         }
-        current.update_at = Some(OffsetDateTime::now_utc());
+        current.update_at = Some(local_edit_stamp(current.update_at));
         self.save_group_and_publish(group, &*edit, current).await
     }
 
@@ -2416,16 +2671,29 @@ where
     }
 
     pub async fn add_users_to_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {
-        self.add_users_to_group_at(group, members, OffsetDateTime::now_utc()).await
+        self.write_group_members(group, members, None).await
     }
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at`
     /// instead of the local clock; see [`Self::set_policy_at`] (backlog#2291).
+    /// A group with a later time keeps that.
     pub async fn add_users_to_group_at(
         &self,
         group: &str,
         members: Vec<String>,
         updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.write_group_members(group, members, Some(updated_at)).await
+    }
+
+    /// `source` is the time of a replicated edit, see [`group_edit_stamp`], and `None` for an edit made here. That one is later
+    /// than the group that it changes, read under the lock of the group, also if that came from a site whose clock is ahead.
+    /// It is also later than the deletion of an earlier user with the name of an added one, which took the memberships along.
+    pub(crate) async fn write_group_members(
+        &self,
+        group: &str,
+        members: Vec<String>,
+        source: Option<OffsetDateTime>,
     ) -> Result<OffsetDateTime> {
         if group.is_empty() {
             return Err(Error::InvalidArgument);
@@ -2458,6 +2726,14 @@ where
         // otherwise never reach the cache.
         drop(cache);
         let (edit, current) = self.api.begin_group_edit(group).await?;
+        let mut replaced = current.as_ref().and_then(|group| group.update_at);
+        if source.is_none() {
+            let deleted_at = self.cache.deletion_ahead(&DeletedRecord::Group(group.to_owned()));
+            let users = members.iter().map(|member| DeletedRecord::User(member.clone()));
+            let users_deleted_at = users.filter_map(|user| self.cache.deletion_ahead(&user)).max();
+            replaced = replaced.max(deleted_at).max(users_deleted_at);
+        }
+        let updated_at = group_edit_stamp(replaced, source);
         let gi = match current {
             Some(mut gi) => {
                 let mut uniq_set: HashSet<String, std::collections::hash_map::RandomState> =
@@ -2480,12 +2756,22 @@ where
     }
 
     pub async fn set_group_status(&self, name: &str, enable: bool) -> Result<OffsetDateTime> {
-        self.set_group_status_at(name, enable, OffsetDateTime::now_utc()).await
+        self.write_group_status(name, enable, None).await
     }
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` instead
-    /// of the local clock; see [`Self::set_policy_at`] (backlog#2291).
+    /// of the local clock; see [`Self::set_policy_at`] (backlog#2291). A group
+    /// with a later time keeps that.
     pub async fn set_group_status_at(&self, name: &str, enable: bool, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        self.write_group_status(name, enable, Some(updated_at)).await
+    }
+
+    pub(crate) async fn write_group_status(
+        &self,
+        name: &str,
+        enable: bool,
+        source: Option<OffsetDateTime>,
+    ) -> Result<OffsetDateTime> {
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -2498,6 +2784,7 @@ where
         } else {
             gi.status = STATUS_DISABLED.to_owned();
         }
+        let updated_at = group_edit_stamp(gi.update_at, source);
         gi.update_at = Some(updated_at);
 
         self.save_group_and_publish(name, &*edit, gi).await?;
@@ -2596,13 +2883,12 @@ where
         members: Vec<String>,
         update_cache_only: bool,
     ) -> Result<OffsetDateTime> {
-        self.remove_members_from_group_at(name, members, update_cache_only, OffsetDateTime::now_utc())
-            .await
+        self.drop_group_members(name, members, update_cache_only, None).await
     }
 
     /// [`Self::remove_members_from_group`] stamping the group with
     /// `updated_at` instead of the local clock; see [`Self::set_policy_at`]
-    /// (backlog#2291).
+    /// (backlog#2291). A group with a later time keeps that.
     pub async fn remove_members_from_group_at(
         &self,
         name: &str,
@@ -2610,11 +2896,23 @@ where
         update_cache_only: bool,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        self.drop_group_members(name, members, update_cache_only, Some(updated_at))
+            .await
+    }
+
+    async fn drop_group_members(
+        &self,
+        name: &str,
+        members: Vec<String>,
+        update_cache_only: bool,
+        source: Option<OffsetDateTime>,
+    ) -> Result<OffsetDateTime> {
         let removed: HashSet<_> = members.into_iter().collect();
         let remove = |mut gi: GroupInfo| {
+            let updated_at = group_edit_stamp(gi.update_at, source);
             gi.members.retain(|m| !removed.contains(m));
             gi.update_at = Some(updated_at);
-            gi
+            (gi, updated_at)
         };
         if update_cache_only {
             return self.cache.with_write_lock(|cache| {
@@ -2624,30 +2922,40 @@ where
                     .get(name)
                     .cloned()
                     .ok_or_else(|| Error::NoSuchGroup(name.to_string()))?;
-                self.publish_group_unlocked(cache, name, &remove(gi));
+                let (gi, updated_at) = remove(gi);
+                self.publish_group_unlocked(cache, name, &gi);
                 Ok(updated_at)
             });
         }
         let (edit, current) = self.api.begin_group_edit(name).await?;
-        let gi = current.ok_or_else(|| Error::NoSuchGroup(name.to_string()))?;
-        self.save_group_and_publish(name, &*edit, remove(gi)).await?;
+        let (gi, updated_at) = remove(current.ok_or_else(|| Error::NoSuchGroup(name.to_string()))?);
+        self.save_group_and_publish(name, &*edit, gi).await?;
 
         Ok(updated_at)
     }
 
     pub async fn remove_users_from_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {
-        self.remove_users_from_group_at(group, members, OffsetDateTime::now_utc())
-            .await
+        self.take_users_from_group(group, members, None).await
     }
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
-    /// instead of the local clock; a group delete (no members) leaves no
-    /// record and returns the stamp unchanged (backlog#2291).
+    /// instead of the local clock. A group with a later time keeps that; a
+    /// group delete (no members) leaves no record and returns the stamp
+    /// unchanged (backlog#2291).
     pub async fn remove_users_from_group_at(
         &self,
         group: &str,
         members: Vec<String>,
         updated_at: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        self.take_users_from_group(group, members, Some(updated_at)).await
+    }
+
+    pub(crate) async fn take_users_from_group(
+        &self,
+        group: &str,
+        members: Vec<String>,
+        source: Option<OffsetDateTime>,
     ) -> Result<OffsetDateTime> {
         if group.is_empty() {
             return Err(Error::InvalidArgument);
@@ -2672,16 +2980,32 @@ where
         }
 
         if !members.is_empty() {
-            return self.remove_members_from_group_at(group, members, false, updated_at).await;
+            return self.drop_group_members(group, members, false, source).await;
         }
         let (edit, current) = self.api.begin_group_edit(group).await?;
         let gi = current.ok_or_else(|| Error::NoSuchGroup(group.to_string()))?;
         if !gi.members.is_empty() {
             return Err(Error::GroupNotEmpty);
         }
+        let deleted_at = match source {
+            Some(source) => source,
+            None => {
+                // The policy mapping goes with the group. One that cannot be read has no time and is deleted all the same.
+                let mapped_at = self.api.mapping_updated_at(group, UserType::Reg, true).await;
+                let cached_at = self
+                    .cache
+                    .snapshot()
+                    .group_policies
+                    .get(group)
+                    .map(|mapping| mapping.update_at);
+                local_edit_stamp(gi.update_at.max(mapped_at.unwrap_or_default()).max(cached_at))
+            }
+        };
 
         self.delete_group_and_publish(group, &*edit).await?;
-        Ok(updated_at)
+        self.cache
+            .remember_deletion(DeletedRecord::Group(group.to_owned()), deleted_at);
+        Ok(deleted_at)
     }
 
     pub(crate) async fn prepare_group_deletion(
@@ -3332,7 +3656,29 @@ pub fn extract_jwt_claims_allow_expired(u: &UserIdentity) -> Result<HashMap<Stri
             return Ok(claims);
         }
     }
-    Err(Error::other("unable to extract claims"))
+    Err(undecodable("unable to extract claims"))
+}
+
+/// The last change among what goes with the regular user `name`: the user, its policy mapping, its groups and its service
+/// accounts.
+fn last_change_of_user(cache: &CacheState, name: &str) -> Option<OffsetDateTime> {
+    let user = cache.users.get(name).and_then(|user| user.update_at);
+    let mapping = cache.user_policies.get(name).map(|mapping| mapping.update_at);
+    let groups = cache.user_group_memberships.get(name).into_iter().flatten();
+    let groups = groups.filter_map(|group| cache.groups.get(group)?.update_at).max();
+    let accounts = cache.users.values().filter(|user| user.credentials.parent_user == name);
+    let accounts = accounts.filter_map(|account| account.update_at).max();
+    user.max(mapping).max(groups).max(accounts)
+}
+
+/// The time of a change of a group whose record has the time `stored`. A change made here (no `source`) is later than that. A
+/// replicated one has the time of its source but never moves the group back: another node may have stored a later time than
+/// the one that the change was judged by.
+fn group_edit_stamp(stored: Option<OffsetDateTime>, source: Option<OffsetDateTime>) -> OffsetDateTime {
+    match source {
+        Some(source) => stored.map_or(source, |stored| stored.max(source)),
+        None => local_edit_stamp(stored),
+    }
 }
 
 fn filter_policies(cache: &Cache, policy_name: &str, bucket_name: &str) -> (String, Policy) {

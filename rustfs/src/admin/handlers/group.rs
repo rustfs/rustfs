@@ -566,6 +566,7 @@ impl Operation for UpdateGroupMembers {
                 return Err(s3_error!(InvalidArgument, "group name contains whitespace"));
             }
 
+            crate::site_replication::recall_iam_deletions().await;
             iam_store
                 .add_users_to_group(&args.group, args.members.clone())
                 .await

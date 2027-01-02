@@ -581,6 +581,440 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// Site replication judges an item before the record is locked. The write itself must not undo a newer edit, and an
+/// edit made here has to be later than a record from a site whose clock is ahead.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_records_keep_the_newest_edit_in_any_order_of_writes() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let now = OffsetDateTime::now_utc();
+    let (older, ahead) = (now - time::Duration::minutes(5), now + time::Duration::minutes(5));
+    let policy = |action: &str| {
+        let document = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action}"],"Resource":["arn:aws:s3:::*"]}}]}}"#
+        );
+        Policy::parse_config(document.as_bytes()).expect("policy")
+    };
+    let user = |secret: &str| user_req(secret, rustfs_madmin::AccountStatus::Enabled);
+
+    for name in ["order-a", "order-b"] {
+        iam.set_policy_at(name, policy("s3:GetObject"), ahead)
+            .await
+            .expect("newer policy");
+        assert_eq!(
+            iam.set_policy_at(name, policy("s3:PutObject"), older)
+                .await
+                .expect("late policy"),
+            ahead
+        );
+    }
+    let document = iam.get_policy_doc("order-a").await.expect("policy document");
+    assert_eq!(document.update_date, Some(ahead));
+    assert!(iam.set_policy("order-a", policy("s3:PutObject")).await.expect("local policy") > ahead);
+
+    iam.create_user_at("order-user", &user("newerSecret123"), ahead)
+        .await
+        .expect("newer user");
+    iam.create_user_at("order-user", &user("olderSecret123"), older)
+        .await
+        .expect("late user");
+    let status = rustfs_madmin::AccountStatus::Disabled;
+    iam.set_user_status_at("order-user", status, older)
+        .await
+        .expect("late status");
+    let stored = iam.get_user("order-user").await.expect("user");
+    assert_eq!(stored.credentials.secret_key, "newerSecret123");
+    assert_eq!((stored.credentials.status.as_str(), stored.update_at), ("on", Some(ahead)));
+
+    let map = |policy, at| iam.policy_db_set_at("order-user", rustfs_iam::store::UserType::Reg, false, policy, at);
+    map("order-a", ahead).await.expect("newer mapping");
+    map("order-b", older).await.expect("late mapping");
+    map("", older).await.expect("late detach");
+    let mapping = iam
+        .get_mapped_policy_record("order-user", rustfs_iam::store::UserType::Reg, false)
+        .await
+        .expect("mapping");
+    assert_eq!((mapping.policies.as_str(), mapping.update_at), ("order-a", ahead));
+
+    assert!(
+        iam.create_user("order-user", &user("localSecret1234"))
+            .await
+            .expect("local user")
+            > ahead
+    );
+    let detached = iam
+        .policy_db_set("order-user", rustfs_iam::store::UserType::Reg, false, "order-b")
+        .await
+        .expect("local mapping");
+    assert!(detached > ahead);
+}
+
+/// Deleting a user changes its groups. They take the time that the deletion has at its source, so that a change made there
+/// since still counts here. A group with a later time keeps that.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_replicated_user_deletion_dates_the_groups_of_the_user() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let user = "sr-dated-user";
+    let request = user_req("dated-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+    iam.create_user_at(user, &request, at(1)).await.expect("user");
+    let groups = [("sr-dated-older", at(2), at(5)), ("sr-dated-newer", at(7), at(7))];
+    for (group, changed_at, _) in groups {
+        iam.add_users_to_group_at(group, vec![user.to_string()], changed_at)
+            .await
+            .expect("group");
+    }
+
+    assert!(iam.delete_user_at(user, true, at(5)).await.expect("replicated deletion"));
+    for (name, _, expected) in groups {
+        for source in ["cache", "storage"] {
+            let group = iam.get_group_info(name).await.expect("group");
+            assert_eq!((group.members.len(), group.update_at), (0, Some(expected)), "{name} in the {source}");
+            iam.load_group(name).await.expect("read the group from storage");
+        }
+    }
+}
+
+fn sr_service_account_delete_item(access_key: &str, updated_at: OffsetDateTime) -> SRIAMItem {
+    SRIAMItem {
+        svc_acc_change: Some(SRSvcAccChange {
+            delete: Some(rustfs_madmin::SRSvcAccDelete {
+                access_key: access_key.to_string(),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            }),
+            ..Default::default()
+        }),
+        ..sr_item("service-account", updated_at)
+    }
+}
+
+/// A site whose clock is an hour ahead made the records, and every site has them. What is deleted here has to go on a peer too,
+/// and what is made here again after that has to arrive.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_deletions_reach_records_from_a_site_with_a_fast_clock() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let ahead = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let request = || user_req("fast-clock-secret-123", rustfs_madmin::AccountStatus::Enabled);
+    let (policy, user, account, group) = ("sr-fast-policy", "sr-fast-user", "sr-fast-account", "sr-fast-group");
+    let parent = "sr-fast-parent";
+    iam.create_user(parent, &request()).await.expect("parent");
+    let body = allow_actions_policy(&["s3:GetObject"]);
+    let records = [
+        sr_policy_item(policy, body.clone(), ahead),
+        sr_user_item(user, Some(request()), ahead),
+        sr_service_account_create_item(parent, account, "on", ahead),
+        sr_group_item(group, &[parent], false, ahead),
+    ];
+
+    // The peer holds the same records, so the receiver gets them once more after the deletions made here.
+    for item in records.clone() {
+        apply_iam_item(item).await.expect("record from the fast site");
+    }
+    let members = vec![parent.to_string()];
+    let policy_deleted_at = iam.delete_policy(policy, true).await.expect("delete policy");
+    let user_deleted_at = iam.delete_user(user, true).await.expect("delete user");
+    let account_deleted_at = iam
+        .delete_service_account_with_revision(account, true)
+        .await
+        .expect("delete account")
+        .expect("deleted account");
+    let removed_at = iam.remove_users_from_group(group, members).await.expect("remove member");
+    let group_deleted_at = iam.remove_users_from_group(group, Vec::new()).await.expect("delete group");
+    for item in records {
+        apply_iam_item(item).await.expect("record of the peer");
+    }
+    let info = iam.get_group_info(group).await.expect("group of the peer");
+    assert_eq!(info.update_at, Some(ahead));
+
+    for deletion in [
+        SRIAMItem {
+            policy: None,
+            ..sr_policy_item(policy, Value::Null, policy_deleted_at)
+        },
+        sr_user_item(user, None, user_deleted_at),
+        sr_service_account_delete_item(account, account_deleted_at),
+        sr_group_item(group, &[parent], true, removed_at),
+    ] {
+        apply_iam_item(deletion).await.expect("deletion");
+    }
+    assert!(iam.get_policy_doc(policy).await.is_err(), "the policy must be gone");
+    assert!(iam.get_user(user).await.is_none(), "the user must be gone");
+    assert!(iam.get_user(account).await.is_none(), "the service account must be gone");
+    let info = iam.get_group_info(group).await.expect("group without the member");
+    assert!(info.members.is_empty(), "the member must be gone: {:?}", info.members);
+    apply_iam_item(sr_group_item(group, &[], true, group_deleted_at))
+        .await
+        .expect("group deletion");
+    assert!(iam.get_group_info(group).await.is_none(), "the group must be gone");
+
+    let statement = Policy::parse_config(body.to_string().as_bytes()).expect("policy");
+    let made_at = iam.set_policy(policy, statement).await.expect("make policy again");
+    assert!(made_at > policy_deleted_at);
+    iam.delete_policy(policy, true).await.expect("delete it on the peer");
+    apply_iam_item(sr_policy_item(policy, body, made_at))
+        .await
+        .expect("new policy");
+    assert_eq!(stored_policy_json(policy).await.1, Some(made_at), "the new policy must arrive");
+    clear_seeded_state().await;
+}
+
+/// A user from a site whose clock is ahead is deleted here, and the other member of its group and the group itself go next.
+/// A peer hears of all that later. It has to give the group the time that it got here, or it takes what follows for old.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_group_changes_after_the_deletion_of_a_user_from_a_fast_site_arrive() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc();
+    let ahead = start + time::Duration::hours(1);
+    let request = || user_req("fast-member-secret-123", rustfs_madmin::AccountStatus::Enabled);
+    let (user, member, group) = ("sr-fast-member", "sr-honest-member", "sr-honest-group");
+    iam.create_user(member, &request()).await.expect("other member");
+    let records = [
+        sr_user_item(user, Some(request()), ahead),
+        sr_group_item(group, &[user, member], false, start),
+    ];
+    for item in records.clone() {
+        apply_iam_item(item).await.expect("record");
+    }
+    let deleted_at = iam.delete_user(user, true).await.expect("delete user");
+    let changed_at = iam.get_group_info(group).await.expect("group").update_at;
+    let members = vec![member.to_string()];
+    let removed_at = iam.remove_users_from_group(group, members).await.expect("remove member");
+    let group_deleted_at = iam.remove_users_from_group(group, Vec::new()).await.expect("delete group");
+
+    // The peer holds the same records.
+    for item in records {
+        apply_iam_item(item).await.expect("record of the peer");
+    }
+    apply_iam_item(sr_user_item(user, None, deleted_at))
+        .await
+        .expect("user deletion");
+    let info = iam.get_group_info(group).await.expect("group of the peer");
+    assert_eq!(info.members, [member]);
+    assert_eq!(info.update_at, changed_at);
+    apply_iam_item(sr_group_item(group, &[member], true, removed_at))
+        .await
+        .expect("member removal");
+    let info = iam.get_group_info(group).await.expect("group without members");
+    assert!(info.members.is_empty(), "the member must be gone: {:?}", info.members);
+    apply_iam_item(sr_group_item(group, &[], true, group_deleted_at))
+        .await
+        .expect("group deletion");
+    assert!(iam.get_group_info(group).await.is_none(), "the group must be gone");
+    clear_seeded_state().await;
+}
+
+/// Two sites change one record at the same time, and each receives the change of the other one. The removal wins on both.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_deletion_wins_over_a_change_with_the_same_time_in_both_orders() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = start + time::Duration::minutes(5);
+    let request = || user_req("tied-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+    let (parent, kept) = ("sr-tied-parent", "sr-tied-kept");
+    for member in [parent, kept] {
+        iam.create_user_at(member, &request(), start).await.expect("user");
+    }
+
+    for deletion_first in [false, true] {
+        let name = |kind: &str| format!("sr-tied-{kind}-{deletion_first}");
+        let (policy, user, account, group) = (name("policy"), name("user"), name("account"), name("group"));
+        iam.add_users_to_group_at(&group, Vec::new(), start).await.expect("group");
+        let body = allow_actions_policy(&["s3:GetObject"]);
+        for (change, deletion) in [
+            (
+                sr_policy_item(&policy, body, at),
+                SRIAMItem {
+                    policy: None,
+                    ..sr_policy_item(&policy, Value::Null, at)
+                },
+            ),
+            (sr_user_item(&user, Some(request()), at), sr_user_item(&user, None, at)),
+            (
+                sr_service_account_create_item(parent, &account, "on", at),
+                sr_service_account_delete_item(&account, at),
+            ),
+            (
+                sr_group_item(&group, &[parent, kept], false, at),
+                sr_group_item(&group, &[parent], true, at),
+            ),
+            (sr_mapping_item(parent, "readonly", at), sr_mapping_item(parent, "", at)),
+        ] {
+            let order = if deletion_first {
+                [deletion, change]
+            } else {
+                [change, deletion]
+            };
+            for item in order {
+                apply_iam_item(item).await.expect("apply");
+            }
+        }
+        assert!(iam.get_policy_doc(&policy).await.is_err(), "policy, deletion first: {deletion_first}");
+        assert!(iam.get_user(&user).await.is_none(), "user, deletion first: {deletion_first}");
+        assert!(iam.get_user(&account).await.is_none(), "account, deletion first: {deletion_first}");
+        let info = iam.get_group_info(&group).await.expect("group");
+        assert_eq!(info.members, [kept], "deletion first: {deletion_first}");
+        let mapping = iam
+            .get_mapped_policy_record(parent, rustfs_iam::store::UserType::Reg, false)
+            .await;
+        assert!(mapping.is_none(), "mapping, deletion first: {deletion_first}");
+    }
+    clear_seeded_state().await;
+}
+
+/// This site missed a change of the secret. The next change names the status or name only, but gives the whole record its time.
+/// The snapshot that the other site still has to send carries the right secret under the same time.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_snapshot_repairs_a_secret_that_was_missed_here() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let status = rustfs_madmin::AccountStatus::Enabled;
+    // The old secret sorts after the new one.
+    let (old, new) = ("z-missed-old-secret", "a-missed-new-secret");
+    let (user, account) = ("sr-missed-user", "sr-missed-account");
+    let complete_account = |secret: &str, minutes| {
+        let mut item = sr_service_account_create_item(user, account, "on", at(minutes));
+        let create = item.svc_acc_change.as_mut().and_then(|change| change.create.as_mut());
+        create.expect("create item").secret_key = secret.to_string();
+        item
+    };
+    let renamed_account = SRIAMItem {
+        svc_acc_change: Some(SRSvcAccChange {
+            update: Some(rustfs_madmin::SRSvcAccUpdate {
+                access_key: account.to_string(),
+                name: "renamed".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..sr_item("service-account", at(2))
+    };
+
+    for item in [
+        sr_user_item(user, Some(user_req(old, status.clone())), at(0)),
+        complete_account(old, 0),
+        sr_user_item(user, Some(user_req("", status.clone())), at(2)),
+        renamed_account,
+    ] {
+        apply_iam_item(item).await.expect("change from the other site");
+    }
+    for name in [user, account] {
+        let stored = iam.get_user(name).await.expect("identity");
+        assert_eq!((stored.credentials.secret_key.as_str(), stored.update_at), (old, Some(at(2))), "{name}");
+    }
+
+    for item in [
+        sr_user_item(user, Some(user_req(new, status)), at(2)),
+        complete_account(new, 2),
+    ] {
+        apply_iam_item(item).await.expect("snapshot of the other site");
+    }
+    for name in [user, account] {
+        let stored = iam.get_user(name).await.expect("identity");
+        assert_eq!((stored.credentials.secret_key.as_str(), stored.update_at), (new, Some(at(2))), "{name}");
+    }
+    clear_seeded_state().await;
+}
+
+/// The deletion was made through another node or before a restart, so only the site state has its time.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_record_made_again_is_later_than_the_deletion_in_the_site_state() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let ahead = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let (policy, user, account, group) = ("sr-recall-policy", "sr-recall-user", "sr-recall-account", "sr-recall-group");
+    let mut state = load_site_replication_state().await.expect("state");
+    let marks = [
+        iam_policy_deletion_mark_entity(policy),
+        iam_user_deletion_mark_entity(user),
+        format!("svc-acc:{account}"),
+        iam_group_deletion_mark_entity(group),
+    ];
+    assert!(record_iam_deletion_marks_at(&mut state, &marks, ahead, ahead));
+    save_site_replication_state(&state).await.expect("save state");
+
+    crate::site_replication::recall_iam_deletions().await;
+    let body = allow_actions_policy(&["s3:GetObject"]);
+    let document = Policy::parse_config(body.to_string().as_bytes()).expect("policy");
+    assert!(iam.set_policy(policy, document).await.expect("policy") > ahead);
+    let request = user_req("recall-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+    let parent = "sr-recall-parent";
+    iam.create_user(parent, &request).await.expect("parent");
+    let (_, made_at) = iam
+        .new_service_account(
+            parent,
+            None,
+            NewServiceAccountOpts {
+                access_key: account.to_string(),
+                secret_key: "recall-account-secret".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("account");
+    assert!(made_at > ahead);
+    assert!(iam.add_users_to_group(group, Vec::new()).await.expect("group") > ahead);
+    assert!(iam.create_user(user, &request).await.expect("user") > ahead);
+    // The deletion took along what the earlier user had.
+    let (_, made_at) = iam
+        .new_service_account(user, None, NewServiceAccountOpts::default())
+        .await
+        .expect("account of the user");
+    assert!(made_at > ahead);
+    let attached_at = iam.policy_db_set(user, UserType::Reg, false, "readonly").await;
+    assert!(attached_at.expect("policy of the user") > ahead);
+    clear_seeded_state().await;
+}
+
+/// An attachment is judged before a detachment that arrives at the same moment, and written after it. Other products leave the
+/// type of a group mapping open.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_an_older_attachment_does_not_follow_a_replicated_detachment() {
+    use rustfs_iam::store::UserType;
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let group = "sr-detached-group";
+    iam.add_users_to_group_at(group, Vec::new(), at(0)).await.expect("group");
+    let mapping = |policy: &str, minutes| SRIAMItem {
+        policy_mapping: Some(SRPolicyMapping {
+            user_or_group: group.to_string(),
+            user_type: -1,
+            is_group: true,
+            policy: policy.to_string(),
+            ..Default::default()
+        }),
+        ..sr_item("policy-mapping", at(minutes))
+    };
+    apply_iam_item(mapping("readonly", 1)).await.expect("attach");
+    apply_iam_item(mapping("", 3)).await.expect("detach");
+    let late = iam.policy_db_set_at(group, UserType::Reg, true, "readonly", at(2)).await;
+    assert_eq!(late.expect("late attachment"), at(3));
+    assert!(iam.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {
@@ -8463,7 +8897,8 @@ fn apply_iam_item_to_deleted_record_model(
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> IamItemVerdict {
     let entities = vec![entity.to_string()];
-    let verdict = judge_iam_item_staleness(iam_deletion_mark(marks, &entities), incoming_updated_at);
+    let deleted_at = deletion_to_beat(iam_deletion_mark(marks, &entities), incoming_is_delete);
+    let verdict = judge_iam_item_staleness(deleted_at, incoming_updated_at);
     if verdict == IamItemVerdict::Apply
         && incoming_is_delete
         && let Some(deleted_at) = incoming_updated_at
@@ -8514,10 +8949,11 @@ fn test_iam_item_stale_grant_after_record_deletion_is_not_applied() {
     );
 }
 
-/// backlog#2291: a mark only fences items older than the deletion. A grant
-/// newer than (or as new as) the recorded deletion re-creates the record,
+/// backlog#2291: a mark only fences items that are not newer than the
+/// deletion. A grant newer than the recorded deletion re-creates the record,
 /// an unmarked entity and an item without a source timestamp keep today's
-/// behaviour.
+/// behaviour. With equal timestamps the deletion wins, as it does on a site
+/// that receives it after the grant.
 #[test]
 fn test_iam_item_newer_than_deletion_mark_is_applied() {
     let mut marks = SiteReplicationState::default();
@@ -8529,8 +8965,8 @@ fn test_iam_item_newer_than_deletion_mark_is_applied() {
 
     assert_eq!(
         apply_iam_item_to_deleted_record_model(&mut marks, entity, false, Some(at(20))),
-        IamItemVerdict::Apply,
-        "a grant as new as the deletion is not stale"
+        IamItemVerdict::SkipStale,
+        "a grant as new as the deletion loses in both orders of delivery"
     );
     assert_eq!(
         apply_iam_item_to_deleted_record_model(&mut marks, entity, false, Some(at(30))),
@@ -8571,10 +9007,9 @@ fn test_iam_group_item_after_deletion_is_judged_against_member_marks() {
         judge_iam_item_staleness(iam_deletion_mark(&marks, &add_bob), Some(at(25))),
         IamItemVerdict::SkipStale
     );
-    assert_eq!(
-        judge_iam_item_staleness(iam_deletion_mark(&marks, &add_bob), Some(at(30))),
-        IamItemVerdict::Apply
-    );
+    let judge_add = |deleted_at, added_at| judge_iam_item_staleness(deletion_to_beat(deleted_at, false), Some(added_at));
+    assert_eq!(judge_add(iam_deletion_mark(&marks, &add_bob), at(30)), IamItemVerdict::SkipStale);
+    assert_eq!(judge_add(iam_deletion_mark(&marks, &add_bob), at(31)), IamItemVerdict::Apply);
 
     // An add of `carol` to a group that was only ever partially emptied
     // (no group delete) is judged against carol's own mark only.
