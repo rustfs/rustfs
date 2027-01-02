@@ -94,32 +94,14 @@ pub enum ClientTargetReasonCode {
 
 super::provenance::define_provenance!(ClientProvenance, ClientOsFamily, ClientArchitecture);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalClientConsent {
-    pub consent_uid: String,
-    pub policy_revision: u64,
-    pub expires_at_unix: i64,
-    pub confirmed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClientPerformanceRequest {
-    pub organization_name: String,
-    pub cluster_name: String,
-    pub device_name: String,
-    pub run_uid: String,
-    pub artifact_uid: String,
-    pub schema_version: u16,
-    pub capability: String,
-    pub consent: LocalClientConsent,
-    pub produced_at_unix: i64,
-    pub expires_at_unix: i64,
-    pub nonce: [u8; 32],
-    pub duration: Duration,
-    pub operation: ClientOperation,
-    pub traffic_bytes: u64,
-    pub target_alias: String,
-    pub provenance: ClientProvenance,
+super::artifact::define_local_request! {
+    ClientPerformanceRequest(consent: LocalClientConsent) {
+        duration: Duration,
+        operation: ClientOperation,
+        traffic_bytes: u64,
+        target_alias: String,
+        provenance: ClientProvenance,
+    }
 }
 
 super::performance::define_result! {

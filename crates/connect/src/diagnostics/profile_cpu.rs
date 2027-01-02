@@ -128,14 +128,6 @@ impl ProfileProvenance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalProfileConsent {
-    pub consent_uid: String,
-    pub policy_revision: u64,
-    pub expires_at_unix: i64,
-    pub confirmed: bool,
-}
-
 /// Owner-authorized request for the running service, never a CLI process profile.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -157,22 +149,12 @@ pub struct LocalRuntimeProfileRequest {
     pub sample_period_micros: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProfileCaptureRequest {
-    pub organization_name: String,
-    pub cluster_name: String,
-    pub device_name: String,
-    pub run_uid: String,
-    pub artifact_uid: String,
-    pub schema_version: u16,
-    pub capability: String,
-    pub consent: LocalProfileConsent,
-    pub produced_at_unix: i64,
-    pub expires_at_unix: i64,
-    pub nonce: [u8; 32],
-    pub duration: Duration,
-    pub sample_period: Duration,
-    pub provenance: ProfileProvenance,
+super::artifact::define_local_request! {
+    ProfileCaptureRequest(consent: LocalProfileConsent) {
+        duration: Duration,
+        sample_period: Duration,
+        provenance: ProfileProvenance,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

@@ -87,31 +87,13 @@ pub enum PeerReasonCode {
 
 super::provenance::define_provenance!(NetworkProvenance, NetworkOsFamily, NetworkArchitecture);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalNetworkConsent {
-    pub consent_uid: String,
-    pub policy_revision: u64,
-    pub expires_at_unix: i64,
-    pub confirmed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkPerformanceRequest {
-    pub organization_name: String,
-    pub cluster_name: String,
-    pub device_name: String,
-    pub run_uid: String,
-    pub artifact_uid: String,
-    pub schema_version: u16,
-    pub capability: String,
-    pub consent: LocalNetworkConsent,
-    pub produced_at_unix: i64,
-    pub expires_at_unix: i64,
-    pub nonce: [u8; 32],
-    pub duration: Duration,
-    pub peer_aliases: Vec<String>,
-    pub traffic_bytes_per_peer: u64,
-    pub provenance: NetworkProvenance,
+super::artifact::define_local_request! {
+    NetworkPerformanceRequest(consent: LocalNetworkConsent) {
+        duration: Duration,
+        peer_aliases: Vec<String>,
+        traffic_bytes_per_peer: u64,
+        provenance: NetworkProvenance,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

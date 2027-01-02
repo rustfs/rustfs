@@ -34,6 +34,38 @@ const SIGNATURE_PATH: &str = "envelope.sig";
 pub(super) const RESULT_PATH: &str = "result.json";
 pub(super) const OUTPUT_MODE: u32 = 0o600;
 
+// Keep consent and request types distinct for each tool. Their common fields
+// describe the local capture, while the caller supplies the tool's inputs.
+macro_rules! define_local_request {
+    ($request:ident(consent: $consent:ident) { $($field:ident: $ty:ty,)+ }) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $consent {
+            pub consent_uid: String,
+            pub policy_revision: u64,
+            pub expires_at_unix: i64,
+            pub confirmed: bool,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $request {
+            pub organization_name: String,
+            pub cluster_name: String,
+            pub device_name: String,
+            pub run_uid: String,
+            pub artifact_uid: String,
+            pub schema_version: u16,
+            pub capability: String,
+            pub consent: $consent,
+            pub produced_at_unix: i64,
+            pub expires_at_unix: i64,
+            pub nonce: [u8; 32],
+            $(pub $field: $ty,)+
+        }
+    };
+}
+
+pub(super) use define_local_request;
+
 #[derive(Debug, Error)]
 pub(super) enum ArtifactError {
     #[error("diagnostic size limit exceeded")]

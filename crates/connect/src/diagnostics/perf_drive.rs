@@ -126,33 +126,15 @@ pub struct DriveTargetUnits {
 
 super::provenance::define_provenance!(DriveProvenance, DriveOsFamily, DriveArchitecture);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalDriveConsent {
-    pub consent_uid: String,
-    pub policy_revision: u64,
-    pub expires_at_unix: i64,
-    pub confirmed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DrivePerformanceRequest {
-    pub organization_name: String,
-    pub cluster_name: String,
-    pub device_name: String,
-    pub run_uid: String,
-    pub artifact_uid: String,
-    pub schema_version: u16,
-    pub capability: String,
-    pub consent: LocalDriveConsent,
-    pub produced_at_unix: i64,
-    pub expires_at_unix: i64,
-    pub nonce: [u8; 32],
-    pub duration: Duration,
-    pub target_alias: String,
-    pub scratch_root: PathBuf,
-    pub scratch_bytes: u64,
-    pub block_bytes: u64,
-    pub provenance: DriveProvenance,
+super::artifact::define_local_request! {
+    DrivePerformanceRequest(consent: LocalDriveConsent) {
+        duration: Duration,
+        target_alias: String,
+        scratch_root: PathBuf,
+        scratch_bytes: u64,
+        block_bytes: u64,
+        provenance: DriveProvenance,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
