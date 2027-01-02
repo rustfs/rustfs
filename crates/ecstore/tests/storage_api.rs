@@ -1,7 +1,9 @@
 #![allow(unused_imports)]
 
 pub(crate) use rustfs_ecstore::api::bitrot::create_bitrot_reader;
-pub(crate) use rustfs_ecstore::api::disk::{DiskAPI, DiskOption, DiskStore, STORAGE_FORMAT_FILE, endpoint::Endpoint, new_disk};
+pub(crate) use rustfs_ecstore::api::disk::{
+    DiskAPI, DiskOption, DiskStore, STORAGE_FORMAT_FILE, WalkDirOptions, endpoint::Endpoint, new_disk,
+};
 pub(crate) use rustfs_ecstore::api::erasure::Erasure;
 pub(crate) use rustfs_ecstore::api::object::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader};
 pub(crate) use rustfs_ecstore::api::{error::Error, set_disk::SetDisks, storage::ECStore};

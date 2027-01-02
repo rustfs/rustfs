@@ -62,6 +62,9 @@
 //! `LOCAL_FILESYSTEMS`): elsewhere every listing reads the directory and
 //! `xl.meta`.
 
+#[cfg(target_os = "linux")]
+pub(super) mod ssd;
+
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -485,13 +488,18 @@ impl Stamp {
                 "filesystem does not report inode, size and change times",
             ));
         }
-        Ok(Self {
+        Ok(Self::from_statx(&st))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn from_statx(st: &rustix::fs::Statx) -> Self {
+        Self {
             dev: (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor),
             ino: st.stx_ino,
             size: st.stx_size,
             mtime: (st.stx_mtime.tv_sec, i64::from(st.stx_mtime.tv_nsec)),
             ctime: (st.stx_ctime.tv_sec, i64::from(st.stx_ctime.tv_nsec)),
-        })
+        }
     }
 
     /// Whether the file had been unchanged for the racy margin when a read

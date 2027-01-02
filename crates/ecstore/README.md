@@ -19,6 +19,27 @@
 
 **RustFS ECStore** provides erasure coding storage capabilities for the [RustFS](https://rustfs.com) distributed object storage system. For the complete RustFS experience, please visit the [main RustFS repository](https://github.com/rustfs/rustfs).
 
+## Optional listing metadata index on Linux
+
+For repeated listings on rotating disks, put a private index file on a separate local SSD. The index is off by default. With RustFS stopped, run the following as the service user in a new private directory outside the data roots. Reserve enough free space for the entire file. One process owns the file and must have exclusive access.
+
+```sh
+(
+  set -eC
+  umask 077
+  cd /mnt/ssd/rustfs-private
+  printf 'RustFS-list-metadata-v1\n' > listing.index
+  truncate -s 8G listing.index
+)
+export RUSTFS_LIST_METADATA_INDEX_FILE=/mnt/ssd/rustfs-private/listing.index
+```
+
+Use a regular file owned by the service user with mode 0600, one link, an absolute path without symlinks, and a size of at least two 4096-byte pages aligned to 4096 bytes. RustFS opens it once on first use. A failed open, lock or header check leaves indexing disabled until restart. Protect the file like the original metadata, including encryption at rest where required. It can retain user metadata after deletion. Checksums detect accidental damage and require a trusted directory and device.
+
+Listing workers populate the index on demand while `RUSTFS_LIST_OBJECT_CACHE_ENABLE` is enabled. The first page holds the format marker. Each remaining page holds two records of up to 1958 bytes of XL2 listing metadata each. Size for the working set across all drives with headroom for hash collisions. There is no background scan. A first visit adds work. Repeated walks after a restart still enumerate and sort names, open the real metadata files and check their identities on supported local filesystems reporting birth times. They can avoid reading the metadata content. The index can be slower on fast source disks or when directory traversal dominates.
+
+Monitor `rustfs_listing_metadata_index_hits_total`, `rustfs_listing_metadata_index_misses_total` and `rustfs_listing_metadata_index_errors_total` for eligible probes and I/O failures. Oversized records, changed identities, invalid checksums and I/O errors fall back to source reads. Index writes have no durability guarantee. To disable, unset the variable and restart. Discard and recreate the file offline after restoring a filesystem snapshot, replacing storage, or changing the index format. Never resize or replace a live index.
+
 ## ✨ Features
 
 - Reed-Solomon erasure coding implementation
