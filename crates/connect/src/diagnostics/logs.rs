@@ -23,7 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -33,6 +33,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, ArtifactError, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -197,6 +198,8 @@ pub enum LogCaptureError {
     #[error("logs_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
 }
+
+super::capture::impl_capture_error!(LogCaptureError, timestamp_format: InvalidRequest);
 
 impl From<ArtifactError> for LogCaptureError {
     fn from(error: ArtifactError) -> Self {
@@ -580,28 +583,6 @@ fn open_read_only(path: &Path) -> Result<File, LogCaptureError> {
         options.custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path).map_err(LogCaptureError::Io)
-}
-
-fn timestamp(unix: i64) -> Result<String, LogCaptureError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| LogCaptureError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| LogCaptureError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, LogCaptureError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| LogCaptureError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| LogCaptureError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), LogCaptureError> {
-    if cancel.is_cancelled() {
-        Err(LogCaptureError::Cancelled)
-    } else {
-        Ok(())
-    }
 }
 
 fn map_create_error(error: std::io::Error) -> LogCaptureError {

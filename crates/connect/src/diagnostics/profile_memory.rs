@@ -27,9 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::DeviceIdentity;
 
+use super::capture::{check_cancel, unix_now};
 use super::profile_cpu::{
     CollectorLease, MemoryProfileData, ProfileCaptureRequest, ProfileData, ProfileError, ProfileResult, ProfileTool,
-    SignedProfileExport, check_cancel, encode_signed_profile_export, unix_now,
+    SignedProfileExport, encode_signed_profile_export,
 };
 
 const MAX_ALLOCATOR_STATS_BYTES: usize = 262_144;

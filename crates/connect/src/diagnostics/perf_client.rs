@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -30,11 +30,11 @@ use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -400,6 +400,7 @@ pub enum ClientPerformanceError {
 }
 
 artifact::impl_export_errors!(ClientPerformanceError);
+super::capture::impl_capture_error!(ClientPerformanceError, timestamp_format: Encoding);
 
 pub fn measure_client<'a>(
     request: &'a ClientPerformanceRequest,
@@ -548,27 +549,5 @@ fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
         ClientProbeError::TimedOut => ClientTargetReasonCode::TimedOut,
         ClientProbeError::Cancelled => ClientTargetReasonCode::Cancelled,
         ClientProbeError::ProtocolFailure => ClientTargetReasonCode::ProtocolFailure,
-    }
-}
-
-fn unix_now() -> Result<i64, ClientPerformanceError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ClientPerformanceError::InvalidRequest)
-        .and_then(|duration| i64::try_from(duration.as_secs()).map_err(|_| ClientPerformanceError::InvalidRequest))
-}
-
-fn timestamp(unix: i64) -> Result<String, ClientPerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| ClientPerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| ClientPerformanceError::Encoding)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), ClientPerformanceError> {
-    if cancel.is_cancelled() {
-        Err(ClientPerformanceError::Cancelled)
-    } else {
-        Ok(())
     }
 }

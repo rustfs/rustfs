@@ -20,15 +20,15 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -495,6 +495,7 @@ pub enum ProfileError {
 }
 
 artifact::impl_export_errors!(ProfileError);
+super::capture::impl_capture_error!(ProfileError, timestamp_format: InvalidRequest);
 
 pub fn capture_cpu_profile<'a>(
     request: &'a ProfileCaptureRequest,
@@ -1035,28 +1036,6 @@ impl ProfileCaptureRequest {
         {
             return Err(ProfileError::InvalidRequest);
         }
-        Ok(())
-    }
-}
-
-fn timestamp(unix: i64) -> Result<String, ProfileError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| ProfileError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| ProfileError::InvalidRequest)
-}
-
-pub(super) fn unix_now() -> Result<i64, ProfileError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ProfileError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| ProfileError::InvalidRequest)
-}
-
-pub(super) fn check_cancel(cancel: &CancellationToken) -> Result<(), ProfileError> {
-    if cancel.is_cancelled() {
-        Err(ProfileError::Cancelled)
-    } else {
         Ok(())
     }
 }
