@@ -1839,7 +1839,12 @@ impl DefaultObjectUsecase {
                 } else {
                     deleted_object_source.version_id
                 },
-                delete_marker_mtime: deleted_object_source.mod_time,
+                // A null version can be written again after the lookup. The
+                // store returns the time of the version that it deleted.
+                delete_marker_mtime: obj_info
+                    .deleted_version_time
+                    .filter(|_| !deleted_object_source.delete_marker)
+                    .or(deleted_object_source.mod_time),
                 replication_state: None,
                 ..Default::default()
             };

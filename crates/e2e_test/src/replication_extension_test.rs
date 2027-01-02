@@ -10515,49 +10515,43 @@ async fn test_unanswered_replica_delete_leaves_the_source_key_writable() -> Test
     Ok(())
 }
 
-/// Two sites purge the same version while a third one refuses, and their purges cross on the way.
-/// Each site removes the version for the other one, so both have to remember on their own what the
-/// third site is still owed.
-#[tokio::test]
-async fn test_version_purged_on_two_sites_leaves_a_third_that_was_away() -> TestResult {
-    init_logging();
-    const BUCKET: &str = "purged-on-two-sites";
-    const KEY: &str = "purged-twice";
-    let away = FakeS3Target::start().await?;
-    away.create_bucket(BUCKET);
-    let mut proxy_tasks = JoinSet::new();
+/// A proxy in front of a site: its URL, the number of requests, and whether it lets them through.
+type GatedProxy = (String, Arc<AtomicU64>, watch::Sender<bool>);
+
+/// Two sites that replicate `bucket` to each other and to `away`.
+async fn start_gated_pair(
+    bucket: &str,
+    away: Option<&FakeS3Target>,
+    proxy_tasks: &mut JoinSet<()>,
+) -> Result<(Vec<RustFSTestEnvironment>, Vec<GatedProxy>), Box<dyn Error + Send + Sync>> {
     let (mut sites, mut proxies) = (Vec::new(), Vec::new());
     for _ in 0..2 {
         let mut site = RustFSTestEnvironment::new().await?;
         site.start_rustfs_server_without_cleanup_with_env(&delayed_purge_process_env())
             .await?;
-        site.create_s3_client().create_bucket().bucket(BUCKET).send().await?;
-        enable_bucket_versioning(&site, BUCKET).await?;
-        proxies.push(start_replication_counting_proxy(&site.url, &mut proxy_tasks).await?);
+        site.create_s3_client().create_bucket().bucket(bucket).send().await?;
+        enable_bucket_versioning(&site, bucket).await?;
+        proxies.push(start_replication_counting_proxy(&site.url, proxy_tasks).await?);
         sites.push(site);
     }
     for (site, peer) in [(0, 1), (1, 0)] {
+        let peer_address = proxies[peer].0.trim_start_matches("http://").to_owned();
+        let mut targets = vec![(peer_address, sites[peer].access_key.as_str(), sites[peer].secret_key.as_str())];
+        targets.extend(away.map(|away| (away.address(), FAKE_ACCESS_KEY, FAKE_SECRET_KEY)));
         let mut arns = Vec::new();
-        for (endpoint, access_key, secret_key) in [
-            (
-                proxies[peer].0.trim_start_matches("http://"),
-                sites[peer].access_key.as_str(),
-                sites[peer].secret_key.as_str(),
-            ),
-            (&away.address(), FAKE_ACCESS_KEY, FAKE_SECRET_KEY),
-        ] {
+        for (endpoint, access_key, secret_key) in &targets {
             let options = ReplicationTargetOptions {
                 endpoint,
                 access_key,
                 secret_key,
-                target_bucket: BUCKET,
+                target_bucket: bucket,
                 secure: false,
                 skip_tls_verify: false,
                 ca_cert_pem: None,
             };
-            arns.push(set_replication_target_with_options(&sites[site], BUCKET, options).await?);
+            arns.push(set_replication_target_with_options(&sites[site], bucket, options).await?);
         }
-        // The version is a replica on the second site, which replicates its purge only by this rule.
+        // A site replicates the purge of a version that it has from the other one only by this rule.
         let rules: String = arns
             .iter()
             .enumerate()
@@ -10569,7 +10563,7 @@ async fn test_version_purged_on_two_sites_leaves_a_third_that_was_away() -> Test
             .collect();
         let response = signed_request(
             http::Method::PUT,
-            &format!("{}/{BUCKET}?replication", sites[site].url),
+            &format!("{}/{bucket}?replication", sites[site].url),
             &sites[site].access_key,
             &sites[site].secret_key,
             Some(format!("<ReplicationConfiguration><Role></Role>{rules}</ReplicationConfiguration>").into_bytes()),
@@ -10578,6 +10572,88 @@ async fn test_version_purged_on_two_sites_leaves_a_third_that_was_away() -> Test
         .await?;
         assert_eq!(response.status(), StatusCode::OK, "{}", response.text().await.unwrap_or_default());
     }
+    Ok((sites, proxies))
+}
+
+/// A folder key has only one version, which every write replaces. The folder is deleted, and written
+/// again before the other site has heard of the deletion.
+#[tokio::test]
+async fn test_folder_written_again_outlives_the_purge_of_the_deleted_one() -> TestResult {
+    init_logging();
+    const BUCKET: &str = "folder-written-again";
+    let mut proxy_tasks = JoinSet::new();
+    let (sites, proxies) = start_gated_pair(BUCKET, None, &mut proxy_tasks).await?;
+    let clients = [sites[0].create_s3_client(), sites[1].create_s3_client()];
+    let put = |site: usize, key: &str, body: &'static str| {
+        let body = ByteStream::from_static(body.as_bytes());
+        clients[site].put_object().bucket(BUCKET).key(key).body(body).send()
+    };
+    for (writer, key, deleted_again) in [
+        (0, "same-site/", false),
+        (1, "other-site/", false),
+        (0, "deleted-again/", true),
+    ] {
+        put(0, key, "old").await?;
+        wait_for_replicated_object(&clients[1], BUCKET, key, "old").await?;
+
+        let before = proxies[1].1.load(Ordering::Relaxed);
+        for (_, _, gate) in &proxies {
+            gate.send_replace(false);
+        }
+        clients[0].delete_object().bucket(BUCKET).key(key).send().await?;
+        wait_until(Duration::from_secs(30), || proxies[1].1.load(Ordering::Relaxed) > before)
+            .await
+            .map_err(|_| format!("{key}: the purge was not sent"))?;
+        put(writer, key, "new").await?;
+        if deleted_again {
+            clients[0].delete_object().bucket(BUCKET).key(key).send().await?;
+        }
+        for (_, _, gate) in &proxies {
+            gate.send_replace(true);
+        }
+
+        let mut shown_since = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let expected = (!deleted_again).then_some(b"new".as_slice());
+        // Once both sites agree, nothing may be left on its way that changes it.
+        while shown_since.is_none_or(|since: tokio::time::Instant| since.elapsed() < Duration::from_secs(4)) {
+            let mut shown = Vec::new();
+            for client in &clients {
+                shown.push(match client.get_object().bucket(BUCKET).key(key).send().await {
+                    Ok(found) => Some(found.body.collect().await?.to_vec()),
+                    Err(_) => None,
+                });
+            }
+            if shown.iter().all(|body| body.as_deref() == expected) {
+                shown_since.get_or_insert_with(tokio::time::Instant::now);
+            } else {
+                assert!(shown_since.is_none(), "{key}: changed again: {shown:?}");
+                assert!(tokio::time::Instant::now() < deadline, "{key}: {shown:?}");
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+    for key in ["same-site/", "other-site/"] {
+        clients[0].delete_object().bucket(BUCKET).key(key).send().await?;
+    }
+    for client in &clients {
+        wait_until_bucket_is_empty(client, BUCKET).await?;
+    }
+    Ok(())
+}
+
+/// Two sites purge the same version while a third one refuses, and their purges cross on the way.
+/// Each site removes the version for the other one, so both have to remember on their own what the
+/// third site is still owed.
+#[tokio::test]
+async fn test_version_purged_on_two_sites_leaves_a_third_that_was_away() -> TestResult {
+    init_logging();
+    const BUCKET: &str = "purged-on-two-sites";
+    const KEY: &str = "purged-twice";
+    let away = FakeS3Target::start().await?;
+    away.create_bucket(BUCKET);
+    let mut proxy_tasks = JoinSet::new();
+    let (sites, proxies) = start_gated_pair(BUCKET, Some(&away), &mut proxy_tasks).await?;
     let clients = [sites[0].create_s3_client(), sites[1].create_s3_client()];
 
     // The version comes from the first site. The object of the second one shows it that the first keeps

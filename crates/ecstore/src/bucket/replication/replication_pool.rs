@@ -3107,6 +3107,8 @@ enum ReplicationInFlightKey {
         object: String,
         version_id: Option<uuid::Uuid>,
         delete_marker_version_id: Option<uuid::Uuid>,
+        /// Tells the deletes of one null version after the other apart.
+        null_version_time: Option<OffsetDateTime>,
         delete_marker: bool,
         force_delete: bool,
         force_delete_id: Option<uuid::Uuid>,
@@ -3141,6 +3143,9 @@ impl ReplicationInFlightKey {
             object: del.object_name.clone(),
             version_id: del.version_id,
             delete_marker_version_id: del.delete_marker_version_id,
+            null_version_time: del
+                .delete_marker_mtime
+                .filter(|_| del.version_id.or(del.delete_marker_version_id).is_some_and(|id| id.is_nil())),
             delete_marker: del.delete_marker,
             force_delete: del.force_delete,
             force_delete_id: del.force_delete_id,
@@ -7646,6 +7651,28 @@ mod tests {
                 "MRF replay must not infer a bucket instance from a reused name"
             );
         }
+    }
+
+    #[test]
+    fn deletes_of_a_folder_that_was_made_again_do_not_wait_for_each_other() {
+        let delete = |version: Uuid, seconds: i64| DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "folder/".to_owned(),
+                version_id: Some(version),
+                delete_marker_mtime: Some(OffsetDateTime::from_unix_timestamp(seconds).expect("time")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let in_flight = ReplicationInFlight::default();
+        assert!(in_flight.try_begin_delete(&delete(Uuid::nil(), 1)));
+        assert!(!in_flight.try_begin_delete(&delete(Uuid::nil(), 1)), "the same delete");
+        assert!(in_flight.try_begin_delete(&delete(Uuid::nil(), 2)), "another folder of that name");
+
+        let version = Uuid::new_v4();
+        assert!(in_flight.try_begin_delete(&delete(version, 1)));
+        assert!(!in_flight.try_begin_delete(&delete(version, 2)), "a version is written once");
     }
 
     /// A heal the journal partly holds is cut down to the other targets. Its

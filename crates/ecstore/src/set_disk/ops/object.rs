@@ -716,6 +716,7 @@ use rustfs_rio::EtagResolvable;
 use rustfs_rio::HashReaderMut;
 use rustfs_rio::TryGetIndex;
 use rustfs_utils::http::HeaderExt;
+use rustfs_utils::path::is_dir_object;
 use tokio::io::AsyncWriteExt;
 
 // Keep the mid-size reader separate from the codec-streaming rollout. The
@@ -2398,6 +2399,10 @@ fn lifecycle_delete_all_replication_delete(
         DeletedObject {
             object_name: logical_object,
             version_id: Some(version_id),
+            // Without its time, the purge of a null version removes whatever
+            // replaced it. The delete retry journal keeps deletes with a time
+            // until the source version is gone, and this one already is.
+            delete_marker_mtime: source.mod_time.filter(|_| version_id.is_nil()),
             replication_state: Some(replication_state_to_filemeta(&replication_state)),
             ..Default::default()
         }
@@ -5221,23 +5226,57 @@ fn delete_file_info_with_replication_transport_metadata(fi: &FileInfo) -> FileIn
     transported
 }
 
+/// How the stored version compares in age with the one that `opts` is about. Only for the null
+/// version, which every write replaces, so that its id does not tell which write is meant. `None` if
+/// one of the times is not known.
+fn stored_null_version_age(opts: &ObjectOptions, stored: &ObjectInfo) -> Option<std::cmp::Ordering> {
+    let is_null = stored.version_id.is_none_or(|version| version.is_nil());
+    is_null.then_some(())?;
+    Some(stored.mod_time?.cmp(&opts.mod_time?))
+}
+
+/// Another site sends a folder that is older than the one stored here. A folder key has only the null
+/// version. The null version of another key dates from before versioning; it is not written again, and
+/// a copy that was made here on its own can be newer without being another write.
+pub(in crate::set_disk) fn replica_of_replaced_folder(object: &str, opts: &ObjectOptions, stored: &ObjectInfo) -> bool {
+    opts.replication_request
+        && is_dir_object(object)
+        && stored_null_version_age(opts, stored).is_some_and(std::cmp::Ordering::is_gt)
+}
+
+/// A replicated purge, or this site's record of its own purge, is about a null version that was
+/// written again since. The new one was never deleted. Every write replaces the null version of a
+/// folder key, and of a key that is not versioned because of an excluded prefix or a suspended
+/// bucket. A versioned key keeps the one from before versioning, and a newer one there is a copy
+/// that was made on this site on its own; the purge of another site removes that as well.
+fn purges_replaced_null_version(object: &str, opts: &ObjectOptions, stored: &ObjectInfo) -> bool {
+    let by_peer = opts.delete_marker_replication_status() == ReplicationStatusType::Replica;
+    let is_overwritten = is_dir_object(object) || !opts.versioned;
+    !opts.data_movement
+        && opts.version_id.is_some()
+        && opts.delete_replication.is_some()
+        && (is_overwritten || !by_peer)
+        && stored_null_version_age(opts, stored).is_some_and(std::cmp::Ordering::is_gt)
+}
+
 /// A replica of a version that was deleted here while another target still waits for the purge. The
 /// sender has not heard of the deletion yet; taking its copy would end the purge and bring the
-/// version back on every site. It gets an error, and the purge reaches it in time.
-///
-/// Not for the null version: every write replaces it, and its id does not tell the deleted one from
-/// one that was written since.
+/// version back on every site. It gets an error, and the purge reaches it in time. A folder that was
+/// written after the deleted one replaces it.
 pub(in crate::set_disk) fn replica_of_purged_version(
-    version_id: Option<Uuid>,
+    object: &str,
     opts: &ObjectOptions,
     existing: &std::result::Result<Option<&ObjectInfo>, StorageError>,
 ) -> Option<StorageError> {
     let purged = match existing {
-        Ok(info) => info.is_some_and(|info| info.version_purge_status.is_pending()),
+        Ok(info) => info.is_some_and(|info| {
+            let written_again =
+                is_dir_object(object) && stored_null_version_age(opts, info).is_some_and(std::cmp::Ordering::is_lt);
+            info.version_purge_status.is_pending() && !written_again
+        }),
         Err(err) => matches!(err, StorageError::ObjectVersionPurged { .. }),
     };
-    let is_null = version_id.is_none_or(|version_id| version_id.is_nil());
-    (opts.replication_request && purged && !is_null).then_some(StorageError::ObjectVersionPurged { explicit_version: true })
+    (opts.replication_request && purged).then_some(StorageError::ObjectVersionPurged { explicit_version: true })
 }
 
 /// Another site purges a version that was purged here too, and that this site still owes to a target.
@@ -5622,6 +5661,15 @@ fn apply_audited_replica_change(
                 fi.checksum = Some(checksum);
             }
             Ok(true)
+        }
+    }
+}
+
+fn set_commit_time(parts_metadatas: &mut [FileInfo], time: OffsetDateTime) {
+    for pfi in parts_metadatas {
+        pfi.mod_time = Some(time);
+        for part in &mut pfi.parts {
+            part.mod_time = Some(time);
         }
     }
 }
@@ -7249,17 +7297,12 @@ impl SetDisks {
             // the same object. Internal callers with an explicit timestamp keep
             // their supplied value.
             if opts.mod_time.is_none() {
-                let commit_time = Some(match (&put_predecessors, &local_head) {
+                let commit_time = match (&put_predecessors, &local_head) {
                     (Some(predecessors), _) => predecessors.commit_time(OffsetDateTime::now_utc())?,
                     (None, Some(head)) => head.commit_time()?,
                     (None, None) => OffsetDateTime::now_utc(),
-                });
-                for pfi in &mut parts_metadatas {
-                    pfi.mod_time = commit_time;
-                    for part in &mut pfi.parts {
-                        part.mod_time = commit_time;
-                    }
-                }
+                };
+                set_commit_time(&mut parts_metadatas, commit_time);
             }
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_PRECONDITION_AND_TIMESTAMP,
@@ -7338,7 +7381,7 @@ impl SetDisks {
                         local.as_ref().map(Some).map_err(Clone::clone)
                     }
                 };
-                if let Some(purged) = replica_of_purged_version(Uuid::parse_str(version_id).ok(), opts, &current) {
+                if let Some(purged) = replica_of_purged_version(object, opts, &current) {
                     return Err(purged);
                 }
                 match current {
@@ -7353,17 +7396,21 @@ impl SetDisks {
                         // a valid LWW decision. Even when admitted, a locked
                         // version's payload, `data_dir`, ETag, and `mod_time`
                         // stay immutable: commit only the LWW-judged metadata
-                        // categories via `update_object_meta_with_opts`.
+                        // categories via `update_object_meta_with_opts`. An older
+                        // folder changes nothing.
+                        let is_older = replica_of_replaced_folder(object, opts, existing);
                         let is_locked =
                             check_object_lock_for_deletion_with_state(object_lock_config.state(), existing, false)?.is_some();
-                        if is_locked {
+                        if is_locked || is_older {
                             let inbound_metadata = &parts_metadatas[response_metadata_slot].metadata;
-                            if !replication_write_may_pass_worm_gate_with_inbound_metadata(
-                                object_lock_config.state(),
-                                existing,
-                                opts,
-                                inbound_metadata,
-                            )? {
+                            if !is_older
+                                && !replication_write_may_pass_worm_gate_with_inbound_metadata(
+                                    object_lock_config.state(),
+                                    existing,
+                                    opts,
+                                    inbound_metadata,
+                                )?
+                            {
                                 return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
                             }
 
@@ -7380,11 +7427,13 @@ impl SetDisks {
                                 .get_object_fileinfo_for_metadata_update(bucket, object, &metadata_lookup_opts)
                                 .await?
                                 .into_owned();
-                            let metadata_changed = apply_replication_lww_categories_to_locked_metadata(
-                                &mut existing_fi.metadata,
-                                inbound_metadata,
-                                opts,
-                            );
+                            let metadata_changed = !is_older
+                                && apply_replication_lww_categories_to_locked_metadata(
+                                    &mut existing_fi.metadata,
+                                    inbound_metadata,
+                                    opts,
+                                );
+                            let inbound_etag = inbound_metadata.get("etag").cloned();
 
                             self.require_current_restore_operation_id(
                                 bucket,
@@ -7451,15 +7500,30 @@ impl SetDisks {
                                 }
                             }
 
-                            let committed_info = ObjectInfo::from_file_info(
+                            let mut committed_info = ObjectInfo::from_file_info(
                                 &existing_fi,
                                 bucket,
                                 object,
                                 opts.versioned || opts.version_suspended,
                             );
+                            if is_older {
+                                // The sender compares it with what it sent.
+                                committed_info.etag = inbound_etag;
+                            }
                             return Ok(CommittedPutOutcome {
                                 completion: Ok((committed_info, None)),
                             });
+                        }
+
+                        // This write is newer than the null version it replaces,
+                        // even if that one comes from a site whose clock runs
+                        // ahead. Otherwise it would fall to a late purge of it.
+                        if opts.mod_time.is_none()
+                            && existing.version_id.is_none_or(|version| version.is_nil())
+                            && let Some(stamped) = parts_metadatas[response_metadata_slot].mod_time
+                            && existing.mod_time >= Some(stamped)
+                        {
+                            set_commit_time(&mut parts_metadatas, Self::next_version_commit_time(existing.mod_time, stamped)?);
                         }
 
                         // Receiver-side LWW (rustfs/backlog#1953): reuse this
@@ -13516,6 +13580,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         && src_info.metadata_only
                         && !src_info.version_only
                         && existing.version_id.unwrap_or_default() == fi.version_id.unwrap_or_default();
+                    if replication_metadata_update && replica_of_replaced_folder(dst_object, dst_opts, &existing) {
+                        return Ok(existing);
+                    }
                     if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?.is_some() {
                         if !replication_metadata_update
                             || !replication_write_may_pass_worm_gate_with_inbound_metadata(
@@ -13683,6 +13750,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     Err(err) => return Err(err),
                 };
                 Self::next_version_commit_time(previous, OffsetDateTime::now_utc())?
+            }
+            // The null version is changed in place, and has to look newer.
+            None if !src_info.version_only && fi.version_id.is_none_or(|version| version.is_nil()) => {
+                Self::next_version_commit_time(fi.mod_time, OffsetDateTime::now_utc())?
             }
             None => OffsetDateTime::now_utc(),
         };
@@ -16025,7 +16096,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         if version_found {
-            if replica_purge_of_purged_version(&opts, &goi) {
+            if purges_replaced_null_version(object, &opts, &goi) || replica_purge_of_purged_version(&opts, &goi) {
                 return Err(StorageError::ObjectVersionPurged { explicit_version: true });
             }
             opts.precondition_check(&goi)?;
@@ -16217,6 +16288,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             self.record_capacity_scope_if_needed(opts.capacity_scope_token, &disks);
 
             let mut oi = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
+            oi.deleted_version_time = goi.mod_time;
             oi.user_tags = Arc::clone(&goi.user_tags);
             oi.replication_decision = goi.replication_decision;
             self.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -16288,6 +16360,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let mut obj_info = ObjectInfo::from_file_info(&dfi, bucket, object, opts.versioned || opts.version_suspended);
         obj_info.size = goi.size;
+        obj_info.deleted_version_time = goi.mod_time;
         // Keep the committed source metadata on the internal delete result so
         // the request layer can derive canonical accounting for this exact
         // generation. Delete responses do not expose these fields.
@@ -19445,74 +19518,6 @@ mod replication_lww_tests {
         }
     }
 
-    /// Every write replaces the null version. The folder that another site sends may have been made after the
-    /// one that is being purged here.
-    #[tokio::test]
-    async fn a_replica_replaces_a_null_version_that_is_being_purged() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
-        let (bucket, object) = ("replica-of-null", rustfs_utils::path::encode_dir_object("folder/"));
-        make_bucket(&disk_stores, bucket).await;
-        let null = Uuid::nil().to_string();
-        let arn = "arn:minio:replication::peer:replica-of-null";
-        for multipart in [false, true] {
-            let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
-            let old = ObjectOptions {
-                mod_time: Some(deleted),
-                ..versioned_opts(&null, HashMap::new())
-            };
-            put_version(&set_disks, bucket, &object, &null, &old).await;
-            let purge = ObjectOptions {
-                delete_replication: Some(crate::bucket::replication::ReplicationState {
-                    version_purge_status_internal: Some(format!("{arn}=PENDING;")),
-                    purge_targets: HashMap::from([(arn.to_owned(), crate::bucket::replication::VersionPurgeStatusType::Pending)]),
-                    ..Default::default()
-                }),
-                ..old
-            };
-            set_disks
-                .delete_object(bucket, &object, purge)
-                .await
-                .expect("record the purge");
-
-            let made_again = deleted + time::Duration::seconds(1);
-            let replica = ObjectOptions {
-                replication_request: true,
-                mod_time: Some(made_again),
-                ..versioned_opts(&null, HashMap::new())
-            };
-            let mut reader = PutObjReader::from_vec(b"made again".to_vec());
-            if multipart {
-                let create = versioned_opts(&null, HashMap::new());
-                let upload = set_disks
-                    .new_multipart_upload(bucket, &object, &create)
-                    .await
-                    .expect("start the upload");
-                let part = set_disks
-                    .put_object_part(bucket, &object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
-                    .await
-                    .expect("upload the part");
-                let parts = vec![CompletePart {
-                    part_num: part.part_num,
-                    etag: part.etag,
-                    ..Default::default()
-                }];
-                set_disks
-                    .clone()
-                    .complete_multipart_upload(bucket, &object, &upload.upload_id, parts, &replica)
-                    .await
-                    .expect("take the folder of the other site");
-            } else {
-                set_disks
-                    .put_object(bucket, &object, &mut reader, &replica)
-                    .await
-                    .expect("take the folder of the other site");
-            }
-            let info = version_info(&set_disks, bucket, &object, &null).await;
-            assert!(info.version_purge_status.is_empty(), "multipart: {multipart}");
-            assert_eq!(info.mod_time, Some(made_again), "multipart: {multipart}");
-        }
-    }
-
     /// Two sites purge one version while a third is away. If each removed it for the other, neither
     /// would know that the third still has it.
     #[tokio::test]
@@ -19575,6 +19580,355 @@ mod replication_lww_tests {
             .get_object_info(bucket, object, &versioned_opts(&version_id, HashMap::new()))
             .await;
         assert!(gone.is_err(), "{gone:?}");
+    }
+
+    /// The null version of a key, which every write of it replaces. A folder key has no other one.
+    struct NullVersion {
+        temp_dirs: Vec<tempfile::TempDir>,
+        set_disks: Arc<SetDisks>,
+        object: String,
+    }
+
+    impl NullVersion {
+        const BUCKET: &'static str = "null-version";
+        const ARN: &'static str = "arn:minio:replication::peer:null-version";
+
+        async fn new() -> Self {
+            let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+            make_bucket(&disk_stores, Self::BUCKET).await;
+            Self {
+                temp_dirs,
+                set_disks,
+                object: rustfs_utils::path::encode_dir_object("folder/"),
+            }
+        }
+
+        fn opts(mod_time: Option<OffsetDateTime>) -> ObjectOptions {
+            ObjectOptions {
+                mod_time,
+                ..versioned_opts(&Uuid::nil().to_string(), HashMap::new())
+            }
+        }
+
+        /// What another site sends, with the time of the version it is about.
+        fn from_peer(mod_time: Option<OffsetDateTime>) -> ObjectOptions {
+            let mut opts = ObjectOptions {
+                replication_request: true,
+                ..Self::opts(mod_time)
+            };
+            opts.set_replica_status(ReplicationStatusType::Replica);
+            opts
+        }
+
+        /// The state that this site records for its own purge of the version of `mod_time`.
+        fn own_purge(
+            mod_time: Option<OffsetDateTime>,
+            status: crate::bucket::replication::VersionPurgeStatusType,
+        ) -> ObjectOptions {
+            ObjectOptions {
+                delete_replication: Some(crate::bucket::replication::ReplicationState {
+                    version_purge_status_internal: Some(format!("{}={};", Self::ARN, status.as_str())),
+                    purge_targets: HashMap::from([(Self::ARN.to_owned(), status)]),
+                    ..Default::default()
+                }),
+                ..Self::opts(mod_time)
+            }
+        }
+
+        async fn put(&self, body: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
+            let mut reader = PutObjReader::from_vec(body.as_bytes().to_vec());
+            self.set_disks
+                .put_object(Self::BUCKET, &self.object, &mut reader, &opts)
+                .await
+        }
+
+        /// A multipart upload names the version when it starts, and the source time when it ends.
+        async fn upload(&self, body: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
+            let (bucket, object) = (Self::BUCKET, self.object.as_str());
+            let upload = self.set_disks.new_multipart_upload(bucket, object, &Self::opts(None)).await?;
+            let mut reader = PutObjReader::from_vec(body.as_bytes().to_vec());
+            let part = self
+                .set_disks
+                .put_object_part(bucket, object, &upload.upload_id, 1, &mut reader, &ObjectOptions::default())
+                .await?;
+            let parts = vec![CompletePart {
+                part_num: part.part_num,
+                etag: part.etag,
+                ..Default::default()
+            }];
+            let opts = ObjectOptions {
+                version_id: None,
+                ..opts
+            };
+            self.set_disks
+                .clone()
+                .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+                .await
+        }
+
+        async fn send(&self, multipart: bool, body: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
+            if multipart {
+                self.upload(body, opts).await
+            } else {
+                self.put(body, opts).await
+            }
+        }
+
+        async fn delete(&self, opts: ObjectOptions) -> Result<ObjectInfo> {
+            self.set_disks.delete_object(Self::BUCKET, &self.object, opts).await
+        }
+
+        /// The size and time of the version, unless it is gone or being purged.
+        async fn stored(&self) -> Option<(i64, OffsetDateTime)> {
+            match self
+                .set_disks
+                .get_object_info(Self::BUCKET, &self.object, &Self::opts(None))
+                .await
+            {
+                Ok(info) if info.version_purge_status.is_empty() => Some((info.size, info.mod_time.expect("time"))),
+                Ok(_) => None,
+                Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => None,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    /// A folder is deleted and made again before the other sites, or this one, are done with the
+    /// deletion. What arrives late is about the deleted version, not about the one that replaced it.
+    #[tokio::test]
+    async fn a_late_purge_leaves_a_null_version_that_was_written_since() {
+        use crate::bucket::replication::VersionPurgeStatusType::{Complete, Failed, Pending};
+
+        let folder = NullVersion::new().await;
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let written = deleted + time::Duration::nanoseconds(1);
+        for (case, late) in [
+            ("purge of another site", NullVersion::from_peer(Some(deleted))),
+            ("own purge is done", NullVersion::own_purge(Some(deleted), Complete)),
+            ("own purge failed", NullVersion::own_purge(Some(deleted), Failed)),
+        ] {
+            folder.put("new", NullVersion::opts(Some(written))).await.expect("write");
+            let answer = folder.delete(late).await;
+            // A peer gets a 204 for it, and the source takes its purge for finished.
+            assert!(answer.is_err_and(|error| is_err_version_not_found(&error)), "{case}");
+            assert_eq!(folder.stored().await, Some((3, written)), "{case}");
+        }
+
+        for (case, purge) in [
+            ("purge of this version", NullVersion::from_peer(Some(written))),
+            (
+                "purge of a later version",
+                NullVersion::from_peer(Some(written + time::Duration::seconds(1))),
+            ),
+            ("purge of a site that sends no time", NullVersion::from_peer(None)),
+            ("own purge", NullVersion::own_purge(Some(written), Complete)),
+        ] {
+            folder.put("new", NullVersion::opts(Some(written))).await.expect("write");
+            let gone = folder.delete(purge).await.expect(case);
+            assert_eq!(folder.stored().await, None, "{case}");
+            // The request layer passes the time on to the other sites.
+            assert_eq!(gone.deleted_version_time, Some(written), "{case}");
+        }
+
+        folder.put("new", NullVersion::opts(Some(written))).await.expect("write");
+        let pending = folder
+            .delete(NullVersion::own_purge(Some(written), Pending))
+            .await
+            .expect("record the purge");
+        assert_eq!(pending.deleted_version_time, Some(written));
+
+        // The null version of another key is not written again. A newer one on this site is a copy that
+        // was made on its own, and is deleted as well.
+        let object = NullVersion {
+            object: "object".to_owned(),
+            ..NullVersion::new().await
+        };
+        object.put("copy", NullVersion::opts(Some(written))).await.expect("write");
+        object
+            .delete(NullVersion::from_peer(Some(deleted)))
+            .await
+            .expect("purge the copy");
+        assert_eq!(object.stored().await, None);
+    }
+
+    /// Under an excluded prefix, or while versioning is suspended, a key that is not a folder is also
+    /// written to its null version again and again.
+    #[tokio::test]
+    async fn a_late_purge_leaves_an_unversioned_object_that_was_written_since() {
+        let object = NullVersion {
+            object: "object".to_owned(),
+            ..NullVersion::new().await
+        };
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let written = deleted + time::Duration::nanoseconds(1);
+        // A delete in an excluded prefix reads the status of the bucket, which is not suspended.
+        for version_suspended in [false, true] {
+            let purge = |mod_time| ObjectOptions {
+                versioned: false,
+                version_suspended,
+                ..NullVersion::from_peer(Some(mod_time))
+            };
+            let write = ObjectOptions {
+                versioned: false,
+                version_suspended: true,
+                version_id: None,
+                ..NullVersion::opts(Some(written))
+            };
+            object.put("new", write).await.expect("write");
+
+            let answer = object.delete(purge(deleted)).await;
+            assert!(
+                answer.is_err_and(|error| is_err_version_not_found(&error)),
+                "suspended: {version_suspended}"
+            );
+            assert_eq!(object.stored().await, Some((3, written)), "suspended: {version_suspended}");
+
+            object.delete(purge(written)).await.expect("purge of this version");
+            assert_eq!(object.stored().await, None, "suspended: {version_suspended}");
+        }
+    }
+
+    /// A folder was deleted here, and its purge is still under way. Another site has written it again.
+    #[tokio::test]
+    async fn a_replica_replaces_a_null_version_that_is_being_purged_only_if_it_is_newer() {
+        use crate::bucket::replication::VersionPurgeStatusType::Pending;
+
+        let folder = NullVersion::new().await;
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        for multipart in [false, true] {
+            folder.put("old", NullVersion::opts(Some(deleted))).await.expect("write");
+            folder
+                .delete(NullVersion::own_purge(Some(deleted), Pending))
+                .await
+                .expect("record the purge");
+
+            for late in [Some(deleted), Some(deleted - time::Duration::seconds(1)), None] {
+                let case = format!("multipart: {multipart}, {late:?}");
+                let refused = folder.send(multipart, "old", NullVersion::from_peer(late)).await;
+                assert!(matches!(refused, Err(StorageError::ObjectVersionPurged { .. })), "{case}: {refused:?}");
+                assert_eq!(folder.stored().await, None, "{case}");
+            }
+            let written = deleted + time::Duration::nanoseconds(1);
+            folder
+                .send(multipart, "newer", NullVersion::from_peer(Some(written)))
+                .await
+                .expect("take the version of the other site");
+            assert_eq!(folder.stored().await, Some((5, written)), "multipart: {multipart}");
+        }
+    }
+
+    /// Two sites write the same folder, and the older version arrives last.
+    #[tokio::test]
+    async fn an_older_replica_does_not_replace_a_newer_null_version() {
+        let folder = NullVersion::new().await;
+        let older = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let newer = older + time::Duration::nanoseconds(1);
+        for multipart in [false, true] {
+            let write = folder.put("newer", NullVersion::opts(Some(newer))).await.expect("write");
+            let mut late = NullVersion::from_peer(Some(older));
+            late.user_defined
+                .insert(AMZ_OBJECT_TAGGING.to_string(), "written=before".to_string());
+            late.replication_tagging_timestamp = late.mod_time;
+            let answer = folder
+                .send(multipart, "old", late)
+                .await
+                .expect("the sender has nothing left to do");
+            // The sender takes another ETag than the one it sent for a damaged copy.
+            assert_ne!(answer.etag, write.etag, "multipart: {multipart}");
+            assert_eq!(folder.stored().await, Some((5, newer)), "multipart: {multipart}");
+            let kept = version_info(&folder.set_disks, NullVersion::BUCKET, &folder.object, &Uuid::nil().to_string()).await;
+            assert_eq!((kept.etag, kept.user_tags.as_str()), (write.etag, ""), "multipart: {multipart}");
+
+            let latest = newer + time::Duration::seconds(1);
+            folder
+                .send(multipart, "latest", NullVersion::from_peer(Some(latest)))
+                .await
+                .expect("replicate");
+            assert_eq!(folder.stored().await, Some((6, latest)), "multipart: {multipart}");
+        }
+
+        // MinIO sends a change of the metadata as a copy of the version onto itself.
+        let (bucket, object) = (NullVersion::BUCKET, folder.object.as_str());
+        let null = Uuid::nil().to_string();
+        folder.put("newer", NullVersion::opts(Some(newer))).await.expect("write");
+        let mut source = metadata_copy_source(&folder.set_disks, bucket, object, &null, "OFF", None).await;
+        folder
+            .set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &NullVersion::opts(None),
+                &NullVersion::from_peer(Some(older)),
+            )
+            .await
+            .expect("the sender has nothing left to do");
+        assert_eq!(folder.stored().await, Some((5, newer)));
+        let kept = version_info(&folder.set_disks, bucket, object, &null).await;
+        assert!(!kept.user_defined.contains_key("x-amz-meta-color"), "metadata of the older version");
+    }
+
+    /// The version that is replaced can come from a site whose clock runs ahead. A write that looked
+    /// older than it would fall to its purge and lose against its replicas.
+    #[tokio::test]
+    async fn a_null_version_is_newer_than_the_one_it_replaces() {
+        use crate::bucket::replication::VersionPurgeStatusType::Pending;
+
+        let folder = NullVersion::new().await;
+        // The shortest lead ends while the write looks the old version up.
+        for (being_purged, lead) in [
+            (false, time::Duration::hours(1)),
+            (true, time::Duration::hours(1)),
+            (true, time::Duration::milliseconds(1)),
+            (true, time::Duration::milliseconds(2)),
+            (true, time::Duration::milliseconds(4)),
+            (true, time::Duration::milliseconds(8)),
+        ] {
+            let ahead = OffsetDateTime::now_utc() + lead;
+            folder
+                .put("old", NullVersion::from_peer(Some(ahead)))
+                .await
+                .expect("replicate");
+            if being_purged {
+                folder
+                    .delete(NullVersion::own_purge(Some(ahead), Pending))
+                    .await
+                    .expect("record the purge");
+            }
+            folder.put("new", NullVersion::opts(None)).await.expect("write");
+            let (_, written) = folder.stored().await.expect("the new version");
+            assert!(written > ahead, "being purged: {being_purged}, {lead}");
+
+            // A copy onto itself changes the metadata in place.
+            let (bucket, object) = (NullVersion::BUCKET, folder.object.as_str());
+            let mut source = metadata_copy_source(&folder.set_disks, bucket, object, &Uuid::nil().to_string(), "OFF", None).await;
+            let opts = NullVersion::opts(None);
+            folder
+                .set_disks
+                .copy_object(bucket, object, bucket, object, &mut source, &opts, &opts)
+                .await
+                .expect("copy the folder onto itself");
+            let (_, copied) = folder.stored().await.expect("the changed version");
+            assert!(copied > written, "being purged: {being_purged}, {lead}");
+            folder.delete(NullVersion::opts(None)).await.expect("start again");
+        }
+    }
+
+    /// A drive missed the deletion of a folder and still has it. That must not keep the folder from
+    /// being made again.
+    #[tokio::test]
+    async fn a_folder_is_written_although_one_drive_kept_the_old_one() {
+        let folder = NullVersion::new().await;
+        folder.put("old", NullVersion::opts(None)).await.expect("write");
+        for dir in &folder.temp_dirs[1..] {
+            tokio::fs::remove_dir_all(dir.path().join(NullVersion::BUCKET).join(&folder.object))
+                .await
+                .expect("delete the folder on one drive");
+        }
+        folder.put("new", NullVersion::opts(None)).await.expect("write");
+        assert_eq!(folder.stored().await.map(|(size, _)| size), Some(3));
     }
 
     #[tokio::test]
@@ -35144,6 +35498,17 @@ mod delete_objects_lock_gating_tests {
             disk.make_volume(bucket).await.expect("bucket volume should be created");
         }
 
+        // Written before the bucket was versioned.
+        let null_opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(Uuid::nil().to_string()),
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        let null_version = set_disks
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"null".to_vec()), &null_opts)
+            .await
+            .expect("null version should be written");
         let mut first_reader = PutObjReader::from_vec(b"first".to_vec());
         let first = set_disks
             .put_object(
@@ -35223,9 +35588,13 @@ mod delete_objects_lock_gating_tests {
             .expect("history phase should delete the old version");
 
         let scheduled = crate::bucket::replication::ReplicationLifecycleBridge::take_scheduled_deletes_for_test();
-        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled.len(), 2);
         assert_eq!(scheduled[0].object_name, object);
         assert_eq!(scheduled[0].version_id, Some(first_version_id));
+        // The journal would drop a purge with a time, as its version is gone already.
+        assert_eq!(scheduled[0].delete_marker_mtime, None);
+        assert_eq!(scheduled[1].version_id, Some(Uuid::nil()));
+        assert_eq!(scheduled[1].delete_marker_mtime, null_version.mod_time);
         assert!(!scheduled[0].delete_marker);
         let state = scheduled[0]
             .replication_state
