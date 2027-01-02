@@ -52,6 +52,7 @@ async fn staged_loser_fixture(interrupt_winner_finalization: bool) -> StagedLose
     let table_path = paths.table_entry_path(bucket, &namespace, &table);
     backend.fail_next_put(CATALOG_META_BUCKET, &table_path).await;
     let loser = TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.as_str().to_string(),
@@ -66,6 +67,7 @@ async fn staged_loser_fixture(interrupt_winner_finalization: bool) -> StagedLose
     };
     assert_matches!(store.commit_table(loser.clone()).await, Err(TableCatalogStoreError::Internal(_)));
     let winner = TableCommitRequest {
+        request_fingerprint: None,
         commit_id: "winner-c1".to_string(),
         idempotency_key: Some("c1-request".to_string()),
         new_metadata_location: default_table_metadata_file_path(&namespace, &table, "winner.metadata.json"),
@@ -300,6 +302,7 @@ fn history_fixture() -> (TableEntry, CommitLogEntry, CommitLogEntry) {
     table.version_token = "winner-token".to_string();
     table.generation = 2;
     let loser = CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -318,6 +321,7 @@ fn history_fixture() -> (TableEntry, CommitLogEntry, CommitLogEntry) {
         updated_at: None,
     };
     let winner = CommitLogEntry {
+        request_fingerprint: None,
         commit_id: "winner".to_string(),
         new_version_token: table.version_token.clone(),
         new_metadata_location: table.metadata_location.clone(),
@@ -475,6 +479,71 @@ fn superseded_history_requires_an_intact_idempotency_binding() {
     let state = classify_history(&table, &loser, &commits, Some(&conflicting));
     assert_eq!(state.recovery_state, TableCommitRecoveryState::ManualReview);
     assert_eq!(state.idempotency_index_status, TableCommitIdempotencyIndexStatus::Conflicting);
+}
+
+#[test]
+fn superseded_history_accepts_only_forward_staged_idempotency_timestamp_drift() {
+    let (table, mut loser, winner) = history_fixture();
+    loser.idempotency_key = Some("loser-request".to_string());
+    loser.created_at = Some("2026-01-01T00:00:00Z".to_string());
+    loser.updated_at = Some("2026-01-01T00:00:02Z".to_string());
+    let commits = [loser.clone(), winner.clone()];
+
+    for timestamp in [Some("2026-01-01T00:00:01Z"), None] {
+        let mut indexed = loser.clone();
+        indexed.updated_at = timestamp.map(str::to_string);
+        let state = classify_history(&table, &loser, &commits, Some(&indexed));
+        assert_eq!(state.recovery_state, TableCommitRecoveryState::Superseded);
+        assert_eq!(state.idempotency_index_status, TableCommitIdempotencyIndexStatus::Stale);
+        let without_winner = classify_history(&table, &loser, std::slice::from_ref(&loser), Some(&indexed));
+        assert_eq!(without_winner.recovery_state, TableCommitRecoveryState::ManualReview);
+    }
+
+    for case in [
+        "backward-timestamp",
+        "equal-timestamp",
+        "invalid-index-timestamp",
+        "invalid-log-timestamp",
+        "missing-log-timestamp",
+        "different-created-at",
+        "committed-index",
+        "failed-index",
+        "different-metadata-location",
+        "different-commit-id",
+        "vector-v2-entry",
+    ] {
+        let mut table_case = table.clone();
+        let mut winner_case = winner.clone();
+        let mut log = loser.clone();
+        let mut indexed = loser.clone();
+        indexed.updated_at = Some("2026-01-01T00:00:01Z".to_string());
+        match case {
+            "backward-timestamp" => indexed.updated_at = Some("2026-01-01T00:00:03Z".to_string()),
+            "equal-timestamp" => indexed.updated_at = Some("2026-01-01T01:00:02+01:00".to_string()),
+            "invalid-index-timestamp" => indexed.updated_at = Some("invalid".to_string()),
+            "invalid-log-timestamp" => log.updated_at = Some("invalid".to_string()),
+            "missing-log-timestamp" => log.updated_at = None,
+            "different-created-at" => indexed.created_at = None,
+            "committed-index" => indexed.status = CommitLogStatus::Committed,
+            "failed-index" => indexed.status = CommitLogStatus::Failed,
+            "different-metadata-location" => indexed.new_metadata_location = "other/metadata.json".to_string(),
+            "different-commit-id" => indexed.commit_id = "other-commit".to_string(),
+            "vector-v2-entry" => {
+                table_case.version = 2;
+                winner_case.version = 2;
+                log.version = 2;
+                indexed.version = 2;
+            }
+            _ => unreachable!(),
+        }
+        let state = classify_history(&table_case, &log, &[log.clone(), winner_case], Some(&indexed));
+        assert_eq!(state.recovery_state, TableCommitRecoveryState::ManualReview, "{case}");
+        let expected_index_status = match case {
+            "different-metadata-location" | "different-commit-id" => TableCommitIdempotencyIndexStatus::Conflicting,
+            _ => TableCommitIdempotencyIndexStatus::Stale,
+        };
+        assert_eq!(state.idempotency_index_status, expected_index_status, "{case}");
+    }
 }
 
 #[test]
