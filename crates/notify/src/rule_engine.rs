@@ -15,9 +15,9 @@
 use crate::rules::xml_config::{FilterRule, S3KeyFilter};
 use crate::rules::{RulesMap, TargetIdSet};
 use crate::storage_api::bucket_metadata::{BucketMetadata, NotifyStore};
-use percent_encoding::percent_decode_str;
 use rustfs_s3_types::EventName;
 use rustfs_targets::arn::{ARN, TargetID};
+use rustfs_targets::target::decode_object_name;
 use starshard::{AsyncShardedHashMap, DEFAULT_SHARDS, SnapshotMode};
 use std::sync::{
     Arc, Mutex as StdMutex, RwLock, Weak,
@@ -32,12 +32,12 @@ const LOG_SUBSYSTEM_RULE_ENGINE: &str = "rule_engine";
 const EVENT_NOTIFY_RULES_UPDATED: &str = "notify_bucket_rules_updated";
 
 fn decoded_object_key_for_matching(object_key: &str) -> Option<String> {
-    if !object_key.contains('%') {
+    if !object_key.contains('%') && !object_key.contains('+') {
         return None;
     }
 
-    let decoded = percent_decode_str(object_key).decode_utf8().ok()?;
-    (decoded != object_key).then(|| decoded.into_owned())
+    let decoded = decode_object_name(object_key).ok()?;
+    (decoded != object_key).then_some(decoded)
 }
 
 #[derive(Clone)]
