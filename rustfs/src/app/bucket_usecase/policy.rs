@@ -79,14 +79,14 @@ pub(crate) async fn replace_bucket_policy(
         }
         _ => s3_error!(ServiceUnavailable, "bucket policy update could not be confirmed"),
     })?;
-    publish_bucket_policy(bucket, document, Some(updated), envelope.request_context().cloned()).await;
+    publish_bucket_policy(bucket, document, updated, envelope.request_context().cloned()).await;
     Ok(updated)
 }
 
 async fn publish_bucket_policy(
     bucket: &str,
     document: Option<serde_json::Value>,
-    updated: Option<time::OffsetDateTime>,
+    updated: time::OffsetDateTime,
     request_context: Option<request_context::RequestContext>,
 ) {
     let operation = if document.is_some() {
@@ -95,11 +95,8 @@ async fn publish_bucket_policy(
         "delete bucket policy"
     };
     notify_bucket_metadata_reload(bucket.to_owned(), operation, request_context, false).await;
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "policy");
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "policy", updated);
     item.policy = document;
-    if let Some(updated) = updated {
-        item.updated_at = Some(updated);
-    }
     if site_replication_bucket_meta_hook(item).await.is_err() {
         warn!(
             event = EVENT_SITE_REPLICATION_BUCKET_POLICY_HOOK_FAILED,
@@ -346,11 +343,11 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, expected_incarnation_id)
+                    let updated = delete_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, expected_incarnation_id)
                         .await
                         .map_err(ApiError::from)?;
 
-                    publish_bucket_policy(bucket, None, None, request_context).await;
+                    publish_bucket_policy(bucket, None, updated, request_context).await;
 
                     Ok(())
                 }
@@ -515,11 +512,12 @@ impl DefaultBucketUsecase {
                         }
                     }
 
-                    update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, policy.data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    let updated =
+                        update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, policy.data, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
-                    publish_bucket_policy(bucket, Some(policy.document), None, request_context).await;
+                    publish_bucket_policy(bucket, Some(policy.document), updated, request_context).await;
 
                     Ok(())
                 }

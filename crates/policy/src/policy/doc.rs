@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use serde::{Deserialize, Serialize, de::Error};
+use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::{BucketPolicy, Policy};
@@ -48,6 +49,30 @@ impl BucketPolicy {
     pub fn from_stored_json(bytes: &[u8]) -> serde_json::Result<Self> {
         READING_STORED_POLICY.sync_scope((), || serde_json::from_slice(bytes))
     }
+}
+
+/// The bytes of `document` that are the same wherever the same policy is stored.
+///
+/// One site keeps a policy as its author wrote it, another one as it came out of a JSON parser, and a typed policy writes its
+/// sets in no fixed order. The order of keys and of array entries has no meaning in a policy, so both are sorted here.
+pub fn canonical_policy_json(mut document: Value) -> Vec<u8> {
+    fn sort(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                let mut entries: Vec<(String, Value)> = std::mem::take(fields).into_iter().collect();
+                entries.iter_mut().for_each(|(_, entry)| sort(entry));
+                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                fields.extend(entries);
+            }
+            Value::Array(entries) => {
+                entries.iter_mut().for_each(sort);
+                entries.sort_by_cached_key(Value::to_string);
+            }
+            _ => {}
+        }
+    }
+    sort(&mut document);
+    document.to_string().into_bytes()
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -199,6 +224,17 @@ mod tests {
         let duplicate = stored_policy("NullIfExists")
             .replace(r#""NullIfExists":"#, r#""NullIfExists":{"aws:UserAgent":"true"},"NullIfExists":"#);
         assert!(PolicyDoc::try_from(duplicate.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_policy_has_one_canonical_form_whatever_its_spelling() {
+        let canonical = |raw: &str| canonical_policy_json(serde_json::from_str(raw).expect("policy"));
+        let written = r#"{ "Version": "2012-10-17", "Statement": [
+            { "Sid": "a" }, { "Sid": "b", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"] } ] }"#;
+        let parsed = r#"{"Statement":[{"Action":["s3:GetObject","s3:PutObject"],"Effect":"Allow","Sid":"b"},{"Sid":"a"}],"Version":"2012-10-17"}"#;
+        assert_eq!(canonical(written), parsed.as_bytes());
+        assert_eq!(canonical(parsed), parsed.as_bytes());
+        assert_ne!(canonical(&parsed.replace("Allow", "Deny")), parsed.as_bytes());
     }
 
     #[test]

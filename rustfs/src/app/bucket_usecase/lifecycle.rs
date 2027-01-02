@@ -146,19 +146,6 @@ fn lifecycle_has_expiry_rules(config: &PersistedLifecycleConfiguration) -> bool 
     })
 }
 
-/// Status-independent presence of the expiry subset that site replication
-/// propagates (`replicateILMExpiry`): expiration / noncurrent-version
-/// expiration only. Distinct from [`lifecycle_has_expiry_rules`], which
-/// filters on ENABLED for scanner scheduling — editing a Disabled expiry rule
-/// must still advance the replication axis. Del-marker expiration and
-/// abort-multipart are site-local and never travel.
-fn lifecycle_rules_have_expiry(config: &PersistedLifecycleConfiguration) -> bool {
-    config
-        .rules
-        .iter()
-        .any(|rule| rule.expiration.is_some() || rule.noncurrent_version_expiration.is_some())
-}
-
 fn lifecycle_has_abort_multipart_rules(config: &PersistedLifecycleConfiguration) -> bool {
     config
         .rules
@@ -166,25 +153,34 @@ fn lifecycle_has_abort_multipart_rules(config: &PersistedLifecycleConfiguration)
         .any(|rule| rule.status == "Enabled" && rule.abort_incomplete_multipart_upload.is_some())
 }
 
-async fn publish_standard_lifecycle_update(
-    bucket: &str,
-    input_cfg: &PersistedLifecycleConfiguration,
-    store: Option<Arc<ECStore>>,
-    request_context: Option<request_context::RequestContext>,
+/// Put a lifecycle configuration, as it is stored here, into the item for the other sites.
+pub(crate) fn set_lifecycle_item(
+    item: &mut rustfs_madmin::SRBucketMeta,
+    stored: &PersistedLifecycleConfiguration,
 ) -> S3Result<()> {
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
-    item.expiry_lc_config =
-        Some(serialize_config(input_cfg).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
+    item.expiry_lc_config = Some(serialize_config(stored).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
     // The item travels with the expiry axis, not the wall clock: a site
     // whose expiry knowledge is old (or absent — UNIX_EPOCH) must not
     // out-rank newer peer expiry state at the receivers.
-    item.expiry_updated_at = input_cfg
+    item.expiry_updated_at = stored
         .expiry_updated_at
         .as_deref()
         .map(|value| time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339))
         .transpose()
         .map_err(to_internal_error)?
         .or(Some(time::OffsetDateTime::UNIX_EPOCH));
+    Ok(())
+}
+
+async fn publish_standard_lifecycle_update(
+    bucket: &str,
+    input_cfg: &PersistedLifecycleConfiguration,
+    updated_at: time::OffsetDateTime,
+    store: Option<Arc<ECStore>>,
+    request_context: Option<request_context::RequestContext>,
+) -> S3Result<()> {
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config", updated_at);
+    set_lifecycle_item(&mut item, input_cfg)?;
     if let Err(err) = site_replication_bucket_meta_hook(item).await {
         warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle hook failed");
     }
@@ -220,8 +216,8 @@ async fn publish_standard_lifecycle_update(
     Ok(())
 }
 
-async fn publish_standard_lifecycle_delete(bucket: &str) {
-    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
+async fn publish_standard_lifecycle_delete(bucket: &str, updated_at: time::OffsetDateTime) {
+    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config", updated_at);
     if let Err(err) = site_replication_bucket_meta_hook(item).await {
         warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle delete hook failed");
     }
@@ -245,15 +241,15 @@ pub(crate) async fn replace_bucket_standard_lifecycle(
     bucket: &str,
     snapshot: &metadata_sys::BucketSettingsSnapshot,
     previous: &PersistedLifecycleConfiguration,
-    mut next: PersistedLifecycleConfiguration,
+    next: PersistedLifecycleConfiguration,
 ) -> S3Result<()> {
     let context = envelope
         .server_context()
         .and_then(|server| server.installed_app_context())
         .ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let is_clear = next.rules.is_empty();
-    let data = if is_clear {
-        Vec::new()
+    let replaced = if is_clear {
+        snapshot.clear_standard_lifecycle().await.map(|updated_at| (None, updated_at))
     } else {
         validate_lifecycle_rule_status(next.rules.iter().map(|rule| rule.status.as_str()))
             .map_err(|message| s3_error!(InvalidArgument, "{message}"))?;
@@ -264,16 +260,13 @@ pub(crate) async fn replace_bucket_standard_lifecycle(
         validate_transition_tier(&next)
             .await
             .map_err(|error| s3_error!(InvalidArgument, "{error}"))?;
-        if !replicated_expiry_rules(previous).eq(replicated_expiry_rules(&next)) {
-            next.expiry_updated_at = Some(
-                lifecycle_expiry_time()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .map_err(to_internal_error)?,
-            );
-        }
-        serialize_config(&next)?
+        let replaces_expiry = !replicated_expiry_rules(previous).eq(replicated_expiry_rules(&next));
+        snapshot
+            .replace_standard_lifecycle(next, replaces_expiry, lifecycle_expiry_time())
+            .await
+            .map(|(stored, updated_at)| (Some(stored), updated_at))
     };
-    snapshot.replace_standard_lifecycle(data).await.map_err(|error| match error {
+    let (stored, updated_at) = replaced.map_err(|error| match error {
         StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
             let mut conflict = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
             conflict.set_status_code(StatusCode::CONFLICT);
@@ -296,10 +289,11 @@ pub(crate) async fn replace_bucket_standard_lifecycle(
         Some(context.clone()),
     )
     .await;
-    if is_clear {
-        publish_standard_lifecycle_delete(bucket).await;
-    } else {
-        publish_standard_lifecycle_update(bucket, &next, Some(context.object_store()), request_context).await?;
+    match stored {
+        None => publish_standard_lifecycle_delete(bucket, updated_at).await,
+        Some(stored) => {
+            publish_standard_lifecycle_update(bucket, &stored, updated_at, Some(context.object_store()), request_context).await?;
+        }
     }
     Ok(())
 }
@@ -326,13 +320,14 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    let updated_at =
+                        delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
                     notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket lifecycle", request_context, true).await;
 
-                    publish_standard_lifecycle_delete(bucket).await;
+                    publish_standard_lifecycle_delete(bucket, updated_at).await;
 
                     Ok(gateway_dto::DeleteBucketLifecycleOutput::default())
                 }
@@ -464,55 +459,33 @@ impl DefaultBucketUsecase {
                             return Err(rustfs_s3_types::s3_error!(InvalidArgument, "{err}"));
                         }
 
-                        // Stamp the expiry axis only when the expiry subset can have changed
-                        // (MinIO: HasExpiry() || expiryRuleRemoved). Site-replication peers
+                        // The write stamps the expiry axis, and only when the expiry subset can have
+                        // changed (MinIO: HasExpiry() || expiryRuleRemoved). Site-replication peers
                         // judge lc-config staleness on this axis; a transition-only edit that
                         // advanced it would let this site's stale expiry subset shadow — and
                         // roll back — a newer peer expiry edit fleet-wide.
-                        let previous_expiry_updated_at = match metadata_sys::get_lifecycle_config(bucket).await {
-                            Ok((previous, _)) => {
-                                if lifecycle_rules_have_expiry(&input_cfg) || lifecycle_rules_have_expiry(&previous) {
-                                    Some(
-                                        lifecycle_expiry_time()
-                                            .format(&time::format_description::well_known::Rfc3339)
-                                            .map_err(to_internal_error)?,
-                                    )
-                                } else {
-                                    previous.expiry_updated_at
-                                }
-                            }
-                            // No previous config (or unreadable): stamping is the
-                            // conservative pre-existing behavior.
-                            Err(_) => {
-                                if lifecycle_rules_have_expiry(&input_cfg) {
-                                    Some(
-                                        lifecycle_expiry_time()
-                                            .format(&time::format_description::well_known::Rfc3339)
-                                            .map_err(to_internal_error)?,
-                                    )
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        input_cfg.expiry_updated_at = previous_expiry_updated_at;
-                        let data = serialize_config(&input_cfg)?;
-                        update_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
-                            .await
-                            .map_err(ApiError::from)?;
+                        let (stored, updated_at) = metadata_sys::update_lifecycle_config(
+                            bucket,
+                            input_cfg,
+                            expected_incarnation_id,
+                            lifecycle_expiry_time(),
+                        )
+                        .await
+                        .map_err(ApiError::from)?;
 
                         notify_bucket_metadata_reload(bucket.to_owned(), "put bucket lifecycle", request_context, true).await;
 
                         publish_standard_lifecycle_update(
                             bucket,
-                            &input_cfg,
+                            &stored,
+                            updated_at,
                             self.object_store(),
                             envelope.request_context().cloned(),
                         )
                         .await?;
 
                         Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
-                            transition_default_minimum_object_size: input_cfg
+                            transition_default_minimum_object_size: stored
                                 .transition_default_minimum_object_size
                                 .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
                         })
@@ -564,7 +537,9 @@ mod tests {
     use crate::site_replication::hooks::{BUCKET_META_HOOK_CALLS, BucketMetaHookCall};
     use http::Method;
     use rustfs_credentials::Credentials;
-    use rustfs_gateway_types::persistence::{PersistedAbortIncompleteMultipartUpload, PersistedNoncurrentVersionTransition};
+    use rustfs_gateway_types::persistence::{
+        PersistedAbortIncompleteMultipartUpload, PersistedNoncurrentVersionTransition, parse_lifecycle_legacy_dates,
+    };
     use rustfs_policy::policy::action::{Action, S3Action};
     use serial_test::serial;
     use std::cell::RefCell;
@@ -756,6 +731,116 @@ mod tests {
             assert_eq!(audits.len(), 1, "one audit entry");
             assert_eq!(audits[0].request_id.as_deref(), Some(DELETE_REQUEST_ID));
             assert_eq!(audits[0].api.status_code, Some(200), "audit status uses 200");
+        });
+    }
+
+    /// The bucket holds the expiry rules of a site whose clock is ahead. What an edit here sends has to be later than them, or
+    /// that site keeps its rules and goes on to expire objects by them.
+    #[test]
+    #[serial]
+    fn lifecycle_edits_are_sent_later_than_the_expiry_rules_that_they_replace() {
+        run_large_stack_test("lifecycle-clock-ahead", || async {
+            let ambient = shared_gating_ambient().await;
+            let bucket = format!("lifecycle-clock-ahead-{}", uuid::Uuid::new_v4().simple());
+            ambient
+                .object_store()
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let usecase = DefaultBucketUsecase::with_context(Some(ambient.clone()));
+            let ahead = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+            let axis = |config: &PersistedLifecycleConfiguration| {
+                let at = config.expiry_updated_at.as_deref().expect("time of the expiry rules");
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).expect("valid time")
+            };
+            let rules = || parse_lifecycle_legacy_dates(DELETE_LIFECYCLE_XML).expect("rules");
+            let receive = || async {
+                let mut received = rules();
+                let at = ahead.format(&time::format_description::well_known::Rfc3339).expect("time");
+                received.expiry_updated_at = Some(at);
+                metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, serialize_config(&received).expect("received rules"))
+                    .await
+                    .expect("store the rules of the other site");
+            };
+
+            receive().await;
+            let envelope = authorized_lifecycle_envelope(&ambient, &bucket).await;
+            let (result, calls) = BUCKET_META_HOOK_CALLS
+                .scope(RefCell::default(), async {
+                    let prepared = PreparedLifecycleConfiguration::Prepared(Ok((rules(), Ok(()))));
+                    let result = usecase
+                        .execute_put_bucket_lifecycle_configuration(envelope, &bucket, prepared)
+                        .await;
+                    (result, BUCKET_META_HOOK_CALLS.with(RefCell::take))
+                })
+                .await;
+            result.expect("put lifecycle configuration");
+            let [call] = calls.as_slice() else { panic!("expected one item for the other sites") };
+            let stored = parse_lifecycle_legacy_dates(&persisted_lifecycle(&bucket).await).expect("stored");
+            assert!(axis(&stored) > ahead);
+            assert_eq!(
+                call.item.expiry_updated_at,
+                Some(axis(&stored)),
+                "the sites order the edit by the same time"
+            );
+            let sent = call.item.expiry_lc_config.as_deref().expect("sent rules");
+            assert_eq!(parse_lifecycle_legacy_dates(sent.as_bytes()).expect("sent rules"), stored);
+
+            receive().await;
+            let envelope = authorized_lifecycle_envelope(&ambient, &bucket).await;
+            let (result, calls) = observed_delete(&usecase, envelope, &bucket).await;
+            result.expect("delete lifecycle configuration");
+            let [call] = calls.as_slice() else { panic!("expected one item for the other sites") };
+            assert!(call.item.updated_at.is_some_and(|at| at > ahead), "{:?}", call.item.updated_at);
+            assert!(call.item.expiry_updated_at.is_none() && call.item.expiry_lc_config.is_none());
+        });
+    }
+
+    /// An edit of one rule has a new time for the other sites only if it is about expiry.
+    #[test]
+    #[serial]
+    fn an_edit_of_one_rule_moves_the_time_of_the_expiry_rules_only_if_it_changes_them() {
+        run_large_stack_test("lifecycle-rule-edit", || async {
+            let ambient = shared_gating_ambient().await;
+            let store = ambient.object_store();
+            let bucket = format!("lifecycle-rule-edit-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let at = "2026-01-02T03:04:05.000Z";
+            let mut config = parse_lifecycle_legacy_dates(DELETE_LIFECYCLE_XML).expect("rules");
+            config.expiry_updated_at = Some(at.to_owned());
+            metadata_sys::update(&bucket, BUCKET_LIFECYCLE_CONFIG, serialize_config(&config).expect("rules"))
+                .await
+                .expect("store rules");
+
+            let mut uploads = config.rules[0].clone();
+            uploads.id = Some("uploads".to_owned());
+            uploads.expiration = None;
+            uploads.abort_incomplete_multipart_upload = Some(PersistedAbortIncompleteMultipartUpload {
+                days_after_initiation: Some(1),
+            });
+            let mut previous = config;
+            for changes_expiry in [false, true] {
+                let mut next = previous.clone();
+                if changes_expiry {
+                    next.rules[0].expiration.as_mut().expect("expiry rule").days = Some(2);
+                } else {
+                    next.rules.push(uploads.clone());
+                }
+                let envelope = authorized_lifecycle_envelope(&ambient, &bucket).await;
+                let snapshot = metadata_sys::BucketSettingsSnapshot::read(store.clone(), &bucket)
+                    .await
+                    .expect("read settings");
+                replace_bucket_standard_lifecycle(&envelope, &bucket, &snapshot, &previous, next.clone())
+                    .await
+                    .expect("edit one rule");
+                let stored = parse_lifecycle_legacy_dates(&persisted_lifecycle(&bucket).await).expect("stored");
+                assert_eq!(stored.rules, next.rules);
+                assert_eq!(stored.expiry_updated_at.as_deref() != Some(at), changes_expiry);
+                previous = stored;
+            }
         });
     }
 

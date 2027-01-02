@@ -16,7 +16,6 @@ use crate::admin::storage_api::bucket::{
 };
 use rustfs_config::{MAX_BUCKET_METADATA_IMPORT_EXPANDED_SIZE, MAX_BUCKET_METADATA_IMPORT_MEMBER_SIZE};
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration;
-use rustfs_madmin::SRBucketMeta;
 use rustfs_policy::policy::{BucketPolicy, Validator as _};
 use rustfs_s3_types::s3_error;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +48,8 @@ pub(super) struct Backup {
 
 pub(super) struct Changes {
     pub(super) files: Vec<(&'static str, Vec<u8>)>,
-    pub(super) hooks: Vec<SRBucketMeta>,
+    /// The items for the other sites, each with the file it describes. Their time is that of the archive, see [`Changes::stamped`].
+    pub(super) hooks: Vec<(&'static str, SRBucketMeta)>,
     pub(super) versioning: bool,
     pub(super) lock: Option<PersistedObjectLockConfiguration>,
     pub(super) quota: Option<BucketQuota>,
@@ -156,7 +156,7 @@ impl Backup {
         let mut hooks = Vec::new();
         for (file, data) in &mut files {
             if let Some(hook) = prepare_imported_config(bucket, &self.metadata, file, data).map_err(|_| invalid())? {
-                hooks.push(hook);
+                hooks.push((*file, hook));
             }
             // Exercise exactly the persisted validators, including S3 tag and
             // replication shape checks, before admitting any bucket.

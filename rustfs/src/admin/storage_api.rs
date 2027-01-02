@@ -346,11 +346,12 @@ pub(crate) mod metadata_sys {
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
     pub(crate) use super::ecstore_bucket::metadata_sys::{
         BucketEngineSnapshot, BucketSettingsSnapshot, CachedBucketSummary, HourlyLifecycleConfiguration, HourlyLifecycleFilter,
-        HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES,
-        acquire_bucket_metadata_transaction_lock_for_incarnation, capture_bucket_metadata_incarnation, delete_if_incarnation,
-        delete_under_transaction_lock, get_config_from_disk, read_scoped_engine_snapshot, read_scoped_listing_snapshot,
-        replace_hourly_lifecycle_config, update_config_with, update_if_incarnation, update_quota_if_incarnation,
-        update_under_transaction_lock,
+        HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag, HourlyLifecycleUpdate, ImportedMetadata,
+        MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, acquire_bucket_metadata_transaction_lock_for_incarnation,
+        capture_bucket_metadata_incarnation, delete_if_incarnation, delete_under_transaction_lock, get_config_from_disk,
+        read_scoped_engine_snapshot, read_scoped_listing_snapshot, replace_hourly_lifecycle_config, update_config_with,
+        update_derived_replication_under_transaction_lock, update_if_incarnation, update_lifecycle_config,
+        update_quota_if_incarnation, update_under_transaction_lock,
     };
     pub(crate) use crate::storage::storage_api::bucket_metadata_reads::{
         get, get_bucket_policy, get_bucket_targets_config, get_durability_config, get_etag_config, get_object_lock_config,
@@ -384,6 +385,14 @@ pub(crate) mod metadata_sys {
     /// [`delete_if_incarnation`] stamping the cleared config with a replicated
     /// deletion's source `updated_at` instead of the local clock (backlog#2292).
     pub(crate) use super::ecstore_bucket::metadata_sys::delete_if_incarnation_at;
+
+    /// [`update_under_transaction_lock`] stamping the config with a replicated
+    /// edit's source `updated_at` instead of the local clock.
+    pub(crate) use super::ecstore_bucket::metadata_sys::update_under_transaction_lock_at;
+
+    /// [`delete_under_transaction_lock`] stamping the cleared config with a
+    /// replicated deletion's source `updated_at` instead of the local clock.
+    pub(crate) use super::ecstore_bucket::metadata_sys::delete_under_transaction_lock_at;
 
     pub(crate) fn list_bucket_targets_from_disk<'a>(bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets>> {
         Box::pin(async move {

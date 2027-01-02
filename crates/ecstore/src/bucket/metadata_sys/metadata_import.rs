@@ -10,13 +10,16 @@ use crate::bucket::metadata::{
     BucketMetadata, OBJECT_LOCK_CONFIG,
 };
 use crate::bucket::quota::BucketQuota;
+use crate::bucket::utils::deserialize;
 use crate::error::{Error, Result};
 use crate::object_api::{ObjectOptions, WriteCommitGuard, WriteCompletion};
 use crate::services::notification_sys as fleet;
 use crate::store::await_bucket_namespace_operation;
 use futures::FutureExt as _;
+use rustfs_gateway_types::persistence::PersistedLifecycleConfiguration;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 fn revision(row: &BucketMetadata) -> Result<[u8; 32]> {
     // This is the stable, ordered on-disk encoding, not a parsed config map.
@@ -56,6 +59,15 @@ fn import_quota(configs: &[(&str, Vec<u8>)]) -> Result<Option<BucketQuota>> {
     Ok(quota)
 }
 
+/// What [`BucketSettingsSnapshot::import_metadata`] has stored, as the other sites have to see it.
+#[derive(Debug)]
+pub struct ImportedMetadata {
+    /// The time that each file is stored with.
+    pub written: Vec<(&'static str, OffsetDateTime)>,
+    /// The lifecycle configuration, if it was imported. Its expiry rules have a time of their own.
+    pub lifecycle: Option<PersistedLifecycleConfiguration>,
+}
+
 impl BucketSettingsSnapshot {
     /// Fingerprint every persisted field, including the bucket incarnation and configuration revisions.
     ///
@@ -69,7 +81,11 @@ impl BucketSettingsSnapshot {
     ///
     /// # Errors
     /// Rejects an invalid selection, changed snapshot, lost lease, unavailable quota protocol or storage error.
-    pub async fn import_metadata(&self, configs: Vec<(&'static str, Vec<u8>)>, attempt: &WriteCommitGuard) -> Result<()> {
+    pub async fn import_metadata(
+        &self,
+        configs: Vec<(&'static str, Vec<u8>)>,
+        attempt: &WriteCommitGuard,
+    ) -> Result<ImportedMetadata> {
         let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         let digest = revision(expected)?;
         let bucket = &self.bucket;
@@ -88,7 +104,7 @@ impl BucketSettingsSnapshot {
         };
         let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
         let system = sys.read().await.clone();
-        await_bucket_namespace_operation(
+        let written = await_bucket_namespace_operation(
             Some(&guard.lifecycle_guard),
             bucket,
             "bucket metadata import",
@@ -111,11 +127,22 @@ impl BucketSettingsSnapshot {
                         validate_quota_fleet_proof(bucket, proof)?;
                     }
                     let mut _activation = None;
+                    let mut written = Vec::with_capacity(configs.len());
+                    let mut lifecycle = None;
                     for (file, data) in configs {
                         if file == BUCKET_QUOTA_CONFIG_FILE {
                             _activation = BucketMetadataSys::validate_quota_protocol_update(&current, bucket, file, &data)?;
                         }
-                        current.update_config(file, data)?;
+                        let updated = if file == BUCKET_LIFECYCLE_CONFIG {
+                            // The expiry rules are edited now, whatever time they have in the archive.
+                            let config = deserialize(&data).map_err(Error::other)?;
+                            let (config, updated) = current.update_lifecycle_config(config, true, OffsetDateTime::now_utc())?;
+                            lifecycle = Some(config);
+                            updated
+                        } else {
+                            current.update_config(file, data)?
+                        };
+                        written.push((file, updated));
                     }
                     let mut options = ObjectOptions {
                         max_parity: true,
@@ -134,13 +161,14 @@ impl BucketSettingsSnapshot {
                         .await?;
                     guard.ensure_valid(bucket)?;
                     system.set(bucket.to_owned(), Arc::new(current)).await;
-                    Ok(())
+                    Ok(ImportedMetadata { written, lifecycle })
                 }
                 .boxed(),
             ),
         )
         .await?;
-        guard.ensure_valid(bucket)
+        guard.ensure_valid(bucket)?;
+        Ok(written)
     }
 }
 
@@ -177,6 +205,10 @@ mod tests {
         let changes = vec![
             (BUCKET_VERSIONING_CONFIG, versioning.clone()),
             (BUCKET_TAGGING_CONFIG, tags.clone()),
+            (
+                BUCKET_LIFECYCLE_CONFIG,
+                b"<LifecycleConfiguration><ExpiryUpdatedAt>2026-01-02T03:04:05.000Z</ExpiryUpdatedAt><Rule><ID>e</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>".to_vec(),
+            ),
         ];
         with_config_object_write_lock(store.clone(), "import-fixture".into(), move |attempt| async move {
             let invalid = vec![
@@ -186,12 +218,28 @@ mod tests {
             assert!(initial.import_metadata(invalid, &attempt).await.is_err());
             let untouched = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
             assert_eq!(initial.metadata_import_revision().unwrap(), untouched.metadata_import_revision().unwrap());
-            initial.import_metadata(changes.clone(), &attempt).await.unwrap();
+            let written = initial.import_metadata(changes.clone(), &attempt).await.unwrap();
             assert!(matches!(initial.import_metadata(changes, &attempt).await, Err(Error::PreconditionFailed)));
             let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
             let row = updated.metadata().unwrap();
             assert_eq!(row.versioning_config_xml, versioning);
             assert_eq!(row.tagging_config_xml, tags);
+            // The expiry rules are edited now, and the other sites have to get them as they are stored.
+            let stored: PersistedLifecycleConfiguration = deserialize(&row.lifecycle_config_xml).unwrap();
+            let edited_at = rustfs_lifecycle::parse_lifecycle_date(stored.expiry_updated_at.as_deref().unwrap()).unwrap();
+            assert_eq!(edited_at, row.lifecycle_config_updated_at);
+            let returned = written.lifecycle.as_ref().unwrap();
+            assert_eq!(returned.rules, stored.rules);
+            let returned_at = rustfs_lifecycle::parse_lifecycle_date(returned.expiry_updated_at.as_deref().unwrap()).unwrap();
+            assert_eq!(returned_at, edited_at);
+            assert_eq!(
+                written.written,
+                [
+                    (BUCKET_VERSIONING_CONFIG, row.versioning_config_updated_at),
+                    (BUCKET_TAGGING_CONFIG, row.tagging_config_updated_at),
+                    (BUCKET_LIFECYCLE_CONFIG, row.lifecycle_config_updated_at),
+                ]
+            );
             assert_ne!(updated.metadata_import_revision().unwrap(), initial.metadata_import_revision().unwrap());
         })
         .await

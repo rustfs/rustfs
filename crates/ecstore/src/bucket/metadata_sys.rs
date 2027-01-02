@@ -61,6 +61,7 @@ use uuid::Uuid;
 
 mod hourly_lifecycle;
 mod metadata_import;
+pub use metadata_import::ImportedMetadata;
 mod quota_migration;
 
 pub(crate) use hourly_lifecycle::{HOURLY_LIFECYCLE_CONFIG_PREFIX, get_hourly_lifecycle_config_in};
@@ -1475,6 +1476,19 @@ pub fn delete_under_transaction_lock<'a>(
     })
 }
 
+/// [`delete_under_transaction_lock`] for a replicated removal, which keeps the time of its source.
+pub fn delete_under_transaction_lock_at<'a>(
+    guard: &'a BucketMetadataMutationGuard,
+    bucket: &'a str,
+    config_file: &'a str,
+    updated_at: OffsetDateTime,
+) -> BoxFuture<'a, Result<OffsetDateTime>> {
+    Box::pin(async move {
+        guard.ensure_valid(bucket)?;
+        delete_under_config_write_guard(get_bucket_metadata_sys()?, guard, config_file, Some(updated_at)).await
+    })
+}
+
 pub fn update_quota_if_incarnation<'a>(
     bucket: &'a str,
     data: Vec<u8>,
@@ -1735,6 +1749,47 @@ pub(crate) async fn quota_matches_receipt(
         && metadata.quota_config.as_ref() == Some(&snapshot.config)
         && serde_json::from_slice::<QuotaMarker>(&metadata.quota_config_json)
             .is_ok_and(|record| record.rustfs_quota_commit == Some(marker)))
+}
+
+/// Store a replication configuration in which only the rules changed that this site derives from its peers. Empty data
+/// removes it.
+///
+/// It keeps its time. Sites order the rules of the operator by it, and those were not edited: with a new time they would
+/// win over a newer edit of another site.
+pub fn update_derived_replication_under_transaction_lock<'a>(
+    guard: &'a BucketMetadataMutationGuard,
+    bucket: &'a str,
+    data: Vec<u8>,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        guard.ensure_valid(bucket)?;
+        edit_with_guard(get_bucket_metadata_sys()?, guard, |metadata| {
+            let edited_at = metadata.replication_config_updated_at;
+            metadata.update_config_at(super::metadata::BUCKET_REPLICATION_CONFIG, data, edited_at)?;
+            Ok(())
+        })
+        .boxed()
+        .await
+    })
+}
+
+/// Replace the lifecycle configuration by one that was edited here at `now`. Returns it as it is stored, with the time of the
+/// edit, see [`BucketMetadata::update_lifecycle_config`].
+pub fn update_lifecycle_config(
+    bucket: &str,
+    config: PersistedLifecycleConfiguration,
+    expected_incarnation_id: Option<Uuid>,
+    now: OffsetDateTime,
+) -> BoxFuture<'_, Result<(PersistedLifecycleConfiguration, OffsetDateTime)>> {
+    Box::pin(async move {
+        let sys = get_bucket_metadata_sys()?;
+        let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, expected_incarnation_id)
+            .boxed()
+            .await?;
+        edit_with_guard(sys, &guard, |metadata| metadata.update_lifecycle_config(config, true, now))
+            .boxed()
+            .await
+    })
 }
 
 pub fn update_bucket_targets_under_transaction_lock<'a>(
@@ -2036,6 +2091,19 @@ where
     F: FnOnce(&BucketMetadata) -> Result<(Vec<u8>, T)> + Send,
     T: Send,
 {
+    let (updated, _quota_activation) =
+        edit_with_guard(sys, guard, |metadata| edit_config(metadata, &guard.bucket, config_file, mutate))
+            .boxed()
+            .await?;
+    Ok(updated)
+}
+
+/// Load the metadata, let `edit` change it, and store it, all under `guard`. Nothing is stored if `edit` fails.
+async fn edit_with_guard<F, T>(sys: Arc<RwLock<BucketMetadataSys>>, guard: &BucketMetadataMutationGuard, edit: F) -> Result<T>
+where
+    F: FnOnce(&mut BucketMetadata) -> Result<T> + Send,
+    T: Send,
+{
     let bucket = &guard.bucket;
     guard.ensure_valid(bucket)?;
     let metadata_sys = sys.read().await.clone();
@@ -2047,9 +2115,7 @@ where
             Some(&guard.transaction_guard),
             bucket,
             "bucket config read-modify-write transaction",
-            metadata_sys
-                .update_config_with_checked(bucket, config_file, mutate, guard.incarnation_id)
-                .boxed(),
+            metadata_sys.edit_checked(bucket, edit, guard.incarnation_id).boxed(),
         ),
     )
     .await?;
@@ -2098,6 +2164,98 @@ pub fn update_s3_tagging_config(
         })
         .await
     })
+}
+
+/// Replace one config by what `mutate` makes of the loaded metadata. The activation has to live until that is stored.
+fn edit_config<F, T>(
+    metadata: &mut BucketMetadata,
+    bucket: &str,
+    config_file: &str,
+    mutate: F,
+) -> Result<((OffsetDateTime, T), Option<crate::services::notification_sys::ShardedQuotaActivation>)>
+where
+    F: FnOnce(&BucketMetadata) -> Result<(Vec<u8>, T)>,
+{
+    // `mutate` would see an unreadable config as absent and rebuild it
+    // from nothing; persisting that destroys the only copy of the stored
+    // bytes. Only the rewritten config is checked: `update_config` carries
+    // every other raw config through unchanged.
+    if let Some(raw_len) = metadata.xml_config_unreadable_len(config_file) {
+        return Err(unreadable_config_error(bucket, config_file, raw_len));
+    }
+
+    let (data, result) = mutate(metadata)?;
+    let quota_activation = BucketMetadataSys::validate_quota_protocol_update(metadata, bucket, config_file, &data)?;
+    let updated = metadata.update_config(config_file, data)?;
+    Ok(((updated, result), quota_activation))
+}
+
+/// The time of the stored config if that stays although another site sends `data` with the time `updated_at`.
+///
+/// Two sites can give different edits the same time, see [`super::metadata::local_edit_stamp`]. Each of them then receives the
+/// edit of the other one, so the content decides, by a rule that has the same result on every site.
+fn overruling_config_stamp(
+    metadata: &BucketMetadata,
+    config_file: &str,
+    data: &[u8],
+    updated_at: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    use std::cmp::Ordering;
+
+    let (stored, stored_at) = metadata.replicated_config(config_file)?;
+    let stored_stays = match updated_at.cmp(&stored_at) {
+        // A config that was never set carries the time of the bucket.
+        Ordering::Less => stored_at != metadata.created,
+        Ordering::Equal => replicated_config_rank(config_file, stored) > replicated_config_rank(config_file, data),
+        Ordering::Greater => false,
+    };
+    stored_stays.then_some(stored_at)
+}
+
+/// The order of configs that have the same time. What cannot be read comes first, so that a readable config repairs it, then a
+/// removed config, then the others by their content.
+///
+/// The stored bytes of one edit differ between sites: a policy stays as its author wrote it, but it is parsed on its way to the
+/// peers, and the Swift tags of a bucket stay on their site.
+fn replicated_config_rank(config_file: &str, data: &[u8]) -> (u8, Vec<u8>) {
+    use super::metadata::{
+        BUCKET_POLICY_CONFIG, BUCKET_QUOTA_CONFIG_FILE, BUCKET_SSECONFIG, BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG,
+    };
+    use super::utils::{BucketConfigXml, deserialize, serialize};
+
+    fn xml<T: BucketConfigXml>(data: &[u8]) -> Option<Vec<u8>> {
+        serialize(&deserialize::<T>(data).ok()?).ok()
+    }
+
+    let content = match config_file {
+        _ if data.is_empty() => Some(Vec::new()),
+        BUCKET_POLICY_CONFIG => BucketPolicy::from_stored_json(data)
+            .and_then(|_| serde_json::from_slice(data))
+            .map(|mut document| {
+                BucketPolicy::normalize_cors_actions(&mut document);
+                rustfs_policy::policy::canonical_policy_json(document)
+            })
+            .ok(),
+        BUCKET_QUOTA_CONFIG_FILE => BucketQuota::unmarshal(data).and_then(|quota| quota.marshal_msg()).ok(),
+        BUCKET_TAGGING_CONFIG => deserialize::<Tagging>(data).ok().and_then(|tagging| {
+            let tagging = s3_tagging(tagging);
+            if tagging.tag_set.is_empty() {
+                Some(Vec::new())
+            } else {
+                serialize(&tagging).ok()
+            }
+        }),
+        BUCKET_VERSIONING_CONFIG => xml::<VersioningConfiguration>(data),
+        OBJECT_LOCK_CONFIG => xml::<ObjectLockConfiguration>(data),
+        BUCKET_SSECONFIG => xml::<ServerSideEncryptionConfiguration>(data),
+        BUCKET_CORS_CONFIG => xml::<CORSConfiguration>(data),
+        _ => Some(data.to_vec()),
+    };
+    match content {
+        None => (0, data.to_vec()),
+        Some(content) if content.is_empty() => (1, content),
+        Some(content) => (2, content),
+    }
 }
 
 fn validated_s3_tags(bucket: &str, tagging: Option<Tagging>) -> Result<Vec<Tag>> {
@@ -3349,25 +3507,56 @@ impl BucketSettingsSnapshot {
         Ok((updated, xml))
     }
 
-    /// Replace the standard lifecycle document, or clear it with empty data.
+    /// Replace the standard lifecycle document by one that was edited at `now`. Returns it as it is stored, with the time of
+    /// the edit, see [`BucketMetadata::update_lifecycle_config`].
     /// The hourly sidecar is independent of this metadata field.
     ///
     /// # Errors
     /// Returns `PreconditionFailed` when the bucket, authorization inputs,
     /// standard lifecycle revision, or Object Lock configuration has changed.
     /// Returns storage errors when the write cannot be confirmed.
-    pub async fn replace_standard_lifecycle(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+    pub async fn replace_standard_lifecycle(
+        &self,
+        config: PersistedLifecycleConfiguration,
+        replaces_expiry: bool,
+        now: OffsetDateTime,
+    ) -> Result<(PersistedLifecycleConfiguration, OffsetDateTime)> {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
+        edit_with_guard(sys, &guard, |current| {
+            Self::check_standard_lifecycle(current, expected)?;
+            current.update_lifecycle_config(config, replaces_expiry, now)
+        })
+        .boxed()
+        .await
+    }
+
+    /// Clear the standard lifecycle document.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::replace_standard_lifecycle`].
+    pub async fn clear_standard_lifecycle(&self) -> Result<OffsetDateTime> {
         self.replace_config(BUCKET_LIFECYCLE_CONFIG, |current, expected| {
-            if current.lifecycle_config_updated_at != expected.lifecycle_config_updated_at
-                || current.lifecycle_config_xml != expected.lifecycle_config_xml
-                || current.object_lock_config_xml != expected.object_lock_config_xml
-                || current.lock_enabled != expected.lock_enabled
-            {
-                return Err(Error::PreconditionFailed);
-            }
-            Ok(data)
+            Self::check_standard_lifecycle(current, expected)?;
+            Ok(Vec::new())
         })
         .await
+    }
+
+    fn check_standard_lifecycle(current: &BucketMetadata, expected: &BucketMetadata) -> Result<()> {
+        if !Self::same_authorization_inputs(current, expected)
+            || current.lifecycle_config_updated_at != expected.lifecycle_config_updated_at
+            || current.lifecycle_config_xml != expected.lifecycle_config_xml
+            || current.object_lock_config_xml != expected.object_lock_config_xml
+            || current.lock_enabled != expected.lock_enabled
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        // An edit of one rule keeps the others, so it has to know them.
+        match current.xml_config_unreadable_len(BUCKET_LIFECYCLE_CONFIG) {
+            Some(raw_len) => Err(unreadable_config_error(&current.name, BUCKET_LIFECYCLE_CONFIG, raw_len)),
+            None => Ok(()),
+        }
     }
 
     /// Replace the notification document if the bucket and authorized revision still match.
@@ -5316,6 +5505,14 @@ impl BucketMetadataSys {
             return Err(Error::BucketNotFound(bucket.to_string()));
         }
 
+        // The caller judged a replicated edit before it had the lock. A newer
+        // edit may have been stored since, and this one must not undo it.
+        if let Some(updated_at) = updated_at
+            && let Some(stored) = overruling_config_stamp(&bm, config_file, &data, updated_at)
+        {
+            return Ok(stored);
+        }
+
         let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
         let updated = match updated_at {
             Some(updated_at) => bm.update_config_at(config_file, data, updated_at)?,
@@ -5337,21 +5534,19 @@ impl BucketMetadataSys {
         F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send,
     {
         let incarnation_id = self.get_bucket_incarnation_id(bucket).await?;
-        let (updated, ()) = self
-            .update_config_with_checked(bucket, config_file, |metadata| Ok((mutate(metadata)?, ())), incarnation_id)
+        let ((updated, ()), _quota_activation) = self
+            .edit_checked(
+                bucket,
+                |metadata| edit_config(metadata, bucket, config_file, |metadata| Ok((mutate(metadata)?, ()))),
+                incarnation_id,
+            )
             .await?;
         Ok(updated)
     }
 
-    async fn update_config_with_checked<F, T>(
-        &self,
-        bucket: &str,
-        config_file: &str,
-        mutate: F,
-        expected_incarnation_id: Uuid,
-    ) -> Result<(OffsetDateTime, T)>
+    async fn edit_checked<F, T>(&self, bucket: &str, edit: F, expected_incarnation_id: Uuid) -> Result<T>
     where
-        F: FnOnce(&BucketMetadata) -> Result<(Vec<u8>, T)> + Send,
+        F: FnOnce(&mut BucketMetadata) -> Result<T> + Send,
         T: Send,
     {
         let mut bm = Self::load_bucket_metadata_for_update(self.object_store(), bucket, true)
@@ -5360,21 +5555,12 @@ impl BucketMetadataSys {
         if !bm.bucket_incarnation_sidecar || bm.bucket_incarnation_id != expected_incarnation_id {
             return Err(Error::BucketNotFound(bucket.to_string()));
         }
-        // `mutate` would see an unreadable config as absent and rebuild it
-        // from nothing; persisting that destroys the only copy of the stored
-        // bytes. Only the rewritten config is checked: `update_config` carries
-        // every other raw config through unchanged.
-        if let Some(raw_len) = bm.xml_config_unreadable_len(config_file) {
-            return Err(unreadable_config_error(bucket, config_file, raw_len));
-        }
 
-        let (data, result) = mutate(&bm)?;
-        let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
-        let updated = bm.update_config(config_file, data)?;
+        let result = edit(&mut bm)?;
 
         self.save(bm).boxed().await?;
 
-        Ok((updated, result))
+        Ok(result)
     }
 
     fn validate_quota_protocol_update(
@@ -10407,6 +10593,149 @@ mod tests {
         assert!(stamped >= before, "the plain delete path must keep stamping the local clock");
         let reloaded = metadata_sys.get_config_from_disk(bucket).await.expect("reload from disk");
         assert_eq!(reloaded.policy_config_updated_at, stamped);
+    }
+
+    /// Two sites edit the same config at the same time. The older edit passed the receiver's check before the newer one was
+    /// stored and gets the lock after it.
+    #[tokio::test]
+    async fn a_replicated_edit_that_was_overtaken_does_not_replace_the_newer_one() {
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        let bucket = "overtaken-config";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("bucket volume should be created");
+        }
+        let sys = Arc::new(RwLock::new(BucketMetadataSys::new(ecstore)));
+        let tagging = |value: &str| {
+            format!("<Tagging><TagSet><Tag><Key>w</Key><Value>{value}</Value></Tag></TagSet></Tagging>").into_bytes()
+        };
+        let newer = OffsetDateTime::now_utc() - Duration::from_secs(60);
+        let older = newer - Duration::from_secs(1);
+        let write = |value: &str, at| {
+            update_with_sys_expected(sys.clone(), bucket, BUCKET_TAGGING_CONFIG, tagging(value), None, Some(at))
+        };
+        assert_eq!(write("newer", newer).await.expect("newer edit"), newer);
+        assert_eq!(write("older", older).await.expect("overtaken edit"), newer);
+        let removed = delete_with_sys_expected(sys.clone(), bucket, BUCKET_TAGGING_CONFIG, None, Some(older)).await;
+        assert_eq!(removed.expect("overtaken removal"), newer);
+
+        let metadata_sys = sys.read().await.clone();
+        let stored = metadata_sys.get_config_from_disk(bucket).await.expect("reload from disk");
+        assert_eq!(stored.tagging_config_xml, tagging("newer"));
+        assert_eq!(stored.tagging_config_updated_at, newer);
+        let local = delete_with_sys(sys.clone(), bucket, BUCKET_TAGGING_CONFIG).await;
+        assert!(local.expect("local removal") > newer);
+    }
+
+    /// Two sites replace the same setting, and their edits have the same time. Each stores its own edit as it was written and
+    /// then receives the edit of the other one as it was sent. Here two buckets stand in for the two sites.
+    #[tokio::test]
+    async fn replicated_edits_with_the_same_time_leave_the_same_config_on_both_sites() {
+        use crate::bucket::metadata::{BUCKET_QUOTA_CONFIG_FILE, SWIFT_TAGGING_MARKER};
+
+        async fn store(sys: &Arc<RwLock<BucketMetadataSys>>, bucket: &str, config_file: &str, data: &str, at: OffsetDateTime) {
+            let stamp = if data.is_empty() {
+                delete_with_sys_expected(sys.clone(), bucket, config_file, None, Some(at)).await
+            } else {
+                update_with_sys_expected(sys.clone(), bucket, config_file, data.as_bytes().to_vec(), None, Some(at)).await
+            };
+            assert_eq!(stamp.expect("edit should be settled"), at);
+        }
+
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        let sites = ["same-time-first", "same-time-second"];
+        for dir in &dirs {
+            for site in sites {
+                std::fs::create_dir_all(dir.path().join(site)).expect("bucket volume should be created");
+            }
+        }
+        let sys = Arc::new(RwLock::new(BucketMetadataSys::new(ecstore)));
+
+        let policy = |sid: &str| {
+            format!(
+                r#"{{ "Version": "2012-10-17", "Statement": [ {{ "Sid": "{sid}", "Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::same-time/*"] }} ] }}"#
+            )
+        };
+        let parsed = |json: String| serde_json::from_str::<serde_json::Value>(&json).expect("JSON").to_string();
+        let tags = |swift: &str, value: &str| {
+            format!("<Tagging><TagSet>{swift}<Tag><Key>w</Key><Value>{value}</Value></Tag></TagSet></Tagging>")
+        };
+        let swift = format!("<Tag><Key>{SWIFT_TAGGING_MARKER}</Key><Value>1</Value></Tag>");
+        let versioning = |status: &str| format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>");
+        // The config, the edit of each site as stored there, and as sent to the other site. The last column holds what tells the
+        // two edits apart.
+        let cases = [
+            (
+                BUCKET_POLICY_CONFIG,
+                [policy("one"), policy("two")],
+                [parsed(policy("one")), parsed(policy("two"))],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_QUOTA_CONFIG_FILE,
+                [r#"{ "quota": 1001 }"#.to_owned(), r#"{ "quota": 1002 }"#.to_owned()],
+                [r#"{"quota":1001}"#.to_owned(), r#"{"quota":1002}"#.to_owned()],
+                ["1001", "1002"],
+            ),
+            (
+                BUCKET_VERSIONING_CONFIG,
+                [versioning("Enabled"), versioning("Suspended")],
+                [versioning("Enabled"), versioning("Suspended")],
+                ["Enabled", "Suspended"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags("", "one"), tags("", "two")],
+                [tags("", "one"), tags("", "two")],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags(&swift, "one"), tags(&swift, "two")],
+                [tags("", "one"), tags("", "two")],
+                ["one", "two"],
+            ),
+            (
+                BUCKET_TAGGING_CONFIG,
+                [tags("", "one"), String::new()],
+                [tags("", "one"), String::new()],
+                ["one", "two"],
+            ),
+        ];
+        let mut at = OffsetDateTime::now_utc() - Duration::from_secs(60);
+        for (config_file, own, sent, marks) in cases {
+            at += Duration::from_secs(1);
+            for (site, (edit, received)) in sites.iter().zip(own.iter().zip(sent.iter().rev())) {
+                store(&sys, site, config_file, edit, at).await;
+                store(&sys, site, config_file, received, at).await;
+            }
+            let metadata_sys = sys.read().await.clone();
+            let mut kept = Vec::new();
+            for site in sites {
+                let metadata = metadata_sys.get_config_from_disk(site).await.expect("reload from disk");
+                let (data, stored_at) = metadata.replicated_config(config_file).expect("replicated config");
+                assert_eq!(stored_at, at, "{config_file} {marks:?}");
+                let data = String::from_utf8_lossy(data).into_owned();
+                kept.push(marks.map(|mark| data.contains(mark)));
+            }
+            assert_eq!(kept[0], kept[1], "{config_file}: the sites disagree about {marks:?}");
+            assert_eq!(kept[0].iter().filter(|held| **held).count(), 1, "{config_file} {marks:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_never_wins_over_one_with_the_same_time() {
+        for (config_file, unreadable, readable) in [
+            (BUCKET_POLICY_CONFIG, "~", r#"{"Version":"2012-10-17","Statement":[]}"#),
+            (
+                BUCKET_TAGGING_CONFIG,
+                "~",
+                "<Tagging><TagSet><Tag><Key>w</Key><Value>a</Value></Tag></TagSet></Tagging>",
+            ),
+        ] {
+            let [unreadable, removed, readable] =
+                [unreadable, "", readable].map(|data| replicated_config_rank(config_file, data.as_bytes()));
+            assert!(unreadable < removed && removed < readable, "{config_file}");
+        }
     }
 
     /// The load and the persisted write share one write guard, so concurrent

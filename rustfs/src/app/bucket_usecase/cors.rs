@@ -209,9 +209,8 @@ async fn publish_bucket_cors(
         "delete bucket cors"
     };
     notify_bucket_metadata_reload(bucket.to_owned(), operation, request_context, false).await;
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "cors-config");
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "cors-config", updated);
     item.cors = document;
-    item.updated_at = Some(updated);
     if site_replication_bucket_meta_hook(item).await.is_err() {
         warn!(
             event = EVENT_SITE_REPLICATION_BUCKET_CORS_HOOK_FAILED,

@@ -317,6 +317,8 @@ family, then verify users, service accounts, groups, policies, and mappings on
 both sides. Repair is the operator's explicit accountability transfer and
 clears the saved deletion bodies only after the IAM repair succeeds.
 
+Sites order the changes of one setting or identity by the time at which each was made. Keep the clocks synchronized. If the clock of one site is ahead, a change that another site makes to the same record within that difference can be ignored by the peers. If two changes of a bucket setting have exactly the same time, every site keeps the same one of the two. A repair does not replace it: change the setting again to get the other one.
+
 A group's status converges in one direction. An explicit disable is applied
 everywhere, including through a snapshot, but a membership change never
 carries an enable - it would otherwise re-enable a group frozen on the

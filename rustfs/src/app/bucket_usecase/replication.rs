@@ -296,21 +296,16 @@ impl DefaultBucketUsecase {
                 (None, None)
             };
 
-            match remaining_config {
+            let updated_at = match remaining_config {
                 // Site-replication rules and the targets backing them survive the
                 // S3 delete (issue #1948); only the operator-authored rules go.
                 Some(remaining) => {
                     let data = serialize_config(&remaining)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id).await
                 }
-                None => {
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                }
+                None => delete_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id).await,
             }
+            .map_err(ApiError::from)?;
             if let Some((targets, removed)) = updated_targets
                 && let Err(err) =
                     write_replication_targets_after_config_delete(bucket, &targets, removed, expected_incarnation_id).await
@@ -330,7 +325,7 @@ impl DefaultBucketUsecase {
 
             notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket replication", request_context, true).await;
 
-            let item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
+            let item = sr_bucket_meta_item(bucket.to_owned(), "replication-config", updated_at);
             if let Err(err) = site_replication_bucket_meta_hook(item).await {
                 warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config delete hook failed");
             }
@@ -450,7 +445,7 @@ impl DefaultBucketUsecase {
             let replication_configuration =
                 merge_user_replication_config_update(replication_configuration, existing_config, &site_peers, contract);
             let data = serialize_config(&replication_configuration)?;
-            metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation_id)
+            let updated_at = metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation_id)
                 .await
                 .map_err(|err| match err {
                     StorageError::ConfigNotFound => {
@@ -462,7 +457,7 @@ impl DefaultBucketUsecase {
 
             notify_bucket_metadata_reload(bucket.to_owned(), "put bucket replication", request_context, true).await;
 
-            let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
+            let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config", updated_at);
             item.replication_config = Some(
                 serialize_config(&replication_configuration)
                     .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,

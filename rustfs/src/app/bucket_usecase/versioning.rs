@@ -125,8 +125,7 @@ pub(crate) async fn replace_bucket_versioning_status(
         error
     })?;
 
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
-    item.updated_at = Some(updated);
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config", updated);
     item.versioning = Some(xml);
     let context = envelope.server_context().and_then(|context| context.installed_app_context());
     publish_versioning_configuration(bucket, item, envelope.request_context().cloned(), context).await;
@@ -205,11 +204,12 @@ impl DefaultBucketUsecase {
                     validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
 
                     let data = serialize_config(&versioning_configuration)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    let updated_at =
+                        update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
+                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config", updated_at);
                     item.versioning = Some(
                         serialize_config(&versioning_configuration)
                             .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,

@@ -5708,11 +5708,11 @@ fn cleanup_removed_site_replication_bucket<'a>(
         if removed_rules > 0 {
             if let Some(config) = updated_config {
                 let data = serialize(&config).map_err(|_| s3_error!(InternalError, "cannot encode bucket replication rules"))?;
-                metadata_sys::update_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
+                metadata_sys::update_derived_replication_under_transaction_lock(&transaction, bucket, data)
                     .await
                     .map_err(ApiError::from)?;
             } else {
-                metadata_sys::delete_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG)
+                metadata_sys::update_derived_replication_under_transaction_lock(&transaction, bucket, Vec::new())
                     .await
                     .map_err(ApiError::from)?;
             }
@@ -6679,6 +6679,38 @@ fn bucket_meta_local_updated_at(
     }
 }
 
+/// Whether the setting that is stored here was made later than the one of another site. An item without a time is never older.
+fn stored_setting_is_newer(
+    stored: &crate::admin::storage_api::bucket::metadata::BucketMetadata,
+    config_file: &str,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> bool {
+    incoming_updated_at.is_some_and(|edited_at| stored.setting_is_newer(config_file, edited_at))
+}
+
+/// The rules of the operator in a form that is the same on every site. Sites use it to agree on one of two edits that have the
+/// same time. No rules come first.
+fn operator_rules_rank(
+    config: Option<&PersistedReplicationConfiguration>,
+    site_deployment_ids: &HashSet<String>,
+    contract: OperatorRuleContract,
+) -> std::io::Result<Vec<u8>> {
+    merge_incoming_replication_config(config.cloned(), None, site_deployment_ids, contract)
+        .map_or(Ok(Vec::new()), |rules| serialize(&rules).map_err(std::io::Error::other))
+}
+
+/// The same for the expiry rules, which are all that sites exchange of a lifecycle configuration.
+fn expiry_rules_rank(
+    config: Option<&rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut rules) = merge_incoming_lifecycle_config(config.cloned(), None, None)? else {
+        return Ok(Vec::new());
+    };
+    // A site keeps the order in which it got to know the rules.
+    rules.rules.sort_by(|first, second| first.id.cmp(&second.id));
+    serialize(&rules).map_err(std::io::Error::other)
+}
+
 fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
         let Some(store) = current_object_store_handle() else {
@@ -6713,7 +6745,10 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
         };
 
         let incoming_updated_at = if item.r#type == "lc-config" {
-            item.expiry_updated_at.or(item.updated_at)
+            // The document that keeps this time counts milliseconds, and a site of an older version sends more digits.
+            item.expiry_updated_at
+                .or(item.updated_at)
+                .map(OffsetDateTime::truncate_to_millisecond)
         } else {
             item.updated_at
         };
@@ -6727,19 +6762,21 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
         // edits too, which would shadow newer peer expiry updates.
         if item.r#type != "lc-config"
             && let Ok(bucket_meta) = metadata_sys::get(&item.bucket).await
+            && stored_setting_is_newer(&bucket_meta, config_file, incoming_updated_at)
         {
-            let local_updated_at = bucket_meta_local_updated_at(&bucket_meta, config_file);
-            if is_stale_update(local_updated_at, incoming_updated_at) {
-                return Ok(());
-            }
+            return Ok(());
         }
 
         // Nothing to write and nothing on disk to clear: the common case for a site joining a
         // replicated bucket, where every incoming rule is the sender's own. Skipping the write
         // avoids stamping an empty config over a bucket that never had one;
         // `ensure_site_replication_bucket_setup` below still installs this site's own rules.
+        // A removal is written all the same, so that its time keeps out an older edit that
+        // arrives after it. One with the time that is known here says nothing new.
         let mut skip_config_write = false;
-        let merged_replication_config = if item.r#type == "replication-config" {
+        // These two types are merged with the stored rules. Reading, deciding and writing happen
+        // under one lock of the whole cluster: another node can take in a newer item meanwhile.
+        let (merged_replication_config, replication_guard) = if item.r#type == "replication-config" {
             let incoming = item
                 .replication_config
                 .as_ref()
@@ -6749,29 +6786,50 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                 })
                 .transpose()
                 .map_err(|e| s3_error!(InvalidRequest, "invalid replication config: {e}"))?;
-            let local = match metadata_sys::get_replication_config(&item.bucket).await {
-                Ok((config, _)) => Some(config),
-                Err(StorageError::ConfigNotFound) => None,
-                Err(err) => return Err(ApiError::from(err).into()),
-            };
-            let local_absent = local.is_none();
+            let replication_guard =
+                metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(&item.bucket, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+            let local_metadata = metadata_sys::get_config_from_disk(&item.bucket)
+                .await
+                .map_err(ApiError::from)?;
+            if stored_setting_is_newer(&local_metadata, config_file, incoming_updated_at) {
+                return Ok(());
+            }
+            if !local_metadata.replication_config_xml.is_empty() && local_metadata.replication_config.is_none() {
+                return Err(s3_error!(InternalError, "invalid local replication config"));
+            }
+            let stored_at = bucket_meta_local_updated_at(&local_metadata, config_file);
+            let local = local_metadata.replication_config;
             let site_deployment_ids = site_replication_deployment_ids().await?;
             let contract = if item.derived_rule_contract {
                 OperatorRuleContract::Derived
             } else {
                 OperatorRuleContract::Legacy
             };
-            match merge_incoming_replication_config(incoming, local, &site_deployment_ids, contract) {
+            if incoming_updated_at == Some(stored_at) {
+                let rank = |config: Option<&PersistedReplicationConfiguration>| {
+                    operator_rules_rank(config, &site_deployment_ids, contract).map_err(|e| {
+                        S3Error::with_message(S3ErrorCode::InternalError, format!("serialize replication failed: {e}"))
+                    })
+                };
+                if rank(local.as_ref())? > rank(incoming.as_ref())? {
+                    return Ok(());
+                }
+            }
+            let local_absent = local.is_none();
+            let merged = match merge_incoming_replication_config(incoming, local, &site_deployment_ids, contract) {
                 Some(config) => Some(serialize(&config).map_err(|e| {
                     S3Error::with_message(S3ErrorCode::InternalError, format!("serialize replication failed: {e}"))
                 })?),
                 None => {
-                    skip_config_write = local_absent;
+                    skip_config_write = local_absent && incoming_updated_at.is_none_or(|removed_at| removed_at == stored_at);
                     None
                 }
-            }
+            };
+            (merged, Some(replication_guard))
         } else {
-            None
+            (None, None)
         };
 
         let (merged_lifecycle_config, lifecycle_guard) = if item.r#type == "lc-config" {
@@ -6823,11 +6881,26 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                     })?,
                 )
             };
-            let whole_config_axis = local_metadata.lifecycle_config_updated_at;
+            let whole_config_axis = bucket_meta_local_updated_at(&local_metadata, config_file);
             let local_axis = local_lifecycle_staleness_axis(local.as_ref(), whole_config_axis)
-                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}")))?;
-            if is_stale_update(local_axis, incoming_updated_at) {
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid local lifecycle config: {e}")))?
+                .truncate_to_millisecond();
+            let local_is_newer = match local {
+                Some(_) => is_stale_update(local_axis, incoming_updated_at),
+                None => stored_setting_is_newer(&local_metadata, config_file, incoming_updated_at),
+            };
+            if local_is_newer {
                 return Ok(());
+            }
+            if incoming_updated_at == Some(local_axis) {
+                let rank = |config: Option<&rustfs_gateway_types::persistence::PersistedLifecycleConfiguration>| {
+                    expiry_rules_rank(config).map_err(|e| {
+                        S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}"))
+                    })
+                };
+                if rank(local.as_ref())? > rank(incoming.as_ref())? {
+                    return Ok(());
+                }
             }
             let local_absent = local.is_none();
             let merged = match merge_incoming_lifecycle_config(incoming, local, incoming_updated_at)
@@ -6837,7 +6910,7 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                     S3Error::with_message(S3ErrorCode::InternalError, format!("serialize lifecycle failed: {e}"))
                 })?),
                 None => {
-                    skip_config_write = local_absent;
+                    skip_config_write = local_absent && incoming_updated_at.is_none_or(|removed_at| removed_at == local_axis);
                     None
                 }
             };
@@ -6876,11 +6949,17 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
         // stamping the local apply time would reject a newer source edit that was
         // merely delivered after this write or delete (two quick edits under
         // delivery delay, or a peer clock ahead of ours).
-        // Items without a source time keep the local stamp; lc-config keeps it
-        // too: its staleness axis is the in-document `expiry_updated_at` the merge
-        // above records, and the whole-config time is only its deletion / legacy
-        // lower bound.
-        let source_updated_at = if item.r#type == "lc-config" { None } else { item.updated_at };
+        // Items without a source time keep the local stamp; lc-config gets the
+        // time of the local clock: its staleness axis is the in-document
+        // `expiry_updated_at` the merge above records, and the whole-config time is
+        // only its deletion / legacy lower bound. It must not run ahead of the
+        // clock here, because the next local edit is made later than it.
+        let source_updated_at = if item.r#type == "lc-config" {
+            Some(OffsetDateTime::now_utc())
+        } else {
+            item.updated_at
+        };
+        let merge_guard = replication_guard.or(lifecycle_guard);
 
         if !skip_config_write {
             if let Some(data) = data {
@@ -6930,10 +7009,21 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                         .await?;
                     }
                 } else {
-                    if let Some(guard) = lifecycle_guard.as_ref() {
-                        metadata_sys::update_under_transaction_lock(guard, &item.bucket, config_file, data)
-                            .await
-                            .map_err(ApiError::from)?;
+                    if let Some(guard) = merge_guard.as_ref() {
+                        match source_updated_at {
+                            Some(source_updated_at) => {
+                                metadata_sys::update_under_transaction_lock_at(
+                                    guard,
+                                    &item.bucket,
+                                    config_file,
+                                    data,
+                                    source_updated_at,
+                                )
+                                .await
+                            }
+                            None => metadata_sys::update_under_transaction_lock(guard, &item.bucket, config_file, data).await,
+                        }
+                        .map_err(ApiError::from)?;
                     } else {
                         write_replicated_bucket_config(
                             &item.bucket,
@@ -6946,10 +7036,14 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                     }
                 }
             } else {
-                if let Some(guard) = lifecycle_guard.as_ref() {
-                    metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file)
-                        .await
-                        .map_err(ApiError::from)?;
+                if let Some(guard) = merge_guard.as_ref() {
+                    match incoming_updated_at {
+                        Some(removed_at) => {
+                            metadata_sys::delete_under_transaction_lock_at(guard, &item.bucket, config_file, removed_at).await
+                        }
+                        None => metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file).await,
+                    }
+                    .map_err(ApiError::from)?;
                 } else {
                     // A delete is stamped like a write: the source time survives
                     // as the config's `*_config_updated_at`, so a newer source
@@ -6971,7 +7065,7 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                 }
             }
         }
-        drop(lifecycle_guard);
+        drop(merge_guard);
         drop(targets_guard);
 
         if !skip_config_write {

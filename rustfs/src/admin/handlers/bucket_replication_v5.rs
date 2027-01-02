@@ -703,10 +703,10 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
             return Err(s3_error!(InvalidRequest, "site peers must support preserving replication rules"));
         }
         let data = remove_rule(row, &body.rule_id, &body.etag)?;
-        let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
-        if !peers.is_empty() && !data.is_empty() {
-            item.replication_config = Some(String::from_utf8(data.clone()).map_err(|_| s3_error!(ServiceUnavailable))?);
-        }
+        let replication_config = (!peers.is_empty() && !data.is_empty())
+            .then(|| String::from_utf8(data.clone()))
+            .transpose()
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
         let permit = match replay.begin(&store).await? {
             Admission::Fresh(permit) => permit,
             Admission::Replay(value) => return owned_json_response(StatusCode::OK, &value),
@@ -730,7 +730,8 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
         let mut steps = vec![json!({"step":"REMOVE_RULE", "state":"SUCCEEDED"})];
         let mut state = "SUCCEEDED";
         if !peers.is_empty() {
-            item.updated_at = Some(updated);
+            let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config", updated);
+            item.replication_config = replication_config;
             if site_replication_bucket_meta_hook(item).await.is_err() {
                 state = "PARTIAL";
                 steps.push(json!({"step":"SITE_REPLICATION", "state":"FAILED", "reason":"PEER_UPDATE_FAILED"}));

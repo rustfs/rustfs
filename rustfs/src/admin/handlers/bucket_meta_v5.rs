@@ -11,6 +11,7 @@ mod receipt;
 mod tests;
 
 use super::admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query};
+use super::bucket_meta::stamp_imported_item;
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::mutation_v5::RequestIdQuery;
 use super::operation_claims_v5::{caller_digest, credential_digest};
@@ -24,8 +25,8 @@ use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_conte
 use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{
-    metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
-    metadata_sys::BucketSettingsSnapshot,
+    metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
+    metadata_sys::{BucketSettingsSnapshot, ImportedMetadata},
     utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
@@ -42,6 +43,7 @@ use http::StatusCode;
 use matchit::Params;
 use receipt::{Key, Outcome, Receipt};
 pub(super) use receipt::{list_ids, visible};
+use rustfs_madmin::SRBucketMeta;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
@@ -278,18 +280,33 @@ impl Changes {
         };
         let result = current.import_metadata(self.files, lock).await;
         drop(targets_guard);
-        match result {
+        let imported = match result {
             Err(StorageError::PreconditionFailed | StorageError::BucketNotFound(_)) => return Outcome::Failed,
             Err(_) => return Outcome::Unconfirmed,
-            Ok(()) => {}
-        }
+            Ok(imported) => imported,
+        };
         let mut outcome = Outcome::Applied;
         for hook in self.hooks {
-            if site_replication_bucket_meta_hook(hook).await.is_err() {
+            let sent = match Self::stamped(hook, &imported) {
+                Some(item) => site_replication_bucket_meta_hook(item).await.is_ok(),
+                None => false,
+            };
+            if !sent {
                 outcome = Outcome::Unconfirmed;
             }
         }
         outcome
+    }
+
+    /// The item with the time at which its file was stored. Without that time it must not be sent: a site with a setting that
+    /// is newer than the archive would accept the request and ignore the item.
+    fn stamped((file, item): (&'static str, SRBucketMeta), imported: &ImportedMetadata) -> Option<SRBucketMeta> {
+        let (_, written_at) = imported.written.iter().find(|(name, _)| *name == file)?;
+        let lifecycle = match file {
+            BUCKET_LIFECYCLE_CONFIG => Some(imported.lifecycle.as_ref()?),
+            _ => None,
+        };
+        stamp_imported_item(item, *written_at, lifecycle).ok()
     }
 }
 

@@ -739,7 +739,8 @@ pub(crate) mod bucket {
             update_s3_tagging_config,
         };
         pub(crate) use crate::storage::storage_api::{
-            delete_bucket_metadata_config as delete, update_bucket_metadata_config as update, update_versioned_bucket_replication,
+            delete_bucket_metadata_config as delete, update_bucket_lifecycle_config as update_lifecycle_config,
+            update_bucket_metadata_config as update, update_versioned_bucket_replication,
         };
         #[cfg(test)]
         use std::sync::Arc;

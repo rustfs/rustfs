@@ -2211,6 +2211,17 @@ pub(crate) fn update_bucket_metadata_config_if_incarnation<'a>(
     })
 }
 
+pub(crate) async fn update_bucket_lifecycle_config(
+    bucket: &str,
+    config: rustfs_gateway_types::persistence::PersistedLifecycleConfiguration,
+    expected_incarnation: Option<uuid::Uuid>,
+    now: time::OffsetDateTime,
+) -> Result<(rustfs_gateway_types::persistence::PersistedLifecycleConfiguration, time::OffsetDateTime)> {
+    let stored = ecstore_bucket::metadata_sys::update_lifecycle_config(bucket, config, expected_incarnation, now).await?;
+    record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_LIFECYCLE_CONFIG);
+    Ok(stored)
+}
+
 pub(crate) async fn update_versioned_bucket_replication(
     bucket: &str,
     data: Vec<u8>,

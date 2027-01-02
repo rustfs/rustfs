@@ -2887,13 +2887,18 @@ fn test_lifecycle_expiry_statement_matrix() {
     // Never configured: load backfills the write time to `created`.
     meta.lifecycle_config_updated_at = created;
     assert!(lifecycle_expiry_statement(&meta).is_none());
+    // A new bucket is not loaded yet and has no time at all.
+    meta.lifecycle_config_updated_at = OffsetDateTime::UNIX_EPOCH;
+    assert!(lifecycle_expiry_statement(&meta).is_none());
 
-    // Deleted: the write time survives deletion and exceeds creation.
-    let deleted_at = created + time::Duration::seconds(100);
-    meta.lifecycle_config_updated_at = deleted_at;
-    let (subset, axis) = lifecycle_expiry_statement(&meta).expect("deletion is a statement");
-    assert!(subset.is_none());
-    assert_eq!(axis, deleted_at);
+    // Deleted: the write time survives deletion. It is earlier than the creation if the
+    // bucket comes from a site whose clock is ahead.
+    for deleted_at in [-100, 100].map(|seconds| created + time::Duration::seconds(seconds)) {
+        meta.lifecycle_config_updated_at = deleted_at;
+        let (subset, axis) = lifecycle_expiry_statement(&meta).expect("deletion is a statement");
+        assert!(subset.is_none());
+        assert_eq!(axis, deleted_at);
+    }
 
     // Present with expiry rules and the axis: subset + axis travel.
     let expiry_axis = created + time::Duration::seconds(50);
@@ -2917,6 +2922,31 @@ fn test_lifecycle_expiry_statement_matrix() {
     let (subset, axis) = lifecycle_expiry_statement(&meta).expect("removed expiry state is a statement");
     assert!(subset.is_none());
     assert_eq!(axis.unix_timestamp(), expiry_axis.unix_timestamp());
+}
+
+/// A peer that has rules of an operator takes a configuration with a later time for a newer edit. The rules that a site derives
+/// from its peers are none, but they have the time of the bucket, and that can be later.
+#[test]
+fn derived_replication_rules_are_no_edit_of_an_operator() {
+    let created = OffsetDateTime::from_unix_timestamp(1_600_000_000).expect("timestamp");
+    let derived = build_site_replication_rule("arn:rustfs:replication::dep-b:photos", 1, "site-repl-dep-b");
+    let operator = build_site_replication_rule("arn:rustfs:replication:us-east-1:x:backup", 2, "to-x");
+    let edited_at = |rules: &[&PersistedReplicationRule], updated_at| {
+        let mut meta = BucketMetadataSnapshot::new("photos");
+        meta.created = created;
+        meta.replication_config_xml = serialize(&PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: rules.iter().map(|rule| (*rule).clone()).collect(),
+        })
+        .expect("serialize rules");
+        meta.replication_config_updated_at = updated_at;
+        replication_rules_edited_at(&meta)
+    };
+    assert_eq!(edited_at(&[&derived], created), Some(OffsetDateTime::UNIX_EPOCH));
+    // Rules of an older version can have no time of their own, and an operator can have removed the rules.
+    assert_eq!(edited_at(&[&derived, &operator], created), Some(created));
+    let removed = created + time::Duration::seconds(1);
+    assert_eq!(edited_at(&[&derived], removed), Some(removed));
 }
 
 #[test]

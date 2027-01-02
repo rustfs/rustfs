@@ -95,11 +95,11 @@ const METHOD_DELEGATIONS: &[(&str, &str)] = &[
     ),
     (
         "execute_delete_bucket_policy",
-        "publish_bucket_policy(bucket, None, None, request_context).await",
+        "publish_bucket_policy(bucket, None, updated, request_context).await",
     ),
     (
         "execute_put_bucket_policy",
-        "publish_bucket_policy(bucket, Some(policy.document), None, request_context).await",
+        "publish_bucket_policy(bucket, Some(policy.document), updated, request_context).await",
     ),
     (
         "execute_delete_bucket_cors",
@@ -126,7 +126,7 @@ const METHOD_DELEGATIONS: &[(&str, &str)] = &[
 const FUNCTION_DELEGATIONS: &[(&str, &str)] = &[
     (
         "replace_bucket_policy",
-        "publish_bucket_policy(bucket, document, Some(updated), envelope.request_context().cloned()).await",
+        "publish_bucket_policy(bucket, document, updated, envelope.request_context().cloned()).await",
     ),
     (
         "replace_bucket_cors",

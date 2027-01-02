@@ -532,6 +532,10 @@ pub fn site_replication_bucket_retry_plan_from_info(
     Ok(plan)
 }
 
+fn has_only_derived_rules(config: &PersistedReplicationConfiguration) -> bool {
+    config.role.trim().is_empty() && config.rules.iter().all(is_derived_site_replication_rule)
+}
+
 fn retry_bucket_metadata_is_redundant(item: &SRBucketMeta) -> bool {
     match item.r#type.as_str() {
         "version-config" => item.versioning.as_deref().is_some_and(|raw| {
@@ -545,7 +549,7 @@ fn retry_bucket_metadata_is_redundant(item: &SRBucketMeta) -> bool {
         }),
         "replication-config" => item.replication_config.as_deref().is_some_and(|raw| {
             deserialize::<PersistedReplicationConfiguration>(&decode_bucket_meta_wire_value(raw))
-                .is_ok_and(|config| config.role.trim().is_empty() && config.rules.iter().all(is_derived_site_replication_rule))
+                .is_ok_and(|config| has_only_derived_rules(&config))
         }),
         // `Some("")` is the in-memory sentinel used when the bucket is lock
         // enabled but has no object-lock configuration body. The make query
@@ -1129,7 +1133,7 @@ fn populate_sr_bucket_info_from_metadata<'a>(
         entry.object_lock_config_updated_at = maybe_time(metadata.object_lock_config_updated_at);
         entry.sse_config_updated_at = maybe_time(metadata.encryption_config_updated_at);
         entry.versioning_config_updated_at = maybe_time(metadata.versioning_config_updated_at);
-        entry.replication_config_updated_at = maybe_time(metadata.replication_config_updated_at);
+        entry.replication_config_updated_at = replication_rules_edited_at(metadata);
         entry.quota_config_updated_at = maybe_time(metadata.quota_config_updated_at);
         // The expiry axis, not the whole-config write time: local transition-only
         // edits inflate the latter, and a repair item stamped with it could
@@ -1522,6 +1526,20 @@ pub fn lifecycle_expiry_updated_at(raw: &[u8]) -> Option<OffsetDateTime> {
         })
 }
 
+/// The time of the replication configuration for the peers, the epoch if no operator ever edited it here.
+///
+/// Such a configuration has only the rules that this site derives from its peers, and the time of the bucket. A peer must not
+/// take that for an edit: it can be later than the time of the rules that an operator made there.
+pub(crate) fn replication_rules_edited_at(metadata: &BucketMetadataSnapshot) -> Option<OffsetDateTime> {
+    let never_edited = metadata.replication_config_updated_at == metadata.created
+        && deserialize::<PersistedReplicationConfiguration>(&metadata.replication_config_xml)
+            .is_ok_and(|config| has_only_derived_rules(&config));
+    if never_edited {
+        return Some(OffsetDateTime::UNIX_EPOCH);
+    }
+    maybe_time(metadata.replication_config_updated_at)
+}
+
 /// The ILM expiry statement this site contributes to its SRInfo bucket entry
 /// (feeding bootstrap/repair and consistency views), if any.
 /// `Some((subset_b64, axis))` — a `None` subset means "expiry rules were
@@ -1530,9 +1548,12 @@ pub fn lifecycle_expiry_updated_at(raw: &[u8]) -> Option<OffsetDateTime> {
 pub fn lifecycle_expiry_statement(metadata: &BucketMetadataSnapshot) -> Option<(Option<String>, OffsetDateTime)> {
     if metadata.lifecycle_config_xml.is_empty() {
         // Deleted vs never configured: the whole-config write time survives
-        // deletion in bucket metadata and strictly exceeds the created-time
-        // backfill only after a real write.
-        return (metadata.lifecycle_config_updated_at > metadata.created).then_some((None, metadata.lifecycle_config_updated_at));
+        // deletion in bucket metadata and differs from the created-time
+        // backfill only after a real write. It can be earlier, because the
+        // bucket can come from a site whose clock is ahead. The epoch stands
+        // for a new bucket that was not loaded yet.
+        let written_at = metadata.lifecycle_config_updated_at;
+        return (written_at != metadata.created && written_at > OffsetDateTime::UNIX_EPOCH).then_some((None, written_at));
     }
     let axis = lifecycle_expiry_updated_at(&metadata.lifecycle_config_xml);
     match lifecycle_expiry_subset_xml(&metadata.lifecycle_config_xml) {

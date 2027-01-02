@@ -141,7 +141,9 @@ pub(crate) use encryption::replace_bucket_encryption;
 #[cfg(test)]
 mod guards;
 mod lifecycle;
-pub(crate) use lifecycle::{PreparedLifecycleConfiguration, replace_bucket_standard_lifecycle, validate_lifecycle_rule_status};
+pub(crate) use lifecycle::{
+    PreparedLifecycleConfiguration, replace_bucket_standard_lifecycle, set_lifecycle_item, validate_lifecycle_rule_status,
+};
 mod list_object_versions;
 pub(crate) mod list_objects;
 mod listing;
@@ -272,11 +274,13 @@ fn to_internal_error(err: impl Display) -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, format!("{err}"))
 }
 
-pub(crate) fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
+/// `updated_at` is the time the local write stored. A later one would let the item win on a peer over
+/// a change made there at the same moment, while the peer's item wins here: the values swap for good.
+pub(crate) fn sr_bucket_meta_item(bucket: String, item_type: &str, updated_at: time::OffsetDateTime) -> SRBucketMeta {
     SRBucketMeta {
         bucket,
         r#type: item_type.to_string(),
-        updated_at: Some(time::OffsetDateTime::now_utc()),
+        updated_at: Some(updated_at),
         api_version: Some(SITE_REPL_API_VERSION.to_string()),
         derived_rule_contract: true,
         ..Default::default()

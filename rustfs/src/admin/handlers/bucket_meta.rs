@@ -29,7 +29,8 @@ use crate::admin::storage_api::bucket::{
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::app::bucket_usecase::{
-    validate_object_lock_configuration_input, validate_versioning_configuration_shape, versioning_configuration_excludes_keys,
+    set_lifecycle_item, validate_object_lock_configuration_input, validate_versioning_configuration_shape,
+    versioning_configuration_excludes_keys,
 };
 use crate::error::ApiError;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
@@ -668,6 +669,7 @@ impl Operation for ImportBucketMetadata {
         };
 
         let update_at = OffsetDateTime::now_utc();
+        let mut imported = HashMap::<String, BTreeSet<String>>::new();
 
         // Second pass: process file contents
         for (file_path, content) in file_contents {
@@ -768,6 +770,10 @@ impl Operation for ImportBucketMetadata {
 
                 _ => {}
             }
+            imported
+                .entry(bucket_name.to_string())
+                .or_default()
+                .insert(conf_name.to_string());
         }
 
         for (bucket_name, metadata) in &bucket_metadatas {
@@ -775,10 +781,9 @@ impl Operation for ImportBucketMetadata {
                 .get(bucket_name)
                 .ok_or_else(|| s3_error!(InternalError, "missing import settings"))?;
             for (config_file, mut data) in imported_configs_to_persist(metadata) {
-                // Never replay an omitted lock or versioning file from the earlier disk snapshot.
-                if (config_file == OBJECT_LOCK_CONFIG && !protection.object_lock)
-                    || (config_file == BUCKET_VERSIONING_CONFIG && protection.versioning.is_none())
-                {
+                // The snapshot also holds the settings that were not imported. Writing them again could undo a change made
+                // here since, and would win over a newer one on another site.
+                if !imported.get(bucket_name).is_some_and(|files| files.contains(config_file)) {
                     continue;
                 }
                 let site_replication_item = prepare_imported_config(bucket_name, metadata, config_file, &mut data)?;
@@ -787,6 +792,7 @@ impl Operation for ImportBucketMetadata {
                 } else {
                     None
                 };
+                let mut lifecycle = None;
                 let persist_result = if matches!(config_file, OBJECT_LOCK_CONFIG | BUCKET_VERSIONING_CONFIG) {
                     // Recheck the companion on disk inside the same incarnation fence as this write.
                     let guard = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(
@@ -805,6 +811,21 @@ impl Operation for ImportBucketMetadata {
                     }
                     drop(current);
                     metadata_sys::update_under_transaction_lock(&guard, bucket_name, config_file, data).await
+                } else if config_file == BUCKET_LIFECYCLE_CONFIG {
+                    // The expiry rules are edited now, whatever time they have in the archive.
+                    let config = deserialize::<PersistedLifecycleConfiguration>(&data)
+                        .map_err(|e| s3_error!(InternalError, "failed to decode imported bucket lifecycle: {e}"))?;
+                    metadata_sys::update_lifecycle_config(
+                        bucket_name,
+                        config,
+                        Some(metadata.bucket_incarnation_id),
+                        OffsetDateTime::now_utc(),
+                    )
+                    .await
+                    .map(|(stored, written_at)| {
+                        lifecycle = Some(stored);
+                        written_at
+                    })
                 } else if config_file == BUCKET_QUOTA_CONFIG_FILE {
                     let quota: BucketQuota =
                         serde_json::from_slice(&data).map_err(|e| s3_error!(InvalidRequest, "invalid bucket quota: {e}"))?;
@@ -819,25 +840,30 @@ impl Operation for ImportBucketMetadata {
                 } else {
                     metadata_sys::update_if_incarnation(bucket_name, config_file, data, metadata.bucket_incarnation_id).await
                 };
-                if let Err(e) = persist_result {
-                    warn!(
-                        event = EVENT_ADMIN_BUCKET_META_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_BUCKET_META,
-                        action = "import_bucket_metadata",
-                        result = "config_persist_failed",
-                        bucket = %bucket_name,
-                        config_name = %config_file,
-                        error = %e,
-                        "admin bucket meta state"
-                    );
-                    return Err(s3_error!(
-                        InternalError,
-                        "failed to persist imported bucket metadata for {bucket_name}/{config_file}: {e}"
-                    ));
-                }
+                let written_at = match persist_result {
+                    Ok(written_at) => written_at,
+                    Err(e) => {
+                        warn!(
+                            event = EVENT_ADMIN_BUCKET_META_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_BUCKET_META,
+                            action = "import_bucket_metadata",
+                            result = "config_persist_failed",
+                            bucket = %bucket_name,
+                            config_name = %config_file,
+                            error = %e,
+                            "admin bucket meta state"
+                        );
+                        return Err(s3_error!(
+                            InternalError,
+                            "failed to persist imported bucket metadata for {bucket_name}/{config_file}: {e}"
+                        ));
+                    }
+                };
                 drop(targets_guard);
                 if let Some(item) = site_replication_item
+                    .map(|item| stamp_imported_item(item, written_at, lifecycle.as_ref()))
+                    .transpose()?
                     && let Err(err) = site_replication_bucket_meta_hook(item).await
                 {
                     warn!(
@@ -1205,10 +1231,7 @@ pub(super) fn prepare_imported_config(
             }
             item.policy = Some(policy);
         }
-        BUCKET_LIFECYCLE_CONFIG => {
-            set_imported_config_string(&mut item.expiry_lc_config, config_file, data)?;
-            item.expiry_updated_at = item.updated_at;
-        }
+        BUCKET_LIFECYCLE_CONFIG => set_imported_config_string(&mut item.expiry_lc_config, config_file, data)?,
         BUCKET_SSECONFIG => set_imported_config_string(&mut item.sse_config, config_file, data)?,
         BUCKET_TAGGING_CONFIG => set_imported_config_string(&mut item.tags, config_file, data)?,
         BUCKET_QUOTA_CONFIG_FILE => {
@@ -1234,6 +1257,21 @@ fn site_replication_bucket_meta_item(bucket_name: &str, item_type: &str, updated
         api_version: Some(SITE_REPL_API_VERSION.to_string()),
         ..Default::default()
     }
+}
+
+/// The peers must see the time stored here. A long import writes a config well after its start, and an older time would
+/// lose there against a change that this write has replaced here. `lifecycle` is the lifecycle configuration as it is stored
+/// here, if the item is about it.
+pub(super) fn stamp_imported_item(
+    mut item: SRBucketMeta,
+    written_at: OffsetDateTime,
+    lifecycle: Option<&PersistedLifecycleConfiguration>,
+) -> S3Result<SRBucketMeta> {
+    item.updated_at = Some(written_at);
+    if let Some(stored) = lifecycle {
+        set_lifecycle_item(&mut item, stored)?;
+    }
+    Ok(item)
 }
 
 fn set_imported_config_string(target: &mut Option<String>, config_file: &str, data: &[u8]) -> S3Result<()> {
@@ -1801,7 +1839,8 @@ mod import_persist_tests {
                 .any(|item| item.r#type == "version-config" && item.versioning.is_some())
         );
         assert!(items.iter().any(|item| {
-            item.r#type == "lc-config" && item.expiry_lc_config.is_some() && item.expiry_updated_at == Some(updated_at)
+            // The time of the expiry rules is known when they are stored.
+            item.r#type == "lc-config" && item.expiry_lc_config.is_some() && item.expiry_updated_at.is_none()
         }));
         assert!(items.iter().any(|item| item.r#type == "quota-config" && item.quota.is_some()));
     }
@@ -1897,6 +1936,22 @@ mod backup_zip_compatibility_tests {
             (BUCKET_VERSIONING_CONFIG, VERSIONING_XML),
             (BUCKET_REPLICATION_CONFIG, OLD_REPLICATION_XML),
         ]
+    }
+
+    /// An import is an edit of the expiry rules, and sites order these by the time in the document. So the document is the one
+    /// of the archive except for that time.
+    fn assert_imported_lifecycle(metadata: &BucketMetadata, payload: &[u8]) {
+        let mut stored: PersistedLifecycleConfiguration = deserialize(&metadata.lifecycle_config_xml).expect("stored lifecycle");
+        let mut archived: PersistedLifecycleConfiguration = deserialize(payload).expect("archived lifecycle");
+        assert_eq!(expiry_time(&stored), metadata.lifecycle_config_updated_at);
+        stored.expiry_updated_at = None;
+        archived.expiry_updated_at = None;
+        assert_eq!(stored, archived);
+    }
+
+    fn expiry_time(config: &PersistedLifecycleConfiguration) -> OffsetDateTime {
+        let at = config.expiry_updated_at.as_deref().expect("time of the expiry rules");
+        OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).expect("valid time")
     }
 
     fn persisted_xml<'a>(metadata: &'a BucketMetadata, config_file: &str) -> &'a [u8] {
@@ -2527,6 +2582,10 @@ mod backup_zip_compatibility_tests {
             .await
             .expect("old archive must persist bucket metadata");
         for (config_file, payload) in fixtures {
+            if config_file == BUCKET_LIFECYCLE_CONFIG {
+                assert_imported_lifecycle(&imported, payload);
+                continue;
+            }
             assert_eq!(persisted_xml(&imported, config_file), payload, "g-zip-001 changed {config_file} bytes");
         }
         import_archive(zip_with_entries(BUCKET, &[(BUCKET_REPLICATION_CONFIG, b"not xml")])).await;
@@ -2587,7 +2646,8 @@ mod backup_zip_compatibility_tests {
         assert_eq!(status, StatusCode::OK);
         let exported_archive = body.collect().await.expect("read exported archive body").to_bytes().to_vec();
         let mut archive = ZipArchive::new(Cursor::new(&exported_archive)).expect("open exported archive");
-        for (config_file, payload) in persisted_xml_fixtures() {
+        for (config_file, _) in persisted_xml_fixtures() {
+            let payload = persisted_xml(&imported, config_file);
             let mut exported_payload = Vec::new();
             archive
                 .by_name(&format!("{BUCKET}/{config_file}"))
@@ -2606,6 +2666,10 @@ mod backup_zip_compatibility_tests {
             .await
             .expect("new archive must persist through old import");
         for (config_file, payload) in persisted_xml_fixtures() {
+            if config_file == BUCKET_LIFECYCLE_CONFIG {
+                assert_imported_lifecycle(&restored, payload);
+                continue;
+            }
             assert_eq!(
                 persisted_xml(&restored, config_file),
                 payload,
@@ -2749,6 +2813,88 @@ mod backup_zip_compatibility_tests {
             SUSPENDED_VERSIONING_XML,
             "the accepted empty bucket selector must apply the archive"
         );
+    }
+
+    /// The stored expiry rules came from a site whose clock is ahead, and the archive carries an old time. What the import
+    /// stores and sends is later than both, or that site keeps its rules.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn imported_expiry_rules_are_later_than_the_ones_that_they_replace() {
+        use crate::site_replication::hooks::BUCKET_META_HOOK_CALLS;
+
+        let (_temp, _env) = setup_backup_test_bucket().await;
+        let rules_of = |at: OffsetDateTime| {
+            let mut config: PersistedLifecycleConfiguration = deserialize(LIFECYCLE_XML).expect("rules");
+            config.expiry_updated_at = Some(at.format(&time::format_description::well_known::Rfc3339).expect("time"));
+            serialize(&config).expect("rules")
+        };
+        let now = OffsetDateTime::now_utc();
+        let ahead = now + time::Duration::minutes(5);
+        metadata_sys::update(BUCKET, BUCKET_LIFECYCLE_CONFIG, rules_of(ahead))
+            .await
+            .expect("rules of the site whose clock is ahead");
+
+        let archived = rules_of(now - time::Duration::days(30));
+        let calls = BUCKET_META_HOOK_CALLS
+            .scope(std::cell::RefCell::default(), async {
+                import_archive(zip_with_entries(BUCKET, &[(BUCKET_LIFECYCLE_CONFIG, archived.as_slice())])).await;
+                BUCKET_META_HOOK_CALLS.with(std::cell::RefCell::take)
+            })
+            .await;
+
+        let metadata = metadata_sys::get_config_from_disk(BUCKET)
+            .await
+            .expect("read after the import");
+        assert_imported_lifecycle(&metadata, LIFECYCLE_XML);
+        let stored: PersistedLifecycleConfiguration = deserialize(&metadata.lifecycle_config_xml).expect("stored rules");
+        assert!(expiry_time(&stored) > ahead);
+        let [call] = calls.as_slice() else { panic!("expected one item for the other sites") };
+        assert_eq!(call.item.expiry_updated_at, Some(expiry_time(&stored)));
+        let sent = call.item.expiry_lc_config.as_deref().expect("sent rules");
+        assert_eq!(sent.as_bytes(), metadata.lifecycle_config_xml);
+    }
+
+    /// The other settings can have changed here or on another site since they were read. An import that writes them again
+    /// makes the old values the newest ones, and the peers take them.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_import_writes_only_the_settings_that_it_contains() {
+        let (_temp, _env) = setup_backup_test_bucket().await;
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{BUCKET}/*"]}}]}}"#
+        );
+        for (config_file, stored) in [
+            (BUCKET_POLICY_CONFIG, policy.as_bytes()),
+            (BUCKET_SSECONFIG, SSE_XML),
+            (BUCKET_TAGGING_CONFIG, b"<Tagging><TagSet></TagSet></Tagging>".as_slice()),
+        ] {
+            metadata_sys::update(BUCKET, config_file, stored.to_vec())
+                .await
+                .expect("setting before the import");
+        }
+        let before = metadata_sys::get_config_from_disk(BUCKET)
+            .await
+            .expect("read before the import");
+
+        // One of the settings in the archive is unreadable, and the stored one stays as it is too.
+        let archive = zip_with_entries(
+            BUCKET,
+            &[
+                (BUCKET_TAGGING_CONFIG, TAGGING_XML),
+                (BUCKET_SSECONFIG, b"unreadable".as_slice()),
+            ],
+        );
+        import_archive(archive).await;
+
+        let after = metadata_sys::get_config_from_disk(BUCKET)
+            .await
+            .expect("read after the import");
+        assert_eq!(after.tagging_config_xml, TAGGING_XML);
+        assert!(after.tagging_config_updated_at > before.tagging_config_updated_at);
+        assert_eq!(after.policy_config_json, before.policy_config_json);
+        assert_eq!(after.policy_config_updated_at, before.policy_config_updated_at);
+        assert_eq!(after.encryption_config_xml, before.encryption_config_xml);
+        assert_eq!(after.encryption_config_updated_at, before.encryption_config_updated_at);
     }
 }
 
