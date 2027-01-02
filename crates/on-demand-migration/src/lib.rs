@@ -51,7 +51,7 @@ mod test_http_fixture;
 
 pub use breaker::{
     BREAKER_FAILURE_THRESHOLD, BREAKER_FAILURE_WINDOW, BREAKER_HALF_OPEN_MAX_PROBES, BREAKER_OPEN_DURATION, Breaker,
-    BreakerState, BreakerTransition, BreakerVerdict,
+    BreakerProbe, BreakerState, BreakerTransition, BreakerVerdict,
 };
 pub use config::{
     AzureSourceConfig, FilterConfig, GcsSourceConfig, HeadPolicy, ON_DEMAND_MIGRATION_CONFIG_VERSION, OnDemandMigrationConfig,

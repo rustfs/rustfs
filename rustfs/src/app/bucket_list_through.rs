@@ -34,9 +34,9 @@ use super::storage_api::bucket_usecase::s3_api::bucket::ListObjectsV2Params;
 use crate::app::object::shared::{odm_source_unavailable_error, odm_state_error_class};
 use crate::error::ApiError;
 use crate::on_demand_migration::{
-    BucketOdmState, ListEntryKey, ListPageError, ListThroughCursor, ListThroughMerger, ListThroughToken, ListThroughTokenError,
-    MergeSide, OnDemandMigrationSys, SOURCE_LIST_MAX_RATE_WAIT, SourceClient, SourceError, SourceErrorPolicy, SourceListPlan,
-    SourceListRequest, SourceObject, SourcePage, decode_continuation_token, source_list_plan,
+    BreakerProbe, BucketOdmState, ListEntryKey, ListPageError, ListThroughCursor, ListThroughMerger, ListThroughToken,
+    ListThroughTokenError, MergeSide, OnDemandMigrationSys, SOURCE_LIST_MAX_RATE_WAIT, SourceClient, SourceError,
+    SourceErrorPolicy, SourceListPlan, SourceListRequest, SourceObject, SourcePage, decode_continuation_token, source_list_plan,
 };
 use futures::StreamExt;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
@@ -218,6 +218,7 @@ pub(crate) async fn merged_list_objects_v2(
         source_list_plan(&params.prefix, state.config().filter.prefix.as_deref(), params.delimiter.as_deref())
     });
     let mut client: Option<Arc<SourceClient>> = None;
+    let mut probe: Option<BreakerProbe> = None;
     match (state, &plan) {
         // A disabled or excluded source is not a degradation. The merger
         // retains its unconsumed source cursor for a later enabled request.
@@ -225,8 +226,15 @@ pub(crate) async fn merged_list_objects_v2(
         (Some(state), _) => {
             let policy = &state.config().policy;
             match state.client() {
-                Ok(ready) if state.breaker().allow_request() => client = Some(Arc::clone(ready)),
-                Ok(_) => degrade_or_fail(&mut merger, &mut degraded, policy.source_error, "breaker_open")?,
+                Ok(ready) => {
+                    let admitted = state.breaker().allow_request();
+                    if admitted.is_granted() {
+                        client = Some(Arc::clone(ready));
+                        probe = Some(admitted);
+                    } else {
+                        degrade_or_fail(&mut merger, &mut degraded, policy.source_error, "breaker_open")?;
+                    }
+                }
                 Err(error) => degrade_or_fail(&mut merger, &mut degraded, policy.source_error, odm_state_error_class(error))?,
             }
         }
@@ -251,7 +259,8 @@ pub(crate) async fn merged_list_objects_v2(
                 let state = state.expect("the source side is disabled without bucket state");
                 let policy = &state.config().policy;
                 let client = client.as_ref().expect("the source side is disabled without a client");
-                match fetch_source_page(state, client, bucket, params, &plan, fetch.token.as_deref()).await {
+                let probe = probe.take();
+                match fetch_source_page(state, client, bucket, params, &plan, fetch.token.as_deref(), probe).await {
                     Ok(page) => page,
                     Err(class) => {
                         degrade_or_fail(&mut merger, &mut degraded, policy.source_error, class)?;
@@ -359,7 +368,8 @@ type SourceFetch = (Vec<SideEntry>, bool, Option<String>);
 
 /// One source listing, rate-limited per bucket. The error is the class label
 /// for the caller's `source_error` decision; the source's own message is never
-/// surfaced.
+/// surfaced. `probe` is the breaker admission for this request's first source
+/// fetch; dropping it before the call is scored releases a half-open slot.
 async fn fetch_source_page(
     state: &Arc<BucketOdmState>,
     client: &SourceClient,
@@ -367,6 +377,7 @@ async fn fetch_source_page(
     params: &ListObjectsV2Params,
     plan: &SourceListPlan,
     token: Option<&str>,
+    probe: Option<BreakerProbe>,
 ) -> Result<SourceFetch, &'static str> {
     let Some(wait) = state.list_rate_limiter().reserve(SOURCE_LIST_MAX_RATE_WAIT) else {
         return Err("rate_limited");
@@ -400,10 +411,11 @@ async fn fetch_source_page(
     let started = Instant::now();
     let result = client.list_page(&request).await;
     // A 404 on a listing is the bucket, not a key: keep it out of the negative
-    // cache but let the breaker see everything else (same rule as the backfill).
+    // cache and unscored, releasing only a held half-open probe slot (same
+    // rule as the backfill).
     match &result {
-        Err(SourceError::NotFound) => {}
-        other => state.observe_source(started.elapsed(), "", other.as_ref().err()),
+        Err(SourceError::NotFound) => state.observe_listing_not_found(probe),
+        other => state.observe_source_with_probe(probe, started.elapsed(), "", other.as_ref().err()),
     }
     let page = result.map_err(|err| err.class_label())?;
 

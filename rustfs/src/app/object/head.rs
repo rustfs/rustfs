@@ -28,7 +28,8 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::headers::AMZ_RESTORE;
 
 use crate::on_demand_migration::{
-    BucketOdmState, HeadPolicy, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, SourceClient, SourceError, SourceHead,
+    BreakerProbe, BucketOdmState, HeadPolicy, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, SourceClient, SourceError,
+    SourceHead,
 };
 
 fn err_meta(message: &'static str) -> S3Error {
@@ -195,10 +196,12 @@ pub(super) enum OdmHeadVerdict {
     Ignore,
     /// Answer with this error without touching the source.
     Fail(S3Error),
-    /// Consult the source through `client`.
+    /// Consult the source through `client`; `probe` is the breaker admission
+    /// for this request and releases its half-open slot if dropped.
     Consult {
         state: Arc<BucketOdmState>,
         client: Arc<SourceClient>,
+        probe: BreakerProbe,
     },
 }
 
@@ -216,7 +219,7 @@ pub(super) fn odm_head_verdict(lookup: OdmLookup, miss: OdmLocalMiss) -> OdmHead
         stats.record_request(OdmOp::Head, OdmOutcome::SourceError);
         OdmHeadVerdict::Fail(odm_source_error_response(policy, odm_state_error_class(error)))
     };
-    match &lookup {
+    match lookup {
         OdmLookup::NegativeCached { .. } => {
             stats.record_request(OdmOp::Head, OdmOutcome::NegativeCached);
             OdmHeadVerdict::Fail(S3Error::new(S3ErrorCode::NoSuchKey))
@@ -225,8 +228,8 @@ pub(super) fn odm_head_verdict(lookup: OdmLookup, miss: OdmLocalMiss) -> OdmHead
             stats.record_request(OdmOp::Head, OdmOutcome::BreakerOpen);
             OdmHeadVerdict::Fail(S3Error::new(S3ErrorCode::NoSuchKey))
         }
-        OdmLookup::Unavailable { error, .. } => unavailable(error),
-        OdmLookup::Ready { .. } => {
+        OdmLookup::Unavailable { error, .. } => unavailable(&error),
+        OdmLookup::Ready { probe, .. } => {
             if policy.head == HeadPolicy::LocalOnly {
                 stats.record_request(OdmOp::Head, OdmOutcome::Filtered);
                 return OdmHeadVerdict::Fail(S3Error::new(S3ErrorCode::NoSuchKey));
@@ -235,6 +238,7 @@ pub(super) fn odm_head_verdict(lookup: OdmLookup, miss: OdmLocalMiss) -> OdmHead
                 Ok(client) => OdmHeadVerdict::Consult {
                     client: Arc::clone(client),
                     state: Arc::clone(&state),
+                    probe,
                 },
                 Err(error) => unavailable(error),
             }
@@ -274,16 +278,18 @@ pub(super) fn odm_head_output(head: SourceHead) -> S3Result<HeadObjectOutputFact
 }
 
 /// One source HEAD: latency, breaker and negative cache go through
-/// `observe_source`; the outcome counter and the client-facing error follow
-/// the bucket's `source_error` policy. Nothing is written locally.
-pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
+/// `observe_source_with_probe`; the outcome counter and the client-facing
+/// error follow the bucket's `source_error` policy. Nothing is written
+/// locally. `probe` is the breaker admission from the lookup when present.
+pub(super) async fn odm_head_from_source_with_probe<S: OdmHeadSource>(
     state: &BucketOdmState,
     source: &S,
     key: &str,
+    probe: Option<BreakerProbe>,
 ) -> S3Result<HeadObjectOutputFacts> {
     let started = Instant::now();
     let result = source.head_object(key).await;
-    state.observe_source(started.elapsed(), key, result.as_ref().err());
+    state.observe_source_with_probe(probe, started.elapsed(), key, result.as_ref().err());
     let stats = state.stats();
     match result {
         Ok(head) => {
@@ -303,6 +309,15 @@ pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
             Err(odm_source_error_response(&state.config().policy, err.class_label()))
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
+    state: &BucketOdmState,
+    source: &S,
+    key: &str,
+) -> S3Result<HeadObjectOutputFacts> {
+    odm_head_from_source_with_probe(state, source, key, None).await
 }
 
 impl DefaultObjectUsecase {
@@ -352,7 +367,9 @@ impl DefaultObjectUsecase {
             match odm_head_verdict(lookup, miss) {
                 OdmHeadVerdict::Ignore => None,
                 OdmHeadVerdict::Fail(err) => Some(Err(err)),
-                OdmHeadVerdict::Consult { state, client } => Some(odm_head_from_source(&state, client.as_ref(), key).await),
+                OdmHeadVerdict::Consult { state, client, probe } => {
+                    Some(odm_head_from_source_with_probe(&state, client.as_ref(), key, Some(probe)).await)
+                }
             }
         }
         .boxed()
@@ -1063,8 +1080,8 @@ mod tests {
     use super::*;
     use crate::app::test_seams::{head_envelope, head_object_gateway, head_object_input};
     use crate::on_demand_migration::{
-        BREAKER_FAILURE_THRESHOLD, BreakerState, FilterConfig, OdmStateError, OnDemandMigrationConfig, PathStyle, PolicyConfig,
-        Provider, SourceConfig, SourceCredentials, SourceErrorPolicy, TlsConfig,
+        BREAKER_FAILURE_THRESHOLD, BREAKER_OPEN_DURATION, BreakerState, FilterConfig, OdmStateError, OnDemandMigrationConfig,
+        PathStyle, PolicyConfig, Provider, SourceConfig, SourceCredentials, SourceErrorPolicy, TlsConfig,
     };
     use http::HeaderMap;
     use rustfs_gateway_types::RangeSpec;
@@ -1512,6 +1529,69 @@ mod tests {
             odm_head_verdict(lookup, OdmLocalMiss::DeleteMarker),
             OdmHeadVerdict::Consult { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_half_open_head_admissions_release_the_probe_slot() {
+        let sys = odm_sys("b", PolicyConfig::default()).await;
+        let state = sys.state("b").expect("configured");
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            let _ = state.breaker().record_failure();
+        }
+        assert_eq!(state.breaker().state(), BreakerState::Open);
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+
+        let lookup = sys.resolve("b", "k").expect("configured");
+        assert!(matches!(odm_head_verdict(lookup, OdmLocalMiss::DeleteMarker), OdmHeadVerdict::Ignore));
+        let lookup = sys.resolve("b", "k").expect("configured");
+        let consult = odm_head_verdict(lookup, OdmLocalMiss::NotFound);
+        assert!(matches!(consult, OdmHeadVerdict::Consult { .. }));
+        drop(consult);
+
+        let next = sys.resolve("b", "k").expect("configured");
+        match &next {
+            OdmLookup::Ready { state, probe } => {
+                assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+                assert!(probe.is_granted(), "dropped admissions must release the half-open slot");
+            }
+            other => panic!("expected Ready after dropped admissions, got {other:?}"),
+        }
+        drop(next);
+    }
+
+    struct FailingHeadSource;
+
+    impl OdmHeadSource for FailingHeadSource {
+        async fn head_object(&self, _key: &str) -> Result<SourceHead, SourceError> {
+            Err(SourceError::ServerError(503))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_head_probe_failure_reopens_the_breaker() {
+        let sys = odm_sys("b", PolicyConfig::default()).await;
+        let state = sys.state("b").expect("configured");
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            let _ = state.breaker().record_failure();
+        }
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+        let probe = match state.resolve_key("k") {
+            Some(OdmLookup::Ready { probe, .. }) => probe,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        assert!(
+            odm_head_from_source_with_probe(&state, &FailingHeadSource, "k", Some(probe))
+                .await
+                .is_err(),
+            "source failure must surface its policy error"
+        );
+        assert_eq!(
+            state.breaker().state(),
+            BreakerState::Open,
+            "the scored probe failure must re-open the half-open breaker"
+        );
     }
 
     #[tokio::test]

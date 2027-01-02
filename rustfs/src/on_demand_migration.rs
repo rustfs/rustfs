@@ -92,8 +92,8 @@ pub mod config {
 
 pub use rustfs_on_demand_migration::{
     ApplyOutcome, AzureSourceConfig, BREAKER_FAILURE_THRESHOLD, BREAKER_FAILURE_WINDOW, BREAKER_HALF_OPEN_MAX_PROBES,
-    BREAKER_OPEN_DURATION, Breaker, BreakerState, BreakerTransition, BreakerVerdict, BucketOdmState, EnqueueOutcome,
-    FetchRequest, FilterConfig, GLOBAL_ON_DEMAND_MIGRATION_SYS, GaugeGuard, GcsSourceConfig, HeadPolicy,
+    BREAKER_OPEN_DURATION, Breaker, BreakerProbe, BreakerState, BreakerTransition, BreakerVerdict, BucketOdmState,
+    EnqueueOutcome, FetchRequest, FilterConfig, GLOBAL_ON_DEMAND_MIGRATION_SYS, GaugeGuard, GcsSourceConfig, HeadPolicy,
     LIST_THROUGH_TOKEN_VERSION, LastSourceError, LatencyBucketSnapshot, ListEntryKey, ListPageError, ListThroughCursor,
     ListThroughMerger, ListThroughToken, ListThroughTokenError, LocalObject, MAX_LIST_FETCHES_PER_SIDE,
     MAX_LIST_NO_PROGRESS_PAGES, MAX_MULTIPART_PARTS, MergeOutcome, MergePick, MergeSide, NEGATIVE_CACHE_MAX_ENTRIES,
