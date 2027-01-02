@@ -370,6 +370,10 @@ async fn run_bucket_resync_startup_reconcile(
     ctx: CancellationToken,
     init_resync_after_reconcile: bool,
 ) -> StorageResult<()> {
+    if init_resync_after_reconcile && let Some(pool) = get_global_replication_pool() {
+        // A node without ready buckets also has to go on with the runs of nodes that stop later.
+        pool.init_resync(ctx.clone(), Vec::new()).await?;
+    }
     run_bucket_resync_startup_reconcile_with_retry(
         buckets,
         ctx,
@@ -735,5 +739,73 @@ mod tests {
         .expect_err("shutdown must cancel startup resync reconcile retry");
 
         assert!(matches!(err, StorageError::OperationCanceled));
+    }
+
+    /// A node can start before the first bucket is made. It has nothing to reconcile then, but it still has to go on with
+    /// a run whose node stops later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn server_startup_without_buckets_takes_over_later_runs() {
+        use crate::storage_api::startup::bucket_metadata::{
+            BUCKET_TARGETS_FILE, BucketTarget, BucketTargets, ResyncOpts, ResyncStatusType, update_bucket_metadata_config,
+        };
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("resync_takeover_startup")
+            .disk_count(1)
+            .build()
+            .await;
+        init_background_replication(env.ecstore.clone()).await;
+        temp_env::async_with_vars([("RUSTFS_REPL_RESYNC_POLL_MAX_MS", Some("50"))], async {
+            run_bucket_resync_startup_reconcile(Vec::new(), CancellationToken::new(), true)
+                .await
+                .expect("startup without buckets");
+        })
+        .await;
+
+        let bucket = "bucket-made-after-the-start";
+        let arn = "arn:rustfs:replication::remote:bucket-made-after-the-start";
+        env.make_bucket(bucket, true).await;
+        let targets = BucketTargets {
+            targets: vec![BucketTarget {
+                arn: arn.to_string(),
+                reset_id: "run".to_string(),
+                ..Default::default()
+            }],
+        };
+        let encoded = serde_json::to_vec(&targets).expect("encode targets");
+        update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, encoded)
+            .await
+            .expect("write the targets");
+        let pool = get_global_replication_pool().expect("replication pool");
+        // Admitted but never activated, as if its node had stopped.
+        pool.admit_bucket_resync(ResyncOpts {
+            bucket: bucket.to_string(),
+            arn: arn.to_string(),
+            resync_id: "run".to_string(),
+            resync_before: None,
+        })
+        .await
+        .expect("admit the run");
+
+        let status = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let saved = pool
+                    .read_durable_bucket_resync_status(bucket)
+                    .await
+                    .expect("read the saved run");
+                let status = saved.targets_map[arn].resync_status;
+                if status != ResyncStatusType::ResyncPending {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run should be taken over");
+        assert_eq!(
+            status,
+            ResyncStatusType::ResyncFailed,
+            "the bucket has no replication rule for the target"
+        );
     }
 }

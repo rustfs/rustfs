@@ -462,6 +462,13 @@ pub(crate) mod startup {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::{
+            metadata::BUCKET_TARGETS_FILE,
+            metadata_sys::update as update_bucket_metadata_config,
+            replication::{ResyncOpts, ResyncStatusType},
+            target::{BucketTarget, BucketTargets},
+        };
         pub(crate) use crate::storage::storage_api::{
             ECStore, Error, Result, get_global_replication_pool, init_background_replication, init_bucket_metadata_sys,
             reconcile_bucket_resync_target_intents_partial, try_migrate_bucket_metadata, try_migrate_iam_config,

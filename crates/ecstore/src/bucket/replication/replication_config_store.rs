@@ -14,7 +14,7 @@
 
 use super::replication_error_boundary::Result;
 use super::replication_storage_boundary::{
-    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard,
+    HTTPPreconditions, NamespaceLockFence, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard,
 };
 use crate::config::{com, storageclass};
 use std::sync::Arc;
@@ -88,6 +88,20 @@ impl ReplicationConfigStore {
     where
         S: ReplicationObjectIO,
     {
+        Self::save_conditional_fenced(api, file, data, http_preconditions, None).await
+    }
+
+    /// Like [`Self::save_conditional`], but storage does not commit the write once the lock behind `fence` is lost.
+    pub(crate) async fn save_conditional_fenced<S>(
+        api: Arc<S>,
+        file: &str,
+        data: Vec<u8>,
+        http_preconditions: HTTPPreconditions,
+        fence: Option<&NamespaceLockFence>,
+    ) -> Result<()>
+    where
+        S: ReplicationObjectIO,
+    {
         com::save_config_with_opts_quiet(
             api,
             file,
@@ -95,6 +109,7 @@ impl ReplicationConfigStore {
             &ObjectOptions {
                 max_parity: true,
                 http_preconditions: Some(http_preconditions),
+                namespace_lock_fence: fence.cloned(),
                 ..Default::default()
             },
         )

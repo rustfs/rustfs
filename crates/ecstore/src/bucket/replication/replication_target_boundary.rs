@@ -262,6 +262,18 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().get_remote_target_client_by_arn(bucket, arn).await
     }
 
+    /// The run last started for each target, as the loaded bucket metadata names it.
+    pub(crate) async fn targets_with_resync() -> HashMap<(String, String), String> {
+        let targets = BucketTargetSys::get().targets_map.clone();
+        let targets = targets.read().await;
+        targets
+            .iter()
+            .flat_map(|(bucket, targets)| targets.iter().map(move |target| (bucket, target)))
+            .filter(|(_, target)| !target.reset_id.is_empty())
+            .map(|(bucket, target)| ((bucket.clone(), target.arn.clone()), target.reset_id.clone()))
+            .collect()
+    }
+
     pub(crate) async fn target_is_offline(target_client: &Arc<TargetClient>) -> bool {
         BucketTargetSys::get().is_target_offline(target_client).await
     }
@@ -273,6 +285,20 @@ impl ReplicationTargetStore {
     #[cfg(test)]
     pub(crate) async fn register_test_target(target_client: &Arc<TargetClient>) {
         BucketTargetSys::get().register_test_client(target_client).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn record_resync_for_test(bucket: &str, arn: &str, resync_id: &str) {
+        let target = BucketTarget {
+            arn: arn.to_string(),
+            reset_id: resync_id.to_string(),
+            ..Default::default()
+        };
+        BucketTargetSys::get()
+            .targets_map
+            .write()
+            .await
+            .insert(bucket.to_string(), vec![target]);
     }
 
     #[cfg(test)]
