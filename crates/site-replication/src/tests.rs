@@ -2980,15 +2980,37 @@ fn a_full_retry_queue_keeps_owing_the_missed_buckets() {
     }
 }
 
+/// A plain delete is replayed when it carries its time. A forced one, or one an older version
+/// recorded, waits for an operator.
+#[test]
+fn only_a_fenced_plain_bucket_delete_is_replayed() {
+    let action = |path: &str| classify_site_replication_retry_event(&drain_event("remote", path, 1, None));
+    let deleted_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    assert_eq!(
+        action(&site_replication_delete_bucket_path("photos", false, deleted_at)),
+        Some(RetryDrainAction::BucketDeleteReplay {
+            bucket: "photos".to_string()
+        })
+    );
+    assert_eq!(action(&site_replication_delete_bucket_path("photos", true, deleted_at)), None);
+    assert_eq!(
+        action("/rustfs/admin/peer/v5/siteReplication/bucketOperations?bucket=photos&operation=delete-bucket"),
+        None
+    );
+}
+
 /// The metadata snapshot covers every bucket, so the peer must have caught up on the buckets first.
 #[test]
 fn bucket_metadata_is_replayed_after_the_buckets_themselves() {
+    let deleted_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
     let make = make_with_versioning_bucket_op_path("photos", None, false);
     let configure = bootstrap_bucket_op_path("photos", SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
+    let delete = site_replication_delete_bucket_path("old", false, deleted_at);
     let mut paths = [
         SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH,
         &configure,
         &make,
+        &delete,
         SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH,
     ];
     paths.sort_by_key(|path| retry_replay_order(&drain_event("remote", path, 1, None)));
@@ -2996,6 +3018,7 @@ fn bucket_metadata_is_replayed_after_the_buckets_themselves() {
         paths,
         [
             SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH,
+            &delete,
             &make,
             &configure,
             SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH,
@@ -4623,6 +4646,56 @@ fn merged_entries_owe_the_buckets_of_both() {
     assert_eq!(merged(vec![entry(&[], 1), entry(&["y"], 2)]), None);
 }
 
+/// A deletion is recorded before it is carried out, and a bucket of the same name can follow it.
+#[test]
+fn a_recorded_bucket_deletion_is_told_apart_from_a_later_bucket() {
+    let at = |seconds: i64| OffsetDateTime::from_unix_timestamp(1_800_000_000 + seconds).expect("time");
+    let path = |deleted_at: OffsetDateTime| {
+        let deleted_at = deleted_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("time");
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("bucket", "photos")
+            .append_pair("operation", "delete-bucket")
+            .append_pair("deletedAt", &deleted_at)
+            .finish();
+        format!("/rustfs/admin/peer/v5/siteReplication/bucketOperations?{query}")
+    };
+    let bucket = |created| BucketSummary {
+        name: "photos".to_string(),
+        created: Some(created),
+        object_locking: false,
+    };
+    assert!(bucket_was_created_after(&bucket(at(20)), &path(at(10))));
+    assert!(!bucket_was_created_after(&bucket(at(5)), &path(at(10))), "it was never deleted here");
+}
+
+/// The peer keeps the old bucket under the new one, with settings that the new one never had.
+#[test]
+fn a_bucket_that_replaces_a_deleted_one_takes_none_of_its_settings() {
+    let created = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+    let item = |bucket: &str, item_type: &str| SRBucketMeta {
+        bucket: bucket.to_string(),
+        r#type: item_type.to_string(),
+        ..Default::default()
+    };
+    let plan = SiteReplicationBootstrapPlan {
+        bucket_items: vec![item("photos", "tags"), item("other", "policy")],
+        ..Default::default()
+    };
+    let absent = |replicate_ilm_expiry| {
+        let items = absent_bucket_config_items(&plan, "photos", created, replicate_ilm_expiry);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.bucket == "photos" && item.updated_at == Some(created))
+        );
+        items.into_iter().map(|item| item.r#type).collect::<Vec<_>>()
+    };
+    assert_eq!(absent(false), ["policy", "sse-config", "quota-config", "cors-config"]);
+    assert_eq!(absent(true).last().map(String::as_str), Some("lc-config"));
+}
+
 /// The settings of such a bucket are missing in the plan and must not look removed.
 #[test]
 fn a_plan_names_the_buckets_that_could_not_be_read() {
@@ -4640,6 +4713,61 @@ fn a_plan_names_the_buckets_that_could_not_be_read() {
     };
     let plan = site_replication_bootstrap_plan(&info, &Default::default()).expect("plan");
     assert_eq!(plan.unreadable_buckets.into_iter().collect::<Vec<_>>(), ["unreadable"]);
+}
+
+/// Entries of a deletion cannot be evicted. A bucket that is made and deleted again and again while a peer is away must
+/// not fill the queue.
+#[test]
+fn a_later_bucket_deletion_covers_the_earlier_ones() {
+    let peer = |id: &str| PeerInfo {
+        deployment_id: id.to_string(),
+        endpoint: format!("https://{id}.example"),
+        ..Default::default()
+    };
+    let at = |minute: u8| OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(minute.into());
+    let path = |bucket: &str, force, minute| site_replication_delete_bucket_path(bucket, force, at(minute));
+    let event = |id: &str, path: String| SiteReplicationRetryEvent {
+        id: format!("{id}-{path}"),
+        peer_deployment_id: id.to_string(),
+        path,
+        ..Default::default()
+    };
+    let without_time = path("tmp", false, 1).split("&deletedAt").next().expect("path").to_string();
+    let kept = [
+        event("b", path("tmp", false, 5)),
+        event("b", path("tmp", false, 7)),
+        event("b", path("tmp", true, 1)),
+        event("b", path("tmp2", false, 1)),
+        event("c", path("tmp", false, 1)),
+    ];
+    let mut state = SiteReplicationState {
+        retry_queue: [event("b", path("tmp", false, 1)), event("b", without_time)]
+            .into_iter()
+            .chain(kept.clone())
+            .collect(),
+        ..Default::default()
+    };
+    assert!(drop_covered_bucket_deletions(&mut state, &path("tmp", false, 5), &[peer("b")]));
+    assert_eq!(
+        state.retry_queue.iter().map(|event| &event.id).collect::<Vec<_>>(),
+        kept.iter().map(|event| &event.id).collect::<Vec<_>>()
+    );
+    assert!(!drop_covered_bucket_deletions(&mut state, &path("tmp", false, 5), &[peer("b")]));
+}
+
+/// A peer of an older version ignores the time of the deletion and would delete a newer bucket.
+#[test]
+fn a_replayed_bucket_deletion_is_refused_by_a_peer_that_ignores_its_time() {
+    let recorded = "/rustfs/admin/peer/v5/siteReplication/bucketOperations?bucket=delete-bucket&operation=delete-bucket&deletedAt=2026-12-27T00%3A00%3A00Z";
+    let replayed = replayed_bucket_delete_path(recorded, None);
+    assert_eq!(
+        retry_bucket_operation(&replayed).as_deref(),
+        Some(SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE)
+    );
+    assert_eq!(retry_bucket_name(&replayed).as_deref(), Some("delete-bucket"));
+    assert!(replayed.contains("&deletedAt=2026"));
+    let recreated = replayed_bucket_delete_path(recorded, Some(OffsetDateTime::UNIX_EPOCH));
+    assert_eq!(recreated, format!("{replayed}&recreatedAt=1970-01-01T00%3A00%3A00Z"));
 }
 
 #[test]
@@ -5298,25 +5426,26 @@ async fn a_bucket_deletion_names_its_sender_on_the_wire_only() {
             .expect("first delivery");
 
         let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &target).await.expect("transport");
-        for path in [&recorded, &make] {
+        let replayed = replayed_bucket_delete_path(&recorded, None);
+        for path in [&replayed, &make] {
             let body = serde_json::json!({});
             let sent = send_retry_request_if_peer_current(&TEST_HOST, &target, &transport, path, "access", "secret", body).await;
             assert!(sent.expect("replay"), "the peer is a member");
         }
-        recorded
+        (recorded, replayed)
     };
     let loopback = [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))];
     let config = RetryConfig {
         deployment_id: Some(local.deployment_id.clone()),
         ..retry_config(&target, &endpoint, 1)
     };
-    let recorded = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, deliver)).await;
+    let (recorded, replayed) = RETRY_CONFIG.scope(config, temp_env::async_with_vars(loopback, deliver)).await;
 
     assert!(!recorded.contains("origin="), "{recorded}");
-    let deletion = format!("PUT {recorded}&origin={} HTTP/1.1", local.deployment_id);
+    let deletion = |path: &str| format!("PUT {path}&origin={} HTTP/1.1", local.deployment_id);
     assert_eq!(
         *requests.lock().expect("recorded requests"),
-        [deletion.clone(), deletion, format!("PUT {make} HTTP/1.1")]
+        [deletion(&recorded), deletion(&replayed), format!("PUT {make} HTTP/1.1")]
     );
 }
 

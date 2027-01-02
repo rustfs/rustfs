@@ -1610,6 +1610,39 @@ impl BucketMetadata {
         default_if_unset(&mut self.engine_config_updated_at);
     }
 
+    /// Whether the bucket holds a setting that somebody made after `since`. Versioning, replication and bucket targets do not
+    /// count, because site replication itself writes them. Neither does Object Lock without a rule: replaying the creation of a
+    /// locked bucket writes it.
+    pub fn has_settings_since(&self, since: OffsetDateTime) -> bool {
+        let object_lock_rule: &[u8] = match &self.object_lock_config {
+            Some(config) if config.rule.is_none() => &[],
+            _ => &self.object_lock_config_xml,
+        };
+        [
+            (self.policy_config_json.as_slice(), self.policy_config_updated_at),
+            (&self.tagging_config_xml, self.tagging_config_updated_at),
+            (&self.encryption_config_xml, self.encryption_config_updated_at),
+            (&self.quota_config_json, self.quota_config_updated_at),
+            (&self.cors_config_xml, self.cors_config_updated_at),
+            (&self.lifecycle_config_xml, self.lifecycle_config_updated_at),
+            (object_lock_rule, self.object_lock_config_updated_at),
+            (&self.public_access_block_config_xml, self.public_access_block_config_updated_at),
+            (&self.notification_config_xml, self.notification_config_updated_at),
+            (&self.logging_config_xml, self.logging_config_updated_at),
+            (&self.website_config_xml, self.website_config_updated_at),
+            (&self.bucket_acl_config_json, self.bucket_acl_config_updated_at),
+            (&self.accelerate_config_xml, self.accelerate_config_updated_at),
+            (&self.request_payment_config_xml, self.request_payment_config_updated_at),
+            (&self.table_bucket_config_json, self.table_bucket_config_updated_at),
+            (&self.durability_config_json, self.durability_config_updated_at),
+            (&self.on_demand_migration_config_json, self.on_demand_migration_config_updated_at),
+            (&self.etag_config_json, self.etag_config_updated_at),
+            (&self.engine_config_json, self.engine_config_updated_at),
+        ]
+        .into_iter()
+        .any(|(config, updated_at)| !config.is_empty() && updated_at > since)
+    }
+
     /// Replace one config payload and stamp its `*_config_updated_at` with the
     /// local clock. This is the entry for edits that originate here: the
     /// local write time is the edit's source time.

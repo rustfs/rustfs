@@ -46,6 +46,49 @@ pub enum ManagedBucketRetirementOutcome {
     Completed,
 }
 
+/// What a peer that has deleted its own bucket knows about the one to delete here.
+struct ReplicatedBucketDeletion {
+    /// A bucket of this name that was created later is another one.
+    deleted_at: OffsetDateTime,
+    /// The deletion must not lose a setting that was made after this time.
+    settings_since: Option<OffsetDateTime>,
+}
+
+impl ReplicatedBucketDeletion {
+    /// Whether the bucket with `metadata` is the one that the deletion is about. `persisted` tells whether the metadata
+    /// was read or made up.
+    fn applies_to(&self, bucket: &str, metadata: &BucketMetadata, persisted: bool) -> Result<bool> {
+        if !persisted {
+            return Err(unknown_bucket_generation());
+        }
+        // Metadata that an early version made up for an existing bucket has the epoch here, and nothing corrects it later.
+        // Every creation records its time, so such a bucket is older than the deletion.
+        if metadata.created > self.deleted_at {
+            return Ok(false);
+        }
+        if self.settings_since.is_some_and(|since| metadata.has_settings_since(since)) {
+            return Err(StorageError::BucketNotEmptyWithDetails {
+                bucket: bucket.to_owned(),
+                details: "the bucket was given settings after the deletion".to_owned(),
+            });
+        }
+        Ok(true)
+    }
+}
+
+/// Not a "not found": the peer would take the bucket for deleted then.
+fn unknown_bucket_generation() -> Error {
+    Error::other("the bucket metadata does not tell whether this is the bucket that the peer has deleted")
+}
+
+/// How a bucket deletion ended that did not fail.
+enum BucketDeletionOutcome {
+    /// Carries the final notification metadata of the bucket if that was asked for.
+    Deleted(Option<Arc<BucketMetadata>>),
+    /// The name belongs to a later bucket, which stays.
+    Superseded,
+}
+
 struct ManagedBucketDeleteState {
     store: Arc<ECStore>,
     metadata: metadata_sys::BucketMetadataSys,
@@ -3351,9 +3394,55 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         diagnostic_budget: BucketDeleteDiagnosticBudget,
     ) -> Result<()> {
-        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false, false)
+        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false, false, None)
             .await
             .map(|_| ())
+    }
+
+    /// Deletes `bucket` for a peer that has deleted its own at `deleted_at`. If a bucket of this name was created later,
+    /// it is another one: it stays, and the answer is `false`. With `settings_since`, a bucket that was given a setting
+    /// after that time is refused as not empty.
+    ///
+    /// This is decided on the persisted metadata under the locks of the deletion, so neither a bucket that is created
+    /// again meanwhile nor an outdated cache on this node can lead to the loss of the wrong one. The deletion is not
+    /// passed to other nodes with a condition: a node of an older version would ignore it.
+    ///
+    /// # Errors
+    /// Returns the same deletion failures as `delete_bucket`. An existing bucket whose metadata is missing or cannot be
+    /// read is an error as well.
+    pub fn delete_replicated_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        force: bool,
+        deleted_at: OffsetDateTime,
+        settings_since: Option<OffsetDateTime>,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let opts = DeleteBucketOptions {
+                force,
+                srdelete_op: if force {
+                    SRBucketDeleteOp::Purge
+                } else {
+                    SRBucketDeleteOp::MarkDelete
+                },
+                ..Default::default()
+            };
+            let deletion = ReplicatedBucketDeletion {
+                deleted_at,
+                settings_since,
+            };
+            let outcome = self
+                .delete_bucket_capturing_notification(
+                    bucket,
+                    &opts,
+                    BucketDeleteDiagnosticBudget::new(),
+                    false,
+                    false,
+                    Some(&deletion),
+                )
+                .await?;
+            Ok(matches!(outcome, BucketDeletionOutcome::Deleted(_)))
+        })
     }
 
     /// Deletes a bucket and captures its final notification metadata under the
@@ -3401,8 +3490,13 @@ impl ECStore {
                 BucketDeleteDiagnosticBudget::new(),
                 true,
                 publication_lock_held,
+                None,
             )
             .await
+            .map(|outcome| match outcome {
+                BucketDeletionOutcome::Deleted(notification) => notification,
+                BucketDeletionOutcome::Superseded => None,
+            })
         })
     }
 
@@ -3413,7 +3507,8 @@ impl ECStore {
         diagnostic_budget: BucketDeleteDiagnosticBudget,
         capture_notification: bool,
         publication_lock_held: bool,
-    ) -> Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>> {
+        replicated: Option<&ReplicatedBucketDeletion>,
+    ) -> Result<BucketDeletionOutcome> {
         if is_meta_bucketname(bucket) {
             return Err(StorageError::BucketNameInvalid(bucket.to_string()));
         }
@@ -3440,7 +3535,7 @@ impl ECStore {
             publication_guard.as_ref(),
             bucket,
             "table-bucket publication fence during bucket deletion",
-            self.handle_delete_bucket_under_publication_lock(bucket, opts, diagnostic_budget, capture_notification),
+            self.handle_delete_bucket_under_publication_lock(bucket, opts, diagnostic_budget, capture_notification, replicated),
         )
         .await
     }
@@ -3658,7 +3753,8 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         mut diagnostic_budget: BucketDeleteDiagnosticBudget,
         capture_notification: bool,
-    ) -> Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>> {
+        replicated: Option<&ReplicatedBucketDeletion>,
+    ) -> Result<BucketDeletionOutcome> {
         let bucket_lifecycle_guard = if !opts.no_lock {
             Some(Arc::new(self.acquire_bucket_lifecycle_write_lock(bucket).await?))
         } else {
@@ -3668,7 +3764,8 @@ impl ECStore {
         // bucket namespace. Holding the transaction while waiting for the
         // namespace prevents a migration writer and force delete from
         // acquiring these two locks in opposite orders.
-        let metadata_transaction = if (opts.force || capture_notification) && !is_meta_bucketname(bucket) {
+        let metadata_transaction = if (opts.force || capture_notification || replicated.is_some()) && !is_meta_bucketname(bucket)
+        {
             Some(
                 await_bucket_namespace_operation(
                     bucket_lifecycle_guard.as_deref(),
@@ -3726,6 +3823,26 @@ impl ECStore {
                 }
             }
         };
+        if bucket_exists && let Some(deletion) = replicated {
+            let (metadata, persisted) = await_bucket_lifecycle_operation(
+                bucket_lifecycle_guard.as_deref(),
+                ns_guard.as_deref(),
+                bucket,
+                "bucket metadata read for a replicated deletion",
+                metadata_sys::get_config_from_disk_with_presence_in(&self.ctx, bucket),
+            )
+            .await
+            .map_err(|err| {
+                if is_err_bucket_not_found(&err) {
+                    unknown_bucket_generation()
+                } else {
+                    err
+                }
+            })?;
+            if !deletion.applies_to(bucket, &metadata, persisted)? {
+                return Ok(BucketDeletionOutcome::Superseded);
+            }
+        }
         if bucket_exists {
             validate_table_bucket_delete_guard(&self.ctx, bucket).await?;
 
@@ -3971,7 +4088,7 @@ impl ECStore {
         // A scanner may have sampled the first fence before the physical
         // namespace disappeared. The completion fence invalidates that scan.
         crate::store::list_objects::observe_scanner_namespace_mutations(bucket, 1);
-        Ok(notification)
+        Ok(BucketDeletionOutcome::Deleted(notification))
     }
 }
 
@@ -5821,6 +5938,179 @@ mod tests {
             .expect("delete bucket")
             .expect("metadata snapshot");
         assert_eq!(removed.notification_config_xml, xml);
+    }
+
+    /// A deletion of a peer that has started and waits for the publication fence, which the caller gets.
+    async fn waiting_replicated_deletion(
+        store: &Arc<ECStore>,
+        bucket: &'static str,
+        deleted_at: OffsetDateTime,
+    ) -> (rustfs_lock::NamespaceLockGuard, tokio::task::JoinHandle<crate::error::Result<bool>>) {
+        let fence = store
+            .new_ns_lock(bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
+            .await
+            .expect("publication lock")
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold the publication fence");
+        let other = Arc::clone(store);
+        let mut deletion = tokio::spawn(async move {
+            other
+                .delete_replicated_bucket(bucket, false, deleted_at, Some(deleted_at))
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut deletion).await.is_err(),
+            "the deletion must wait for the publication fence"
+        );
+        (fence, deletion)
+    }
+
+    #[tokio::test]
+    async fn a_replicated_deletion_keeps_a_bucket_that_was_created_again() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "created-again-during-deletion";
+        let options = MakeBucketOptions::default();
+        store.make_bucket(bucket, &options).await.expect("original bucket");
+        let sys = metadata_sys::bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+        let stale = sys.read().await.get(bucket).await.expect("original metadata");
+        let deleted_at = OffsetDateTime::now_utc();
+
+        let (fence, deletion) = waiting_replicated_deletion(&store, bucket, deleted_at).await;
+        store
+            .delete_bucket_with_notification_under_publication_lock(bucket, false)
+            .await
+            .expect("delete the original bucket");
+        store.make_bucket(bucket, &options).await.expect("replacement");
+        let replacement = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("replacement identity");
+        // Another node made the replacement, and this one has not heard of it yet.
+        sys.read().await.set(bucket.to_string(), stale.clone()).await;
+        drop(fence);
+
+        let deleted = deletion.await.expect("join deletion").expect("nothing is left to delete");
+        assert!(!deleted, "the deletion was meant for the original bucket");
+        assert_ne!(replacement, stale.bucket_incarnation_id);
+        assert_eq!(
+            store
+                .bucket_incarnation_id_from_disk(bucket)
+                .await
+                .expect("the replacement stays"),
+            replacement
+        );
+        assert!(
+            store
+                .delete_replicated_bucket(bucket, false, OffsetDateTime::now_utc(), None)
+                .await
+                .expect("a deletion of the replacement")
+        );
+        let gone = store.get_bucket_info_from_sets(bucket, &BucketOptions::default()).await;
+        assert!(gone.is_err_and(|err| crate::error::is_err_bucket_not_found(&err)));
+    }
+
+    #[tokio::test]
+    async fn a_replicated_deletion_keeps_a_bucket_that_was_given_a_setting() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "configured-during-deletion";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let deleted_at = OffsetDateTime::now_utc();
+
+        let (fence, deletion) = waiting_replicated_deletion(&store, bucket, deleted_at).await;
+        metadata_sys::update_in(
+            &store.ctx,
+            bucket,
+            crate::bucket::metadata::BUCKET_POLICY_CONFIG,
+            br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec(),
+        )
+        .await
+        .expect("policy");
+        drop(fence);
+
+        let refused = deletion
+            .await
+            .expect("join deletion")
+            .expect_err("the deletion would lose the policy");
+        assert!(matches!(refused, StorageError::BucketNotEmptyWithDetails { .. }), "{refused}");
+        store.bucket_incarnation_id_from_disk(bucket).await.expect("the bucket stays");
+    }
+
+    /// The peer takes a bucket that is not found for deleted, and then no longer sends the deletion.
+    #[tokio::test]
+    async fn a_replicated_deletion_fails_when_the_bucket_cannot_be_told_from_a_later_one() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "unreadable-before-deletion";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let path = BucketMetadata::new(bucket).save_file_path();
+        let deleted_at = OffsetDateTime::now_utc();
+        for damage in ["corrupt", "missing"] {
+            match damage {
+                "corrupt" => crate::config::com::save_config(store.clone(), &path, b"corrupt".to_vec()).await,
+                _ => crate::config::com::delete_config(store.clone(), &path).await,
+            }
+            .expect(damage);
+            for force in [false, true] {
+                let err = store
+                    .delete_replicated_bucket(bucket, force, deleted_at, None)
+                    .await
+                    .expect_err(damage);
+                assert!(!crate::error::is_err_bucket_not_found(&err), "{damage}: {err}");
+                store
+                    .get_bucket_info_from_sets(bucket, &BucketOptions::default())
+                    .await
+                    .expect("the bucket stays");
+            }
+        }
+    }
+
+    /// The stored time never changes, so a refusal would leave the bucket here for good.
+    #[tokio::test]
+    async fn a_replicated_deletion_takes_a_bucket_without_a_creation_time_for_an_earlier_one() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "without-a-creation-time";
+        for force in [false, true] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket");
+            let (mut metadata, persisted) = metadata_sys::get_config_from_disk_with_presence_in(&store.ctx, bucket)
+                .await
+                .expect("metadata");
+            assert!(persisted);
+            let deleted_at = OffsetDateTime::now_utc();
+            metadata.created = OffsetDateTime::UNIX_EPOCH;
+            metadata.policy_config_json = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+            metadata.policy_config_updated_at = deleted_at + time::Duration::minutes(1);
+            metadata
+                .save_with_store(store.clone())
+                .await
+                .expect("metadata as an early version left it");
+
+            let refused = store
+                .delete_replicated_bucket(bucket, force, deleted_at, Some(deleted_at))
+                .await
+                .expect_err("the deletion would lose the policy");
+            assert!(matches!(refused, StorageError::BucketNotEmptyWithDetails { .. }), "{refused}");
+            let later = deleted_at + time::Duration::minutes(2);
+            let deleted = store
+                .delete_replicated_bucket(bucket, force, later, Some(later))
+                .await
+                .expect("a deletion after the last change");
+            assert!(deleted);
+            let gone = store.get_bucket_info_from_sets(bucket, &BucketOptions::default()).await;
+            assert!(gone.is_err_and(|err| crate::error::is_err_bucket_not_found(&err)));
+        }
     }
 
     #[tokio::test]

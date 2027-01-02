@@ -8719,6 +8719,16 @@ async fn finalize_site_replication_bucket_delete(bucket: &str, envelope: &crate:
     crate::app::bucket_usecase::notify_bucket_metadata_delete(bucket.to_owned(), envelope.request_context().cloned());
 }
 
+/// A time in the query of a peer. One that cannot be read must not pass for one that is missing: without it a deletion
+/// is carried out unconditionally.
+fn peer_query_time(queries: &HashMap<String, String>, name: &str) -> S3Result<Option<OffsetDateTime>> {
+    queries
+        .get(name)
+        .map(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339))
+        .transpose()
+        .map_err(|_| s3_error!(InvalidRequest, "invalid {name}"))
+}
+
 pub struct SRPeerBucketOpsHandler {}
 
 #[async_trait::async_trait]
@@ -8756,6 +8766,9 @@ impl Operation for SRPeerBucketOpsHandler {
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
+
+        let deleted_at = peer_query_time(&queries, "deletedAt")?;
+        let recreated_at = peer_query_time(&queries, "recreatedAt")?;
 
         match operation.as_str() {
             "make-with-versioning" => {
@@ -8796,33 +8809,39 @@ impl Operation for SRPeerBucketOpsHandler {
                     .map_err(ApiError::from)?;
                 ensure_site_replication_bucket_setup(&bucket).await?;
             }
-            "delete-bucket" => {
-                store
-                    .delete_bucket(
-                        &bucket,
-                        &DeleteBucketOptions {
-                            force: false,
-                            srdelete_op: SRBucketDeleteOp::MarkDelete,
+            "delete-bucket" | "force-delete-bucket" | SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE => {
+                let force = operation == "force-delete-bucket";
+                let replayed = operation == SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE;
+                let deleted = match deleted_at {
+                    Some(deleted_at) => {
+                        // A sender that has the bucket again then takes only those settings away that are older than its
+                        // bucket. For any other one the bucket may have been made again on a third site, and the deletion
+                        // stays queued there.
+                        let settings_since = replayed.then(|| recreated_at.unwrap_or(deleted_at));
+                        store
+                            .delete_replicated_bucket(&bucket, force, deleted_at, settings_since)
+                            .await
+                    }
+                    None if replayed => return Err(s3_error!(InvalidRequest, "a replayed bucket deletion needs its time")),
+                    None => {
+                        let srdelete_op = if force {
+                            SRBucketDeleteOp::Purge
+                        } else {
+                            SRBucketDeleteOp::MarkDelete
+                        };
+                        let opts = DeleteBucketOptions {
+                            force,
+                            srdelete_op,
                             ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(ApiError::from)?;
-                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
-            }
-            "force-delete-bucket" => {
-                store
-                    .delete_bucket(
-                        &bucket,
-                        &DeleteBucketOptions {
-                            force: true,
-                            srdelete_op: SRBucketDeleteOp::Purge,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(ApiError::from)?;
-                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
+                        };
+                        store.delete_bucket(&bucket, &opts).await.map(|()| true)
+                    }
+                }
+                .map_err(ApiError::from)?;
+                // Otherwise the deletion was meant for an earlier bucket of this name.
+                if deleted {
+                    finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
+                }
             }
             "purge-deleted-bucket" => {
                 purge_deleted_bucket_result(
