@@ -233,6 +233,11 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
     /// Close client
     async fn close(&self) -> Result<()>;
 
+    /// Transport deadline for a single vote, when the client uses one.
+    fn acquire_rpc_timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Approximate outstanding cleanups on a busy peer. Used only to schedule a redundant vote.
     fn busy_release_count(&self) -> Option<usize> {
         None

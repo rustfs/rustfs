@@ -1481,7 +1481,9 @@ pub fn update_quota_if_incarnation<'a>(
     expected_incarnation_id: Uuid,
     proof: &'a crate::services::notification_sys::CrossPoolFenceFleetProofToken,
 ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-    Box::pin(async move { update_quota_if_incarnation_stamped(bucket, data, expected_incarnation_id, proof, None).await })
+    Box::pin(async move {
+        update_quota_if_incarnation_stamped(get_bucket_metadata_sys()?, bucket, data, expected_incarnation_id, proof, None).await
+    })
 }
 
 pub(crate) async fn set_quota_limit_with_sys_if_incarnation(
@@ -1504,7 +1506,7 @@ pub(crate) async fn set_quota_limit_with_sys_if_incarnation(
         .boxed()
         .await?;
     validate_quota_fleet_proof(bucket, proof)?;
-    update_config_with_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, |metadata| {
+    let (updated, quota) = update_config_with_guard(Arc::clone(&sys), &guard, rustfs_config::QUOTA_CONFIG_FILE, |metadata| {
         let protocol = match requested_protocol {
             Some(protocol) => protocol,
             None if metadata.quota_config_json.is_empty() => default_protocol,
@@ -1522,7 +1524,12 @@ pub(crate) async fn set_quota_limit_with_sys_if_incarnation(
         Ok((data, quota))
     })
     .boxed()
-    .await
+    .await?;
+    drop(guard);
+    if let Some(store) = sys.read().await.object_store_if_live() {
+        super::quota::reservation::bootstrap_v1_quota(&store, bucket, expected_incarnation_id, updated, &quota);
+    }
+    Ok((updated, quota))
 }
 
 /// [`update_quota_if_incarnation`] stamping the quota config with
@@ -1535,29 +1542,47 @@ pub fn update_quota_if_incarnation_at<'a>(
     proof: &'a crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: OffsetDateTime,
 ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-    Box::pin(
-        async move { update_quota_if_incarnation_stamped(bucket, data, expected_incarnation_id, proof, Some(updated_at)).await },
-    )
+    Box::pin(async move {
+        update_quota_if_incarnation_stamped(
+            get_bucket_metadata_sys()?,
+            bucket,
+            data,
+            expected_incarnation_id,
+            proof,
+            Some(updated_at),
+        )
+        .await
+    })
 }
 
-async fn update_quota_if_incarnation_stamped(
+pub(super) async fn update_quota_if_incarnation_stamped(
+    sys: Arc<RwLock<BucketMetadataSys>>,
     bucket: &str,
     data: Vec<u8>,
     expected_incarnation_id: Uuid,
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: Option<OffsetDateTime>,
 ) -> Result<OffsetDateTime> {
-    if BucketQuota::unmarshal(&data)
-        .is_ok_and(|quota| quota.reservation_protocol == Some(super::quota::QUOTA_RESERVATION_PROTOCOL_V2))
+    let quota = BucketQuota::unmarshal(&data).ok();
+    if quota
+        .as_ref()
+        .is_some_and(|quota| quota.reservation_protocol == Some(super::quota::QUOTA_RESERVATION_PROTOCOL_V2))
     {
         let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
     }
-    let sys = get_bucket_metadata_sys()?;
     let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, Some(expected_incarnation_id))
         .boxed()
         .await?;
     validate_quota_fleet_proof(bucket, proof)?;
-    update_under_config_write_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, data, updated_at).await
+    let updated =
+        update_under_config_write_guard(Arc::clone(&sys), &guard, rustfs_config::QUOTA_CONFIG_FILE, data, updated_at).await?;
+    drop(guard);
+    if let Some(quota) = quota
+        && let Some(store) = sys.read().await.object_store_if_live()
+    {
+        super::quota::reservation::bootstrap_v1_quota(&store, bucket, expected_incarnation_id, updated, &quota);
+    }
+    Ok(updated)
 }
 
 fn validate_quota_fleet_proof(
@@ -1674,6 +1699,8 @@ pub(crate) async fn replace_quota_if_current(
     })
     .boxed()
     .await?;
+    drop(guard);
+    super::quota::reservation::bootstrap_v1_quota(store, bucket, current.bucket_incarnation, updated, quota);
     Ok(updated)
 }
 

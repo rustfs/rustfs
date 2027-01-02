@@ -72,6 +72,8 @@ const LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(DEFAUL
 const LOCK_PEER_WRITER_RETRY_TIMEOUT: Duration = LOCK_PEER_ACQUIRE_TIMEOUT.saturating_mul(2);
 const LOCK_ACQUIRE_SPARE_HEDGES: usize = 1;
 const CANONICAL_COORD_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1500);
+// Stay below the default three-second peer RPC deadline even on a queued retry.
+const CANONICAL_COORD_RETRY_TIMEOUT: Duration = Duration::from_millis(2500);
 const CANONICAL_COORD_ONLINE_PROBE_DELAY: Duration = Duration::from_millis(350);
 const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(80);
 // Match `LOCK_PEER_WRITER_RETRY_TIMEOUT` so a canonical writer can keep
@@ -3522,6 +3524,7 @@ impl DistributedLock {
         let base_coord = fnv1a_64_coordinator_index(&self.namespace, &request.resource, peer_count);
         let mut failed_peers = vec![false; peer_count];
         let mut coord_offset = 0usize;
+        let mut queued_retry = None;
         let mut split_contention = false;
         let mut phase2_contentions: u32 = 0;
         let mut dispatched_vote_rpcs = 0_u32;
@@ -3581,8 +3584,23 @@ impl DistributedLock {
             attempts = attempts.saturating_add(1);
 
             // Phase 1: Queue exclusively on the canonical coordinator while holding 0 follower locks.
+            // A timed-out voter drops its FIFO ticket. Repeating the same
+            // short probe can keep an older writer behind newer arrivals.
+            // Only retry the same responsive coordinator for longer, within
+            // the original deadline and with at least half the lease left.
+            let retry_same_peer = queued_retry.take() == Some(coord_idx);
             let coord_limit = if split_contention && coord_offset > 0 {
                 Duration::from_millis(25)
+            } else if retry_same_peer && request.ttl >= CANONICAL_COORD_RETRY_TIMEOUT * 2 {
+                // Do not turn a live peer's contention response into an RPC
+                // timeout. Keep the original probe on shorter transports.
+                self.clients[coord_idx]
+                    .acquire_rpc_timeout()
+                    .map_or(CANONICAL_COORD_RETRY_TIMEOUT, |timeout| {
+                        timeout
+                            .saturating_sub(Duration::from_millis(500))
+                            .clamp(CANONICAL_COORD_ACQUIRE_TIMEOUT, CANONICAL_COORD_RETRY_TIMEOUT)
+                    })
             } else {
                 CANONICAL_COORD_ACQUIRE_TIMEOUT
             };
@@ -3674,6 +3692,9 @@ impl DistributedLock {
                     last_failure_kind = Some(failure_kind);
                     drop(round);
                     if is_definitive_lock_contention(&error) {
+                        if error == "Lock acquisition timeout" {
+                            queued_retry = Some(coord_idx);
+                        }
                         quorum_impossible_observed = false;
                         had_contention = true;
                         let rem = deadline.saturating_duration_since(self.runtime.now_instant());
@@ -5848,6 +5869,7 @@ mod tests {
 
     #[derive(Debug)]
     struct SequencedClient {
+        held_until: Option<(Instant, Duration)>,
         busy_releases: Option<usize>,
         plans: Mutex<VecDeque<AcquirePlan>>,
         active: tokio::sync::Mutex<HashMap<LockId, LockInfo>>,
@@ -5860,6 +5882,7 @@ mod tests {
     impl SequencedClient {
         fn new(plans: Vec<AcquirePlan>, seen_ids: Arc<Mutex<Vec<LockId>>>) -> Self {
             Self {
+                held_until: None,
                 busy_releases: None,
                 plans: Mutex::new(plans.into()),
                 active: tokio::sync::Mutex::new(HashMap::new()),
@@ -5873,6 +5896,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LockClient for SequencedClient {
+        fn acquire_rpc_timeout(&self) -> Option<Duration> {
+            self.held_until.map(|(_, timeout)| timeout)
+        }
+
         fn busy_release_count(&self) -> Option<usize> {
             self.busy_releases
         }
@@ -5880,6 +5907,20 @@ mod tests {
         async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
             self.requested_acquires.fetch_add(1, Ordering::SeqCst);
             self.seen_ids.lock().unwrap().push(request.lock_id.clone());
+
+            if let Some((until, rpc_timeout)) = self.held_until {
+                let held = until.saturating_duration_since(Instant::now());
+                let wait = request.acquire_timeout.min(rpc_timeout);
+                tokio::time::sleep(held.min(wait)).await;
+                if held >= wait {
+                    let error = if wait == rpc_timeout {
+                        "Remote lock RPC timed out: acquire"
+                    } else {
+                        "Lock acquisition timeout"
+                    };
+                    return Ok(LockResponse::failure(error, wait));
+                }
+            }
 
             let plan = self
                 .plans
@@ -7991,6 +8032,91 @@ mod tests {
         ));
         assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_coordinator_retry_keeps_a_writer_queued_through_three_durable_saves() {
+        let peers: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| Arc::new(crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let lock = Arc::new(DistributedLock::new("quota-set".to_owned(), peers, 3).with_canonical_coordinator(true));
+        let key = ObjectKey::new(".rustfs.sys", "config/quota-ledger/continuous.json");
+        let mut writers = tokio::task::JoinSet::new();
+        // Each of four nodes has at most one outstanding mutation. Three
+        // other saves take 2.205 s, well within the caller's five-second budget.
+        for node in 0..4 {
+            let lock = Arc::clone(&lock);
+            let key = key.clone();
+            writers.spawn(async move {
+                let owner = format!("node-{node}:9000");
+                for _ in 0..4 {
+                    let guard = lock
+                        .lock_guard(key.clone(), &owner, Duration::from_secs(5), Duration::from_secs(30))
+                        .await
+                        .expect("coordinator request must complete")
+                        .expect("a queued writer must not repeatedly lose its place to newer saves");
+                    tokio::time::sleep(Duration::from_millis(735)).await;
+                    drop(guard);
+                }
+            });
+        }
+        while let Some(result) = writers.join_next().await {
+            result.expect("all four writers must finish");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_coordinator_retry_preserves_a_required_remote_vote_with_a_short_rpc_timeout() {
+        let key = ObjectKey::new(".rustfs.sys", "config/quota-ledger/remote.json");
+        let mut coordinator = SequencedClient::new(Vec::new(), Arc::default());
+        let start = Instant::now();
+        coordinator.held_until = Some((start + Duration::from_millis(3600), Duration::from_secs(2)));
+        let offline = LockResponse::failure("Remote lock RPC failed: offline", Duration::ZERO);
+        let mut peers: Vec<Arc<dyn LockClient>> = vec![
+            Arc::new(coordinator),
+            Arc::new(SequencedClient::new(Vec::new(), Arc::default())),
+            Arc::new(SequencedClient::new(Vec::new(), Arc::default())),
+            ResponseClient::new(offline).with_delay(Duration::from_secs(10)).into_client(),
+        ];
+        let index = super::fnv1a_64_coordinator_index("quota-set", &key, peers.len());
+        peers.swap(0, index);
+        let lock = DistributedLock::new("quota-set".to_owned(), peers, 3).with_canonical_coordinator(true);
+        let _guard = lock
+            .lock_guard(key, "writer", Duration::from_secs(5), Duration::from_secs(30))
+            .await
+            .expect("the healthy coordinator must remain eligible for quorum")
+            .expect("three healthy peers must grant the write");
+        assert!(start.elapsed() >= Duration::from_millis(3600));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_coordinator_queue_retry_respects_the_original_deadline() {
+        let peers: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| Arc::new(crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let lock = DistributedLock::new("quota-set".to_owned(), peers, 3).with_canonical_coordinator(true);
+        let key = ObjectKey::new(".rustfs.sys", "config/quota-ledger/held.json");
+        let ttl = Duration::from_secs(30);
+        let budget = Duration::from_secs(2);
+        let held = lock
+            .lock_guard(key.clone(), "holder", budget, ttl)
+            .await
+            .expect("holder request")
+            .expect("initial quorum");
+        let start = Instant::now();
+        let waiter = lock
+            .lock_guard(key.clone(), "waiter", budget, ttl)
+            .await
+            .expect("waiter request");
+        assert!(waiter.is_none(), "a blocked writer must not acquire");
+        assert_eq!(start.elapsed(), budget);
+        drop(held);
+        let _guard = lock
+            .lock_guard(key, "next", budget, ttl)
+            .await
+            .expect("next request")
+            .expect("expired waiter must not leave a ticket behind");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
