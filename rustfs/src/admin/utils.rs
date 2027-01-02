@@ -146,6 +146,18 @@ pub(crate) fn owned_empty_response(status: StatusCode) -> AdminResponse {
     AdminResponse::new(status, rustfs_s3_types::Body::empty())
 }
 
+/// Use the default only when the URI has no query. An empty query still goes through the decoder.
+pub(super) fn decode_query_or_default<T: serde::de::DeserializeOwned + Default>(
+    uri: &Uri,
+    invalid_message: &'static str,
+) -> S3Result<T> {
+    let Some(query) = uri.query() else {
+        return Ok(T::default());
+    };
+    serde_urlencoded::from_bytes(query.as_bytes())
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, invalid_message))
+}
+
 /// Collect a request URI's query string into a parameter map.
 ///
 /// Parsed with `form_urlencoded`, as the rest of the admin surface does, so a

@@ -14,6 +14,7 @@
 
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::utils::decode_query_or_default;
 use crate::{
     admin::runtime_sources::current_action_credentials,
     admin::{
@@ -25,7 +26,7 @@ use crate::{
     auth::constant_time_eq,
     server::ADMIN_PREFIX,
 };
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
 use matchit::Params;
@@ -36,7 +37,6 @@ use rustfs_madmin::{GroupAddRemove, GroupStatus, SITE_REPL_API_VERSION, SRGroupI
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
-use serde_urlencoded::from_bytes;
 use tracing::warn;
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
@@ -126,15 +126,7 @@ impl Operation for GetGroup {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetGroupAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: GroupQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                GroupQuery::default()
-            }
-        };
+        let query: GroupQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
@@ -258,10 +250,7 @@ impl Operation for DeleteGroup {
             );
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -315,15 +304,7 @@ impl Operation for SetGroupStatus {
             return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: GroupQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                GroupQuery::default()
-            }
-        };
+        let query: GroupQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         if query.group.is_empty() {
             return Err(s3_error!(InvalidArgument, "group is required"));
@@ -402,10 +383,7 @@ impl Operation for SetGroupStatus {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -614,10 +592,7 @@ impl Operation for UpdateGroupMembers {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 

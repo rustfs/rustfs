@@ -35,6 +35,7 @@ use crate::admin::storage_api::tier::{
     ERR_TIER_MISSING_CREDENTIALS, ERR_TIER_NAME_NOT_UPPERCASE, ERR_TIER_NOT_FOUND, ERR_TIER_RESERVED_NAME, TierConfig,
     TierConfigUpdateError, TierCreds, TierType, retry_tier_free_version_cleanup,
 };
+use crate::admin::utils::decode_query_or_default;
 use crate::{
     admin::runtime_sources::{current_daily_tier_stats, current_notification_system, current_tier_config_handle},
     admin::{
@@ -44,7 +45,7 @@ use crate::{
     server::ADMIN_PREFIX,
 };
 use futures::future::BoxFuture;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode, Uri};
 use hyper::Method;
 use matchit::Params;
@@ -53,7 +54,6 @@ use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_data_usage::TierStats;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
-use serde_urlencoded::from_bytes;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -284,12 +284,7 @@ fn resolve_tier_name(uri: &Uri, params: &Params<'_, '_>) -> S3Result<String> {
         }
     }
 
-    let query = if let Some(query) = uri.query() {
-        let input: AddTierQuery = from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get query failed"))?;
-        input
-    } else {
-        AddTierQuery::default()
-    };
+    let query: AddTierQuery = decode_query_or_default(uri, "get query failed")?;
 
     Ok(require_tier_name(query.tier.as_deref())?.to_string())
 }
@@ -325,15 +320,7 @@ pub fn register_tier_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
 #[async_trait::async_trait]
 impl Operation for AddTier {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddTierQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddTierQuery::default()
-            }
-        };
+        let query: AddTierQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -448,10 +435,7 @@ impl Operation for AddTier {
         }
         spawn_transition_tier_config_propagation("add");
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -459,15 +443,7 @@ pub struct EditTier {}
 #[async_trait::async_trait]
 impl Operation for EditTier {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddTierQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddTierQuery::default()
-            }
-        };
+        let query: AddTierQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -542,10 +518,7 @@ impl Operation for EditTier {
         }
         spawn_transition_tier_config_propagation("edit");
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -558,15 +531,7 @@ pub struct ListTiers {}
 #[async_trait::async_trait]
 impl Operation for ListTiers {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: BucketQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get query failed"))?;
-                input
-            } else {
-                BucketQuery::default()
-            }
-        };
+        let query: BucketQuery = decode_query_or_default(req.uri(), "get query failed")?;
 
         if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
@@ -592,15 +557,7 @@ pub struct RemoveTier {}
 #[async_trait::async_trait]
 impl Operation for RemoveTier {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddTierQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddTierQuery::default()
-            }
-        };
+        let query: AddTierQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         if req.credentials().is_none() {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -669,10 +626,7 @@ impl Operation for RemoveTier {
         }
         spawn_transition_tier_config_propagation("remove");
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -988,15 +942,7 @@ impl Operation for GetTierInfo {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListTierAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: TierStatsQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                TierStatsQuery::default()
-            }
-        };
+        let query: TierStatsQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let tier_name = if query.tier.is_some() {
             Some(require_tier_name(query.tier.as_deref())?)
@@ -1353,10 +1299,7 @@ impl Operation for ClearTier {
             return Err(clear_tier_error_response(&err));
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
