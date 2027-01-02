@@ -1233,168 +1233,84 @@ pub async fn check_warm_backend(w: Option<&WarmBackendImpl>) -> Result<(), Admin
 }
 
 pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBackendImpl, AdminError> {
+    fn invalid_config(message: String) -> AdminError {
+        AdminError {
+            code: ERR_TIER_INVALID_CONFIG.code.clone(),
+            message,
+            status_code: ERR_TIER_INVALID_CONFIG.status_code,
+        }
+    }
+
+    fn setup_error(err: std::io::Error) -> AdminError {
+        invalid_config(format!("{}: {err}", ERR_TIER_INVALID_CONFIG.message))
+    }
+
     async move {
-        let mut d: Option<WarmBackendImpl> = None;
-        match tier.tier_type {
+        let missing_config = || invalid_config(format!("{} tier configuration not found", tier.tier_type));
+        let driver: WarmBackendImpl = match tier.tier_type {
             TierType::S3 => {
-                if let Some(s3_config) = tier.s3.as_ref() {
-                    let dd = WarmBackendS3::new(s3_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create S3 backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "S3 tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.s3.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendS3::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::Wasabi => {
-                if let Some(wasabi_config) = tier.wasabi.as_ref() {
-                    match WarmBackendWasabi::new(wasabi_config, &tier.name).await {
-                        Ok(backend) => d = Some(Box::new(backend)),
-                        Err(err) => {
-                            warn!("{}", err);
-                            return Err(AdminError {
-                                code: "XRustFSAdminTierInvalidConfig".to_string(),
-                                message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                                status_code: StatusCode::BAD_REQUEST,
-                            });
-                        }
-                    }
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "Wasabi tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.wasabi.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendWasabi::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::RustFS => {
-                if let Some(rustfs_config) = tier.rustfs.as_ref() {
-                    let dd = WarmBackendRustFS::new(rustfs_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create RustFS backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "RustFS tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.rustfs.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendRustFS::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::MinIO => {
-                if let Some(minio_config) = tier.minio.as_ref() {
-                    let dd = WarmBackendMinIO::new(minio_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create MinIO backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "MinIO tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.minio.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendMinIO::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::Aliyun => {
-                if let Some(aliyun_config) = tier.aliyun.as_ref() {
-                    let dd = WarmBackendAliyun::new(aliyun_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create Aliyun backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "Aliyun tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.aliyun.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendAliyun::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::Tencent => {
-                if let Some(tencent_config) = tier.tencent.as_ref() {
-                    let dd = WarmBackendTencent::new(tencent_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create Tencent backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "Tencent tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.tencent.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendTencent::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::Huaweicloud => {
-                if let Some(huaweicloud_config) = tier.huaweicloud.as_ref() {
-                    let dd = WarmBackendHuaweicloud::new(huaweicloud_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create Huaweicloud backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "Huaweicloud tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.huaweicloud.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendHuaweicloud::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::Azure => {
-                let azure = tier.azure.as_ref().ok_or_else(|| AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: "Azure tier configuration not found".to_string(),
-                    status_code: StatusCode::BAD_REQUEST,
-                })?;
-                let driver = if tier.is_native_azure() {
-                    WarmBackendAzureBlob::new(azure).map(|driver| -> WarmBackendImpl { Box::new(driver) })
+                let azure = tier.azure.as_ref().ok_or_else(missing_config)?;
+                if tier.is_native_azure() {
+                    Box::new(WarmBackendAzureBlob::new(azure).map_err(setup_error)?)
                 } else {
-                    WarmBackendAzure::new(azure, &tier.name)
-                        .await
-                        .map(|driver| -> WarmBackendImpl { Box::new(driver) })
-                };
-                d = Some(driver.map_err(|err| AdminError {
-                    code: "XRustFSAdminTierInvalidConfig".to_string(),
-                    message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                    status_code: StatusCode::BAD_REQUEST,
-                })?);
+                    Box::new(WarmBackendAzure::new(azure, &tier.name).await.map_err(setup_error)?)
+                }
             }
             #[cfg(not(feature = "gcs"))]
             TierType::GCS => {
@@ -1406,62 +1322,30 @@ pub async fn new_warm_backend(tier: &TierConfig, probe: bool) -> Result<WarmBack
             }
             #[cfg(feature = "gcs")]
             TierType::GCS => {
-                if let Some(gcs_config) = tier.gcs.as_ref() {
-                    let dd = WarmBackendGCS::new(gcs_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create GCS backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "GCS tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.gcs.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendGCS::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
             TierType::R2 => {
-                if let Some(r2_config) = tier.r2.as_ref() {
-                    let dd = WarmBackendR2::new(r2_config, &tier.name).await;
-                    if let Err(err) = dd {
-                        warn!("{}", err);
-                        return Err(AdminError {
-                            code: "XRustFSAdminTierInvalidConfig".to_string(),
-                            message: format!("Unable to setup remote tier, check tier configuration: {err}"),
-                            status_code: StatusCode::BAD_REQUEST,
-                        });
-                    }
-                    d = Some(Box::new(dd.expect("Failed to create R2 backend")));
-                } else {
-                    return Err(AdminError {
-                        code: "XRustFSAdminTierInvalidConfig".to_string(),
-                        message: "R2 tier configuration not found".to_string(),
-                        status_code: StatusCode::BAD_REQUEST,
-                    });
-                }
+                let config = tier.r2.as_ref().ok_or_else(missing_config)?;
+                let driver = WarmBackendR2::new(config, &tier.name).await.map_err(|err| {
+                    warn!("{}", err);
+                    setup_error(err)
+                })?;
+                Box::new(driver)
             }
-            _ => {
-                return Err(ERR_TIER_TYPE_UNSUPPORTED.clone());
-            }
-        }
+            _ => return Err(ERR_TIER_TYPE_UNSUPPORTED.clone()),
+        };
 
-        let d = d.ok_or_else(|| AdminError {
-            code: "XRustFSAdminTierInvalidConfig".to_string(),
-            message: "Tier backend not initialized".to_string(),
-            status_code: StatusCode::BAD_REQUEST,
-        })?;
-
-        let d: WarmBackendImpl = Box::new(MeteredWarmBackend { inner: d });
+        let backend: WarmBackendImpl = Box::new(MeteredWarmBackend { inner: driver });
 
         if probe {
-            check_warm_backend(Some(&d)).await?;
+            check_warm_backend(Some(&backend)).await?;
         }
-        Ok(d)
+        Ok(backend)
     }
     .boxed()
     .await
