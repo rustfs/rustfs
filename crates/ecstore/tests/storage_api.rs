@@ -64,6 +64,11 @@ pub(crate) mod minio_generated_read {
     };
 }
 
+pub(crate) mod listing_metadata_index {
+    pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
+    pub(crate) use rustfs_ecstore::api::disk::WalkDirOptions;
+}
+
 pub(crate) mod cleanup_isolation {
     pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
     pub(crate) use rustfs_ecstore::api::disk::{DeleteOptions, DiskError};

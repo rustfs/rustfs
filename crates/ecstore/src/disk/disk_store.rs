@@ -2226,7 +2226,11 @@ impl LocalDiskWrapper {
             metrics: Arc::new(DiskHealthMetricEpoch::default()),
             io_admission: DiskIoAdmission::new(endpoint),
         });
-        Self::new_with_health_and_metrics(disk, health_check, reconnect.health, reconnect.metrics, reconnect.io_admission)
+        let wrapper =
+            Self::new_with_health_and_metrics(disk, health_check, reconnect.health, reconnect.metrics, reconnect.io_admission);
+        #[cfg(target_os = "linux")]
+        super::local::listing_warmup::start(&wrapper.disk, &wrapper.io_admission, &wrapper.retired, &wrapper.health);
+        wrapper
     }
 
     fn new_with_health_and_metrics(

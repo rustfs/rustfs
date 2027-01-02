@@ -25,6 +25,8 @@ use rustfs_cgroup_resources::memory::MemoryPressure;
 pub(crate) mod admin_publication;
 mod commit;
 mod delete_log;
+#[cfg(target_os = "linux")]
+pub(super) mod listing_warmup;
 #[cfg(all(unix, any(test, feature = "test-util")))]
 pub use delete_log::committed_paths_for_test;
 #[cfg(feature = "fuzzing")]
@@ -903,9 +905,15 @@ fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec
 fn read_listing_metadata_bytes_std(
     opened: std::io::Result<std::fs::File>,
 ) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
-    let mut file = opened.map_err(ReadAllError::Open)?;
+    read_listing_opened(&opened.map_err(ReadAllError::Open)?, false)
+}
+
+fn read_listing_opened(
+    mut file: &std::fs::File,
+    prefix_only: bool,
+) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
     #[cfg(target_os = "linux")]
-    suppress_read_ahead_under_pressure(&file);
+    suppress_read_ahead_under_pressure(file);
     let mut initial_buf = [0u8; LISTING_META_INITIAL_READ_BYTES];
     let mut n = 0;
     let mut reached_eof = false;
@@ -926,7 +934,7 @@ fn read_listing_metadata_bytes_std(
                     if let Some(want) = (sz as usize).checked_add(header_len).and_then(|v| v.checked_add(crc_len))
                         && want <= n
                     {
-                        reclaim_metadata_read(&file, n);
+                        reclaim_metadata_read(file, n);
                         return Ok((initial_buf[..want].to_vec(), None));
                     }
                 }
@@ -947,6 +955,12 @@ fn read_listing_metadata_bytes_std(
     }
 
     if n == 0 {
+        return Ok((Vec::new(), None));
+    }
+
+    // A background index probe never needs a second block. Small XL2
+    // prefixes have already returned above, including inline objects.
+    if prefix_only {
         return Ok((Vec::new(), None));
     }
 
@@ -974,12 +988,12 @@ fn read_listing_metadata_bytes_std(
             let extra = want - initial_buf.len();
             std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, extra as u64), &mut bytes)
                 .map_err(|err| ReadAllError::Disk(to_file_error(err).into()))?;
-            reclaim_metadata_read(&file, bytes.len());
+            reclaim_metadata_read(file, bytes.len());
             return Ok((bytes, None));
         }
     }
 
-    reclaim_metadata_read(&file, n);
+    reclaim_metadata_read(file, n);
     Ok((initial_buf[..n].to_vec(), None))
 }
 
@@ -1375,6 +1389,16 @@ fn read_listing_metadata_entry_std(
     root: &os::PublicationRoot,
     object_dir: &Path,
 ) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    read_listing_entry(root, object_dir, None)
+}
+
+fn read_listing_entry(
+    root: &os::PublicationRoot,
+    object_dir: &Path,
+    index: Option<(dir_listing_cache::ReadTicket, dir_listing_cache::ObjectStamps)>,
+) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = index;
     #[cfg(all(test, not(windows)))]
     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, object_dir);
     #[cfg(target_os = "linux")]
@@ -1382,7 +1406,11 @@ fn read_listing_metadata_entry_std(
         let (dir_fd, meta_file) = root
             .open_directory_and_readonly_child(object_dir, STORAGE_FORMAT_FILE)
             .map_err(ReadAllError::Open)?;
-        let (bytes, _) = read_listing_metadata_bytes_std(Ok(meta_file))?;
+        let source = |file: &std::fs::File| read_listing_opened(file, false).map(|(bytes, _)| bytes);
+        let bytes = match index {
+            Some((ticket, stamps)) => dir_listing_cache::ssd::read(object_dir, meta_file, ticket, stamps, source)?,
+            None => source(&meta_file)?,
+        };
         let mut parsed_counts: Option<bool> = None;
         let (data_dirs, has_namespace_child_candidate) = os::has_non_data_dir_entry_lazy_from_fd(&dir_fd, || {
             let (_, data_dirs, counts) = parse_listing_metadata_bytes(&bytes);
@@ -1596,7 +1624,7 @@ fn read_listing_metadata_entry_cached(
             counts_toward_limit: cached.counts_toward_limit,
         });
     }
-    let read = read_listing_metadata_entry_std(root, object_dir)?;
+    let read = read_listing_entry(root, object_dir, stamps.map(|s| (ticket, s)))?;
     if let Some(stamps) = stamps {
         dir_listing_cache::install_object(object_dir, ticket, stamps, || dir_listing_cache::ObjectRead {
             bytes: read.bytes.as_slice().into(),
@@ -15297,7 +15325,7 @@ impl LocalDisk {
         // the batch. A single-object batch stamps a parent O_PATH handle, probes
         // its filesystem and double-stats just to remember one read, so it only
         // pays when the object is already cached (e.g. a multi-object batch read
-        // it earlier in this walk). Otherwise read the directory straight.
+        // it earlier in this walk) or a persistent index can avoid a disk read.
         let objects_enabled = dir_listing_cache::objects_enabled();
         let batch_uses_object_cache = objects_enabled && remaining > 1;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -15312,6 +15340,10 @@ impl LocalDisk {
                 notify_local_walk_progress(batch_progress.as_ref());
                 notify_local_walk_progress(local_walk_progress.as_ref());
             };
+            // A directory marker can force every ordinary sibling into a
+            // singleton batch. Initialize the optional index on this worker.
+            #[cfg(target_os = "linux")]
+            let batch_uses_object_cache = batch_uses_object_cache || (objects_enabled && dir_listing_cache::ssd::enabled());
             let mut stamper = ListingStamper::default();
             let mut read_entry = |object_dir: &Path| {
                 let use_object_cache = batch_uses_object_cache || (objects_enabled && dir_listing_cache::has_object(object_dir));
