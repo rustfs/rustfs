@@ -472,9 +472,7 @@ impl ReplacementCompletionProof {
         let replacement_generation = state
             .replacement_generation
             .clone()
-            .ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Replacement completion has no generation for task {}", state.task_id),
-            })?;
+            .ok_or_else(|| Error::task_failed(format!("Replacement completion has no generation for task {}", state.task_id)))?;
         if replacement_generation != state.task_id
             || state.replacement_targets.is_empty()
             || state
@@ -484,9 +482,10 @@ impl ReplacementCompletionProof {
                 .collect::<Vec<_>>()
                 != state.replacement_targets.iter().collect::<Vec<_>>()
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement completion identity does not match task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement completion identity does not match task {}",
+                state.task_id
+            )));
         }
 
         Ok(Self {
@@ -518,9 +517,10 @@ impl ReplacementCompletionProof {
         if self.schema_version != CURRENT_REPLACEMENT_COMPLETION_PROOF_SCHEMA
             && !(self.schema_version == 1 && self.replacement_lineage.is_empty())
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement completion proof schema {} is unsupported", self.schema_version),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement completion proof schema {} is unsupported",
+                self.schema_version
+            )));
         }
         validate_resume_task_id(expected_task_id)?;
         super::handoff::validate_lineage(expected_task_id, &self.set_disk_id, &self.replacement_lineage)?;
@@ -551,9 +551,9 @@ impl ReplacementCompletionProof {
             || self.verified_at == 0
             || !replacement_targets_match_identities(&self.replacement_targets, &self.replacement_target_identities)
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement completion proof does not match task {expected_task_id}"),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement completion proof does not match task {expected_task_id}"
+            )));
         }
         Ok(())
     }
@@ -598,17 +598,13 @@ impl ResumeManager {
             Ok(_) => return Ok(()),
             Err(DiskError::FileNotFound) => {}
             Err(error) => {
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to read replacement intent seal: {error}"),
-                });
+                return Err(Error::task_failed(format!("Failed to read replacement intent seal: {error}")));
             }
         }
         self.disk
             .write_all(RUSTFS_META_BUCKET, path, b"sealed".as_slice().into())
             .await
-            .map_err(|error| Error::TaskExecutionFailed {
-                message: format!("Failed to save replacement intent seal: {error}"),
-            })
+            .map_err(|error| Error::task_failed(format!("Failed to save replacement intent seal: {error}")))
     }
 
     pub async fn mark_replacement_rebuilding(
@@ -622,9 +618,7 @@ impl ResumeManager {
             state.replacement_phase,
             ReplacementPhase::Intent | ReplacementPhase::OwnershipPending | ReplacementPhase::Rebuilding
         ) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement intent is not active for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!("Replacement intent is not active for task {}", state.task_id)));
         }
         if replacement_target_identities
             .iter()
@@ -632,14 +626,16 @@ impl ResumeManager {
             .collect::<Vec<_>>()
             != state.replacement_targets.iter().collect::<Vec<_>>()
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement identities do not match targets for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement identities do not match targets for task {}",
+                state.task_id
+            )));
         }
         if !replacement_target_identities_match(&state.replacement_target_identities, &replacement_target_identities) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement target changed after format for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement target changed after format for task {}",
+                state.task_id
+            )));
         }
         state.replacement_phase = ReplacementPhase::Rebuilding;
         state.error_message = None;
@@ -663,9 +659,7 @@ impl ResumeManager {
         }
         if let Error::DanglingDeleteDeferred { retry_not_before } = error {
             if !super::dangling_delete_deadline_is_representable(*retry_not_before) {
-                return Err(Error::TaskExecutionFailed {
-                    message: "Cannot persist an unrepresentable dangling-delete grace deadline".to_string(),
-                });
+                return Err(Error::task_failed("Cannot persist an unrepresentable dangling-delete grace deadline"));
             }
             if !state.can_retry() {
                 return Err(Error::ReplacementRetryBudgetExhausted);
@@ -734,17 +728,16 @@ impl ResumeManager {
     pub async fn mark_replacement_completed_and_verified(&self) -> Result<()> {
         let state = self.state.read().await.clone();
         if !matches!(state.replacement_phase, ReplacementPhase::Intent | ReplacementPhase::Rebuilding) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement verification is not active for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement verification is not active for task {}",
+                state.task_id
+            )));
         }
         let proof = self.write_replacement_completion_proof(&state, None).await?;
 
         let mut state = self.state.write().await;
         if !matches!(state.replacement_phase, ReplacementPhase::Intent | ReplacementPhase::Rebuilding) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement verification changed for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!("Replacement verification changed for task {}", state.task_id)));
         }
         state.mark_completed();
         state.replacement_phase = ReplacementPhase::Verified;
@@ -759,9 +752,10 @@ impl ResumeManager {
     pub(crate) async fn ensure_replacement_completion_proof(&self) -> Result<ReplacementCompletionProof> {
         let state = self.state.read().await.clone();
         if !state.completed || !matches!(state.replacement_phase, ReplacementPhase::Verified | ReplacementPhase::CleanupPending) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement completion is not verified for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement completion is not verified for task {}",
+                state.task_id
+            )));
         }
         self.write_replacement_completion_proof(&state, Some(state.last_update)).await
     }
@@ -771,9 +765,7 @@ impl ResumeManager {
     pub async fn mark_replacement_cleanup_pending(&self) -> Result<()> {
         let mut state = self.state.write().await;
         if !state.completed || !matches!(state.replacement_phase, ReplacementPhase::Verified | ReplacementPhase::CleanupPending) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement cleanup is not ready for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!("Replacement cleanup is not ready for task {}", state.task_id)));
         }
         state.replacement_phase = ReplacementPhase::CleanupPending;
         state.last_update = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -785,8 +777,10 @@ impl ResumeManager {
     pub(crate) async fn load_replacement_completion_proof(disk: DiskStore, task_id: &str) -> Result<ReplacementCompletionProof> {
         Self::replacement_completion_proof_if_present(disk, task_id)
             .await?
-            .ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Failed to read replacement completion proof: proof is missing for task {task_id}"),
+            .ok_or_else(|| {
+                Error::task_failed(format!(
+                    "Failed to read replacement completion proof: proof is missing for task {task_id}"
+                ))
             })
     }
 
@@ -805,15 +799,11 @@ impl ResumeManager {
                 Ok(bytes) => bytes,
                 Err(DiskError::FileNotFound) => continue,
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to read replacement completion proof: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to read replacement completion proof: {error}")));
                 }
             };
-            let proof: ReplacementCompletionProof =
-                serde_json::from_slice(&bytes).map_err(|error| Error::TaskExecutionFailed {
-                    message: format!("Failed to deserialize replacement completion proof: {error}"),
-                })?;
+            let proof: ReplacementCompletionProof = serde_json::from_slice(&bytes)
+                .map_err(|error| Error::task_failed(format!("Failed to deserialize replacement completion proof: {error}")))?;
             proof.validate(task_id)?;
             proofs.push(proof);
         }
@@ -845,9 +835,10 @@ impl ResumeManager {
 
         let mut state = self.state.write().await;
         if !proof.matches_state(&state) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement completion proof does not match active intent for task {}", state.task_id),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement completion proof does not match active intent for task {}",
+                state.task_id
+            )));
         }
         if state.completed && matches!(state.replacement_phase, ReplacementPhase::Verified | ReplacementPhase::CleanupPending) {
             return Ok(());
@@ -874,9 +865,7 @@ impl ResumeManager {
             Ok(bytes) => bytes,
             Err(DiskError::FileNotFound) => return Ok(false),
             Err(error) => {
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to read legacy replacement completion proof: {error}"),
-                });
+                return Err(Error::task_failed(format!("Failed to read legacy replacement completion proof: {error}")));
             }
         };
         let legacy_proof: ReplacementCompletionProof = serde_json::from_slice(&legacy_bytes).map_err(|error| {
@@ -888,18 +877,15 @@ impl ResumeManager {
 
         ensure_replacement_recovery_dir(disk)
             .await
-            .map_err(|error| Error::TaskExecutionFailed {
-                message: format!("Failed to create replacement recovery directory: {error}"),
-            })?;
+            .map_err(|error| Error::task_failed(format!("Failed to create replacement recovery directory: {error}")))?;
         let path = replacement_completion_proof_path(task_id);
         let path_str = path_to_str(&path)?;
         for _ in 0..2 {
             match disk.read_all(RUSTFS_META_BUCKET, path_str).await {
                 Ok(bytes) => {
-                    let proof: ReplacementCompletionProof =
-                        serde_json::from_slice(&bytes).map_err(|error| Error::TaskExecutionFailed {
-                            message: format!("Failed to deserialize replacement completion proof: {error}"),
-                        })?;
+                    let proof: ReplacementCompletionProof = serde_json::from_slice(&bytes).map_err(|error| {
+                        Error::task_failed(format!("Failed to deserialize replacement completion proof: {error}"))
+                    })?;
                     proof.validate(task_id).map_err(|error| {
                         replacement_recovery_corruption(format!("Invalid replacement completion proof: {error}"))
                     })?;
@@ -913,9 +899,7 @@ impl ResumeManager {
                 }
                 Err(DiskError::FileNotFound) => {}
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to read replacement completion proof: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to read replacement completion proof: {error}")));
                 }
             }
 
@@ -934,16 +918,14 @@ impl ResumeManager {
                 }
                 Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => continue,
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to migrate replacement completion proof: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to migrate replacement completion proof: {error}")));
                 }
             }
         }
 
-        Err(Error::TaskExecutionFailed {
-            message: format!("Replacement completion proof changed while migrating task {task_id}"),
-        })
+        Err(Error::task_failed(format!(
+            "Replacement completion proof changed while migrating task {task_id}"
+        )))
     }
 
     pub async fn abandon_replacement_intent(&self) -> Result<()> {
@@ -968,17 +950,16 @@ impl ResumeManager {
     pub(super) async fn publish_new_replacement_intent(&self, expected: Option<EcstoreDiskBytes>) -> Result<()> {
         let state = self.state.read().await.clone();
         validate_resume_task_id(&state.task_id)?;
-        let state_data = EcstoreDiskBytes::from(serde_json::to_vec(&state).map_err(|error| Error::TaskExecutionFailed {
-            message: format!("Failed to serialize resume state: {error}"),
-        })?);
+        let state_data = EcstoreDiskBytes::from(
+            serde_json::to_vec(&state)
+                .map_err(|error| Error::task_failed(format!("Failed to serialize resume state: {error}")))?,
+        );
         let path = self.state_file.path(&state.task_id);
         let path = path_to_str(&path)?;
 
         ensure_replacement_recovery_dir(&self.disk)
             .await
-            .map_err(|error| Error::TaskExecutionFailed {
-                message: format!("Failed to create replacement recovery directory: {error}"),
-            })?;
+            .map_err(|error| Error::task_failed(format!("Failed to create replacement recovery directory: {error}")))?;
         match super::super::storage_api::owner::EcstoreDiskAPI::compare_and_update_file(
             self.disk.as_ref(),
             RUSTFS_META_BUCKET,
@@ -989,14 +970,10 @@ impl ResumeManager {
         .await
         {
             Ok(EcstoreConditionalFileUpdate::Updated) => Ok(()),
-            Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => {
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Replacement intent changed before publication for task {}", state.task_id),
-                })
-            }
-            Err(error) => Err(Error::TaskExecutionFailed {
-                message: format!("Failed to save resume state: {error}"),
-            }),
+            Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => Err(Error::task_failed(
+                format!("Replacement intent changed before publication for task {}", state.task_id),
+            )),
+            Err(error) => Err(Error::task_failed(format!("Failed to save resume state: {error}"))),
         }
     }
 
@@ -1007,22 +984,19 @@ impl ResumeManager {
     ) -> Result<ReplacementCompletionProof> {
         ensure_replacement_recovery_dir(&self.disk)
             .await
-            .map_err(|error| Error::TaskExecutionFailed {
-                message: format!("Failed to create replacement recovery directory: {error}"),
-            })?;
+            .map_err(|error| Error::task_failed(format!("Failed to create replacement recovery directory: {error}")))?;
         let path = replacement_completion_proof_path(&state.task_id);
         let path_str = path_to_str(&path)?;
         let proof = ReplacementCompletionProof::from_state(
             state,
             verified_at.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()),
         )?;
-        let proof_data = EcstoreDiskBytes::from(serde_json::to_vec(&proof).map_err(|e| Error::TaskExecutionFailed {
-            message: format!("Failed to serialize replacement completion proof: {e}"),
-        })?);
+        let proof_data = EcstoreDiskBytes::from(
+            serde_json::to_vec(&proof)
+                .map_err(|e| Error::task_failed(format!("Failed to serialize replacement completion proof: {e}")))?,
+        );
         if let Some(error) = injected_replacement_proof_write_error(path_str) {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Failed to save replacement completion proof: {error}"),
-            });
+            return Err(Error::task_failed(format!("Failed to save replacement completion proof: {error}")));
         }
 
         // Publish through the disk CAS primitive: `write_all` can expose a
@@ -1037,17 +1011,16 @@ impl ResumeManager {
                         if existing_proof.matches_state(state) {
                             return Ok(existing_proof);
                         }
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Replacement completion proof does not match task {}", state.task_id),
-                        });
+                        return Err(Error::task_failed(format!(
+                            "Replacement completion proof does not match task {}",
+                            state.task_id
+                        )));
                     }
                     Err(_) => Some(existing),
                 },
                 Err(DiskError::FileNotFound) => None,
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to read replacement completion proof: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to read replacement completion proof: {error}")));
                 }
             };
 
@@ -1063,16 +1036,15 @@ impl ResumeManager {
                 Ok(EcstoreConditionalFileUpdate::Updated) => return Ok(proof),
                 Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => continue,
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to save replacement completion proof: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to save replacement completion proof: {error}")));
                 }
             }
         }
 
-        Err(Error::TaskExecutionFailed {
-            message: format!("Replacement completion proof changed while publishing task {}", state.task_id),
-        })
+        Err(Error::task_failed(format!(
+            "Replacement completion proof changed while publishing task {}",
+            state.task_id
+        )))
     }
 
     pub(super) async fn write_replacement_intent_state(

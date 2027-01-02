@@ -95,9 +95,7 @@ impl HealTask {
                 object,
                 "Heal {name} failed because object is missing"
             );
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Object not found: {bucket}/{object}"),
-            });
+            return Err(Error::task_failed(format!("Object not found: {bucket}/{object}")));
         }
 
         self.progress.write().await.update_stage(1, 3);
@@ -150,9 +148,7 @@ impl HealTask {
                 if matches!(&e, Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)) {
                     return Err(e);
                 }
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal {name} {bucket}/{object}: {e}"),
-                });
+                return Err(Error::task_failed(format!("Failed to heal {name} {bucket}/{object}: {e}")));
             }
         };
 

@@ -1487,9 +1487,7 @@ impl ECStoreHealStorage {
     async fn resume_disk_slots(&self, pool_idx: usize, set_idx: usize) -> Result<Vec<Option<DiskStore>>> {
         StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
             .await
-            .map_err(|e| Error::TaskExecutionFailed {
-                message: format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}"),
-            })
+            .map_err(|e| Error::task_failed(format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}")))
     }
 
     async fn object_result_with_receipt(
@@ -1945,9 +1943,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         match self.heal_object(bucket, object, None, &heal_opts).await {
             Ok((_result, error)) => {
                 if error.is_some() {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Heal failed: {error:?}"),
-                    });
+                    return Err(Error::task_failed(format!("Heal failed: {error:?}")));
                 }
 
                 // After healing, try to read the object data
@@ -1979,9 +1975,7 @@ impl HealStorageAPI for ECStoreHealStorage {
                             state = "missing_after_heal",
                             "Heal storage repair failed"
                         );
-                        Err(Error::TaskExecutionFailed {
-                            message: format!("Object not found after heal: {bucket}/{object}"),
-                        })
+                        Err(Error::task_failed(format!("Object not found after heal: {bucket}/{object}")))
                     }
                 }
             }
@@ -2817,9 +2811,7 @@ impl HealStorageAPI for ECStoreHealStorage {
                 return Ok(disk);
             }
         }
-        Err(Error::TaskExecutionFailed {
-            message: format!("No available disk found for set_disk_id: {set_disk_id}"),
-        })
+        Err(Error::task_failed(format!("No available disk found for set_disk_id: {set_disk_id}")))
     }
 
     async fn get_disk_for_resume_excluding(&self, set_disk_id: &str, excluded_targets: &[String]) -> Result<DiskStore> {
@@ -2860,9 +2852,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             }
         }
 
-        Err(Error::TaskExecutionFailed {
-            message: format!("No available disk found for set_disk_id: {set_disk_id}"),
-        })
+        Err(Error::task_failed(format!("No available disk found for set_disk_id: {set_disk_id}")))
     }
 
     async fn replacement_intent_disks(
@@ -2897,12 +2887,10 @@ impl HealStorageAPI for ECStoreHealStorage {
                     Ok(Some(id)) if !id.is_nil() => formatted.push(disk.clone()),
                     Ok(_) | Err(DiskError::UnformattedDisk) => {}
                     Err(error) => {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!(
-                                "Failed to inspect replacement intent disk {} for set_disk_id {set_disk_id}: {error}",
-                                disk.endpoint()
-                            ),
-                        });
+                        return Err(Error::task_failed(format!(
+                            "Failed to inspect replacement intent disk {} for set_disk_id {set_disk_id}: {error}",
+                            disk.endpoint()
+                        )));
                     }
                 }
             }
@@ -2987,8 +2975,8 @@ impl HealStorageAPI for ECStoreHealStorage {
         let disk = disks
             .iter()
             .find(|disk| disk.endpoint().to_string() == candidate.anchor)
-            .ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Selected replacement resume anchor disappeared for set_disk_id: {set_disk_id}"),
+            .ok_or_else(|| {
+                Error::task_failed(format!("Selected replacement resume anchor disappeared for set_disk_id: {set_disk_id}"))
             })?;
         Ok(ReplacementResumeDisk::Existing(disk.clone()))
     }
