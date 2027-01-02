@@ -165,7 +165,7 @@ fn add_receipt_survives_the_join_commit_without_inventing_acknowledgements() {
     r.joined = 1;
     let mut state = SiteReplicationState::default();
     state.additions.insert(key.clone(), r.clone());
-    adopt_add_commit_state(&mut state, SiteReplicationState::default());
+    adopt_add_commit_state(&mut state, SiteReplicationState::default(), &PeerInfo::default());
     let loaded = parse_site_replication_state(&serde_json::to_vec(&state).unwrap()).unwrap();
     assert!(find(&loaded, r.deployment, &[2; 32], r.request_id).is_none());
     assert!(find(&loaded, Uuid::new_v4(), &r.owner, r.request_id).is_none());

@@ -255,12 +255,17 @@ fn apply(
             true
         }
         Change::Local { peers, .. } => {
-            // A pending peer edit replays the complete current snapshot. Do
-            // not turn a local repair into a delayed cluster-wide edit.
+            // A pending peer edit replays the complete current snapshot, and
+            // so do the final records that an add still owes a site. Do not
+            // turn a local repair into a delayed cluster-wide edit.
             if state
                 .retry_queue
                 .iter()
                 .any(|entry| entry.path == SITE_REPLICATION_PEER_EDIT_PATH)
+                || state
+                    .pending_initial_sync
+                    .as_ref()
+                    .is_some_and(|sync| !sync.owed_final_records.is_empty())
             {
                 return Err(s3_error!(OperationAborted, "a site edit is still propagating"));
             }

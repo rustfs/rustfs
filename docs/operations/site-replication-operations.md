@@ -308,6 +308,14 @@ conflicting bucket (or its contents) from all other sites, run `replicate add`
 again, and then start `replicate resync` from the surviving site. Back up and
 validate the authoritative data before deleting anything.
 
+If both sites already had a bucket of the same name, a bucket setting that is older than the bucket on the other site is not taken over there. Compare the settings of such buckets after the join and set the missing ones again.
+
+If a node stops while it sends the other sites the buckets that existed before the join, the sync stays on record. A reconcile pass of the same site takes it up and logs `initial_sync_resumed`. Only one node of a site does such a sync at a time. An add or a join that finds another one running says so in its initial sync error, and a later reconcile pass does its sync. The add still configures all sites; the buckets of the site that waits arrive later.
+
+The last step of an add sends every site the final records of all sites. A site that has missed it reports the sync state `UNKNOWN`. The site that ran the add keeps the step on record until each site has acknowledged its records, and every reconcile pass sends them to those that have not. This has no limit, so the record stays while a site is away. A site that has acknowledged them gets them only once, because it can have taken a newer edit from another site since. Records that a reconcile pass sends do not undo what has happened at the receiving site since the join: a member that has been removed there stays away, and after any other change they only close a sync state that is still `UNKNOWN`. A receiving site of an older version applies them in full. While the site that ran the add is away before this step has ended, do not remove or edit members on such a site.
+
+Run an add again, on the same site and with all sites, if its answer says that a peer `did not apply the join`, or if its request broke off before the answer. A site refuses a join when its own state is newer than the one it is sent, for example after a recent edit there or because its clock is ahead. Such a site can be left without the new member, and then does not replicate to it. The final records that a reconcile pass sends do not repair this: the site acknowledges them without adding the member, so nothing is shown as owed. Check with `replicate info` on every site that it lists all members.
+
 ## IAM convergence and repair boundary
 
 Ordinary IAM changes are delivered to each peer. A successful bulk IAM import

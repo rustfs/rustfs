@@ -75,7 +75,7 @@ pub(crate) use rustfs_site_replication::transport;
 
 pub(crate) use rustfs_site_replication::{
     EVENT_ADMIN_SITE_REPLICATION_STATE, LOG_COMPONENT_ADMIN, LOG_SUBSYSTEM_SITE_REPLICATION, PeerConnection,
-    PeerTlsFieldPresence, PendingEndpointRefresh, PendingRemove, PendingRemoveV2, PendingRotation,
+    PeerTlsFieldPresence, PendingEndpointRefresh, PendingInitialSync, PendingRemove, PendingRemoveV2, PendingRotation,
     SERVICE_ACCOUNT_ENVELOPE_VERSION, SITE_PEER_REMOVE_V2_PATH, SITE_REMOVE_V2_ADMISSION_LOCK, SITE_REMOVE_V2_CAPABILITY_PATH,
     SITE_REPLICATION_BUCKET_OP_LOCK, SITE_REPLICATION_EDIT_GENERATION_QUERY, SITE_REPLICATION_EDIT_ORIGIN_QUERY,
     SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH, SITE_REPLICATION_PEER_EDIT_PATH, SiteRemovalPeerRequest,
@@ -1696,6 +1696,10 @@ pub(crate) fn enqueue_site_replication_retry_event_for_generation<'a>(
     generation: Option<u64>,
 ) -> BoxFuture<'a, ()> {
     rustfs_site_replication::enqueue_site_replication_retry_event_for_generation(&HOST, peer, path, error, generation)
+}
+
+pub(crate) fn lost_retry_entries() -> u64 {
+    rustfs_site_replication::lost_retry_entries()
 }
 
 pub(crate) fn enqueue_site_replication_full_snapshot<'a>(peer: &'a PeerInfo, error: &'a S3Error) -> BoxFuture<'a, ()> {

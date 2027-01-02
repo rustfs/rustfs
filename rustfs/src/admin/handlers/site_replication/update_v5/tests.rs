@@ -9,7 +9,7 @@ use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
 use proptest::prelude::*;
 use rustfs_s3_types::s3_error;
 use rustfs_site_replication::{
-    SITE_REPLICATION_RETRY_QUEUE_LIMIT, SiteReplicationRetryEvent, settle_site_replication_retry_events,
+    PendingInitialSync, SITE_REPLICATION_RETRY_QUEUE_LIMIT, SiteReplicationRetryEvent, settle_site_replication_retry_events,
 };
 use std::collections::BTreeMap;
 
@@ -82,6 +82,23 @@ fn local_repair_accepts_only_current_members_and_does_not_schedule_delivery() {
         .is_err()
     );
     assert!(parse_query::<UpdateQuery>(Some("updateMask=replicateIlmExpiry&updateMask=replicateIlmExpiry")).is_err());
+}
+
+/// The final records of an add are the complete snapshot, like the replay of a pending peer edit.
+#[test]
+fn local_repair_waits_until_every_site_has_the_final_records_of_an_add() {
+    let mut added = state();
+    added.pending_initial_sync = Some(PendingInitialSync {
+        started_at: OffsetDateTime::UNIX_EPOCH,
+        ran_add: true,
+        attempts: 0,
+        owed_final_records: ["east".to_owned()].into(),
+        added_at: Some(OffsetDateTime::UNIX_EPOCH),
+    });
+    let repair = || edit(json!([flag("west", true)])).unwrap();
+    assert!(apply(added.clone(), "local".into(), repair()).is_err());
+    added.pending_initial_sync.as_mut().unwrap().owed_final_records.clear();
+    assert!(apply(added, "local".into(), repair()).is_ok());
 }
 
 #[test]

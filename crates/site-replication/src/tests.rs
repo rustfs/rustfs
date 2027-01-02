@@ -5451,6 +5451,31 @@ async fn an_initial_sync_that_broke_off_never_owes_unknown_buckets() {
     }
 }
 
+/// Work that leaves its failed deliveries to the queue must not count as finished when one of them had to make room.
+#[tokio::test]
+#[serial]
+async fn a_retry_entry_that_makes_room_for_another_one_counts_as_lost() {
+    let target = retry_peer();
+    let deletion = |index| format!("{SITE_REPLICATION_PEER_BUCKET_OPS_PATH}?bucket=bucket-{index}&operation=force-delete-bucket");
+    let full = (1..SITE_REPLICATION_RETRY_QUEUE_LIMIT)
+        .map(deletion)
+        .chain([SITE_REPLICATION_PEER_EDIT_PATH.to_string()])
+        .map(|path| drain_event(&target.deployment_id, &path, 1, None))
+        .collect();
+    let (_, probe) = stored_retry_state(&target, full);
+    let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), None);
+    let error = s3_error!(InternalError, "peer offline");
+    let lost_before = lost_retry_entries();
+    for _ in 0..2 {
+        let path = SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH;
+        enqueue_site_replication_retry_event(&TEST_HOST, &target, path, &error).await;
+        let queue = installed_state(&probe).retry_queue;
+        assert_eq!(queue.len(), SITE_REPLICATION_RETRY_QUEUE_LIMIT);
+        assert!(queue.iter().all(|event| event.path != SITE_REPLICATION_PEER_EDIT_PATH));
+        assert_eq!(lost_retry_entries(), lost_before + 1, "only the first one needs room");
+    }
+}
+
 #[test]
 #[serial]
 fn stub_state_lock_probe_guard_clears_probe_on_unwind() {

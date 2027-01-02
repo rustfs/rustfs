@@ -124,6 +124,41 @@ pub struct SiteReplicationState {
     /// still persists the upgraded queue to storage.
     #[serde(skip)]
     pub retry_queue_normalized: bool,
+    /// Set from the moment this site is part of a group until it has sent the others what it had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_initial_sync: Option<PendingInitialSync>,
+}
+
+/// An initial sync that has not come to its end. The reconciler takes it up once no node of this site runs one, see
+/// [`crate::state_lock::SITE_REPLICATION_INITIAL_SYNC_LOCK_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInitialSync {
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    /// This site ran the add. It sends the final records of all sites and its users and bucket settings as well.
+    #[serde(default)]
+    pub ran_add: bool,
+    /// How often it was taken up and could not be finished. See [`Self::MAX_ATTEMPTS`].
+    #[serde(default)]
+    pub attempts: u32,
+    /// The sites that have not acknowledged the final records of that add yet, by deployment id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub owed_final_records: BTreeSet<String>,
+    /// The time of the topology that the add has committed, which its joins have brought the other sites.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<OffsetDateTime>,
+}
+
+impl PendingInitialSync {
+    /// From here on only the final records are still owed. Those are few, and nothing else makes up for them, so they have
+    /// no limit of their own.
+    pub const MAX_ATTEMPTS: u32 = 12;
+
+    /// Whether both are records of one sync, however often it was taken up in between.
+    pub fn is_same_sync(&self, other: &Self) -> bool {
+        self.started_at == other.started_at && self.ran_add == other.ran_add
+    }
 }
 
 /// How long an IAM deletion mark outlives the deletion it records.
@@ -620,6 +655,12 @@ fn persist_state_with_origins(
                 None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
             };
             origins.validate(&state.peers)?;
+        }
+        if !state.enabled() {
+            state.pending_initial_sync = None;
+        }
+        if let Some(sync) = state.pending_initial_sync.as_mut() {
+            sync.owed_final_records.retain(|id| state.peers.contains_key(id));
         }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()

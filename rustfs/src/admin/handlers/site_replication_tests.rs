@@ -841,6 +841,240 @@ async fn a_removal_that_waited_does_not_undo_a_later_add() {
 
 #[tokio::test]
 #[serial]
+async fn an_initial_sync_stays_on_record_until_it_has_ended() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let pending = |state: &SiteReplicationState| state.pending_initial_sync.clone();
+    let earlier = update_site_replication_state(move |state| {
+        let (next, local) = (state.clone(), state.peers["site-a"].clone());
+        adopt_add_commit_state(state, next, &local);
+        Ok(pending(state))
+    })
+    .await
+    .expect("commit of an add");
+    assert!(earlier.as_ref().is_some_and(|sync| sync.ran_add));
+    let current = update_site_replication_state(move |state| {
+        let (next, local) = (state.clone(), state.peers["site-a"].clone());
+        adopt_add_commit_state(state, next, &local);
+        Ok(pending(state))
+    })
+    .await
+    .expect("commit of another add");
+    let on_record = || async { load_site_replication_state().await.expect("state").pending_initial_sync };
+    let mut errors = SiteReplicationErrorSummary::default();
+    errors.push_queued("a delivery that is repeated by the retry queue");
+    settle_initial_sync(&earlier, &errors).await;
+    assert_eq!(
+        on_record().await,
+        current,
+        "the end of the earlier one says nothing about the current one"
+    );
+    let mut unfinished = SiteReplicationErrorSummary::default();
+    unfinished.push("a bucket that was left out");
+    unfinished.extend(SiteReplicationErrorSummary::default());
+    settle_initial_sync(&current, &unfinished).await;
+    assert_eq!(on_record().await, current, "nothing else would make up for it");
+    errors.check_queued(lost_retry_entries());
+    assert_eq!((errors.total, errors.unfinished), (1, 0));
+    settle_initial_sync(&current, &errors).await;
+    let owed = on_record()
+        .await
+        .expect("the other site has not acknowledged the final records");
+    assert_eq!(owed.owed_final_records, BTreeSet::from(["site-b".to_string()]));
+    assert_eq!(owed.attempts, PendingInitialSync::MAX_ATTEMPTS, "nothing else is left to send");
+    update_site_replication_state(|state| {
+        let sync = state.pending_initial_sync.as_mut().expect("record");
+        sync.attempts += 1;
+        sync.owed_final_records.clear();
+        Ok(())
+    })
+    .await
+    .expect("another node could not finish it");
+    settle_initial_sync(&current, &errors).await;
+    assert_eq!(on_record().await, None, "it has ended, however often it was taken up meanwhile");
+    errors.check_queued(lost_retry_entries() + 1);
+    assert_eq!(errors.unfinished, 1, "the queue does not have every failed delivery");
+    clear_seeded_state().await;
+}
+
+/// The sync that is under way has passed some buckets already, which the sites that join now may lack.
+#[tokio::test]
+#[serial]
+async fn a_join_during_an_initial_sync_owes_one_of_its_own() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let under_way = PendingInitialSync {
+        started_at: OffsetDateTime::now_utc() - time::Duration::minutes(1),
+        ran_add: true,
+        attempts: 2,
+        owed_final_records: BTreeSet::from(["site-b".to_string()]),
+        added_at: Some(OffsetDateTime::UNIX_EPOCH),
+    };
+    let recorded = under_way.clone();
+    update_site_replication_state(move |state| {
+        state.pending_initial_sync = Some(recorded);
+        Ok(())
+    })
+    .await
+    .expect("record of an add");
+    record_initial_sync_of_join().await.expect("record of a join");
+    settle_initial_sync(&Some(under_way), &SiteReplicationErrorSummary::default()).await;
+    let owed = load_site_replication_state().await.expect("state").pending_initial_sync;
+    assert!(
+        owed.is_some_and(|sync| {
+            sync.ran_add
+                && sync.attempts == 0
+                && sync.owed_final_records.contains("site-b")
+                && sync.added_at == Some(OffsetDateTime::UNIX_EPOCH)
+        }),
+        "the end of the earlier sync does not settle it, and it still sends what an add sends"
+    );
+    clear_seeded_state().await;
+}
+
+/// Every node has a reconciler, and with many buckets an initial sync takes longer than several of their passes.
+#[tokio::test]
+#[serial]
+async fn an_initial_sync_is_not_taken_up_while_another_node_is_at_it() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let running = PendingInitialSync {
+        started_at: OffsetDateTime::now_utc() - time::Duration::hours(1),
+        ran_add: false,
+        attempts: 0,
+        owed_final_records: BTreeSet::new(),
+        added_at: None,
+    };
+    let recorded = running.clone();
+    update_site_replication_state(move |state| {
+        state.pending_initial_sync = Some(recorded);
+        Ok(())
+    })
+    .await
+    .expect("record");
+    let on_record = || async { load_site_replication_state().await.expect("state").pending_initial_sync };
+
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+    let other_node = tokio::spawn(with_initial_sync_lock(move || async move {
+        started.send(()).expect("the test waits for it");
+        let _ = may_finish.await;
+    }));
+    has_started.await.expect("the other node has the lock");
+    resume_initial_sync().await;
+    assert_eq!(on_record().await, Some(running), "the other node is still at it");
+    let skipped = run_initial_sync(None, || async { SiteReplicationErrorSummary::default() }).await;
+    assert!(skipped.is_err(), "nor does an add or a join run a second one");
+
+    finish.send(()).expect("the other node waits for it");
+    other_node.await.expect("other node").expect("lock");
+    resume_initial_sync().await;
+    assert_eq!(on_record().await, None, "the node went away without finishing it");
+    clear_seeded_state().await;
+}
+
+/// The site that runs the add waits for the buckets of this one, and would take those that are missing for deleted.
+#[tokio::test]
+#[serial]
+async fn a_join_that_finds_an_initial_sync_running_answers_that_its_own_is_deferred() {
+    use crate::admin::operation::test_support::TestRequest;
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "site-peer-root".to_owned(),
+        secret_key: "site-peer-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let root = context.action_credentials().get().expect("root credentials");
+    seed_two_peer_state_for_iam_apply().await;
+    let state = update_site_replication_state(|state| {
+        state.service_account_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+        state.updated_at = Some(OffsetDateTime::now_utc());
+        Ok(state.clone())
+    })
+    .await
+    .expect("the topology that the first phase has committed");
+    let body = serde_json::to_string(&SRPeerJoinReq {
+        svc_acct_access_key: state.service_account_access_key.clone(),
+        peers: state.peers.clone(),
+        updated_at: state.updated_at,
+        ..Default::default()
+    })
+    .expect("join request");
+    let second_phase = || async {
+        let request = TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join?initial-sync=true")
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(body.clone())
+            .build();
+        let response = SRPeerJoinHandler {}.call(request, Params::new()).await.expect("join");
+        let body = response.into_parts().2.collect().await.expect("response body").to_bytes();
+        parse_peer_join_response(&body, PeerInfo::default()).expect("join response")
+    };
+
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+    let other_node = tokio::spawn(with_initial_sync_lock(move || async move {
+        started.send(()).expect("the test waits for it");
+        let _ = may_finish.await;
+    }));
+    has_started.await.expect("the other node has the lock");
+    let answer = second_phase().await;
+    assert_eq!((answer.applied, answer.initial_sync_deferred), (Some(true), true));
+
+    finish.send(()).expect("the other node waits for it");
+    other_node.await.expect("other node").expect("lock");
+    let answer = second_phase().await;
+    assert_eq!((answer.applied, answer.initial_sync_deferred), (Some(true), false));
+    clear_seeded_state().await;
+}
+
+/// The deletion of a bucket holds the lock of that bucket while it waits for the operation lock, behind a removal of a site
+/// that waits for the backfill.
+#[tokio::test]
+#[serial]
+async fn a_backfill_that_waits_for_a_bucket_does_not_hold_up_a_removal() {
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    seed_two_peer_state_for_iam_apply().await;
+    let bucket = "backfill-lock-order";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("bucket");
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+    let deletion = tokio::spawn(async move {
+        crate::site_replication::with_site_replication_bucket_mutation_lock(store, bucket, move || async move {
+            started.send(()).expect("the test waits for it");
+            let _ = may_finish.await;
+        })
+        .await
+    });
+    has_started.await.expect("the deletion has the lock of the bucket");
+
+    let backfill = tokio::spawn(async {
+        let local = peer("site-a", "https://a.example:9000");
+        backfill_existing_buckets_after_add(&local, None).await
+    });
+    while !backfill.is_finished() {
+        assert!(
+            SITE_REPLICATION_BUCKET_OP_LOCK.try_write().is_ok(),
+            "the backfill holds the operation lock while it waits for the lock of the bucket"
+        );
+        tokio::task::yield_now().await;
+    }
+    let errors = backfill.await.expect("backfill");
+    assert!(
+        errors.render().contains("backfill-lock-order: bucket mutation lock failed"),
+        "the backfill waited for the bucket: {}",
+        errors.render()
+    );
+    finish.send(()).expect("the deletion waits for it");
+    deletion.await.expect("deletion").expect("lock");
+    clear_seeded_state().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {
     publish_ready_iam_context().await;
     seed_two_peer_state_for_iam_apply().await;
@@ -2336,7 +2570,7 @@ fn add_handler_fans_out_peer_edits_under_the_committed_generation() {
         "the add's finalize fan-out must carry the committed generation fence"
     );
     assert!(
-        !add.contains("SITE_REPLICATION_PEER_EDIT_PATH"),
+        !add.contains("&transport.connection, SITE_REPLICATION_PEER_EDIT_PATH"),
         "the finalize fan-out must not fall back to the unstamped peer-edit path"
     );
 }
@@ -2346,7 +2580,7 @@ fn add_admission_starts_before_preflight_and_rejects_bucket_set_changes() {
     let expected = HashSet::from(["remote-owned".to_string(), "shared".to_string()]);
     let present = HashSet::from(["shared".to_string()]);
 
-    let err = ensure_add_bucket_set_matches_preflight(&expected, &present)
+    let err = ensure_add_bucket_set_matches_preflight(&expected, &HashSet::new(), &present)
         .expect_err("a missing bootstrap bucket must reject the topology commit");
     assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
 
@@ -2355,9 +2589,16 @@ fn add_admission_starts_before_preflight_and_rejects_bucket_set_changes() {
         "shared".to_string(),
         "created-during-add".to_string(),
     ]);
-    let err = ensure_add_bucket_set_matches_preflight(&expected, &present)
+    let err = ensure_add_bucket_set_matches_preflight(&expected, &HashSet::new(), &present)
         .expect_err("a bucket created during add must reject the topology commit");
     assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+    // With many buckets the initial sync of a site outlasts the request, and some of them are here already.
+    let expected = HashSet::from(["shared".to_string(), "here-already".to_string(), "still-missing".to_string()]);
+    let on_their_way = HashSet::from(["here-already".to_string(), "still-missing".to_string()]);
+    let present = HashSet::from(["shared".to_string(), "here-already".to_string()]);
+    ensure_add_bucket_set_matches_preflight(&expected, &on_their_way, &present)
+        .expect("a site that is still syncing must not reject the topology commit");
 
     let src = include_str!("site_replication.rs");
     let add = src
@@ -4809,6 +5050,628 @@ async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestSt
     }
 }
 
+struct JoiningPeer {
+    info: SRInfo,
+    peer: PeerInfo,
+    /// The time of the topology that the join has brought.
+    joined_at: StdMutex<Option<OffsetDateTime>>,
+    /// The ids of the sites whose records have arrived.
+    edits: StdMutex<Vec<String>>,
+    /// For each of them the time that marks the record of a pass.
+    resumed: StdMutex<Vec<Option<String>>>,
+    edit_arrived: tokio::sync::Notify,
+    /// Leaves the edits that arrive without an answer until `answer` is notified.
+    holds_edits: AtomicBool,
+    answer: tokio::sync::Notify,
+    refuses_edits: AtomicBool,
+}
+
+impl JoiningPeer {
+    fn take_edits(&self) -> Vec<String> {
+        std::mem::take(&mut *self.edits.lock().expect("edits"))
+    }
+
+    fn take_resumed(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut *self.resumed.lock().expect("marks"))
+    }
+}
+
+/// A site that joins, and whose initial sync has to wait for one that it already runs.
+async fn joining_peer_with_a_deferred_sync(
+    State(site): State<Arc<JoiningPeer>>,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> (StatusCode, String) {
+    let body = match uri.path() {
+        "/rustfs/admin/peer/v5/siteReplication/metadata" => serde_json::to_string(&site.info),
+        SITE_REPLICATION_PEER_JOIN_PATH => {
+            let join = rustfs_crypto::decrypt_stream_io(b"test-secret", &body).expect("payload of a join");
+            let join: SRPeerJoinEnvelope = serde_json::from_slice(&join).expect("join");
+            *site.joined_at.lock().expect("time of the join") = join.request.updated_at;
+            let mut response = applied_join_response(site.peer.clone(), String::new());
+            response.initial_sync_deferred = true;
+            response.detaches_initial_sync = true;
+            serde_json::to_string(&response)
+        }
+        SITE_REPLICATION_PEER_EDIT_PATH => {
+            let record: PeerInfo = serde_json::from_slice(&body).expect("record of a site");
+            site.edits.lock().expect("edits").push(record.deployment_id);
+            let mark = query_pairs(&uri).remove(SITE_REPLICATION_RESUMED_ADD_QUERY);
+            site.resumed.lock().expect("marks").push(mark);
+            site.edit_arrived.notify_one();
+            if site.holds_edits.load(Ordering::SeqCst) {
+                site.answer.notified().await;
+            }
+            if site.refuses_edits.load(Ordering::SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+            }
+            Ok("{}".to_string())
+        }
+        _ => Ok("{}".to_string()),
+    };
+    (StatusCode::OK, body.expect("serialize"))
+}
+
+struct SpawnedJoiningPeer {
+    site: Arc<JoiningPeer>,
+    /// What the operator enters to add the site.
+    request: PeerSite,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// Only reserves the port. The requests go to the registered management address.
+    _data: TcpListener,
+}
+
+async fn spawn_joining_peer(buckets: &[&str]) -> SpawnedJoiningPeer {
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind management listener");
+    let admin = format!("http://{}", listener.local_addr().expect("management address"));
+    let data = TcpListener::bind("127.0.0.1:0").await.expect("bind data listener");
+    let endpoint = format!("http://{}", data.local_addr().expect("data address"));
+    let id = Uuid::new_v4();
+    let remote = PeerInfo {
+        deployment_id: id.to_string(),
+        ..peer("joining", &endpoint)
+    };
+    save_verified_site_admin_endpoint(&HOST, &remote, &admin, "", id, id, 0)
+        .await
+        .expect("register management origin");
+    let bucket = |name: &&str| {
+        let info = SRBucketInfo {
+            bucket: name.to_string(),
+            ..Default::default()
+        };
+        (name.to_string(), info)
+    };
+    let site = Arc::new(JoiningPeer {
+        info: SRInfo {
+            deployment_id: id.to_string(),
+            buckets: buckets.iter().map(bucket).collect(),
+            ..Default::default()
+        },
+        peer: remote,
+        joined_at: StdMutex::default(),
+        edits: StdMutex::default(),
+        resumed: StdMutex::default(),
+        edit_arrived: tokio::sync::Notify::new(),
+        holds_edits: AtomicBool::new(false),
+        answer: tokio::sync::Notify::new(),
+        refuses_edits: AtomicBool::new(false),
+    });
+    let router = Router::new()
+        .fallback(any(joining_peer_with_a_deferred_sync))
+        .with_state(Arc::clone(&site));
+    SpawnedJoiningPeer {
+        site,
+        request: PeerSite {
+            name: "joining".to_string(),
+            endpoint,
+            access_key: "test-access".to_string(),
+            secret_key: "test-secret".to_string(),
+            ..Default::default()
+        },
+        server: tokio::spawn(async move { axum::serve(listener, router).await }),
+        _data: data,
+    }
+}
+
+/// Runs `test` in a process that can add a site which listens on this host. `test` gets the access key of the operator.
+fn run_site_add_test<F, Fut>(name: &'static str, test: F)
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    crate::app::gating_test_env::run_large_stack_test(name, move || async move {
+        let context = crate::app::gating_test_env::shared_gating_ambient().await;
+        context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "site-add-root".to_owned(),
+            secret_key: "site-add-root-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        });
+        let root = context.action_credentials().get().expect("root credentials");
+        temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], test(root.access_key.clone())).await;
+    });
+}
+
+#[test]
+#[serial]
+fn an_add_commits_while_a_site_still_has_to_send_its_buckets() {
+    run_site_add_test(
+        "site-add-deferred-initial-sync",
+        add_commits_while_a_site_still_has_to_send_its_buckets_inner,
+    );
+}
+
+async fn add_commits_while_a_site_still_has_to_send_its_buckets_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&["still-on-its-way"]).await;
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    let errors = execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None)
+        .await
+        .expect("both sites have joined, so the topology must be committed");
+    assert!(
+        errors.render().contains("peer did not complete initial sync"),
+        "the operator learns that buckets are still missing: {}",
+        errors.render()
+    );
+    let state = load_site_replication_state().await.expect("state");
+    assert!(state.enabled() && state.peers.contains_key(&joining.site.peer.deployment_id));
+    assert!(
+        joining.site.take_edits().iter().eq(state.peers.keys()),
+        "the site gets the final record of every site"
+    );
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
+/// The join leaves the sync state of each site open. Nothing but the add knows that the edits which close it are missing.
+#[test]
+#[serial]
+fn an_add_whose_node_stops_before_the_last_edits_sends_them_later() {
+    run_site_add_test(
+        "site-add-stopped-before-finalize",
+        add_whose_node_stops_before_the_last_edits_sends_them_later_inner,
+    );
+}
+
+async fn add_whose_node_stops_before_the_last_edits_sends_them_later_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&[]).await;
+    let site = &joining.site;
+    site.holds_edits.store(true, Ordering::SeqCst);
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    let add = tokio::spawn(execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None));
+    tokio::time::timeout(Duration::from_secs(60), site.edit_arrived.notified())
+        .await
+        .expect("the add sends the edits after it has committed the topology");
+    add.abort();
+    assert!(add.await.expect_err("the node stops").is_cancelled());
+    site.holds_edits.store(false, Ordering::SeqCst);
+    site.take_edits();
+    assert_eq!(
+        site.take_resumed(),
+        [None::<String>],
+        "a site can need the records of the add itself in full"
+    );
+
+    let members = update_site_replication_state(|state| {
+        // A pass leaves the sync alone while the node may still be at it.
+        let sync = state.pending_initial_sync.as_mut().expect("the add has not come to its end");
+        sync.started_at -= time::Duration::hours(1);
+        Ok(state.peers.keys().cloned().collect::<Vec<_>>())
+    })
+    .await
+    .expect("state of the add");
+    assert_eq!(members.len(), 2);
+    resume_initial_sync().await;
+
+    assert_eq!(site.take_edits(), members, "the site gets the final record of every site");
+    let joined_at = site.joined_at.lock().expect("time of the join").map(topology_stamp);
+    assert!(joined_at.is_some());
+    assert_eq!(
+        site.take_resumed(),
+        [joined_at.clone(), joined_at],
+        "the site can tell whether it still has the topology of the join"
+    );
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(state.pending_initial_sync, None);
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
+/// The join committed here, and `joining` still lacks the final records, as do `others`.
+async fn owe_final_records(joining: &PeerInfo, others: &[PeerInfo]) {
+    let local = PeerInfo {
+        deployment_id: "local-site".to_string(),
+        ..peer("local", "http://192.0.2.1:9000")
+    };
+    let next = SiteReplicationState {
+        name: local.name.clone(),
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: [&local, joining]
+            .into_iter()
+            .chain(others)
+            .map(|peer| (peer.deployment_id.clone(), peer.clone()))
+            .collect(),
+        updated_at: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    update_site_replication_state(move |state| {
+        adopt_add_commit_state(state, next, &local);
+        next_peer_edit_generation(state);
+        Ok(())
+    })
+    .await
+    .expect("commit of an add");
+}
+
+async fn owed_final_records() -> BTreeSet<String> {
+    let state = load_site_replication_state().await.expect("state");
+    state
+        .pending_initial_sync
+        .map(|sync| sync.owed_final_records)
+        .unwrap_or_default()
+}
+
+/// A site that has the final records can take an edit of another site that this one has missed. The records here would undo it.
+#[test]
+#[serial]
+fn a_site_that_has_acknowledged_the_last_edits_of_an_add_gets_them_only_once() {
+    run_site_add_test("site-add-finalized-once", add_whose_sync_is_taken_up_repeats_no_acknowledged_edit_inner);
+}
+
+async fn add_whose_sync_is_taken_up_repeats_no_acknowledged_edit_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&[]).await;
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+    let other_node = tokio::spawn(with_initial_sync_lock(move || async move {
+        started.send(()).expect("the test waits for it");
+        let _ = may_finish.await;
+    }));
+    has_started.await.expect("the other node has the lock");
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    let errors = execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None)
+        .await
+        .expect("add");
+    assert!(errors.render().contains("the initial sync has to wait"), "{}", errors.render());
+    finish.send(()).expect("the other node waits for it");
+    other_node.await.expect("other node").expect("lock");
+
+    let members = update_site_replication_state(|state| {
+        let sync = state.pending_initial_sync.as_mut().expect("the sync has not run");
+        sync.started_at -= time::Duration::hours(1);
+        Ok(state.peers.keys().cloned().collect::<Vec<_>>())
+    })
+    .await
+    .expect("state of the add");
+    assert_eq!(joining.site.take_edits(), members);
+    resume_initial_sync().await;
+
+    assert_eq!(joining.site.take_edits(), Vec::<String>::new());
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(state.pending_initial_sync, None);
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
+/// The retry queue is no safe place for them: an edit of a single record settles its entry, and a full queue drops it.
+#[test]
+#[serial]
+fn an_add_owes_the_last_edits_until_the_site_has_acknowledged_them() {
+    run_site_add_test("site-add-owes-last-edits", add_owes_the_last_edits_until_they_are_acknowledged_inner);
+}
+
+async fn add_owes_the_last_edits_until_they_are_acknowledged_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&[]).await;
+    let site = &joining.site;
+    site.refuses_edits.store(true, Ordering::SeqCst);
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    let errors = execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None)
+        .await
+        .expect("add");
+    assert!(
+        errors.render().contains("finalize peer sync state failed"),
+        "the operator learns of it: {}",
+        errors.render()
+    );
+
+    let members = update_site_replication_state(|state| {
+        let sync = state.pending_initial_sync.as_mut().expect("the site still lacks the edits");
+        assert_eq!(sync.attempts, PendingInitialSync::MAX_ATTEMPTS, "nothing else is left to do");
+        sync.started_at -= time::Duration::hours(1);
+        Ok(state.peers.keys().cloned().collect::<Vec<_>>())
+    })
+    .await
+    .expect("state of the add");
+    resume_initial_sync().await;
+    assert_eq!(
+        owed_final_records().await,
+        BTreeSet::from([site.peer.deployment_id.clone()]),
+        "it refuses them again"
+    );
+
+    site.refuses_edits.store(false, Ordering::SeqCst);
+    site.take_edits();
+    resume_initial_sync().await;
+    assert_eq!(site.take_edits(), members);
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(state.pending_initial_sync, None);
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
+/// The sites that stay do not compare the record with a removal. They would take the site for a new member.
+#[test]
+#[serial]
+fn the_last_edits_of_an_add_do_not_bring_a_removed_site_back() {
+    run_site_add_test("site-removed-during-finalize", |_| async {
+        let joining = spawn_joining_peer(&[]).await;
+        let site = &joining.site;
+        // The records are sent in the order of the ids.
+        let leaving = PeerInfo {
+            deployment_id: "zz-leaving".to_string(),
+            ..peer("leaving", "https://leaving.example:9000")
+        };
+        owe_final_records(&site.peer, std::slice::from_ref(&leaving)).await;
+        site.holds_edits.store(true, Ordering::SeqCst);
+        let sending = tokio::spawn(send_final_records("test-secret", true));
+        tokio::time::timeout(Duration::from_secs(60), site.edit_arrived.notified())
+            .await
+            .expect("the first record is on its way");
+        update_site_replication_topology(|state| {
+            let removal = SRRemoveReq {
+                site_names: vec!["leaving".to_string()],
+                ..Default::default()
+            };
+            *state = remove_sites(std::mem::take(state), removal);
+            Ok(())
+        })
+        .await
+        .expect("another node removes the site");
+        site.holds_edits.store(false, Ordering::SeqCst);
+        site.answer.notify_one();
+        sending.await.expect("edits");
+
+        let edits = site.take_edits();
+        assert!(!edits.contains(&leaving.deployment_id), "{edits:?}");
+        assert_eq!(owed_final_records().await, BTreeSet::from([site.peer.deployment_id.clone()]));
+        let errors = send_final_records("test-secret", true).await;
+        assert!(errors.is_empty(), "{}", errors.render());
+        assert_eq!(owed_final_records().await, BTreeSet::new());
+        joining.server.abort();
+        clear_seeded_state().await;
+    });
+}
+
+/// A removal gives every site that stays the same new time of the topology, and each keeps its own records. So that time
+/// says nothing about an edit that the site has taken since the join.
+#[test]
+#[serial]
+fn a_resumed_final_record_names_the_add_also_after_a_removal() {
+    run_site_add_test("site-removed-before-finalize", |_| async {
+        let joining = spawn_joining_peer(&[]).await;
+        let site = &joining.site;
+        owe_final_records(&site.peer, &[]).await;
+        let state = load_site_replication_state().await.expect("state");
+        let added_at = state.updated_at.expect("time of the add");
+        update_site_replication_state(move |state| {
+            state.updated_at = Some(added_at + time::Duration::minutes(1));
+            Ok(())
+        })
+        .await
+        .expect("removal of another site");
+
+        let errors = send_final_records("test-secret", true).await;
+        assert!(errors.is_empty(), "{}", errors.render());
+        let named = Some(topology_stamp(added_at));
+        assert_eq!(site.take_resumed(), [named.clone(), named]);
+        joining.server.abort();
+        clear_seeded_state().await;
+    });
+}
+
+/// The site answers an edit that a later one of this site has overtaken, but does not take it.
+#[test]
+#[serial]
+fn an_overtaken_last_edit_of_an_add_is_not_acknowledged() {
+    run_site_add_test("site-edited-during-finalize", |_| async {
+        let joining = spawn_joining_peer(&[]).await;
+        let site = &joining.site;
+        owe_final_records(&site.peer, &[]).await;
+        site.holds_edits.store(true, Ordering::SeqCst);
+        let sending = tokio::spawn(send_final_records("test-secret", true));
+        tokio::time::timeout(Duration::from_secs(60), site.edit_arrived.notified())
+            .await
+            .expect("the first record is on its way");
+        update_site_replication_state(|state| Ok(next_peer_edit_generation(state)))
+            .await
+            .expect("another node accepts an edit");
+        site.holds_edits.store(false, Ordering::SeqCst);
+        site.answer.notify_one();
+        let errors = sending.await.expect("edits");
+        assert!(errors.render().contains("the records have changed meanwhile"), "{}", errors.render());
+        assert_eq!(owed_final_records().await, BTreeSet::from([site.peer.deployment_id.clone()]));
+
+        let errors = send_final_records("test-secret", true).await;
+        assert!(errors.is_empty(), "{}", errors.render());
+        assert_eq!(owed_final_records().await, BTreeSet::new());
+        joining.server.abort();
+        clear_seeded_state().await;
+    });
+}
+
+/// This site has joined the group by an add of `site-a` and has not got the final records. Returns them with the time of
+/// their topology.
+async fn join_without_final_records() -> (rustfs_credentials::Credentials, OffsetDateTime, BTreeMap<String, PeerInfo>) {
+    let credentials = join_group_as_seen_by_a_peer().await;
+    add_third_site_to_the_group().await;
+    let added_at = OffsetDateTime::now_utc();
+    let mut records = update_site_replication_state(move |state| {
+        state.updated_at = Some(added_at);
+        state.sync_state_initialized = true;
+        for member in state.peers.values_mut() {
+            member.sync_state = SyncStatus::Unknown;
+        }
+        Ok(state.peers.clone())
+    })
+    .await
+    .expect("join");
+    mark_unknown_peer_sync_enabled(&mut records);
+    (credentials, added_at, records)
+}
+
+/// `resumed` is the time of the topology if a pass of `site-a` sends the record, and not the add itself.
+async fn receive_final_record(credentials: &rustfs_credentials::Credentials, record: &PeerInfo, resumed: Option<OffsetDateTime>) {
+    let mark = resumed.map(|added_at| format!("&{SITE_REPLICATION_RESUMED_ADD_QUERY}={}", topology_stamp(added_at)));
+    let route = format!("edit?editOrigin={SITE_A_ID}&editGeneration=7{}", mark.unwrap_or_default());
+    let request = peer_request(credentials, &route, serde_json::to_string(record).expect("record"));
+    SRPeerEditHandler {}
+        .call(request, Params::new())
+        .await
+        .expect("the record is acknowledged");
+}
+
+/// The site that ran the add was away when another site removed a member, and still lists it.
+#[tokio::test]
+#[serial]
+async fn a_resumed_final_record_does_not_bring_a_removed_site_back() {
+    let (credentials, added_at, records) = join_without_final_records().await;
+    remove_third_site_on_another_node().await;
+    for record in records.values() {
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+    assert!(!third_site_is_member().await);
+    let state = load_site_replication_state().await.expect("state");
+    assert!(state.peers.values().all(|member| member.sync_state == SyncStatus::Enable));
+
+    // A site whose state was newer than the join has not taken that. Then the add itself brings it the members.
+    receive_final_record(&credentials, &records[SITE_C_ID], None).await;
+    assert!(third_site_is_member().await);
+    clear_seeded_state().await;
+}
+
+/// The site that ran the add was away when members were edited here. It gets the edits only later, as they are here then.
+#[tokio::test]
+#[serial]
+async fn a_resumed_final_record_keeps_an_edit_made_since_the_join() {
+    let (credentials, added_at, records) = join_without_final_records().await;
+    update_site_replication_topology(|state| {
+        let mut edited = state.peers[SITE_C_ID].clone();
+        edited.name = "renamed".to_string();
+        edited.default_bandwidth.limit = 1 << 30;
+        edited.replicate_ilm_expiry = true;
+        let mut disabled = state.peers[SITE_B_ID].clone();
+        disabled.sync_state = SyncStatus::Disable;
+        for peer in [edited, disabled] {
+            *state = edit_state(std::mem::take(state), peer, None);
+        }
+        Ok(())
+    })
+    .await
+    .expect("edits of an operator");
+    for record in records.values() {
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+
+    let state = load_site_replication_state().await.expect("state");
+    let edited = &state.peers[SITE_C_ID];
+    assert_eq!(edited.name, "renamed");
+    assert_eq!(edited.default_bandwidth.limit, 1 << 30);
+    assert!(edited.replicate_ilm_expiry);
+    assert_eq!(edited.sync_state, SyncStatus::Enable, "the join is complete");
+    assert_eq!(state.peers[SITE_B_ID].sync_state, SyncStatus::Disable);
+    clear_seeded_state().await;
+}
+
+/// The answer to a join can correct what the others have got with theirs. One record must not count as the change that
+/// keeps the next one out.
+#[tokio::test]
+#[serial]
+async fn resumed_final_records_correct_a_site_that_has_not_changed_since_the_join() {
+    let (credentials, added_at, mut records) = join_without_final_records().await;
+    for record in records.values_mut() {
+        record.name.push_str("-corrected");
+        record.default_bandwidth.limit = 1 << 20;
+        receive_final_record(&credentials, record, Some(added_at)).await;
+    }
+
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(state.peers.len(), records.len());
+    for (id, member) in &state.peers {
+        assert_eq!(member.name, records[id].name);
+        assert_eq!(member.default_bandwidth.limit, 1 << 20);
+        assert_eq!(member.sync_state, SyncStatus::Enable);
+    }
+    clear_seeded_state().await;
+}
+
+/// The entry of a missed edit stands for all records, and its replay sends them. A later edit that arrives says nothing
+/// about the records that it does not carry.
+#[test]
+#[serial]
+fn an_edit_of_one_record_keeps_the_retry_entry_of_an_earlier_one() {
+    run_site_add_test("site-edit-keeps-retry-entry", edit_of_one_record_keeps_the_retry_entry_inner);
+}
+
+async fn edit_of_one_record_keeps_the_retry_entry_inner(admin_access_key: String) {
+    let joining = spawn_joining_peer(&[]).await;
+    let lifecycle = SiteReplicationLifecycleGuard::acquire().await.expect("lifecycle");
+    let local_endpoint = "http://192.0.2.1:9000".to_string();
+    let sites = vec![joining.request.clone()];
+    execute_site_add(sites, admin_access_key, local_endpoint, false, false, lifecycle, None)
+        .await
+        .expect("add");
+    let target = load_site_replication_state().await.expect("state").peers[&joining.site.peer.deployment_id].clone();
+    let offline = S3Error::with_message(S3ErrorCode::InternalError, "peer offline".to_string());
+    enqueue_site_replication_retry_event_for_generation(&target, SITE_REPLICATION_PEER_EDIT_PATH, &offline, Some(1)).await;
+    let missed = || async {
+        let state = load_site_replication_state().await.expect("state");
+        state
+            .retry_queue
+            .iter()
+            .any(|event| event.path == SITE_REPLICATION_PEER_EDIT_PATH)
+    };
+    assert!(missed().await);
+
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let root = context.action_credentials().get().expect("root credentials");
+    let edit = |query: &str, record: &PeerInfo| {
+        let uri = format!("/rustfs/admin/v3/site-replication/edit{query}");
+        let request = crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(serde_json::to_string(record).expect("edit request"))
+            .build();
+        async move { SiteReplicationEditHandler {}.call(request, Params::new()).await }
+    };
+    joining.site.take_edits();
+    let limited = PeerInfo {
+        default_bandwidth: BucketBandwidth {
+            limit: 1 << 30,
+            set: true,
+            updated_at: Some(OffsetDateTime::now_utc()),
+        },
+        ..target.clone()
+    };
+    edit("", &limited).await.expect("edit of one record");
+    assert_eq!(joining.site.take_edits(), std::slice::from_ref(&target.deployment_id));
+    assert!(missed().await, "the site still lacks the earlier edit");
+
+    edit("?enableILMExpiryReplication=true", &PeerInfo::default())
+        .await
+        .expect("edit of all records");
+    assert!(!missed().await, "the site has every record now");
+    joining.server.abort();
+    clear_seeded_state().await;
+}
+
 #[test]
 #[serial]
 fn test_add_preflight_probes_sites_concurrently() {
@@ -6079,7 +6942,7 @@ fn test_adopt_add_commit_state_clears_pending_remove() {
         ..Default::default()
     };
 
-    adopt_add_commit_state(&mut state, next_state);
+    adopt_add_commit_state(&mut state, next_state, &peer("local", "https://local.example.com"));
 
     assert!(state.pending_remove.is_none(), "the committed add supersedes the removal");
     assert_eq!(state.peers.len(), 2, "the add's topology is adopted");
@@ -8575,6 +9438,7 @@ fn test_parse_peer_join_response_tolerates_empty_minio_success_body() {
         initial_sync_error_message: "sync failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        detaches_initial_sync: false,
     })
     .expect("serialize join response");
     let response = parse_peer_join_response(&json, fallback.clone()).expect("parse join response body");
@@ -9522,6 +10386,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: "bucket setup failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        detaches_initial_sync: false,
     })
     .expect("serialize peer join response");
     assert_eq!(value.get("initialSyncErrorMessage").and_then(Value::as_str), Some("bucket setup failed"));
@@ -9534,6 +10399,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: String::new(),
         initial_sync_deferred: false,
         applied: None,
+        detaches_initial_sync: false,
     })
     .expect("serialize peer join response");
     assert!(value.get("applied").is_none(), "an unset verdict must be omitted: {value}");

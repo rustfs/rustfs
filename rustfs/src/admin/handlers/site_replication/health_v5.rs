@@ -279,6 +279,7 @@ fn operation_pending(state: &SiteReplicationState) -> bool {
         || state.pending_rotation.is_some()
         || super::pending_endpoint_refresh(state).is_some()
         || super::add_v5::has_running_addition(state)
+        || state.pending_initial_sync.is_some()
 }
 
 // A local deployment ID alone cannot prove both members joined the same group.
@@ -709,6 +710,18 @@ mod tests {
         };
         consistency(&mut result, &SiteReplicationState::default(), &rights, secret).unwrap();
         assert_eq!(result["consistency"], json!({"operationPending":false,"retryQueueEmpty":true}));
+        let joining = SiteReplicationState {
+            pending_initial_sync: Some(rustfs_site_replication::PendingInitialSync {
+                started_at: OffsetDateTime::UNIX_EPOCH,
+                ran_add: false,
+                attempts: 0,
+                owed_final_records: Default::default(),
+                added_at: None,
+            }),
+            ..Default::default()
+        };
+        consistency(&mut result, &joining, &rights, secret).unwrap();
+        assert_eq!(result["consistency"], json!({"operationPending":true,"retryQueueEmpty":true}));
         consistency(&mut result, &state, &rights, secret).unwrap();
         let token = result["consistency"]["accountRevision"].as_str().unwrap().to_owned();
         assert!(!result.to_string().contains(&state.service_account_access_key));

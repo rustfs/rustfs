@@ -33,11 +33,12 @@
 //! delivery only when the receiver cannot write this state. Peer-edit and
 //! retry-replay delivery must run after the read lock is released.
 //!
-//! Lock order: lifecycle -> bucket-mutation admission -> per-bucket mutation
-//! -> bucket operation -> repair admission -> state object lock -> per-bucket
-//! metadata. Registration writers take the shared state lock, then the
-//! management registry and required revisions in that order. A path may skip
-//! levels, but must not acquire an earlier level while holding a later one.
+//! Lock order: lifecycle -> initial sync -> bucket-mutation admission ->
+//! per-bucket mutation -> bucket operation -> repair admission -> state object
+//! lock -> per-bucket metadata. Registration writers take the shared state
+//! lock, then the management registry and required revisions in that order. A
+//! path may skip levels, but must not acquire an earlier level while holding a
+//! later one.
 //!
 //! A transaction in which members leave the group takes the bucket-mutation
 //! admission writer, because bucket deletions are sent after the state lock is
@@ -55,6 +56,11 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 /// retry-event queue. Shared by the typed handler-side accessors and the
 /// byte-level tolerant reload on the service side.
 pub const SITE_REPLICATION_STATE_PATH: &str = "config/site-replication/state.json";
+
+/// Lock of the one initial sync that a site may run at a time, on whichever node. It is held while
+/// the sync sends requests for every bucket, so nothing but another initial sync may wait for it,
+/// and that one leaves its work on record when it does not get the lock.
+pub const SITE_REPLICATION_INITIAL_SYNC_LOCK_PATH: &str = "config/site-replication/initial-sync.lock";
 
 fn downcast_erased_result<T: Send + 'static>(boxed: BoxedAny) -> S3Result<T> {
     boxed

@@ -14,6 +14,7 @@
 
 use super::*;
 use futures::{FutureExt as _, StreamExt, stream};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SITE_REPLICATION_RETRY_QUEUE_LIMIT: usize = 256;
 
@@ -554,6 +555,46 @@ pub fn enqueue_site_replication_retry_event<'a>(
     enqueue_site_replication_retry_event_for_generation(host, peer, path, error, None)
 }
 
+static LOST_RETRY_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// How many failed deliveries this process could not put into the retry queue, or dropped from it to make room. Work that
+/// relies on the queue for what has failed is unfinished if the number has moved meanwhile.
+pub fn lost_retry_entries() -> u64 {
+    LOST_RETRY_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Counts what is lost for good after a failed delivery to `peer`: the entry for it, or those that had to go for it.
+fn count_lost_retry_entries(peer: &PeerInfo, path: &str, evicted: S3Result<Vec<SiteReplicationRetryEvent>>) {
+    let lost = match evicted {
+        Ok(evicted) if evicted.is_empty() => return,
+        Ok(evicted) => {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                peer = %peer.endpoint,
+                path,
+                evicted = evicted.len(),
+                "dropped site replication retry events to make room"
+            );
+            evicted.len() as u64
+        }
+        Err(err) => {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                peer = %peer.endpoint,
+                path,
+                error = ?err,
+                "failed to persist site replication retry event"
+            );
+            1
+        }
+    };
+    LOST_RETRY_ENTRIES.fetch_add(lost, Ordering::Relaxed);
+}
+
 pub fn enqueue_site_replication_retry_event_for_generation<'a>(
     host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
@@ -569,24 +610,13 @@ pub fn enqueue_site_replication_retry_event_for_generation<'a>(
             // A peer that left the state can never drain its entries again
             // (remove_sites already pruned them); recording a late failure for it
             // would only pollute retry_stats until the queue cap evicts it.
-            if state.peers.contains_key(&peer_owned.deployment_id) {
-                upsert_site_replication_retry_event(&mut state.retry_queue, &peer_owned, &path_owned, &error_text, generation)?;
+            if !state.peers.contains_key(&peer_owned.deployment_id) {
+                return Ok(Vec::new());
             }
-            Ok(())
+            upsert_site_replication_retry_event(&mut state.retry_queue, &peer_owned, &path_owned, &error_text, generation)
         })
         .await;
-
-        if let Err(err) = result {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                peer = %peer.endpoint,
-                path,
-                error = ?err,
-                "failed to persist site replication retry event"
-            );
-        }
+        count_lost_retry_entries(peer, path, result);
     })
 }
 
@@ -608,30 +638,20 @@ pub fn enqueue_site_replication_full_snapshot<'a>(
         let error_text = error.to_string();
         let result = update_site_replication_state(host, move |state| {
             if !state.peers.contains_key(&owned_peer.deployment_id) {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let path = SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH;
-            upsert_site_replication_retry_event(&mut state.retry_queue, &owned_peer, path, &error_text, None)?;
+            let evicted = upsert_site_replication_retry_event(&mut state.retry_queue, &owned_peer, path, &error_text, None)?;
             // A full queue is collapsed first, which can add a second entry with this path.
             for event in &mut state.retry_queue {
                 if retry_event_matches(event, &owned_peer, path) {
                     owe_buckets(event, buckets.clone());
                 }
             }
-            Ok(())
+            Ok(evicted)
         })
         .await;
-        if let Err(err) = result {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                peer = %peer.endpoint,
-                path = SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH,
-                error = ?err,
-                "failed to persist site replication retry event"
-            );
-        }
+        count_lost_retry_entries(peer, SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH, result);
     })
 }
 
