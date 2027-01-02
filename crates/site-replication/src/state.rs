@@ -861,36 +861,37 @@ fn is_known_local_authority(host: &dyn SiteReplicationHost, scheme: &str, author
             .any(|configured| Url::parse(&format!("{scheme}://{configured}")).is_ok_and(|local| local.host() == parsed.host()))
 }
 
+fn request_scheme(host: &dyn SiteReplicationHost, uri: &Uri, trusted_origin: TrustedProxyOrigin<'_>) -> String {
+    normalized_origin_scheme(trusted_origin.scheme)
+        .or_else(|| {
+            if runtime_tls_enabled(host) {
+                Some("https".to_string())
+            } else {
+                normalized_origin_scheme(uri.scheme_str())
+            }
+        })
+        .unwrap_or_else(|| "http".to_string())
+}
+
+fn requested_authority(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| uri.authority().map(|value| value.as_str()))
+        .and_then(valid_origin_authority)
+}
+
 pub fn request_endpoint(
     host: &dyn SiteReplicationHost,
     uri: &Uri,
     headers: &HeaderMap,
     trusted_origin: TrustedProxyOrigin<'_>,
 ) -> String {
-    let scheme = normalized_origin_scheme(trusted_origin.scheme)
-        .or_else(|| {
-            if runtime_tls_enabled(host) {
-                Some("https".to_string())
-            } else {
-                uri.scheme_str()
-                    .filter(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                    .map(str::to_ascii_lowercase)
-            }
-        })
-        .unwrap_or_else(|| "http".to_string());
-
-    let requested_host = headers
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| uri.authority().map(|value| value.as_str()));
+    let scheme = request_scheme(host, uri, trusted_origin);
     let host_part = trusted_origin
         .host
         .and_then(valid_origin_authority)
-        .or_else(|| {
-            requested_host
-                .and_then(valid_origin_authority)
-                .filter(|authority| is_known_local_authority(host, &scheme, authority))
-        })
+        .or_else(|| requested_authority(uri, headers).filter(|authority| is_known_local_authority(host, &scheme, authority)))
         .or_else(|| {
             host.local_endpoint_host_port()
                 .and_then(|host_port| valid_origin_authority(&host_port))
@@ -920,22 +921,102 @@ pub fn site_replication_local_endpoint(
     headers: &HeaderMap,
     trusted_origin: TrustedProxyOrigin<'_>,
 ) -> String {
-    let endpoint = request_endpoint(host, uri, headers, trusted_origin);
-    match Url::parse(&endpoint) {
-        Ok(mut parsed) => {
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default());
-            }
-            if parsed.port_or_known_default() == runtime_console_port(host)
-                && parsed.set_port(Some(host.current_runtime_port())).is_ok()
-            {
-                parsed.to_string().trim_end_matches('/').to_string()
-            } else {
-                endpoint
-            }
-        }
-        Err(_) => request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default()),
+    s3_endpoint_of_origin(host, request_endpoint(host, uri, headers, trusted_origin))
+        .unwrap_or_else(|| request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default()))
+}
+
+/// The S3 endpoint behind an origin that may name the console port, or `None` for an unusable origin.
+fn s3_endpoint_of_origin(host: &dyn SiteReplicationHost, origin: String) -> Option<String> {
+    let mut parsed = Url::parse(&origin).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
     }
+    if parsed.port_or_known_default() == runtime_console_port(host) && parsed.set_port(Some(host.current_runtime_port())).is_ok()
+    {
+        Some(parsed.to_string().trim_end_matches('/').to_string())
+    } else {
+        Some(origin)
+    }
+}
+
+/// The endpoint at which the caller of an authenticated request reached this site, if the request names one.
+///
+/// [`site_replication_local_endpoint`] vouches only for loopback and the hosts of the volume list, and volumes given as paths
+/// name no host at all. This endpoint may be any address that led here: an IP, another DNS name or a load balancer. It rests
+/// on `Host`, which the request signature always covers, and never on `X-Forwarded-*` from an untrusted peer. It says where
+/// the operator reached this site, so use it only to interpret what that operator asks for (see [`add_local_endpoint`]).
+pub fn site_replication_addressed_endpoint(
+    host: &dyn SiteReplicationHost,
+    uri: &Uri,
+    headers: &HeaderMap,
+    trusted_origin: TrustedProxyOrigin<'_>,
+) -> Option<String> {
+    let authority = trusted_origin
+        .host
+        .and_then(valid_origin_authority)
+        .or_else(|| requested_authority(uri, headers))?;
+    s3_endpoint_of_origin(host, format!("{}://{authority}", request_scheme(host, uri, trusted_origin)))
+}
+
+/// The endpoint this site goes by in an `add` request that lists `sites`.
+///
+/// `stored` is the endpoint under which the group knows this site, if it is in one, `known` the endpoint this server vouches
+/// for itself, and `addressed` the one the operator reached it at. The listed site that any of them names is this site. It goes
+/// by the endpoint that the request lists, except that `http://` does not replace an `https://` endpoint at the same address.
+///
+/// A request may leave this site out, as the console's does. Then the stored endpoint stays: every peer replicates to it, and
+/// how the operator reached this site today is no reason to change it. Otherwise the request is completed with the address the
+/// operator used, because the peers must be able to reach it. Neither may be a loopback address, which no peer reaches.
+pub fn add_local_endpoint(stored: Option<&str>, known: String, addressed: Option<String>, sites: &[PeerSite]) -> String {
+    let listed = |endpoint: &str| sites.iter().find(|site| same_identity_endpoint(&site.endpoint, endpoint));
+    // The scheme is no part of the identity, and the peers would lose the TLS settings of this site together with it.
+    let without_downgrade = |site: &PeerSite| {
+        if is_https_endpoint(&site.endpoint) {
+            return site.endpoint.clone();
+        }
+        [stored, Some(known.as_str()), addressed.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|endpoint| is_https_endpoint(endpoint) && same_identity_endpoint(endpoint, &site.endpoint))
+            .unwrap_or(&site.endpoint)
+            .to_string()
+    };
+    if let Some(site) = stored.and_then(listed) {
+        return without_downgrade(site);
+    }
+    if listed(&known).is_some() {
+        return known;
+    }
+    let stored = stored.filter(|endpoint| !is_loopback_endpoint(endpoint));
+    let Some(addressed) = addressed.as_deref() else {
+        return stored.map_or(known, str::to_string);
+    };
+    // A proxy that terminates TLS passes `Host` on but not the scheme, and the scheme decides the default port.
+    let tls_terminated = Url::parse(addressed)
+        .ok()
+        .filter(|url| url.scheme() == "http" && url.port().is_none())
+        .and_then(|url| url.host_str().map(|host| format!("https://{host}")));
+    listed(addressed)
+        .or_else(|| tls_terminated.as_deref().and_then(listed))
+        .map(without_downgrade)
+        .or_else(|| stored.map(str::to_string))
+        // The operator may come through a tunnel, whose local end is no address for a peer either.
+        .unwrap_or_else(|| {
+            if is_loopback_endpoint(addressed) {
+                known
+            } else {
+                addressed.to_string()
+            }
+        })
+}
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint).is_ok_and(|url| match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    })
 }
 
 pub fn current_local_runtime_endpoint(host: &dyn SiteReplicationHost) -> String {

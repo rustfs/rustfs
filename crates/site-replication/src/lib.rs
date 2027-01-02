@@ -49,8 +49,8 @@ pub use self::target::*;
 pub use self::transport::*;
 
 use self::identity::{
-    canonical_endpoint, deployment_id_for_endpoint, mark_unknown_peer_sync_enabled, normalize_peer_map_by_identity_with,
-    same_identity_endpoint,
+    canonical_endpoint, deployment_id_for_endpoint, is_https_endpoint, mark_unknown_peer_sync_enabled,
+    normalize_peer_map_by_identity_with, same_identity_endpoint,
 };
 use self::xml::{deserialize, serialize};
 use base64_simd::STANDARD as BASE64_STANDARD;
