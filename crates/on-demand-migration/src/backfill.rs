@@ -43,6 +43,7 @@
 //! Failed keys are recorded as hashes only; object keys appear in logs at
 //! `trace` and nowhere else.
 
+use super::breaker::BreakerProbe;
 use super::pull::{EnqueueOutcome, PullReason, QueuedPullOutcome};
 use super::source_client::{SourceError, SourcePage};
 use super::sys::{BucketOdmState, OnDemandMigrationSys};
@@ -367,16 +368,35 @@ pub struct LocalBackfillObject {
 /// Shared report of a new or coalesced pull; absent only when not admitted.
 pub type PullReport = Option<super::pull::QueuedPullReport>;
 
+/// Breaker admission for one backfill listing call. Dropping the permit
+/// without a scored verdict releases the half-open probe slot through
+/// [`BreakerProbe`]; contexts without a breaker hand out [`Self::unprobed`].
+pub struct BackfillSourcePermit(Option<BreakerProbe>);
+
+impl BackfillSourcePermit {
+    /// A permit for contexts that do not gate source traffic on a breaker.
+    pub fn unprobed() -> Self {
+        Self(None)
+    }
+}
+
 /// Everything the job needs from its bucket, so the loop can run against a
 /// mock in unit tests. Production: [`BucketBackfillContext`].
 #[async_trait]
 pub trait BackfillContext: Send + Sync {
     /// The bucket incarnation captured by this context.
     fn incarnation_id(&self) -> Uuid;
-    /// One source page in the local key namespace.
-    async fn list_page(&self, prefix: Option<&str>, token: Option<&str>, max_keys: i32) -> Result<SourcePage, SourceError>;
-    /// Whether the breaker admits source traffic right now.
-    fn source_available(&self) -> bool;
+    /// One source page in the local key namespace, made under `permit`.
+    async fn list_page(
+        &self,
+        permit: BackfillSourcePermit,
+        prefix: Option<&str>,
+        token: Option<&str>,
+        max_keys: i32,
+    ) -> Result<SourcePage, SourceError>;
+    /// Breaker admission for one listing call; `None` when the breaker
+    /// rejects source traffic right now.
+    fn acquire_source(&self) -> Option<BackfillSourcePermit>;
     /// Current local version of `key`; `None` when absent or a delete marker.
     async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError>;
     /// Queue a backfill pull of `key`.
@@ -418,21 +438,38 @@ impl BackfillContext for BucketBackfillContext {
         self.state.incarnation_id()
     }
 
-    async fn list_page(&self, prefix: Option<&str>, token: Option<&str>, max_keys: i32) -> Result<SourcePage, SourceError> {
+    async fn list_page(
+        &self,
+        permit: BackfillSourcePermit,
+        prefix: Option<&str>,
+        token: Option<&str>,
+        max_keys: i32,
+    ) -> Result<SourcePage, SourceError> {
+        let probe = permit.0;
         let client = self.state.client().map_err(|err| SourceError::Unsupported(err.to_string()))?;
         let started = Instant::now();
         let result = client.list_objects_v2(prefix, token, max_keys).await;
         // A 404 on a listing is the bucket, not a key: keep it out of the
-        // negative cache but let the breaker see everything else.
+        // negative cache and leave it unscored, releasing only a held
+        // half-open probe slot. Every other result is scored through the
+        // permit, which also releases a half-open slot when this future is
+        // dropped before the call finishes.
         match &result {
-            Err(SourceError::NotFound) => {}
-            other => self.state.observe_source(started.elapsed(), "", other.as_ref().err()),
+            Err(SourceError::NotFound) => self.state.observe_listing_not_found(probe),
+            other => self
+                .state
+                .observe_source_with_probe(probe, started.elapsed(), "", other.as_ref().err()),
         }
         result
     }
 
-    fn source_available(&self) -> bool {
-        self.state.breaker().allow_request()
+    fn acquire_source(&self) -> Option<BackfillSourcePermit> {
+        let probe = self.state.breaker().allow_request();
+        if probe.is_granted() {
+            Some(BackfillSourcePermit(Some(probe)))
+        } else {
+            None
+        }
     }
 
     async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError> {
@@ -1444,15 +1481,18 @@ impl Job {
         Box::pin(async move {
             let mut attempt = 0;
             loop {
-                while !self.context.source_available() {
+                let permit = loop {
+                    if let Some(permit) = self.context.acquire_source() {
+                        break permit;
+                    }
                     self.sleep(BACKFILL_IDLE_POLL).await?;
                     self.tick(false).await?;
-                }
+                };
                 let prefix = self.checkpoint.prefix.clone();
                 let token = cursor.map(str::to_string);
                 match self
                     .context
-                    .list_page(prefix.as_deref(), token.as_deref(), BACKFILL_LIST_PAGE_SIZE)
+                    .list_page(permit, prefix.as_deref(), token.as_deref(), BACKFILL_LIST_PAGE_SIZE)
                     .await
                 {
                     Ok(page) => return Ok(page),
@@ -1946,7 +1986,13 @@ mod tests {
             self.incarnation_id.lock().expect("test bucket initialized")
         }
 
-        async fn list_page(&self, prefix: Option<&str>, token: Option<&str>, max_keys: i32) -> Result<SourcePage, SourceError> {
+        async fn list_page(
+            &self,
+            _permit: BackfillSourcePermit,
+            prefix: Option<&str>,
+            token: Option<&str>,
+            max_keys: i32,
+        ) -> Result<SourcePage, SourceError> {
             if let Some(err) = self.list_error.lock().take() {
                 return Err(err);
             }
@@ -1976,8 +2022,8 @@ mod tests {
             })
         }
 
-        fn source_available(&self) -> bool {
-            true
+        fn acquire_source(&self) -> Option<BackfillSourcePermit> {
+            Some(BackfillSourcePermit::unprobed())
         }
 
         async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError> {

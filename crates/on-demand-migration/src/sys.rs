@@ -40,7 +40,7 @@
 //! time together with its lazily started [`PullQueue`].
 
 use super::backfill::{PriorityPullPermits, PullPermit, PullPriority};
-use super::breaker::{Breaker, BreakerState, BreakerTransition, BreakerVerdict};
+use super::breaker::{Breaker, BreakerProbe, BreakerState, BreakerTransition, BreakerVerdict};
 use super::config::{OnDemandMigrationConfig, PathStyle as ConfigPathStyle, Provider, SourceConfig};
 use super::list_through::{SOURCE_LIST_RATE_PER_SEC, SourceListRateLimiter};
 use super::negative_cache::NegativeCache;
@@ -96,7 +96,7 @@ pub enum OdmStateError {
 /// One-shot verdict for a `(bucket, key)` lookup. `None` from
 /// [`OnDemandMigrationSys::resolve`] means "do not intervene"; every `Some`
 /// carries the bucket state so the handler can record its outcome.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum OdmLookup {
     /// The source answered 404 for this key recently.
     NegativeCached { state: Arc<BucketOdmState> },
@@ -107,8 +107,12 @@ pub enum OdmLookup {
         state: Arc<BucketOdmState>,
         error: OdmStateError,
     },
-    /// Go to the source.
-    Ready { state: Arc<BucketOdmState> },
+    /// Go to the source; `probe` holds the breaker admission for this request
+    /// and releases its half-open slot if the request ends without a verdict.
+    Ready {
+        state: Arc<BucketOdmState>,
+        probe: BreakerProbe,
+    },
 }
 
 impl OdmLookup {
@@ -117,7 +121,7 @@ impl OdmLookup {
             OdmLookup::NegativeCached { state }
             | OdmLookup::BreakerOpen { state }
             | OdmLookup::Unavailable { state, .. }
-            | OdmLookup::Ready { state } => state,
+            | OdmLookup::Ready { state, .. } => state,
         }
     }
 }
@@ -276,7 +280,7 @@ pub struct BucketOdmState {
     applied_at: OffsetDateTime,
     endpoint_host: String,
     client: Result<Arc<SourceClient>, OdmStateError>,
-    breaker: Breaker,
+    breaker: Arc<Breaker>,
     negative_cache: NegativeCache,
     inflight: Mutex<HashMap<String, watch::Receiver<Option<PullResult>>>>,
     /// Online misses first, backfill pulls when nobody waits (ODM-12).
@@ -332,7 +336,7 @@ impl BucketOdmState {
                 config: config.clone(),
                 applied_at: OffsetDateTime::now_utc(),
                 client,
-                breaker: Breaker::new(),
+                breaker: Arc::new(Breaker::new()),
                 negative_cache: NegativeCache::new(Duration::from_secs(policy.negative_cache_ttl_secs)),
                 inflight: Mutex::new(HashMap::new()),
                 pull_permits: PriorityPullPermits::new(policy.max_concurrent_pulls.max(1) as usize),
@@ -375,7 +379,7 @@ impl BucketOdmState {
         self.client.as_ref()
     }
 
-    pub fn breaker(&self) -> &Breaker {
+    pub fn breaker(&self) -> &Arc<Breaker> {
         &self.breaker
     }
 
@@ -431,18 +435,36 @@ impl BucketOdmState {
         if self.negative_cache.contains(key) {
             return Some(OdmLookup::NegativeCached { state: Arc::clone(self) });
         }
-        if !self.breaker.allow_request() {
+        let probe = self.breaker.allow_request();
+        if !probe.is_granted() {
             return Some(OdmLookup::BreakerOpen { state: Arc::clone(self) });
         }
-        Some(OdmLookup::Ready { state: Arc::clone(self) })
+        Some(OdmLookup::Ready {
+            state: Arc::clone(self),
+            probe,
+        })
     }
 
     /// Records the outcome of one source call: latency, breaker scoring,
     /// `last_source_error`, a rate-limited log line, and the negative cache
     /// on `NotFound`.
     pub fn observe_source(&self, latency: Duration, key: &str, error: Option<&SourceError>) {
+        self.observe_source_with_probe(None, latency, key, error);
+    }
+
+    /// [`Self::observe_source`] for a call made under the breaker admission in
+    /// `probe`. The permit is scored and consumed with this call's verdict; if
+    /// the request is dropped before this runs, dropping the permit releases
+    /// the half-open slot.
+    pub fn observe_source_with_probe(
+        &self,
+        probe: Option<BreakerProbe>,
+        latency: Duration,
+        key: &str,
+        error: Option<&SourceError>,
+    ) {
         self.stats.record_source_latency(latency);
-        if let Some(transition) = self.breaker.record(BreakerVerdict::for_result(error)) {
+        if let Some(transition) = self.record_source_verdict(probe, error) {
             self.log_breaker_transition(transition);
         }
         let Some(err) = error else {
@@ -465,6 +487,30 @@ impl BucketOdmState {
                 "On-demand migration source request failed"
             );
         }
+    }
+
+    /// Scores a source call result through `probe` when the request holds a
+    /// breaker admission, or directly on the breaker otherwise.
+    fn record_source_verdict(&self, probe: Option<BreakerProbe>, error: Option<&SourceError>) -> Option<BreakerTransition> {
+        self.record_probe_verdict(probe, BreakerVerdict::for_result(error))
+    }
+
+    /// Records `verdict` through `probe` (releasing a half-open slot) or
+    /// directly on the breaker when the request holds no admission.
+    fn record_probe_verdict(&self, probe: Option<BreakerProbe>, verdict: BreakerVerdict) -> Option<BreakerTransition> {
+        match probe {
+            Some(probe) => probe.record(verdict),
+            None => self.breaker.record(verdict),
+        }
+    }
+
+    /// Consumes the breaker admission of a bucket-level listing that answered
+    /// `NotFound`. Listings keep their historical rule of not scoring a 404
+    /// against the breaker (it reports the bucket, not a key), so this neither
+    /// records a verdict nor adds an empty key to the negative cache; it only
+    /// releases a held half-open probe slot so another request can probe.
+    pub fn observe_listing_not_found(&self, probe: Option<BreakerProbe>) {
+        let _ = self.record_probe_verdict(probe, BreakerVerdict::Neutral);
     }
 
     fn should_log_source_error(&self) -> bool {
@@ -1031,7 +1077,7 @@ impl OnDemandMigrationSys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::breaker::BREAKER_FAILURE_THRESHOLD;
+    use crate::breaker::{BREAKER_FAILURE_THRESHOLD, BREAKER_OPEN_DURATION};
     use crate::config::{FilterConfig, PolicyConfig, SourceCredentials, SourceTimeout, TlsConfig};
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Barrier;
@@ -1071,7 +1117,7 @@ mod tests {
 
     fn ready_state(lookup: Option<OdmLookup>) -> Arc<BucketOdmState> {
         match lookup {
-            Some(OdmLookup::Ready { state }) => state,
+            Some(OdmLookup::Ready { state, .. }) => state,
             other => panic!("expected Ready, got {other:?}"),
         }
     }
@@ -1150,6 +1196,73 @@ mod tests {
         // Negative cache still wins over the breaker for its own keys.
         assert!(matches!(sys.resolve("b", "a/gone"), Some(OdmLookup::NegativeCached { .. })));
         assert_eq!(state.stats().last_source_error().map(|e| e.class), Some("server_error".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_ready_lookup_releases_the_half_open_probe() {
+        let sys = enabled_sys();
+        sys.apply("b", Some(&config(None))).await;
+        let state = ready_state(sys.resolve("b", "first"));
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            state.observe_source(Duration::from_millis(5), "first", Some(&SourceError::ServerError(503)));
+        }
+        assert_eq!(state.breaker().state(), BreakerState::Open);
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+
+        let first = sys.resolve("b", "first").expect("half-open lookup");
+        assert!(matches!(&first, OdmLookup::Ready { probe, .. } if probe.is_granted()));
+        assert!(
+            matches!(sys.resolve("b", "second"), Some(OdmLookup::BreakerOpen { .. })),
+            "the half-open probe slot stays held while the first lookup is alive"
+        );
+        drop(first);
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+        let second = sys.resolve("b", "second").expect("second half-open lookup");
+        match second {
+            OdmLookup::Ready { state, probe } => {
+                assert!(probe.is_granted(), "dropping the first lookup must release the half-open slot");
+                state.observe_source_with_probe(Some(probe), Duration::from_millis(1), "second", None);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+        assert_eq!(state.breaker().state(), BreakerState::Closed, "the probe verdict closes the breaker");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listing_not_found_is_unscored_but_releases_the_half_open_slot() {
+        let sys = enabled_sys();
+        sys.apply("b", Some(&config(None))).await;
+        let state = ready_state(sys.resolve("b", "key"));
+        for _ in 0..BREAKER_FAILURE_THRESHOLD - 1 {
+            state.observe_source(Duration::from_millis(5), "key", Some(&SourceError::ServerError(503)));
+        }
+        state.observe_listing_not_found(None);
+        assert_eq!(state.breaker().state(), BreakerState::Closed);
+        state.observe_source(Duration::from_millis(5), "key", Some(&SourceError::ServerError(503)));
+        assert_eq!(
+            state.breaker().state(),
+            BreakerState::Open,
+            "a listing NotFound must not reset the failure streak"
+        );
+
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+        let probe = match state.resolve_key("key") {
+            Some(OdmLookup::Ready { probe, .. }) => probe,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        state.observe_listing_not_found(Some(probe));
+        assert_eq!(
+            state.breaker().state(),
+            BreakerState::HalfOpen,
+            "a listing NotFound leaves the breaker state untouched"
+        );
+        let next = state.resolve_key("key");
+        assert!(
+            matches!(&next, Some(OdmLookup::Ready { probe, .. }) if probe.is_granted()),
+            "the held half-open probe slot must be released"
+        );
     }
 
     #[tokio::test]

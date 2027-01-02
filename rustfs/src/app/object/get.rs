@@ -71,8 +71,9 @@ impl GetObjectReadCondition for ConditionalRead {
     }
 }
 use crate::on_demand_migration::{
-    BucketOdmState, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, PullError, PullLeader, PullOutcome, PullReason, PullSlot,
-    RangeGetPolicy, SourceBody, SourceClient, SourceError, SourceGet, SourceHead, commit_inline, idle_guarded_body,
+    BreakerProbe, BucketOdmState, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, PullError, PullLeader, PullOutcome,
+    PullReason, PullSlot, RangeGetPolicy, SourceBody, SourceClient, SourceError, SourceGet, SourceHead, commit_inline,
+    idle_guarded_body,
 };
 use rustfs_rio::{TeeOptions, TeePrimary, tee_reader_with_options};
 use tokio_stream::wrappers::ReceiverStream;
@@ -5526,12 +5527,21 @@ impl DefaultObjectUsecase {
                 return None;
             }
             let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
-            let (state, client) = match odm_get_verdict(lookup) {
+            let (state, client, probe) = match odm_get_verdict(lookup) {
                 OdmGetVerdict::Fail(err) => return Some(OdmGetOutcome::Respond(Err(err))),
-                OdmGetVerdict::Consult { state, client } => (state, client),
+                OdmGetVerdict::Consult { state, client, probe } => (state, client, probe),
             };
             let request_context = envelope.request_context().cloned();
-            let reply = odm_get_from_source(&state, client.as_ref(), envelope.headers(), key, range, request_context).await;
+            let reply = odm_get_from_source_with_probe(
+                &state,
+                client.as_ref(),
+                envelope.headers(),
+                key,
+                range,
+                request_context,
+                Some(probe),
+            )
+            .await;
             Some(match reply {
                 OdmGetReply::Served { output, backfill } => {
                     if let Some(reason) = backfill {
@@ -6024,10 +6034,12 @@ impl OdmGetSource for SourceClient {
 pub(super) enum OdmGetVerdict {
     /// Answer with this error without touching the source.
     Fail(S3Error),
-    /// Consult the source through `client`.
+    /// Consult the source through `client`; `probe` is the breaker admission
+    /// for this request and releases its half-open slot if dropped.
     Consult {
         state: Arc<BucketOdmState>,
         client: Arc<SourceClient>,
+        probe: BreakerProbe,
     },
 }
 
@@ -6070,7 +6082,7 @@ pub(super) fn odm_get_verdict(lookup: OdmLookup) -> OdmGetVerdict {
         stats.record_request(OdmOp::Get, OdmOutcome::SourceError);
         OdmGetVerdict::Fail(odm_source_error_response(policy, class))
     };
-    match &lookup {
+    match lookup {
         OdmLookup::NegativeCached { .. } => {
             stats.record_request(OdmOp::Get, OdmOutcome::NegativeCached);
             OdmGetVerdict::Fail(S3Error::with_default_message(S3ErrorCode::NoSuchKey))
@@ -6079,11 +6091,12 @@ pub(super) fn odm_get_verdict(lookup: OdmLookup) -> OdmGetVerdict {
             stats.record_request(OdmOp::Get, OdmOutcome::BreakerOpen);
             OdmGetVerdict::Fail(odm_source_error_response(policy, "breaker_open"))
         }
-        OdmLookup::Unavailable { error, .. } => source_error(odm_state_error_class(error)),
-        OdmLookup::Ready { .. } => match state.client() {
+        OdmLookup::Unavailable { error, .. } => source_error(odm_state_error_class(&error)),
+        OdmLookup::Ready { probe, .. } => match state.client() {
             Ok(client) => OdmGetVerdict::Consult {
                 client: Arc::clone(client),
                 state: Arc::clone(&state),
+                probe,
             },
             Err(error) => source_error(odm_state_error_class(error)),
         },
@@ -6091,15 +6104,17 @@ pub(super) fn odm_get_verdict(lookup: OdmLookup) -> OdmGetVerdict {
 }
 
 /// Runs one source call and feeds its latency and error into the bucket
-/// runtime (breaker scoring, negative cache, `last_source_error`).
+/// runtime (breaker scoring, negative cache, `last_source_error`). The first
+/// call of a request passes the breaker admission from its lookup as `probe`.
 async fn odm_observe<T>(
     state: &BucketOdmState,
     key: &str,
+    probe: Option<BreakerProbe>,
     call: impl std::future::Future<Output = Result<T, SourceError>>,
 ) -> Result<T, SourceError> {
     let started = Instant::now();
     let result = call.await;
-    state.observe_source(started.elapsed(), key, result.as_ref().err());
+    state.observe_source_with_probe(probe, started.elapsed(), key, result.as_ref().err());
     result
 }
 
@@ -6208,7 +6223,7 @@ async fn odm_get_passthrough<S: OdmGetSource>(
     range: Option<&HTTPRangeSpec>,
     backfill: Option<PullReason>,
 ) -> OdmGetReply {
-    let get = match odm_observe(state, key, source.get_object(key, range)).await {
+    let get = match odm_observe(state, key, None, source.get_object(key, range)).await {
         Ok(get) => get,
         Err(err) => return OdmGetReply::Error(odm_get_source_failure(state, &err)),
     };
@@ -6247,7 +6262,7 @@ async fn odm_get_inline<S: OdmGetSource>(
 ) -> OdmGetReply {
     let policy = &state.config().policy;
     let tags = if policy.copy_tags {
-        match odm_observe(state, key, source.get_object_tagging(key)).await {
+        match odm_observe(state, key, None, source.get_object_tagging(key)).await {
             Ok(tags) => Some(tags),
             Err(err) => {
                 leader.complete(Err(PullError::from(&err)));
@@ -6257,7 +6272,7 @@ async fn odm_get_inline<S: OdmGetSource>(
     } else {
         None
     };
-    let get = match odm_observe(state, key, source.get_object(key, None)).await {
+    let get = match odm_observe(state, key, None, source.get_object(key, None)).await {
         Ok(get) => get,
         Err(err) => {
             leader.complete(Err(PullError::from(&err)));
@@ -6334,14 +6349,7 @@ async fn odm_get_inline<S: OdmGetSource>(
     OdmGetReply::Served { output, backfill: None }
 }
 
-/// One GET miss against the source (rustfs/backlog#2156). Source HEAD first
-/// (size, validators, metadata); conditional headers are evaluated locally
-/// against it, never forwarded. Then one of: passthrough for a Range GET or
-/// an object above `inline_max_bytes` (plus a queued background pull), or
-/// the inline tee for a small object. Concurrent misses of one key share
-/// the singleflight slot: only the leader tees; followers re-read local once
-/// it commits, or stream through (without queueing) after `first_byte_ms`
-/// or when the leader fails.
+#[cfg(test)]
 pub(super) async fn odm_get_from_source<S: OdmGetSource>(
     state: &Arc<BucketOdmState>,
     source: &S,
@@ -6350,7 +6358,27 @@ pub(super) async fn odm_get_from_source<S: OdmGetSource>(
     range: Option<&HTTPRangeSpec>,
     request_context: Option<request_context::RequestContext>,
 ) -> OdmGetReply {
-    let head = match odm_observe(state, key, source.head_object(key)).await {
+    odm_get_from_source_with_probe(state, source, headers, key, range, request_context, None).await
+}
+
+/// One GET miss against the source (rustfs/backlog#2156). Source HEAD first
+/// (size, validators, metadata); conditional headers are evaluated locally
+/// against it, never forwarded. Then one of: passthrough for a Range GET or
+/// an object above `inline_max_bytes` (plus a queued background pull), or
+/// the inline tee for a small object. Concurrent misses of one key share
+/// the singleflight slot: only the leader tees; followers re-read local once
+/// it commits, or stream through (without queueing) after `first_byte_ms`
+/// or when the leader fails.
+pub(super) async fn odm_get_from_source_with_probe<S: OdmGetSource>(
+    state: &Arc<BucketOdmState>,
+    source: &S,
+    headers: &HeaderMap,
+    key: &str,
+    range: Option<&HTTPRangeSpec>,
+    request_context: Option<request_context::RequestContext>,
+    probe: Option<BreakerProbe>,
+) -> OdmGetReply {
+    let head = match odm_observe(state, key, probe, source.head_object(key)).await {
         Ok(head) => head,
         Err(err) => return OdmGetReply::Error(odm_get_source_failure(state, &err)),
     };
@@ -6428,8 +6456,8 @@ mod on_demand_migration_tests {
     use super::*;
     use crate::app::test_seams::{get_http_body, read_get_body};
     use crate::on_demand_migration::{
-        BREAKER_FAILURE_THRESHOLD, BreakerState, FilterConfig, OdmStateError, OnDemandMigrationConfig, PathStyle, PolicyConfig,
-        Provider, SourceConfig, SourceCredentials, SourceErrorPolicy, TlsConfig,
+        BREAKER_FAILURE_THRESHOLD, BREAKER_OPEN_DURATION, BreakerState, FilterConfig, OdmStateError, OnDemandMigrationConfig,
+        PathStyle, PolicyConfig, Provider, SourceConfig, SourceCredentials, SourceErrorPolicy, TlsConfig,
     };
     use crate::on_demand_migration::{
         LocalObject, OdmWriteBack, WriteBackError, WriteBackOutcome, WriteBackPart, WriteBackRequest,
@@ -6572,6 +6600,90 @@ mod on_demand_migration_tests {
         fn state(&self, bucket: &str) -> Arc<BucketOdmState> {
             self.sys.state(bucket).expect("bucket is configured")
         }
+    }
+
+    struct PendingHeadSource;
+
+    impl OdmGetSource for PendingHeadSource {
+        async fn head_object(&self, _key: &str) -> Result<SourceHead, SourceError> {
+            std::future::pending::<Result<SourceHead, SourceError>>().await
+        }
+
+        async fn get_object(&self, _key: &str, _range: Option<&HTTPRangeSpec>) -> Result<SourceGet, SourceError> {
+            std::future::pending::<Result<SourceGet, SourceError>>().await
+        }
+
+        async fn get_object_tagging(&self, _key: &str) -> Result<HashMap<String, String>, SourceError> {
+            std::future::pending::<Result<HashMap<String, String>, SourceError>>().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_get_source_call_releases_the_half_open_probe() {
+        let rt = runtime("b", PolicyConfig::default()).await;
+        let state = rt.state("b");
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            let _ = state.breaker().record_failure();
+        }
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+
+        let probe = match state.resolve_key(KEY) {
+            Some(OdmLookup::Ready { probe, .. }) => probe,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let source = PendingHeadSource;
+        let headers = HeaderMap::new();
+        let mut call = Box::pin(odm_get_from_source_with_probe(&state, &source, &headers, KEY, None, None, Some(probe)));
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "the call must wait for the source HEAD answer"
+        );
+        drop(call);
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+        assert!(
+            matches!(state.resolve_key(KEY), Some(OdmLookup::Ready { .. })),
+            "dropping the cancelled request must release the half-open probe slot"
+        );
+    }
+
+    struct FailingHeadGetSource;
+
+    impl OdmGetSource for FailingHeadGetSource {
+        async fn head_object(&self, _key: &str) -> Result<SourceHead, SourceError> {
+            Err(SourceError::ServerError(503))
+        }
+
+        async fn get_object(&self, _key: &str, _range: Option<&HTTPRangeSpec>) -> Result<SourceGet, SourceError> {
+            std::future::pending::<Result<SourceGet, SourceError>>().await
+        }
+
+        async fn get_object_tagging(&self, _key: &str) -> Result<HashMap<String, String>, SourceError> {
+            std::future::pending::<Result<HashMap<String, String>, SourceError>>().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_get_probe_failure_reopens_the_breaker() {
+        let rt = runtime("b", PolicyConfig::default()).await;
+        let state = rt.state("b");
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            let _ = state.breaker().record_failure();
+        }
+        tokio::time::advance(BREAKER_OPEN_DURATION).await;
+        assert_eq!(state.breaker().state(), BreakerState::HalfOpen);
+        let probe = match state.resolve_key(KEY) {
+            Some(OdmLookup::Ready { probe, .. }) => probe,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let reply =
+            odm_get_from_source_with_probe(&state, &FailingHeadGetSource, &HeaderMap::new(), KEY, None, None, Some(probe)).await;
+        assert!(matches!(reply, OdmGetReply::Error(_)), "source failure must surface its policy error");
+        assert_eq!(
+            state.breaker().state(),
+            BreakerState::Open,
+            "the scored probe failure must re-open the half-open breaker"
+        );
     }
 
     type ScriptedGet = Result<(SourceHead, Vec<u8>, Option<String>), SourceError>;
