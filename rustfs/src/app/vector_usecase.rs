@@ -40,7 +40,9 @@ use crate::{
     },
 };
 use admission::VerifiedVectorRequest;
-pub(crate) use admission::{QueryByKeyError, check_vector_keys, list_vector_buckets_for_admin, query_vectors_by_key};
+pub(crate) use admission::{
+    QueryByKeyError, check_vector_keys, execute_console_vector, list_vector_buckets_for_admin, query_vectors_by_key,
+};
 use futures::{FutureExt as _, future::BoxFuture};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 use target::RequestTarget;

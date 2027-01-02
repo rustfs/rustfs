@@ -119,6 +119,9 @@ struct BucketSlot {
     route: EngineRoute,
     /// The last reconcile of `desired` failed; the next publication retries.
     failed: bool,
+    /// Lazily allocated for a Console create. Dropping the sender wakes all
+    /// observers of this generation, including on replacement or shutdown.
+    attachment: Option<tokio::sync::watch::Sender<()>>,
 }
 
 /// Engine implementations by name and the engine route of each bucket.
@@ -200,6 +203,28 @@ impl EngineRegistry {
             .map_or(EngineRoute::Object, |slot| slot.route.clone())
     }
 
+    /// Wait only for the initial attach already scheduled by a metadata publication.
+    /// This does not start a reconcile or grant access to the resulting route.
+    pub(crate) async fn wait_for_initial_attachment(&self, expected: &BucketContext) {
+        let mut ready = {
+            let mut buckets = self.buckets.write();
+            let Some(slot) = buckets.get_mut(&expected.bucket) else {
+                return;
+            };
+            if self.shutting_down.load(Ordering::Acquire)
+                || slot.failed
+                || !matches!(&slot.desired, Desired::Bind { context, .. } if context == expected)
+                || !matches!(slot.route, EngineRoute::Unavailable { .. })
+            {
+                return;
+            }
+            slot.attachment
+                .get_or_insert_with(|| tokio::sync::watch::Sender::new(()))
+                .subscribe()
+        };
+        let _ = ready.changed().await;
+    }
+
     /// Applies a published `engine.json` entry: `stored` is the raw binding
     /// and the bucket incarnation, `None` when the bucket or entry is gone.
     /// Returns the reconcile task when the binding changed.
@@ -235,6 +260,7 @@ impl EngineRegistry {
                                 && bound.context.binding.engine == context.binding.engine
                     );
                     slot.generation += 1;
+                    slot.attachment = None;
                     slot.desired = desired;
                     slot.failed = false;
                     if !keeps_serving {
@@ -253,6 +279,7 @@ impl EngineRegistry {
                             desired,
                             route,
                             failed: false,
+                            attachment: None,
                         },
                     );
                 }
@@ -391,6 +418,7 @@ impl EngineRegistry {
             // A newer publication is queued behind the lifecycle lock.
             return;
         }
+        slot.attachment = None;
         match outcome {
             Ok(route) => {
                 log_applied(bucket, &route);
@@ -420,6 +448,7 @@ impl EngineRegistry {
             for slot in buckets.values_mut() {
                 // Invalidate in-flight reconciles so none publishes a route.
                 slot.generation += 1;
+                slot.attachment = None;
                 let engine = match &slot.route {
                     EngineRoute::Engine(bound) => bound.context.binding.engine.as_str().to_owned(),
                     EngineRoute::Unavailable { engine, .. } => engine.clone(),
@@ -586,6 +615,14 @@ mod tests {
         format!(r#"{{"engine":"{engine}","config_version":1,"config":{config}}}"#).into_bytes()
     }
 
+    fn initial_context(bucket: &str, incarnation: u128, stored: &[u8]) -> BucketContext {
+        BucketContext {
+            bucket: bucket.to_owned(),
+            incarnation,
+            binding: BucketEngineBinding::from_slice(stored).expect("test binding"),
+        }
+    }
+
     async fn publish(registry: &Arc<EngineRegistry>, bucket: &str, stored: Option<(&[u8], u128)>) {
         if let Some(task) = registry.publish(bucket, stored) {
             task.await.expect("reconcile task");
@@ -632,7 +669,12 @@ mod tests {
         let stored = binding("kv-cache", r#"{"a":1}"#);
         let task = registry.publish("kv", Some((&stored, 7))).expect("binding changed");
         assert_unavailable(registry.route("kv"), REASON_ATTACHING);
+        let expected = initial_context("kv", 7, &stored);
+        let waiting = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
         task.await.expect("reconcile task");
+        assert!(futures::poll!(&mut waiting).is_ready());
 
         let bound = bound(registry.route("kv"));
         assert_eq!(bound.context.bucket, "kv");
@@ -642,6 +684,26 @@ mod tests {
         // Metadata reloads republish the same entry; nothing changes.
         assert!(registry.publish("kv", Some((&stored, 7))).is_none());
         assert_eq!(engine.events(), vec![r#"attach:kv:7:{"a":1}"#]);
+    }
+
+    #[tokio::test]
+    async fn console_create_wait_does_not_follow_a_replacement_binding() {
+        let registry = registry_with(&RecordingEngine::new("kv-cache"));
+        let stored = binding("kv-cache", "{}");
+        let first = registry.publish("kv", Some((&stored, 7))).expect("first binding");
+        let expected = initial_context("kv", 7, &stored);
+        let waiting = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let late = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(late);
+        let replacement = registry.publish("kv", Some((&stored, 8))).expect("replacement binding");
+        assert!(futures::poll!(&mut late).is_ready());
+        assert!(futures::poll!(&mut waiting).is_ready());
+        assert_unavailable(registry.route("kv"), REASON_ATTACHING);
+        first.await.expect("first task");
+        replacement.await.expect("replacement task");
+        assert_eq!(bound(registry.route("kv")).context.incarnation, 8);
     }
 
     #[tokio::test]
@@ -711,8 +773,17 @@ mod tests {
         let registry = registry_with(&engine);
         let stored = binding("kv-cache", "{}");
         engine.fail_attach.store(true, Ordering::SeqCst);
-        publish(&registry, "kv", Some((&stored, 7))).await;
+        let attempt = registry.publish("kv", Some((&stored, 7))).expect("initial publication");
+        let expected = initial_context("kv", 7, &stored);
+        let pending = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        attempt.await.expect("reconcile task");
+        assert!(futures::poll!(&mut pending).is_ready());
         assert_unavailable(registry.route("kv"), "attach failed");
+        let waiting = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_ready());
 
         engine.fail_attach.store(false, Ordering::SeqCst);
         publish(&registry, "kv", Some((&stored, 7))).await;
@@ -727,9 +798,14 @@ mod tests {
         publish(&registry, "a", Some((&binding("kv-cache", "{}"), 7))).await;
         publish(&registry, "b", Some((&binding("kv-cache", "{}"), 8))).await;
         // Published before shutdown, reconciled after it: must not attach.
-        let pending = registry.publish("c", Some((&binding("kv-cache", "{}"), 9)));
-
+        let stored = binding("kv-cache", "{}");
+        let pending = registry.publish("c", Some((&stored, 9)));
+        let expected = initial_context("c", 9, &stored);
+        let waiting = registry.wait_for_initial_attachment(&expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
         assert_eq!(registry.shutdown().await, 2);
+        assert!(futures::poll!(&mut waiting).is_ready());
         if let Some(task) = pending {
             task.await.expect("reconcile task");
         }

@@ -124,6 +124,8 @@ async fn check_pair(mode: &str) -> Result<()> {
         }
         if peer == "disabled" {
             command.env("RUSTFS_ADMIN_V5_DISABLED_METHODS", GET);
+        } else if peer == "settings-disabled" {
+            command.env("RUSTFS_ADMIN_V5_DISABLED_METHODS", "GetBucketSettings");
         }
         let child = command
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
@@ -181,10 +183,12 @@ async fn check_pair(mode: &str) -> Result<()> {
         let methods = caps["methods"].as_array().unwrap();
         let views = caps["supportedViews"].as_array().map_or(&[][..], Vec::as_slice);
         let features = caps["features"].as_array().map_or(&[][..], Vec::as_slice);
-        assert!(!methods.contains(&json!("GetBucketSettings")), "{mode} node {i}");
-        assert!(!views.iter().any(|v| v["method"] == "GetBucketSettings"));
-        assert!(!features.contains(&json!("BUCKET_SETTINGS_NAVIGATION")));
         let matching = mode != "previous";
+        let settings = matching && mode != "settings-disabled";
+        assert_eq!(methods.contains(&json!("GetBucketSettings")), settings, "{mode} node {i}");
+        let view = views.iter().find(|v| v["method"] == "GetBucketSettings");
+        assert_eq!(view.map(|v| &v["views"]), settings.then_some(&json!(["NAVIGATION"])));
+        assert_eq!(features.contains(&json!("BUCKET_SETTINGS_NAVIGATION")), settings);
         assert_eq!(methods.contains(&json!("ListBucketSummaries")), matching, "{mode} node {i}");
         let summaries = views.iter().find(|v| v["method"] == "ListBucketSummaries");
         assert_eq!(summaries.map(|v| &v["views"]), matching.then_some(&json!(["BASIC", "FULL", "CATALOG"])));
@@ -202,7 +206,14 @@ async fn check_pair(mode: &str) -> Result<()> {
         assert!(summary["bucketSummaries"][0].get("engine").is_none());
         let page = client.read(address, "bucketEngines?engine=object").await?;
         assert_eq!(page["bucketEngines"][0]["bucket"], "engine-cluster");
-        if mode == "current" {
+        if settings {
+            let response = client
+                .read(address, "buckets/engine-cluster/settings?view=NAVIGATION")
+                .await?;
+            assert_eq!(response["name"], "buckets/engine-cluster/settings");
+            assert!(response["navigation"].as_array().unwrap().contains(&json!("OBJECTS")));
+        }
+        if mode != "disabled" {
             let known = client.read(address, "buckets/engine-cluster/engine").await?;
             assert_eq!(known, page["bucketEngines"][0]);
         }
@@ -220,7 +231,7 @@ fn admin_v5_bucket_engine_two_management_nodes() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            for mode in ["current", "disabled", "previous"] {
+            for mode in ["current", "disabled", "settings-disabled", "previous"] {
                 check_pair(mode).await?;
             }
             Ok(())

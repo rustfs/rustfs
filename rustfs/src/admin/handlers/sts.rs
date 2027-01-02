@@ -19,7 +19,6 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::service::federated_identity::DefaultFederatedSessionBinding;
 use crate::admin::service::session_policy::populate_session_policy;
-use crate::app::RequestCredentials;
 use crate::{
     admin::runtime_sources::{current_action_credentials, current_federated_identity_service, current_token_signing_key},
     admin::{
@@ -58,7 +57,7 @@ use tracing::{debug, error, warn};
 
 const ASSUME_ROLE_ACTION: &str = "AssumeRole";
 const ASSUME_ROLE_WITH_WEB_IDENTITY_ACTION: &str = "AssumeRoleWithWebIdentity";
-const ASSUME_ROLE_VERSION: &str = "2011-06-15";
+pub(super) const ASSUME_ROLE_VERSION: &str = "2011-06-15";
 
 /// Default STS temporary credential lifetime (seconds) when the client omits DurationSeconds.
 const STS_DEFAULT_DURATION_SECS: usize = 3600;
@@ -223,11 +222,6 @@ impl Operation for AssumeRoleHandle {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         debug!("handle AssumeRoleHandle");
 
-        // Captured before the body is consumed: the second-factor gate needs the
-        // object store, and its audit entries need the request metadata.
-        let store = object_store_from_envelope(req.envelope());
-        let audit = AccountAuditContext::from_envelope(req.envelope());
-
         let mut input = req.take_body();
 
         let bytes = match input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await {
@@ -242,18 +236,12 @@ impl Operation for AssumeRoleHandle {
 
         match body.action.as_str() {
             ASSUME_ROLE_ACTION => {
-                let remote_addr = req.policy_source_addr();
-                handle_assume_role(
-                    req.credentials(),
-                    req.uri(),
-                    req.headers(),
-                    remote_addr,
-                    req.client_info(),
-                    body,
-                    store,
-                    &audit,
-                )
-                .await
+                let session = issue_parent_session(&req, body).await?;
+                let expiration = session
+                    .expiration
+                    .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600)));
+                let output = assume_role_response_xml(&session, expiration)?;
+                Ok(AdminResponse::new(StatusCode::OK, Body::from(output)))
             }
             ASSUME_ROLE_WITH_WEB_IDENTITY_ACTION => handle_assume_role_with_web_identity(body).await,
             _ => Err(s3_error!(InvalidArgument, "unsupported Action")),
@@ -261,18 +249,19 @@ impl Operation for AssumeRoleHandle {
     }
 }
 
-/// Handle the standard AssumeRole action (requires SigV4 credentials).
-#[allow(clippy::too_many_arguments)]
-fn handle_assume_role<'a>(
-    credentials: Option<&'a RequestCredentials>,
-    uri: &'a http::Uri,
-    headers: &'a http::HeaderMap,
-    remote_addr: Option<std::net::SocketAddr>,
-    client_info: Option<&'a rustfs_trusted_proxies::ClientInfo>,
+/// The STS and management transports share signature binding, IAM, MFA,
+/// session publication and replication. Only their response encodings differ.
+pub(super) fn issue_parent_session(
+    req: &AdminRequest,
     body: AssumeRoleRequest,
-    store: Option<std::sync::Arc<crate::admin::storage_api::runtime::ECStore>>,
-    audit: &'a AccountAuditContext,
-) -> BoxFuture<'a, S3Result<AdminResponse>> {
+) -> BoxFuture<'_, S3Result<rustfs_credentials::Credentials>> {
+    let credentials = req.credentials();
+    let uri = req.uri();
+    let headers = req.headers();
+    let remote_addr = req.policy_source_addr();
+    let client_info = req.client_info();
+    let store = object_store_from_envelope(req.envelope());
+    let audit = AccountAuditContext::from_envelope(req.envelope());
     Box::pin(async move {
         let Some(user) = credentials else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
@@ -335,7 +324,7 @@ fn handle_assume_role<'a>(
         //
         // An identity with no enrollment takes no new code path at all, so the
         // behaviour of every existing deployment is unchanged.
-        let mfa_verified = enforce_second_factor(&cred.access_key, &body, store, audit).await?;
+        let mfa_verified = enforce_second_factor(&cred.access_key, &body, store, &audit).await?;
 
         let mut claims = cred.claims.clone().unwrap_or_default();
 
@@ -395,11 +384,7 @@ fn handle_assume_role<'a>(
             warn!("site replication STS hook failed, err: {err}");
         }
 
-        let expiration = new_cred
-            .expiration
-            .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600)));
-        let output = assume_role_response_xml(&new_cred, expiration)?;
-        Ok(AdminResponse::new(StatusCode::OK, Body::from(output)))
+        Ok(new_cred)
     })
 }
 

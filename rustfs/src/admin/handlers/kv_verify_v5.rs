@@ -56,7 +56,7 @@ fn binding_changed() -> S3Error {
     error
 }
 
-async fn check_binding(
+pub(super) async fn check_binding(
     store: &Arc<ECStore>,
     bucket: &str,
     expected: &str,

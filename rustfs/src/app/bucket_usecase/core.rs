@@ -262,7 +262,8 @@ impl DefaultBucketUsecase {
             match make_result {
                 Ok(()) => {
                     if let Some(requested) = engine_binding
-                        && let Err(err) = bucket_engine::binding::set_binding(binding_store.clone(), &bucket, requested).await
+                        && let Err(err) =
+                            bucket_engine::binding::set_binding(binding_store.clone(), &bucket, requested, create_only).await
                     {
                         // The bucket must not outlive a failed binding as an
                         // object-engine bucket; it is still empty here.
@@ -325,12 +326,21 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::DeleteBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
+        self.execute_delete_bucket_with_binding(envelope, input, None).await
+    }
+
+    pub(crate) async fn execute_delete_bucket_with_binding(
+        &self,
+        envelope: RequestEnvelope,
+        input: gateway_dto::DeleteBucketInput,
+        binding: Option<std::sync::Arc<bucket_engine::BoundBucket>>,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
         async move {
             rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::DeleteBucket);
             let usecase = self.clone();
             await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
                 let _mutation_permit = mutation_permit;
-                Ok(usecase.execute_delete_bucket_inner(envelope, input).await)
+                Ok(usecase.execute_delete_bucket_inner(envelope, input, binding).await)
             })
             .await?
         }
@@ -342,6 +352,7 @@ impl DefaultBucketUsecase {
         &self,
         mut envelope: RequestEnvelope,
         input: gateway_dto::DeleteBucketInput,
+        binding: Option<std::sync::Arc<bucket_engine::BoundBucket>>,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
         async move {
             let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketRemoved, S3Operation::DeleteBucket);
@@ -356,7 +367,11 @@ impl DefaultBucketUsecase {
                 None => None,
             };
             let force = requested_bucket_force_delete(envelope.headers())?.unwrap_or(false);
-            if force && expected.is_some() {
+            if let Some(bound) = &binding {
+                if bound.context.bucket != bucket || expected.is_none_or(|id| id.as_u128() != bound.context.incarnation) {
+                    return Err(S3Error::new(S3ErrorCode::PreconditionFailed));
+                }
+            } else if force && expected.is_some() {
                 return Err(S3Error::new(S3ErrorCode::InvalidArgument));
             }
 
@@ -393,20 +408,33 @@ impl DefaultBucketUsecase {
                     if !lock.still_holds_write_guard(&guard) {
                         return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
                     }
-                    // An engine purge has a separate confirmation and admission protocol.
-                    bucket_engine::dispatch::refuse_unrouted(&operation_bucket, "DeleteBucket")?;
-                    Some(guard)
+                    if binding.is_none() {
+                        bucket_engine::dispatch::refuse_unrouted(&operation_bucket, "DeleteBucket")?;
+                    }
+                    Some((lock,guard))
                 } else {
                     None
                 };
                 let intent = prepare_site_replication_delete_bucket(&operation_bucket, force).await?;
-                let delete_result = if let Some(guard) = fence {
+                let delete_result = if let Some((lock,guard)) = fence {
                     tokio::select! {
                         biased;
                         () = guard.lock_lost_notified() => Err(S3Error::new(S3ErrorCode::ServiceUnavailable)),
-                        result = operation_store.delete_bucket_with_notification_under_publication_lock(&operation_bucket, false) => {
-                            result.map_err(|error| S3Error::from(ApiError::from(error)))
-                        }
+                        result = async {
+                            // A failed replication reservation must leave engine data untouched.
+                            // Keep both the binding check and purge inside the publication fence.
+                            if let Some(bound) = &binding {
+                                if !lock.still_holds_write_guard(&guard) {
+                                    return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
+                                }
+                                bucket_engine::lifecycle::before_delete_checked(EngineRegistry::global(), &operation_bucket, force, Some(bound)).await?;
+                                if !lock.still_holds_write_guard(&guard) {
+                                    return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
+                                }
+                            }
+                            operation_store.delete_bucket_with_notification_under_publication_lock(&operation_bucket, force).await
+                                .map_err(|error| S3Error::from(ApiError::from(error)))
+                        } => result,
                     }
                 } else {
                     operation_store.delete_bucket_with_notification(&operation_bucket, force).await

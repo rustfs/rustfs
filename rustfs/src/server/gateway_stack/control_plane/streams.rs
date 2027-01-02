@@ -113,3 +113,24 @@ streamed_admin!(
     200,
     65532
 );
+
+// Only the two signed JSON adapters need the larger, operation-specific
+// bounds. The catch-all control plane and ordinary admin JSON stay at 1 MiB.
+streamed_admin!(
+    ConsoleKv,
+    "rustfs:ConsoleKv",
+    POST,
+    "/rustfs/admin/consoleKv/{bucket}",
+    "rustfs:ConsoleKv",
+    200,
+    65530
+);
+streamed_admin!(
+    ConsoleVectors,
+    "rustfs:ConsoleVectors",
+    POST,
+    "/rustfs/admin/consoleVectors/{operation}",
+    "rustfs:ConsoleVectors",
+    200,
+    65531
+);

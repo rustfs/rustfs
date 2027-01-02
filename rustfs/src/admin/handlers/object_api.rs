@@ -86,6 +86,17 @@ impl Routes {
         if ids.len() != METHODS.len() {
             return Err(invalid());
         }
+        for (method, path, name, handler) in super::console_api::routes() {
+            routes
+                .insert(
+                    route_key(method, path),
+                    Entry {
+                        name: (*name).into(),
+                        handler: *handler,
+                    },
+                )
+                .map_err(io::Error::other)?;
+        }
         Ok(Self { routes })
     }
 
@@ -129,6 +140,11 @@ impl Routes {
         if contract.next().is_none_or(|v| v != "distributed-v2") || contract.next().is_some() {
             return Err(s3_error!(InvalidArgument));
         }
+        if req.uri().path().starts_with("/rustfs/admin/consoleTables/")
+            && req.headers().contains_key("x-iceberg-access-delegation")
+        {
+            return Err(s3_error!(InvalidRequest));
+        }
         if matches!(
             entry.value.name.as_str(),
             "CreateObjectUpload"
@@ -150,6 +166,74 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::route_table::{is_admin_v5_path, is_console_api_path};
+    use rustfs_s3_types::S3ErrorCode;
+
+    #[tokio::test]
+    async fn console_routes_require_the_management_listener_and_exact_contract() {
+        let routes = Routes::from_contract().unwrap();
+        for (method, template, name, _) in super::super::console_api::routes() {
+            let path = template
+                .split('/')
+                .map(|part| if part.starts_with('{') { "sample" } else { part })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert!(is_console_api_path(&path));
+            assert!(!is_admin_v5_path(&path));
+            let key = route_key(method, &path);
+            assert_eq!(routes.routes.at(&key).unwrap().value.name, *name);
+            let alias = path.replace("/rustfs/", "/minio/");
+            assert!(is_console_api_path(&alias));
+            assert!(routes.routes.at(&route_key(method, &alias)).is_err());
+            let req = || TestRequest::new(method.clone(), path.as_str());
+            let signed_contract = || req().header("x-rustfs-admin-contract", "distributed-v2");
+            for (request, code) in [
+                (signed_contract().console_enabled(false), S3ErrorCode::AccessDenied),
+                (req().console_enabled(true), S3ErrorCode::InvalidArgument),
+                (
+                    signed_contract()
+                        .header("x-rustfs-admin-contract", "distributed-v2")
+                        .console_enabled(true),
+                    S3ErrorCode::InvalidArgument,
+                ),
+            ] {
+                let Err(err) = routes.call(request.build()).await else {
+                    panic!("must reject invalid admission for {path}");
+                };
+                assert_eq!(err.code(), &code, "{path}");
+            }
+        }
+        for path in [
+            "consoleVectors/Unknown",
+            "consoleTables/data/namespaces/ns/tables/t/credentials",
+            "consoleSessions/extra",
+            "consoleKv/b/extra",
+        ] {
+            for method in ["GET", "POST", "PUT", "DELETE"] {
+                assert!(routes.routes.at(&format!("{method}|/rustfs/admin/{path}")).is_err());
+            }
+        }
+        let delegation = TestRequest::new(Method::GET, "/rustfs/admin/consoleTables/config")
+            .console_enabled(true)
+            .header("x-rustfs-admin-contract", "distributed-v2")
+            .header("x-iceberg-access-delegation", "vended-credentials")
+            .build();
+        assert_eq!(routes.call(delegation).await.err().unwrap().code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn console_session_requires_authenticated_identity() {
+        let req = TestRequest::new(Method::POST, "/rustfs/admin/consoleSessions")
+            .console_enabled(true)
+            .header("x-rustfs-admin-contract", "distributed-v2")
+            .header("content-type", "application/json")
+            .body(r#"{"durationSeconds":900}"#)
+            .build();
+        let err = Routes::from_contract().unwrap().call(req).await.err().unwrap();
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
+
     #[test]
     fn object_contract_routes_are_exact_and_exclusive() {
         let routes = Routes::from_contract().unwrap();

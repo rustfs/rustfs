@@ -1111,3 +1111,32 @@ fn query_texts_validate_wire_shapes_and_character_boundaries() {
         );
     }
 }
+
+#[test]
+fn management_tags_share_validation_but_do_not_claim_native_paths() {
+    let body = serde_json::to_vec(&json!({"resourceArn":INDEX_ARN,"tagKeys":["a b","a+b"]})).unwrap();
+    let Request::UntagResource(input) = Route::parse_tag_action("UntagResource", &body, REGION).unwrap() else {
+        panic!("wrong action")
+    };
+    assert_eq!(input.tag_keys, ["a b", "a+b"]);
+    assert_eq!(input.resource_arn, INDEX_ARN);
+    assert!(Route::recognize(&Method::POST, "/UntagResource").is_none());
+    for malformed in [
+        json!({"resourceArn":INDEX_ARN,"tagKeys":[]}),
+        json!({"resourceArn":"not-an-arn","tagKeys":["x"]}),
+        json!({"resourceArn":INDEX_ARN,"tagKeys":[1]}),
+    ] {
+        assert!(Route::parse_tag_action("UntagResource", &serde_json::to_vec(&malformed).unwrap(), REGION).is_err());
+    }
+    assert!(Route::parse_tag_action("ListVectorBuckets", b"{}", REGION).is_err());
+}
+
+proptest::proptest! {
+    #[test]
+    fn management_tag_actions_reject_duplicate_bindings_and_incomplete_bodies(prefix in ".{0,80}") {
+        let repeated=format!(r#"{{"resourceArn":"{INDEX_ARN}","resourceArn":{}}}"#,json!(prefix));
+        proptest::prop_assert!(Route::parse_tag_action("ListTagsForResource",repeated.as_bytes(),REGION).is_err());
+        let data=serde_json::to_vec(&json!({"resourceArn":INDEX_ARN,"tagKeys":[prefix]})).unwrap();
+        proptest::prop_assert!(Route::parse_tag_action("UntagResource",&data[..data.len()-1],REGION).is_err());
+    }
+}

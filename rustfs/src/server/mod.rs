@@ -19,6 +19,8 @@ pub mod cors;
 mod event;
 mod gateway_authorizer;
 mod gateway_handlers;
+#[cfg(feature = "bucket-engines")]
+pub(crate) use gateway_handlers::bucket_engine::console_prefix_query;
 #[cfg(test)]
 pub(crate) mod gateway_stack;
 #[cfg(not(test))]

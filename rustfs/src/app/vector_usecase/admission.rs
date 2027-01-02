@@ -24,12 +24,12 @@ pub(super) struct VerifiedVectorRequest {
     pagination_principal: OnceLock<[u8; 32]>,
 }
 
-struct AdminReadContext {
+struct AdminVectorContext {
     app: Arc<crate::runtime_sources::AppContext>,
     service: DefaultVectorUsecase,
 }
 
-impl AdminReadContext {
+impl AdminVectorContext {
     fn ready(&self) -> bool {
         self.app.iam().is_ready()
             && self
@@ -87,6 +87,40 @@ impl AdminReadContext {
     }
 }
 
+/// Resolve only typed vector operations on the management listener. Pass the
+/// original verified envelope to the same admission, audit and execution path
+/// used by native vectors, including cancellation ownership for mutations.
+pub(crate) async fn execute_console_vector(envelope: &RequestEnvelope, body: &[u8]) -> S3Result<http::Response<Vec<u8>>> {
+    let path = envelope
+        .uri()
+        .path()
+        .strip_prefix("/rustfs/admin/consoleVectors")
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    use crate::vector::protocol::Route;
+    let context = AdminVectorContext::from_signed_admin(envelope)?;
+    let service = &context.service;
+    let request = match path {
+        "/TagResource" | "/ListTagsForResource" | "/UntagResource" => Route::parse_tag_action(&path[1..], body, &service.region),
+        _ => Route::recognize(envelope.method(), path)
+            .ok_or_else(|| s3_error!(InvalidRequest))?
+            .parse(None, body, &service.region),
+    }
+    .map_err(admin_read_error)?;
+    let verified = VerifiedVectorRequest {
+        server: service.server.clone(),
+        envelope: envelope.fork_for_authorization(),
+        request: request.clone(),
+        region: service.region.clone(),
+        pagination_principal: OnceLock::new(),
+    };
+    let result = rustfs_iam::sys::with_scoped_root_credentials(context.app.action_credentials().get(), async {
+        let authorization = context.admit(verified).await?;
+        service.execute_authorized_http(authorization, request).await
+    })
+    .await;
+    Ok(result.unwrap_or_else(ProtocolError::into_response))
+}
+
 /// Run a single key-only lookup in the signing server's IAM and catalog.
 /// The result is a point-in-time preview, not a reservation for PutVectors.
 pub(crate) async fn check_vector_keys(
@@ -95,7 +129,7 @@ pub(crate) async fn check_vector_keys(
     index: &str,
     keys: Vec<String>,
 ) -> S3Result<Vec<bool>> {
-    let context = AdminReadContext::resolve(envelope, bucket, index, "checkKeys")?;
+    let context = AdminVectorContext::resolve(envelope, bucket, index, "checkKeys")?;
     let input = dto::GetVectorsInput::for_key_check(bucket, index, keys).map_err(admin_read_error)?;
     execute_admin_read(context, envelope, Request::GetVectors(input), |request, response| {
         let (Request::GetVectors(input), Response::GetVectors(output)) = (request, response) else {
@@ -116,7 +150,7 @@ pub(crate) async fn list_vector_buckets_for_admin(
     if envelope.method() != http::Method::GET || envelope.uri().path() != "/rustfs/admin/v5/bucketSummaries" {
         return Err(s3_error!(AccessDenied));
     }
-    let context = AdminReadContext::from_signed_admin(envelope)?;
+    let context = AdminVectorContext::from_signed_admin(envelope)?;
     let request = Request::ListVectorBuckets(dto::ListVectorBucketsInput {
         prefix,
         next_token,
@@ -130,7 +164,7 @@ pub(crate) async fn list_vector_buckets_for_admin(
 }
 
 async fn execute_admin_read<T>(
-    context: AdminReadContext,
+    context: AdminVectorContext,
     envelope: &RequestEnvelope,
     request: Request,
     project: impl FnOnce(Request, Response) -> Result<T, ProtocolError>,
@@ -204,7 +238,7 @@ pub(crate) async fn query_vectors_by_key(
     page_size: usize,
     cursor: Option<QueryCursor>,
 ) -> Result<QueryByKeyPage, QueryByKeyError> {
-    let context = AdminReadContext::resolve(envelope, bucket, index, "queryByKey")?;
+    let context = AdminVectorContext::resolve(envelope, bucket, index, "queryByKey")?;
     let service = &context.service;
     if !(1..=500).contains(&page_size) {
         return Err(s3_error!(InvalidRequest).into());
