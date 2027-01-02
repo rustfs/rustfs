@@ -26,7 +26,7 @@ MinIO 对同一请求只检查 `s3:DeleteObject`，只在 `s3:DeleteObjectVersio
 
 ## 最小目标策略
 
-把下面的策略挂到复制源站访问 RustFS 目标所用的账号上。它是 MinIO 文档的最小复制策略加上 `s3:DeleteObjectVersion`。如果这个账号只用于复制，把 `Resource` 收窄到目标桶。
+把下面的策略挂到复制源站访问 RustFS 目标所用的账号上。它是 MinIO 文档的最小复制策略加上 `s3:DeleteObjectVersion` 和 `s3:ListBucketVersions`。目标错过一次前缀强制删除后，RustFS 补删时要列出目标上的版本。如果这个账号只用于复制，把 `Resource` 收窄到目标桶。
 
 ```json
 {
@@ -38,6 +38,7 @@ MinIO 对同一请求只检查 `s3:DeleteObject`，只在 `s3:DeleteObjectVersio
         "s3:GetReplicationConfiguration",
         "s3:ListBucket",
         "s3:ListBucketMultipartUploads",
+        "s3:ListBucketVersions",
         "s3:GetBucketLocation",
         "s3:GetBucketVersioning",
         "s3:GetBucketObjectLockConfiguration",

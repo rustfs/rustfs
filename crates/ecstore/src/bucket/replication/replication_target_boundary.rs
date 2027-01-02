@@ -172,12 +172,13 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
 
 /// Bind the configured destination to the same endpoint representation as its live client.
 pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
+    let spec = RemoteS3EndpointSpec::from(target);
     DeleteRetryTarget {
         fingerprint: destination_fingerprint(
-            &RemoteS3EndpointSpec::from(target).endpoint_url(),
+            &spec.endpoint_url(),
             &target.target_bucket,
             target.deployment_id.trim(),
-            target.secure,
+            spec.secure,
         ),
         adopts_source_version: !target.deployment_id.trim().is_empty(),
     }
@@ -697,12 +698,13 @@ pub(crate) fn replication_delete_marker_purge_remove_options(replication_mtime: 
     }
 }
 
-pub(crate) fn replication_force_delete_remove_options() -> RemoveObjectOptions {
+/// `deleted_at` keeps the target from removing what was written under the prefix since.
+pub(crate) fn replication_force_delete_remove_options(deleted_at: Option<OffsetDateTime>) -> RemoveObjectOptions {
     RemoveObjectOptions {
         force_delete: true,
         governance_bypass: false,
         replication_delete_marker: false,
-        replication_mtime: None,
+        replication_mtime: deleted_at,
         replication_status: ReplicationStatusType::Replica,
         replication_request: true,
         replication_validity_check: false,
@@ -815,6 +817,25 @@ mod tests {
                 matches,
                 "record from {recorded}, target now {}",
                 live.endpoint
+            );
+        }
+    }
+
+    /// An endpoint that was stored with its scheme decides on TLS itself, for the client as for the identity.
+    #[test]
+    fn destination_identity_follows_the_scheme_of_the_stored_endpoint() {
+        for (endpoint, secure) in [("https://host.example", false), ("http://host.example", true)] {
+            let stored = BucketTarget {
+                endpoint: endpoint.to_owned(),
+                target_bucket: "target".to_owned(),
+                secure,
+                ..Default::default()
+            };
+            let spec = RemoteS3EndpointSpec::from(&stored);
+            let client = target_client_with_endpoint(spec.endpoint_url(), spec.secure);
+            assert!(
+                delete_retry_target_matches(&configured_delete_retry_target(&stored), &client),
+                "{endpoint}"
             );
         }
     }
@@ -1586,7 +1607,9 @@ mod tests {
         assert_eq!(purge.replication_status, ReplicationStatusType::Replica);
         assert!(purge.replication_request);
 
-        let force = replication_force_delete_remove_options();
+        let deleted_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+        let force = replication_force_delete_remove_options(Some(deleted_at));
+        assert_eq!(force.replication_mtime, Some(deleted_at));
         assert!(force.force_delete);
         assert!(!force.replication_delete_marker);
         assert_eq!(force.replication_status, ReplicationStatusType::Replica);

@@ -657,6 +657,51 @@ async fn force_delete_replication_config_failure_leaves_prefix_intact() {
     assert_eq!(read_object_bytes(&ecstore, &bucket, object).await, payload);
 }
 
+/// A rule that leaves deletions out protects the copies on its target, also from the delete of a whole prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn force_delete_is_scheduled_only_for_targets_that_replicate_deletions() {
+    use super::super::storage_api::test::bucket::replication::take_scheduled_replication_deletes;
+
+    let (_disk_paths, ecstore) = setup_test_env().await;
+    let usecase = DefaultObjectUsecase::from_global();
+    for delete_enabled in [false, true] {
+        let bucket = format!("test-force-delete-rule-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        create_test_bucket(&ecstore, &bucket).await;
+        install_delete_replication_config(&bucket, delete_enabled, false, None).await;
+        let mut reader = PutObjReader::from_vec(b"replicated before the prefix is deleted".to_vec());
+        ecstore
+            .put_object(
+                &bucket,
+                "logs/object.txt",
+                &mut reader,
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("versioned object should be uploaded");
+        assert!(take_scheduled_replication_deletes().is_empty());
+
+        let mut headers = HeaderMap::new();
+        insert_header(&mut headers, SUFFIX_FORCE_DELETE, "true");
+        Box::pin(usecase.execute_delete_object_fields(owner_delete_envelope(headers), bucket.clone(), "logs/".to_owned(), None))
+            .await
+            .expect("force delete should succeed");
+
+        let targets: Vec<_> = take_scheduled_replication_deletes()
+            .into_iter()
+            .map(|delete| delete.force_delete_target_arns)
+            .collect();
+        if delete_enabled {
+            assert_eq!(targets, [["arn:aws:s3:::target-bucket".to_owned()]]);
+        } else {
+            assert!(targets.is_empty(), "the rule replicates no deletions: {targets:?}");
+        }
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn replica_delete_replication_config_failure_leaves_object_intact() {

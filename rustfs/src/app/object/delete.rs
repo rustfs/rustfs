@@ -39,9 +39,17 @@ impl From<Option<String>> for DeleteSelection {
 }
 
 const EVENT_DELETE_OBJECTS_STORAGE_RESULT: &str = "delete_objects_storage_result";
+const EVENT_REPLICATION_FORCE_DELETE_SKIPPED: &str = "replication_force_delete_skipped";
 
 // Keep the all-or-nothing authorization pass bounded even for deep version histories.
 const MAX_RECURSIVE_DELETE_VERSIONS: usize = 16_384;
+
+/// The versions a recursive delete removes, and the time of the newest one.
+#[derive(Debug)]
+struct RecursiveDeletePlan {
+    targets: Vec<(String, Uuid)>,
+    newest: Option<OffsetDateTime>,
+}
 
 fn authorize_recursive_delete<'a>(
     envelope: &'a mut RequestEnvelope,
@@ -50,7 +58,8 @@ fn authorize_recursive_delete<'a>(
     prefix: &'a str,
     versioned_bucket: bool,
     replica: bool,
-) -> futures::future::BoxFuture<'a, S3Result<Vec<(String, Uuid)>>> {
+    deleted_at: Option<OffsetDateTime>,
+) -> futures::future::BoxFuture<'a, S3Result<RecursiveDeletePlan>> {
     async move {
         let original_info = req_info_ref(envelope)?.clone();
         let descendant_prefix = if prefix.ends_with('/') {
@@ -60,6 +69,7 @@ fn authorize_recursive_delete<'a>(
         };
         let result = async {
             let mut targets = Vec::new();
+            let mut newest = None;
             let mut marker = None;
             let mut version_marker = None;
             loop {
@@ -74,6 +84,12 @@ fn authorize_recursive_delete<'a>(
                     if object.name != prefix && !object.name.starts_with(&descendant_prefix) {
                         continue;
                     }
+                    // Written after the source deleted the prefix, which a peer that was away learns
+                    // late: this version was never part of the deletion.
+                    if deleted_at.is_some_and(|deleted_at| object.mod_time.is_some_and(|written| written > deleted_at)) {
+                        continue;
+                    }
+                    newest = newest.max(object.mod_time);
                     validate_object_key(&object.name, "DeleteObject")?;
                     let object_version = object.version_id.filter(|version| !version.is_nil());
                     let version_id = (versioned_bucket || object_version.is_some())
@@ -99,7 +115,7 @@ fn authorize_recursive_delete<'a>(
                     targets.push((object.name, object_version.unwrap_or_else(Uuid::nil)));
                 }
                 if !page.is_truncated {
-                    return Ok(targets);
+                    return Ok(RecursiveDeletePlan { targets, newest });
                 }
                 if page.next_marker.is_none() || (marker == page.next_marker && version_marker == page.next_version_idmarker) {
                     return Err(rustfs_s3_types::s3_error!(InternalError, "Recursive delete listing did not advance"));
@@ -1548,20 +1564,30 @@ impl DefaultObjectUsecase {
         }
         let force_delete = opts.delete_prefix;
 
+        let mut prefix_deleted_at = OffsetDateTime::now_utc();
         if let Some(guard) = &recursive_delete_guard {
             opts.add_bucket_lifecycle_lock_guard(guard);
             // Exclusions on the parent directory must not hide descendant null
             // versions: this operation permanently removes each planned version.
-            let targets = authorize_recursive_delete(
+            let plan = authorize_recursive_delete(
                 &mut envelope,
                 &store,
                 &bucket,
                 &key,
                 version_cfg.enabled() || version_cfg.suspended(),
                 replica,
+                opts.mod_time.filter(|_| replica),
             )
             .await?;
-            opts.recursive_delete_targets = Some(targets.into());
+            // A version from a site whose clock runs ahead belongs to the deletion as well. The time is compared in whole
+            // milliseconds later, and then it has to be the later one. A target that gets the deletion late removes what is
+            // older than this time, so it must not lie so far ahead that it covers objects written after the deletion.
+            let ahead = prefix_deleted_at + time::Duration::seconds(1);
+            let after_newest = plan
+                .newest
+                .map(|newest| (newest + time::Duration::milliseconds(1)).min(ahead));
+            prefix_deleted_at = after_newest.map_or(prefix_deleted_at, |after| after.max(prefix_deleted_at));
+            opts.recursive_delete_targets = Some(plan.targets.into());
         }
 
         // let mut vid = opts.version_id.clone();
@@ -1626,10 +1652,16 @@ impl DefaultObjectUsecase {
             && let Some((target_arns, generation)) = force_delete_target_set(&delete_config_snapshot, &key)
             && !target_arns.is_empty()
         {
-            let operation_id =
-                persist_force_delete_intent(store.clone(), bucket.clone(), key.clone(), target_arns.clone(), generation)
-                    .await
-                    .map_err(ApiError::from)?;
+            let operation_id = persist_force_delete_intent(
+                store.clone(),
+                bucket.clone(),
+                key.clone(),
+                target_arns.clone(),
+                generation,
+                prefix_deleted_at,
+            )
+            .await
+            .map_err(ApiError::from)?;
             force_delete_intent = Some((operation_id, target_arns, generation));
         }
 
@@ -1690,6 +1722,23 @@ impl DefaultObjectUsecase {
             let _ = invalidate_object_data_cache_after_delete_success(&cache_adapter, &bucket, &key).await;
         }
 
+        if replicate_force_delete {
+            // Nothing else records that these targets were not told of the deletion.
+            let left_out = force_delete_targets_left_out(&delete_config_snapshot, &key);
+            if !left_out.is_empty() {
+                warn!(
+                    event = EVENT_REPLICATION_FORCE_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_APP,
+                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                    reason = "rules_disagree",
+                    bucket = %bucket,
+                    object = %key,
+                    targets = ?left_out,
+                    "Force-delete is not sent to targets whose rules disagree about deletions; they keep the prefix"
+                );
+            }
+        }
+
         // Fast in-memory update for immediate quota and admin usage consistency.
         // Prefix/force deletes and synthetic directory entries do not carry one
         // committed object identity; leave their cache delta to reconciliation.
@@ -1728,35 +1777,9 @@ impl DefaultObjectUsecase {
                         force_delete_id: Some(operation_id),
                         force_delete_target_arns: target_arns,
                         force_delete_generation: Some(generation),
+                        delete_marker_mtime: Some(prefix_deleted_at),
                         ..Default::default()
                     },
-                    bucket.clone(),
-                    REPLICATE_INCOMING_DELETE.to_string(),
-                    opts.expected_bucket_incarnation_id,
-                )
-                .await;
-            } else if replicate_force_delete {
-                let mut delete_object = StorageDeletedObject {
-                    object_name: key.clone(),
-                    force_delete: true,
-                    ..Default::default()
-                };
-                if let Some(replication_state) = delete_replication_state_from_config(
-                    delete_config_snapshot
-                        .replication_config()
-                        .unwrap_or_else(|| unreachable!("force-delete requires a replication config")),
-                    &ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: key.clone(),
-                        ..Default::default()
-                    },
-                    None,
-                    false,
-                ) {
-                    set_deleted_object_replication_state(&mut delete_object, &replication_state);
-                }
-                schedule_replication_delete(
-                    delete_object,
                     bucket.clone(),
                     REPLICATE_INCOMING_DELETE.to_string(),
                     opts.expected_bucket_incarnation_id,

@@ -119,7 +119,14 @@ pub trait ReplicationConfigurationExt {
     fn get_destination(&self) -> PersistedReplicationDestination;
     fn has_active_rules(&self, prefix: &str, recursive: bool) -> bool;
     fn filter_target_arns(&self, obj: &ObjectOpts) -> Vec<String>;
+    /// The targets that get the forced delete of `prefix` and everything below it. At least one
+    /// rule of such a target replicates deletions, and wherever another one leaves them out, a rule
+    /// of higher priority replicates them for every object.
     fn filter_force_delete_target_arns(&self, prefix: &str) -> Vec<String>;
+    /// The targets that [`Self::filter_force_delete_target_arns`] leaves out although one of their
+    /// overlapping rules replicates deletions. They may keep objects which that rule would have
+    /// deleted one by one.
+    fn force_delete_targets_left_out(&self, prefix: &str) -> Vec<String>;
     /// Every target ARN the configuration still names, whatever the rule's
     /// status, prefix or filter: the set a pending replication delete may
     /// still be owed to. A target outside it was removed by the operator.
@@ -812,6 +819,80 @@ fn actionable_rules_refs<'a>(
     rules
 }
 
+/// What the enabled rules of one target that overlap a prefix say about deletions.
+#[derive(Default)]
+struct ForceDeleteRules<'a> {
+    any_replicates: bool,
+    /// Whether a rule that leaves deletions out decides for a part of the prefix.
+    excludes_a_part: bool,
+    /// Where a rule that replicates deletions applies to every object, whatever its tags.
+    replicated_prefixes: Vec<&'a str>,
+}
+
+impl ForceDeleteRules<'_> {
+    fn replicates_everywhere(&self) -> bool {
+        self.any_replicates && !self.excludes_a_part
+    }
+}
+
+fn force_delete_rules<'a>(config: &'a PersistedReplicationConfiguration, prefix: &str) -> BTreeMap<String, ForceDeleteRules<'a>> {
+    let role = effective_role_target_arn(config);
+    // A recursive delete follows path boundaries: it takes the key itself and what lies below it.
+    let descendants = if prefix.is_empty() || prefix.ends_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/")
+    };
+    let mut overlapping: Vec<&PersistedReplicationRule> = config
+        .rules
+        .iter()
+        .filter(|rule| rule.status != Status::DISABLED.as_str())
+        .filter(|rule| descendants.starts_with(rule.prefix()) || rule.prefix().starts_with(&descendants))
+        .collect();
+    // The first rule in this order that matches an object decides for it, as in `replicate`.
+    overlapping.sort_by(|a, b| compare_actionable_rules(a, b));
+
+    let mut selected = BTreeMap::<String, ForceDeleteRules<'a>>::new();
+    for rule in overlapping {
+        let target = rule_target_arn(role, rule);
+        if target.is_empty() {
+            continue;
+        }
+        let decided = selected.entry(target.to_string()).or_default();
+
+        let replicates = rule
+            .delete_replication
+            .as_ref()
+            .is_some_and(|delete| delete.status == Status::ENABLED.as_str())
+            || rule
+                .delete_marker_replication
+                .as_ref()
+                .is_some_and(|delete_marker| delete_marker.status.as_deref() == Some(Status::ENABLED.as_str()));
+        if replicates {
+            decided.any_replicates = true;
+            // A filter that lets an object without tags through lets every object through.
+            if rule
+                .filter
+                .as_ref()
+                .is_none_or(|filter| replication_filter_tags_match(filter, &HashMap::new()))
+            {
+                decided.replicated_prefixes.push(rule.prefix());
+            }
+            continue;
+        }
+
+        // The part of the delete that this rule covers begins with the longer one of the two prefixes.
+        let part = if rule.prefix().len() > prefix.len() {
+            rule.prefix()
+        } else {
+            prefix
+        };
+        decided.excludes_a_part |= !decided.replicated_prefixes.iter().any(|higher| part.starts_with(*higher));
+    }
+
+    selected
+}
+
 impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     /// Check whether any object-replication rules exist
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {
@@ -934,44 +1015,16 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     }
 
     fn filter_force_delete_target_arns(&self, prefix: &str) -> Vec<String> {
-        let role = effective_role_target_arn(self);
-        let mut selected = BTreeMap::<String, (&PersistedReplicationRule, bool)>::new();
-
-        for rule in &self.rules {
-            if rule.status == Status::DISABLED.as_str() {
-                continue;
-            }
-
-            let rule_prefix = rule.prefix();
-            if !prefix.starts_with(rule_prefix) && !rule_prefix.starts_with(prefix) {
-                continue;
-            }
-
-            let target = rule_target_arn(role, rule);
-            if target.is_empty() {
-                continue;
-            }
-
-            let delete_enabled = rule
-                .delete_replication
-                .as_ref()
-                .is_some_and(|delete| delete.status == Status::ENABLED.as_str())
-                || rule
-                    .delete_marker_replication
-                    .as_ref()
-                    .is_some_and(|delete_marker| delete_marker.status.as_deref() == Some(Status::ENABLED.as_str()));
-
-            if selected
-                .get(target)
-                .is_none_or(|(current, _)| rule.priority > current.priority)
-            {
-                selected.insert(target.to_string(), (rule, delete_enabled));
-            }
-        }
-
-        selected
+        force_delete_rules(self, prefix)
             .into_iter()
-            .filter_map(|(target, (_, enabled))| enabled.then_some(target))
+            .filter_map(|(target, rules)| rules.replicates_everywhere().then_some(target))
+            .collect()
+    }
+
+    fn force_delete_targets_left_out(&self, prefix: &str) -> Vec<String> {
+        force_delete_rules(self, prefix)
+            .into_iter()
+            .filter_map(|(target, rules)| (rules.any_replicates && rules.excludes_a_part).then_some(target))
             .collect()
     }
 
@@ -2298,6 +2351,149 @@ mod tests {
             vec![target_b.to_string()],
             "the child rule must win for target A while the overlapping child target B remains eligible"
         );
+    }
+
+    #[test]
+    fn force_delete_names_the_targets_left_out_although_a_rule_replicates_deletions() {
+        let rule = |target, prefix, priority, deletions| delete_marker_rule("rule", target, prefix, priority, deletions);
+        let mut purges_only = rule("arn:target:purges", "", 1, false);
+        purges_only.delete_replication = Some(PersistedReplicationStatus {
+            status: Status::ENABLED.to_string(),
+        });
+        let mut paused = rule("arn:target:paused", "", 1, true);
+        paused.status = Status::DISABLED.to_string();
+        let mut config = structure_config(vec![
+            rule("arn:target:markers", "", 1, true),
+            rule("arn:target:markers", "logs/keep/", 2, false),
+            purges_only,
+            rule("arn:target:purges", "logs/keep/", 2, false),
+            // Gets the delete: its highest-priority rule replicates deletions.
+            rule("arn:target:sent", "logs/keep/", 1, false),
+            rule("arn:target:sent", "", 2, true),
+            // No enabled rule that overlaps logs/ replicates deletions.
+            rule("arn:target:never", "", 1, false),
+            paused,
+            rule("arn:target:paused", "logs/", 2, false),
+            rule("arn:target:elsewhere", "data/", 1, true),
+            rule("arn:target:elsewhere", "", 2, false),
+        ]);
+
+        for order in ["as written", "reversed"] {
+            assert_eq!(config.filter_force_delete_target_arns("logs/"), ["arn:target:sent"], "{order}");
+            assert_eq!(
+                config.force_delete_targets_left_out("logs/"),
+                ["arn:target:markers", "arn:target:purges"],
+                "{order}"
+            );
+            assert!(
+                config.force_delete_targets_left_out("photos/").is_empty(),
+                "no target has rules that disagree about photos/, {order}"
+            );
+            config.rules.reverse();
+        }
+    }
+
+    /// What a forced delete of `prefix` does to the only target of `config`: it is sent, it is not sent although a
+    /// rule replicates deletions, or no rule concerns it.
+    fn force_delete_outcome(config: &PersistedReplicationConfiguration, prefix: &str) -> &'static str {
+        let sent = config.filter_force_delete_target_arns(prefix);
+        let left_out = config.force_delete_targets_left_out(prefix);
+        match (sent.len(), left_out.len()) {
+            (1, 0) => "sent",
+            (0, 1) => "left out",
+            (0, 0) => "not concerned",
+            _ => panic!("one target has one outcome for {prefix}: {sent:?} {left_out:?}"),
+        }
+    }
+
+    #[test]
+    fn force_delete_ignores_the_rules_of_sibling_prefixes() {
+        let rule = |prefix, priority, deletions| delete_marker_rule("rule", "arn:target:a", prefix, priority, deletions);
+        let sibling_excludes = structure_config(vec![rule("", 1, true), rule("logs-archive/", 2, false)]);
+        let sibling_replicates = structure_config(vec![rule("logs-archive/", 1, true)]);
+        for prefix in ["logs", "logs/", "logs//"] {
+            assert_eq!(force_delete_outcome(&sibling_excludes, prefix), "sent", "{prefix}");
+            assert_eq!(force_delete_outcome(&sibling_replicates, prefix), "not concerned", "{prefix}");
+        }
+        for prefix in ["logs-archive", "logs-archive/", ""] {
+            assert_eq!(force_delete_outcome(&sibling_excludes, prefix), "left out", "{prefix}");
+            assert_eq!(force_delete_outcome(&sibling_replicates, prefix), "sent", "{prefix}");
+        }
+        // A rule need not end at a path boundary itself.
+        let partial_name = structure_config(vec![rule("lo", 1, true), rule("logs-", 2, false)]);
+        assert_eq!(force_delete_outcome(&partial_name, "logs"), "sent");
+    }
+
+    /// One request removes the whole prefix, so a part whose deletions are not replicated keeps the target out.
+    #[test]
+    fn force_delete_spares_every_part_that_a_rule_excludes() {
+        let rule = |prefix, priority, deletions| delete_marker_rule("rule", "arn:target:a", prefix, priority, deletions);
+        let siblings = || vec![rule("logs/a/", 2, true), rule("logs/keep/", 1, false)];
+        let below_excluded = || vec![rule("logs/a/", 2, true), rule("", 1, false)];
+        let overridden = || vec![rule("logs/", 2, true), rule("", 1, false), rule("logs/keep/", 1, false)];
+        for (rules, prefix, outcome) in [
+            (siblings(), "logs/", "left out"),
+            (siblings(), "logs/a/", "sent"),
+            (siblings(), "logs/keep/", "not concerned"),
+            (below_excluded(), "logs/", "left out"),
+            (below_excluded(), "logs/a", "left out"),
+            (below_excluded(), "logs/a/x", "sent"),
+            (overridden(), "logs/", "sent"),
+            (overridden(), "logs/keep/", "sent"),
+            // The rule for logs/ does not apply to an object named logs, which goes with this prefix.
+            (overridden(), "logs", "left out"),
+        ] {
+            let mut config = structure_config(rules);
+            for order in ["as written", "reversed"] {
+                assert_eq!(force_delete_outcome(&config, prefix), outcome, "{prefix}, {order}");
+                config.rules.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn force_delete_follows_the_rule_that_decides_for_a_single_object() {
+        let rule = |id, priority, deletions| delete_marker_rule(id, "arn:target:a", "", priority, deletions);
+        let tagged = |priority, deletions| PersistedReplicationRule {
+            filter: Some(tag_filter()),
+            ..rule("tagged", priority, deletions)
+        };
+        for (case, rules, outcome) in [
+            (
+                "equal priorities, the first ID replicates",
+                [rule("a", 1, true), rule("b", 1, false)],
+                "sent",
+            ),
+            (
+                "equal priorities, the first ID excludes",
+                [rule("a", 1, false), rule("b", 1, true)],
+                "left out",
+            ),
+            (
+                "objects without the tag are excluded",
+                [tagged(2, true), rule("rest", 1, false)],
+                "left out",
+            ),
+            ("objects with the tag are excluded", [tagged(2, false), rule("rest", 1, true)], "left out"),
+            ("the tag makes no difference", [tagged(1, false), rule("rest", 2, true)], "sent"),
+        ] {
+            let mut config = structure_config(rules.into());
+            for order in ["as written", "reversed"] {
+                let replicates = |user_tags: &str| {
+                    config.replicate(&ObjectOpts {
+                        name: "logs/app.log".to_string(),
+                        user_tags: user_tags.to_string(),
+                        op_type: ReplicationType::Delete,
+                        delete_marker: true,
+                        ..Default::default()
+                    })
+                };
+                let both_replicate = replicates("") && replicates("k=v");
+                assert_eq!(both_replicate, outcome == "sent", "{case}, {order}");
+                assert_eq!(force_delete_outcome(&config, "logs/"), outcome, "{case}, {order}");
+                config.rules.reverse();
+            }
+        }
     }
 
     #[test]
