@@ -10442,6 +10442,248 @@ async fn test_delayed_delete_marker_purge_uses_target_assigned_version() -> Test
     Ok(())
 }
 
+/// While a target is slow to answer a replicated delete, the source must still take writes to that
+/// key. If it kept the key locked, two sites that purge different versions of one key would each wait
+/// for the key of the other one, until a client gets a 503.
+#[tokio::test]
+async fn test_unanswered_replica_delete_leaves_the_source_key_writable() -> TestResult {
+    init_logging();
+    const KEY: &str = "contended";
+    for (case, target_assigns_ids) in [("adopts", false), ("mints", true)] {
+        let (source_bucket, target_bucket) = (format!("held-delete-{case}-src"), format!("held-delete-{case}-dst"));
+        let (target, source_env, source_client) = start_delayed_purge_fixture(&source_bucket, &target_bucket).await?;
+        let target_arn = wait_for_remote_target_arn(&source_env, &source_bucket).await?;
+        put_bucket_replication_with_delete_statuses(&source_env, &source_bucket, &target_arn, "Enabled", Some("Enabled")).await?;
+        target.assign_own_version_ids(target_assigns_ids);
+        let stored = || target.stored_versions(&target_bucket, KEY);
+
+        let mut versions = Vec::new();
+        for body in ["one", "two", "three"] {
+            let put = source_client
+                .put_object()
+                .bucket(&source_bucket)
+                .key(KEY)
+                .body(ByteStream::from_static(body.as_bytes()))
+                .send()
+                .await?;
+            versions.push(put.version_id().ok_or("source PUT omitted the version ID")?.to_string());
+            wait_until(Duration::from_secs(30), || stored().len() == versions.len())
+                .await
+                .map_err(|_| format!("{case}: the target holds {:?}, expected {} versions", stored(), versions.len()))?;
+        }
+
+        let mut gate = target.hold_delete_object(&target_bucket, KEY);
+        let purge = |version: String| {
+            source_client
+                .delete_object()
+                .bucket(&source_bucket)
+                .key(KEY)
+                .version_id(version)
+                .send()
+        };
+        purge(versions[0].clone()).await?;
+        tokio::time::timeout(Duration::from_secs(30), gate.wait_until_entered()).await??;
+
+        // If the key were locked, the lock wait would end with a 503 while the target is still held. A
+        // retry could succeed once the delete to the target has timed out.
+        let no_retry = aws_sdk_s3::Config::builder().retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled());
+        source_client
+            .delete_object()
+            .bucket(&source_bucket)
+            .key(KEY)
+            .version_id(&versions[1])
+            .customize()
+            .config_override(no_retry)
+            .send()
+            .await
+            .map_err(|error| format!("{case}: a purge of another version waited for the target: {error:?}"))?;
+        drop(gate);
+
+        wait_until(Duration::from_secs(60), || stored().len() == 1)
+            .await
+            .map_err(|_| format!("{case}: the target still holds {:?}", stored()))?;
+        let body = target.stored_object(&target_bucket, KEY).map(|(body, _)| body);
+        assert_eq!(
+            body.as_deref(),
+            Some(b"three".as_slice()),
+            "{case}: the wrong version is left on the target"
+        );
+        purge(versions[2].clone()).await?;
+        wait_until_bucket_is_empty(&source_client, &source_bucket).await?;
+        target.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Two sites purge the same version while a third one refuses, and their purges cross on the way.
+/// Each site removes the version for the other one, so both have to remember on their own what the
+/// third site is still owed.
+#[tokio::test]
+async fn test_version_purged_on_two_sites_leaves_a_third_that_was_away() -> TestResult {
+    init_logging();
+    const BUCKET: &str = "purged-on-two-sites";
+    const KEY: &str = "purged-twice";
+    let away = FakeS3Target::start().await?;
+    away.create_bucket(BUCKET);
+    let mut proxy_tasks = JoinSet::new();
+    let (mut sites, mut proxies) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        let mut site = RustFSTestEnvironment::new().await?;
+        site.start_rustfs_server_without_cleanup_with_env(&delayed_purge_process_env())
+            .await?;
+        site.create_s3_client().create_bucket().bucket(BUCKET).send().await?;
+        enable_bucket_versioning(&site, BUCKET).await?;
+        proxies.push(start_replication_counting_proxy(&site.url, &mut proxy_tasks).await?);
+        sites.push(site);
+    }
+    for (site, peer) in [(0, 1), (1, 0)] {
+        let mut arns = Vec::new();
+        for (endpoint, access_key, secret_key) in [
+            (
+                proxies[peer].0.trim_start_matches("http://"),
+                sites[peer].access_key.as_str(),
+                sites[peer].secret_key.as_str(),
+            ),
+            (&away.address(), FAKE_ACCESS_KEY, FAKE_SECRET_KEY),
+        ] {
+            let options = ReplicationTargetOptions {
+                endpoint,
+                access_key,
+                secret_key,
+                target_bucket: BUCKET,
+                secure: false,
+                skip_tls_verify: false,
+                ca_cert_pem: None,
+            };
+            arns.push(set_replication_target_with_options(&sites[site], BUCKET, options).await?);
+        }
+        // The version is a replica on the second site, which replicates its purge only by this rule.
+        let rules: String = arns
+            .iter()
+            .enumerate()
+            .map(|(priority, arn)| {
+                format!(
+                    "<Rule><ID>{priority}</ID><Priority>{priority}</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>Enabled</Status></DeleteReplication><SourceSelectionCriteria><ReplicaModifications><Status>Enabled</Status></ReplicaModifications></SourceSelectionCriteria><Destination><Bucket>{arn}</Bucket></Destination></Rule>"
+                )
+            })
+            .collect();
+        let response = signed_request(
+            http::Method::PUT,
+            &format!("{}/{BUCKET}?replication", sites[site].url),
+            &sites[site].access_key,
+            &sites[site].secret_key,
+            Some(format!("<ReplicationConfiguration><Role></Role>{rules}</ReplicationConfiguration>").into_bytes()),
+            Some("application/xml"),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text().await.unwrap_or_default());
+    }
+    let clients = [sites[0].create_s3_client(), sites[1].create_s3_client()];
+
+    // The version comes from the first site. The object of the second one shows it that the first keeps
+    // version ids; otherwise it would look for the version there instead of purging it.
+    let mut versions = Vec::new();
+    for (writer, reader, key) in [(1, 0, "learned"), (0, 1, KEY)] {
+        let put = clients[writer]
+            .put_object()
+            .bucket(BUCKET)
+            .key(key)
+            .body(ByteStream::from_static(b"purged twice"))
+            .send()
+            .await?;
+        versions.push(put.version_id().ok_or("PUT omitted the version ID")?.to_string());
+        wait_for_replicated_object(&clients[reader], BUCKET, key, "purged twice").await?;
+        wait_until(Duration::from_secs(30), || away.has_object(BUCKET, key)).await?;
+    }
+    let version = versions.pop().ok_or("no version was written")?;
+
+    away.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Status(StatusCode::FORBIDDEN), 4_000);
+    let requests = |site: usize| proxies[site].1.load(Ordering::Relaxed);
+    let before = [requests(0), requests(1)];
+    for (_, _, gate) in &proxies {
+        gate.send_replace(false);
+    }
+    for client in &clients {
+        client
+            .delete_object()
+            .bucket(BUCKET)
+            .key(KEY)
+            .version_id(&version)
+            .send()
+            .await?;
+    }
+    // Both sites are done with the third one, and each has a purge for the other one on the way.
+    let refused = || away.count_requests(FakeTargetOperation::DeleteObject, KEY);
+    wait_until(Duration::from_secs(30), || {
+        refused() >= 2 && (0..2).all(|site| requests(site) > before[site])
+    })
+    .await
+    .map_err(|_| format!("the purges of the two sites did not cross: {} {} {}", refused(), requests(0), requests(1)))?;
+    assert!(away.has_object(BUCKET, KEY), "the third site was meant to refuse");
+    // A site that still owes the purge names the version in its answer: it had it, and gives it up. An
+    // answer without a version makes the other site ask once more.
+    let gone = uuid::Uuid::new_v4().to_string();
+    for (version, named) in [(&version, Some(version.as_str())), (&gone, None)] {
+        let answer = clients[0]
+            .delete_object()
+            .bucket(BUCKET)
+            .key(KEY)
+            .version_id(version)
+            .customize()
+            .mutate_request(|request| {
+                let headers = request.headers_mut();
+                headers.insert("x-amz-bucket-replication-status", "REPLICA");
+                headers.insert("x-rustfs-source-replication-request", "true");
+            })
+            .send()
+            .await?;
+        assert_eq!(answer.version_id(), named);
+    }
+    away.clear_faults();
+    for (_, _, gate) in &proxies {
+        gate.send_replace(true);
+    }
+
+    wait_until(Duration::from_secs(60), || away.stored_versions(BUCKET, KEY).is_empty())
+        .await
+        .map_err(|_| "nobody told the third site about the purge")?;
+    let learned = versions.pop().ok_or("no version was written")?;
+    clients[1]
+        .delete_object()
+        .bucket(BUCKET)
+        .key("learned")
+        .version_id(learned)
+        .send()
+        .await?;
+    for client in &clients {
+        wait_until_bucket_is_empty(client, BUCKET).await?;
+    }
+    away.shutdown().await;
+    Ok(())
+}
+
+/// Listings leave out a version whose purge a target still has to confirm, but the bucket cannot be
+/// deleted before it is gone.
+async fn wait_until_bucket_is_empty(client: &Client, bucket: &str) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while let Err(error) = client.delete_bucket().bucket(bucket).send().await {
+        if error.code() != Some("BucketNotEmpty") || tokio::time::Instant::now() >= deadline {
+            return Err(format!("{bucket} cannot be deleted: {error:?}").into());
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+async fn wait_until(limit: Duration, done: impl Fn() -> bool) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(limit, async {
+        while !done() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+}
+
 async fn wait_for_purge_journal(env: &RustFSTestEnvironment, bucket: &str, pending: Option<&str>) -> TestResult {
     let path = format!("/rustfs/admin/v3/replication/mrf?bucket={bucket}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);

@@ -894,6 +894,8 @@ const AMBIGUOUS_REPLICA_ERROR: &str =
     "replica identity is ambiguous on the target: several versions carry the source content and no target version is recorded";
 
 const CORRUPT_LEDGER_ERROR: &str = "recorded target version metadata is inconsistent";
+const SOURCE_KEY_RELEASED_ERROR: &str =
+    "the target does not keep the source version ids; the replica is looked up by the next retry";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplicaWrite {
@@ -3765,7 +3767,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
 
             let (purge_source, configured_arns) = match scoped.as_ref() {
                 Some(replay) => (
-                    scoped_version_purge_source(dobj, replay.source, replay.history, &dsc),
+                    scoped_version_purge_source(dobj, replay.source, replay.history, &dsc, replay.fence.holds_object()),
                     is_version_delete_replication(&dobj.delete_object).then(|| replay.fence.configured().clone()),
                 ),
                 None => (
@@ -4070,7 +4072,14 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 if replay.fence.is_lost() || replay.serialization.is_lock_lost() {
                     return DeleteReplicationAttempt::SourceDeferred;
                 }
-                Some(replay.fence.incarnation())
+                let (incarnation, held_object) = (replay.fence.incarnation(), replay.fence.holds_object());
+                drop(replay.fence);
+                if !held_object
+                    && delete_state_changed(&*storage, &bucket, &dobj.delete_object.object_name, replay.source).await
+                {
+                    return DeleteReplicationAttempt::SourceDeferred;
+                }
+                Some(incarnation)
             } else {
                 None
             };
@@ -4258,6 +4267,44 @@ pub(crate) fn read_source_delete_marker<'a, S: EcstoreObjectOperations + Send + 
     })
 }
 
+/// Whether the per-target state of a delete was written again since a replay
+/// read `source`, for example by another request to purge that version. The
+/// results of the replay belong to the earlier state. A version that is gone
+/// has no state; the writeback reports that itself.
+fn delete_state_changed<'a, S: EcstoreObjectOperations + Send + 'a>(
+    storage: &'a S,
+    bucket: &'a str,
+    object_name: &'a str,
+    source: &'a ObjectInfo,
+) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        let Some(version) = source.version_id else {
+            return false;
+        };
+        match read_source_delete_marker(storage, bucket, object_name, version).await {
+            Ok(current) => {
+                let (current, before) = (current.replication_state(), source.replication_state());
+                current.targets != before.targets || current.purge_targets != before.purge_targets
+            }
+            Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => false,
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object_name,
+                    version_id = %version,
+                    error = %error,
+                    reason = "source_state_reload_failed",
+                    "Leaving the results of a replicated delete for a later attempt"
+                );
+                true
+            }
+        }
+    })
+}
+
 fn source_delete_marker_missing<'a, S: EcstoreObjectOperations + Send + 'a>(
     storage: &'a S,
     bucket: &'a str,
@@ -4277,7 +4324,7 @@ fn source_delete_marker_missing<'a, S: EcstoreObjectOperations + Send + 'a>(
 /// (e.g. a runtime cache miss). Inconsistent recorded version mappings are a
 /// deliberate refusal — retrying cannot make guessing a version id safe — so
 /// they are logged and excluded from the retry set.
-fn replicate_delete_marker_purge_to_targets<'a>(
+pub(crate) fn replicate_delete_marker_purge_to_targets<'a>(
     bucket: &'a str,
     dobj: &'a DeletedObjectReplicationInfo,
     dsc: &'a ReplicateDecision,
@@ -5274,6 +5321,10 @@ struct VersionPurgeSource {
     /// never a candidate for this version's purge. The error of a listing that
     /// failed is kept, so only a target that needs the claims is affected.
     claimed_by_siblings: HashMap<String, std::result::Result<SiblingClaims, String>>,
+    /// Whether the replica may be found by its content. Not once a replay has
+    /// released the source key: a version with the same content can be written
+    /// at any time, and its replica is not among the claims.
+    may_match_content: bool,
 }
 
 fn data_purge_version(dobj: &DeletedObjectReplicationInfo) -> Option<Uuid> {
@@ -5305,6 +5356,7 @@ fn purge_payload(
         ledger,
         ledger_corrupt,
         claimed_by_siblings: HashMap::new(),
+        may_match_content: true,
     }))
 }
 
@@ -5357,6 +5409,7 @@ fn scoped_version_purge_source(
     source: &ObjectInfo,
     history: &[ObjectInfo],
     decision: &ReplicateDecision,
+    may_match_content: bool,
 ) -> Option<VersionPurgeSource> {
     // Pending data purges project as deleted for visibility, while their
     // version history still holds the payload geometry and replica ledger.
@@ -5374,7 +5427,95 @@ fn scoped_version_purge_source(
         ledger,
         ledger_corrupt: corrupt,
         claimed_by_siblings: claims,
+        may_match_content,
     })
+}
+
+/// Whether a replay of `delete` may have to search a target for the content of
+/// the version, because the source did not record under which id the target
+/// keeps it, and nothing proves that it is the id of the source.
+///
+/// The source key is locked for such a purge, so that no other version with
+/// that content appears meanwhile. Any other delete names its version, and the
+/// key is free while it is sent. Two sites that purge different versions of one
+/// key would otherwise each wait for the key of the other one.
+///
+/// Only the targets in `unchanged` are sent anything, see [`DeleteRetryFence::unchanged`].
+pub(crate) fn purge_matches_content<'a>(
+    delete: &'a DeletedObjectReplicationInfo,
+    source: &'a ObjectInfo,
+    unchanged: &'a BTreeMap<String, DeleteRetryTarget>,
+    previous_version: Option<Uuid>,
+) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        let Some(state) = delete.delete_object.replication_state.as_ref() else {
+            return false;
+        };
+        if !is_version_delete_replication(&delete.delete_object) || source.data_blocks == 0 {
+            return false;
+        }
+        let (ledger, _) = replication_target_versions(&source.user_defined);
+        let searched = state
+            .purge_targets
+            .iter()
+            .filter(|(arn, _)| !ledger.contains_key(*arn))
+            .filter_map(|(arn, status)| Some((arn, status, unchanged.get(arn)?)))
+            .map(|(arn, status, recorded)| async move {
+                let client = ReplicationTargetStore::remote_target_client(&delete.bucket, arn)
+                    .await
+                    .filter(|client| delete_retry_target_matches(recorded, client));
+                let Some(target) = client else {
+                    return false;
+                };
+                // The purge may be sent once more to a target that confirmed it.
+                if *status == VersionPurgeStatusType::Complete {
+                    return target.version_identity_capability().version_addressing_unreliable();
+                }
+                if ReplicationTargetStore::target_is_offline(&target).await {
+                    return false;
+                }
+                keeps_source_version_ids(&target, delete, recorded.adopts_source_version, previous_version).await != Some(true)
+            });
+        futures::future::join_all(searched).await.contains(&true)
+    })
+}
+
+/// Whether `target` stores a version under the id that it has on the source.
+/// Unless that is known, the target proves it by holding `previous_version` or
+/// the version that `delete` purges. `None` if neither is proven and the target
+/// did not say of both that it does not have them: a later answer can differ.
+pub(crate) async fn keeps_source_version_ids(
+    target: &Arc<TargetClient>,
+    delete: &DeletedObjectReplicationInfo,
+    adopts_source_version: bool,
+    previous_version: Option<Uuid>,
+) -> Option<bool> {
+    let capability = target.version_identity_capability();
+    if capability.version_addressing_unreliable() {
+        return Some(false);
+    }
+    if target.is_site_replication_peer() || capability == VersionIdentityCapability::Adopts || adopts_source_version {
+        return Some(true);
+    }
+    if ReplicationTargetStore::target_is_offline(target).await {
+        return None;
+    }
+    let object = &delete.delete_object;
+    let purged = is_version_delete_replication(object)
+        .then(|| object.version_id.or(object.delete_marker_version_id))
+        .flatten();
+    let mut is_answered = true;
+    for version in [purged, previous_version].into_iter().flatten() {
+        match target_has_exact_source_version(target, &object.object_name, version).await {
+            Some(true) => {
+                target.record_version_identity_capability(VersionIdentityCapability::Adopts);
+                return Some(true);
+            }
+            Some(false) => {}
+            None => is_answered = false,
+        }
+    }
+    is_answered.then_some(false)
 }
 
 /// Which version a data-version purge addresses on `arn` once the source
@@ -5417,6 +5558,13 @@ fn resolve_purge_replica<'a>(
         if addressing == VersionIdentityCapability::Adopts || tgt_client.is_site_replication_peer() {
             return PurgeReplicaResolution::SourceVersion;
         }
+        if !source.may_match_content {
+            return if addressing == VersionIdentityCapability::Unknown {
+                PurgeReplicaResolution::SourceVersion
+            } else {
+                PurgeReplicaResolution::LookupFailed(SOURCE_KEY_RELEASED_ERROR.to_string())
+            };
+        }
         let identity = replica_identity(&source.info);
         let unlisted = SiblingClaims::default();
         let claims = match source.claimed_by_siblings.get(&tgt_client.arn) {
@@ -5433,7 +5581,7 @@ fn resolve_purge_replica<'a>(
             }
             if history.is_some() || replica_write_unsettled(&source.info, &tgt_client.arn) {
                 if addressing == VersionIdentityCapability::Unknown
-                    && target_has_exact_source_version(tgt_client, object, version).await
+                    && target_has_exact_source_version(tgt_client, object, version).await == Some(true)
                 {
                     return PurgeReplicaResolution::SourceVersion;
                 }
@@ -5520,14 +5668,18 @@ fn delete_rejects_source_version_id(error: &S3ClientError) -> bool {
         && matches!(error.code.as_deref(), None | Some("InvalidArgument"))
 }
 
-async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> bool {
+/// Whether `target` holds `version` under that id. `None` if the answer leaves it open, as that of a target
+/// that is busy or cannot be reached does.
+async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> Option<bool> {
     let version = version.to_string();
     match head_object_for_worker(target, &target.bucket, object, Some(version.clone())).await {
-        Ok(head) => head.version_id.as_deref() == Some(version.as_str()),
-        Err(error) => {
-            matches!(classify_delete_marker_head_error(error.as_ref()), DeleteMarkerHeadOutcome::Exists)
-                && raw_header_value(error.as_ref(), "x-amz-version-id").as_deref() == Some(version.as_str())
-        }
+        Ok(head) => Some(head.version_id.as_deref() == Some(version.as_str())),
+        Err(error) if rejects_source_version_id(error.as_ref()) => Some(false),
+        Err(error) => match classify_delete_marker_head_error(error.as_ref()) {
+            DeleteMarkerHeadOutcome::Missing => Some(false),
+            DeleteMarkerHeadOutcome::Exists => raw_header_value(error.as_ref(), "x-amz-version-id").map(|held| held == version),
+            DeleteMarkerHeadOutcome::Ambiguous => None,
+        },
     }
 }
 
@@ -5639,30 +5791,11 @@ fn replicate_delete_to_target_inner<'a>(
         return rinfo;
     };
 
-    let allow_source_address = if let Some((target, previous_version)) = scoped {
-        let capability = tgt_client.version_identity_capability();
-        if capability.version_addressing_unreliable() {
-            false
-        } else if tgt_client.is_site_replication_peer()
-            || capability == VersionIdentityCapability::Adopts
-            || target.adopts_source_version
-        {
-            true
-        } else {
-            let mut keeps_ids = false;
-            if is_version_purge && let Some(source_version) = dobj.delete_object.version_id.or(dobj.delete_object.delete_marker_version_id) {
-                keeps_ids = target_has_exact_source_version(&tgt_client, &dobj.delete_object.object_name, source_version).await;
-            }
-            if !keeps_ids && let Some(previous_version) = previous_version {
-                keeps_ids = target_has_exact_source_version(&tgt_client, &dobj.delete_object.object_name, previous_version).await;
-            }
-            if keeps_ids {
-                tgt_client.record_version_identity_capability(VersionIdentityCapability::Adopts);
-            }
-            keeps_ids
+    let allow_source_address = match scoped {
+        Some((target, previous_version)) => {
+            keeps_source_version_ids(&tgt_client, dobj, target.adopts_source_version, previous_version).await == Some(true)
         }
-    } else {
-        true
+        None => true,
     };
 
     let force_version_lookup = scoped.is_some()
@@ -5872,6 +6005,10 @@ fn replicate_delete_to_target_inner<'a>(
             .as_ref()
             .is_err_and(|error| purge_target_already_clean(error) || delete_rejects_source_version_id(error))
         && let Some(source) = purge_source.as_deref()
+        // The version is gone from a target that is known to keep the source
+        // ids and does not find it.
+        && (source_id_rejected
+            || source.may_match_content && tgt_client.version_identity_capability() != VersionIdentityCapability::Adopts)
     {
         let object = &dobj.delete_object.object_name;
         if source_id_rejected {
@@ -9556,7 +9693,7 @@ mod tests {
             ..Default::default()
         };
         let decision = replicate_decision_for_admitted_targets(&[arn.to_owned()]);
-        let purge_source = scoped_version_purge_source(&delete, &source, &[], &decision)
+        let purge_source = scoped_version_purge_source(&delete, &source, &[], &decision, true)
             .expect("hidden payload keeps its exact replica identity");
         assert_eq!(purge_source.ledger[arn], "assigned-version");
         assert_eq!(purge_source.info.etag.as_deref(), Some("source-etag"));
@@ -9565,7 +9702,7 @@ mod tests {
             data_blocks: 0,
             ..source
         };
-        assert!(scoped_version_purge_source(&delete, &marker, &[], &decision).is_none());
+        assert!(scoped_version_purge_source(&delete, &marker, &[], &decision, true).is_none());
 
         // Without a record of its own, the purge must know the replicas other
         // versions recorded, former targets included.
@@ -9579,7 +9716,7 @@ mod tests {
             ..Default::default()
         };
         record_target_version(&mut sibling, FORMER_TARGET_ARN, "sibling-version");
-        let purge_source = scoped_version_purge_source(&delete, &unrecorded, &[unrecorded.clone(), sibling], &decision)
+        let purge_source = scoped_version_purge_source(&delete, &unrecorded, &[unrecorded.clone(), sibling], &decision, true)
             .expect("hidden payload can still be purged");
         assert_eq!(
             purge_source.claimed_by_siblings[arn].as_ref().expect("history was read"),
@@ -12621,6 +12758,7 @@ mod tests {
             ledger: HashMap::new(),
             ledger_corrupt: false,
             claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[], true)))]),
+            may_match_content: true,
         })
     }
 
@@ -14383,6 +14521,7 @@ mod tests {
                 .collect(),
             ledger_corrupt: false,
             claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[], true)))]),
+            may_match_content: true,
         })
     }
 
@@ -14497,7 +14636,7 @@ mod tests {
             ..Default::default()
         };
         let decision = replicate_decision_for_admitted_targets(std::slice::from_ref(&target.arn));
-        let source = scoped_version_purge_source(&delete, &info, &[], &decision).map(Arc::new);
+        let source = scoped_version_purge_source(&delete, &info, &[], &decision, true).map(Arc::new);
         let done = replicate_delete_to_target(&delete, target, source).await;
         assert_eq!(done.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", done.error);
         assert_eq!(server.join().unwrap().len(), 3);
@@ -14682,7 +14821,7 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
-    use super::super::replication_filemeta_boundary::MrfReplicateEntry;
+    use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
     use super::super::replication_storage_boundary::{
         DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, ReplicationVersionHistory,
         StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
@@ -15554,6 +15693,515 @@ mod tests {
             .await
             .expect("install broken replication configuration");
         assert_eq!(owed_replication_arns(bucket).await, None);
+    }
+
+    /// What happens on the source before the target answers its first request
+    /// with this method.
+    type SourceChange = (&'static str, Box<dyn FnOnce() + Send>);
+
+    /// A bucket with one target, whose deletes are replayed from the journal.
+    struct ReplayLab {
+        _dirs: Vec<tempfile::TempDir>,
+        store: Arc<ReplicationObjectStore>,
+        target: Arc<TargetClient>,
+        endpoint: String,
+        server: std::thread::JoinHandle<Vec<String>>,
+        object: String,
+        /// The DELETE requests that the target got.
+        deletes: Arc<StdMutex<Vec<String>>>,
+        meanwhile: Arc<StdMutex<Option<SourceChange>>>,
+        /// The target answers a HEAD as if it had every version but the one that it `lacks`.
+        holds_versions: Arc<AtomicBool>,
+        lacks: Arc<StdMutex<Option<Uuid>>>,
+        /// The target answers no HEAD.
+        is_busy: Arc<AtomicBool>,
+        refuses_deletes: Arc<AtomicBool>,
+        /// The target as it was when the delete was recorded, if it was edited since.
+        former_target: Option<Arc<TargetClient>>,
+    }
+
+    impl ReplayLab {
+        const BUCKET: &'static str = "source";
+
+        async fn new() -> Self {
+            let meanwhile = Arc::new(StdMutex::new(None::<SourceChange>));
+            let deletes = Arc::new(StdMutex::new(Vec::new()));
+            let (holds_versions, refuses_deletes) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (change, log) = (meanwhile.clone(), deletes.clone());
+            let (holds, refuses) = (holds_versions.clone(), refuses_deletes.clone());
+            let (lacks, is_busy) = (Arc::new(StdMutex::new(None::<Uuid>)), Arc::new(AtomicBool::new(false)));
+            let (lacked, busy) = (lacks.clone(), is_busy.clone());
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                let due = change
+                    .lock()
+                    .expect("change lock")
+                    .take_if(|(method, _)| line.starts_with(*method));
+                if let Some((_, change)) = due {
+                    change();
+                }
+                if line.starts_with("DELETE ") {
+                    log.lock().expect("request log").push(line.to_owned());
+                    return empty_response(if refuses.load(Ordering::SeqCst) {
+                        "403 Forbidden"
+                    } else {
+                        "204 No Content"
+                    });
+                }
+                if busy.load(Ordering::SeqCst) {
+                    return empty_response("503 Service Unavailable");
+                }
+                let lacked = lacked.lock().expect("lacked version").map(|version| version.to_string());
+                let version = line
+                    .split_once("versionId=")
+                    .and_then(|(_, rest)| rest.split(['&', ' ']).next())
+                    .filter(|version| lacked.as_deref() != Some(*version));
+                match version.filter(|_| holds.load(Ordering::SeqCst)) {
+                    Some(version) => format!(
+                        "HTTP/1.1 200 OK\r\nx-amz-version-id: {version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    None => empty_response("404 Not Found"),
+                }
+            });
+            let target = test_target_client(endpoint.clone());
+            let (dirs, store) = install_owed_targets(Self::BUCKET, &[&target.arn]).await;
+            let mut lab = Self {
+                _dirs: dirs,
+                store,
+                target,
+                endpoint,
+                server,
+                object: String::new(),
+                deletes,
+                meanwhile,
+                holds_versions,
+                lacks,
+                is_busy,
+                refuses_deletes,
+                former_target: None,
+            };
+            lab.start("object", false, true).await;
+            lab
+        }
+
+        /// Goes on with another key and a new target.
+        async fn start(&mut self, object: &str, site_peer: bool, version_deletes: bool) {
+            use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
+
+            self.object = object.to_owned();
+            self.former_target = None;
+            let deployment_id = if site_peer {
+                format!("peer-{}", Uuid::new_v4())
+            } else {
+                String::new()
+            };
+            self.target = test_target_client(self.endpoint.clone());
+            let target = Arc::get_mut(&mut self.target).expect("unique client");
+            target.site_peer_deployment_id.clone_from(&deployment_id);
+            if site_peer {
+                target.arn = format!("arn:rustfs:replication:us-east-1:{deployment_id}:{}", target.bucket);
+            }
+            let sys = bucket_metadata_sys_of(&self.store.ctx).expect("metadata owner");
+            let mut metadata = (*sys.read().await.get(Self::BUCKET).await.expect("bucket metadata")).clone();
+            metadata.replication_config_xml = format!(
+                "<ReplicationConfiguration><Role></Role><Rule><ID>all</ID><Priority>1</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>{}</Status></DeleteReplication><Destination><Bucket>{}</Bucket></Destination></Rule></ReplicationConfiguration>",
+                if version_deletes { "Enabled" } else { "Disabled" },
+                self.target.arn
+            )
+            .into_bytes();
+            metadata.bucket_targets_config_json = serde_json::to_vec(&BucketTargets {
+                targets: vec![BucketTarget {
+                    source_bucket: Self::BUCKET.to_owned(),
+                    endpoint: self.endpoint.trim_start_matches("http://").to_owned(),
+                    target_bucket: self.target.bucket.clone(),
+                    arn: self.target.arn.clone(),
+                    deployment_id,
+                    ..Default::default()
+                }],
+            })
+            .expect("encode targets");
+            set_bucket_metadata_in(&self.store.ctx, metadata)
+                .await
+                .expect("install targets");
+            register_test_target(&self.target).await;
+        }
+
+        fn state(&self, purge: &[&str]) -> ReplicationState {
+            let internal: String = purge.iter().map(|arn| format!("{arn}=PENDING;")).collect();
+            if purge.is_empty() {
+                let mut state = ReplicationState::default();
+                state.merge_target_statuses(&HashMap::from([(self.target.arn.clone(), ReplicationStatusType::Pending)]));
+                return state;
+            }
+            ReplicationState {
+                purge_targets: version_purge_statuses_map(&internal),
+                version_purge_status_internal: Some(internal),
+                ..Default::default()
+            }
+        }
+
+        async fn delete(&self, version: Option<Uuid>, state: Option<ReplicationState>) -> Result<ObjectInfo> {
+            Self::delete_from(&self.store, &self.object, version, state).await
+        }
+
+        async fn delete_from(
+            store: &Arc<ReplicationObjectStore>,
+            object: &str,
+            version: Option<Uuid>,
+            state: Option<ReplicationState>,
+        ) -> Result<ObjectInfo> {
+            use super::super::replication_storage_boundary::ObjectOperations;
+
+            let opts = ObjectOptions {
+                versioned: true,
+                version_id: version.map(|version| version.to_string()),
+                delete_replication: state,
+                ..Default::default()
+            };
+            store.delete_object(Self::BUCKET, object, opts).await
+        }
+
+        async fn put(&self) -> ObjectInfo {
+            let opts = ObjectOptions {
+                versioned: true,
+                ..Default::default()
+            };
+            self.store
+                .put_object(Self::BUCKET, &self.object, &mut PutObjReader::from_vec(b"body".to_vec()), &opts)
+                .await
+                .expect("write a version")
+        }
+
+        async fn read(&self, version: Uuid) -> Result<ObjectInfo> {
+            read_source_delete_marker(&*self.store, Self::BUCKET, &self.object, version).await
+        }
+
+        async fn is_gone(&self, source: &ObjectInfo) -> bool {
+            self.read(source.version_id.expect("version"))
+                .await
+                .is_err_and(|error| is_err_object_not_found(&error) || is_err_version_not_found(&error))
+        }
+
+        /// Replays the delete that made `source` a marker or a pending purge.
+        async fn replay(&self, source: &ObjectInfo, creates_marker: bool, keeps_ids: bool) -> bool {
+            use super::super::replication_delete_retry::replay_one;
+            use super::super::replication_metadata_boundary::bucket_metadata_sys_of;
+            use super::super::replication_resync_boundary::DeleteRetryRecord;
+
+            let sys = bucket_metadata_sys_of(&self.store.ctx).expect("metadata owner");
+            let metadata = sys.read().await.get(Self::BUCKET).await.expect("bucket metadata");
+            let delete = DeletedObjectReplicationInfo {
+                bucket: Self::BUCKET.to_owned(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: self.object.clone(),
+                    delete_marker: creates_marker,
+                    delete_marker_version_id: source.version_id.filter(|_| creates_marker),
+                    version_id: source.version_id.filter(|_| !creates_marker),
+                    delete_marker_mtime: source.mod_time,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let recorded = DeleteRetryTarget {
+                fingerprint: replication_destination_fingerprint(self.former_target.as_ref().unwrap_or(&self.target)),
+                adopts_source_version: keeps_ids,
+            };
+            let record = DeleteRetryRecord::from_admission(
+                metadata.bucket_incarnation_id,
+                delete.to_mrf_entry(),
+                BTreeMap::from([(self.target.arn.clone(), recorded)]),
+            )
+            .expect("valid record");
+            replay_one(&record, self.store.clone()).await.expect("replay")
+        }
+
+        /// Runs `change` while the target gets its next request with `method`.
+        fn during(&self, method: &'static str, change: impl Future<Output = ()> + Send + 'static) {
+            let runtime = tokio::runtime::Handle::current();
+            *self.meanwhile.lock().expect("change lock") = Some((method, Box::new(move || runtime.block_on(change))));
+        }
+
+        /// The DELETE requests since the last call.
+        fn sent(&self) -> Vec<String> {
+            assert!(self.meanwhile.lock().expect("change lock").is_none(), "nothing was sent");
+            std::mem::take(&mut self.deletes.lock().expect("request log"))
+        }
+
+        fn stop(self) {
+            stop_scripted_target_server(&self.endpoint);
+            self.server.join().expect("test HTTP server should finish");
+        }
+    }
+
+    /// While a target takes its time to answer, another version of the key can
+    /// be purged. Two sites that do this to each other must not have to wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_replayed_purge_leaves_the_source_key_free() {
+        let mut lab = ReplayLab::new().await;
+        lab.holds_versions.store(true, Ordering::SeqCst);
+        // The target is asked first whether it keeps the version ids, or is
+        // known to.
+        for (method, keeps_ids) in [("HEAD", false), ("DELETE", true)] {
+            lab.start(method, false, true).await;
+            let (first, second) = (lab.put().await, lab.put().await);
+            lab.delete(first.version_id, Some(lab.state(&[&lab.target.arn])))
+                .await
+                .expect("purge the first version");
+
+            let (store, object, other) = (lab.store.clone(), lab.object.clone(), second.version_id);
+            lab.during(method, async move {
+                ReplayLab::delete_from(&store, &object, other, None)
+                    .await
+                    .expect("the source key is locked while the target answers");
+            });
+            assert!(lab.replay(&first, false, keeps_ids).await, "{method}");
+
+            for version in [&first, &second] {
+                assert!(lab.is_gone(version).await, "{method}");
+            }
+            assert_eq!(lab.sent().len(), 1, "{method}");
+        }
+        lab.stop();
+    }
+
+    /// The version is purged once more while the first purge is sent, and is
+    /// owed to another target since. The results of the first one must not end
+    /// the purge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_replayed_purge_keeps_what_was_added_while_it_was_sent() {
+        const ADDED: &str = "arn:rustfs:replication:us-east-1:target:added";
+        let lab = ReplayLab::new().await;
+        let source = lab.put().await;
+        let version = source.version_id;
+        lab.delete(version, Some(lab.state(&[&lab.target.arn])))
+            .await
+            .expect("purge the version");
+
+        let (store, object) = (lab.store.clone(), lab.object.clone());
+        let again = lab.state(&[&lab.target.arn, ADDED]);
+        lab.during("DELETE", async move {
+            ReplayLab::delete_from(&store, &object, version, Some(again))
+                .await
+                .expect("purge the version again");
+        });
+        assert!(!lab.replay(&source, false, true).await, "the record stays for the next replay");
+
+        let kept = lab.read(version.expect("version")).await.expect("the version is still owed");
+        assert_eq!(kept.replication_state().purge_targets.get(ADDED), Some(&VersionPurgeStatusType::Pending));
+        assert_eq!(lab.sent().len(), 1);
+        lab.stop();
+    }
+
+    /// Another site purges a marker here, and on the target before the marker
+    /// that is under way arrives there. The next replay takes the marker back,
+    /// but does not uncover a version on the target that is deleted here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_marker_purged_while_it_is_sent_is_taken_back() {
+        use super::super::replication_pool::{
+            commit_force_delete_intent, complete_force_delete_intent, persist_force_delete_intent,
+        };
+
+        struct Case {
+            name: &'static str,
+            site_peer: bool,
+            version_deletes: bool,
+            older_version_left: bool,
+            /// What a forced delete still removes on the target.
+            forced_delete: Option<&'static str>,
+            taken_back: bool,
+        }
+        let case = |name, site_peer, older_version_left, taken_back| Case {
+            name,
+            site_peer,
+            version_deletes: true,
+            older_version_left,
+            forced_delete: None,
+            taken_back,
+        };
+        let mut lab = ReplayLab::new().await;
+        for case in [
+            case("the object is back", false, true, true),
+            case("the object is gone", false, false, false),
+            case("gone here and on every peer", true, false, true),
+            Case {
+                forced_delete: Some("peer"),
+                ..case("peer/still has the object", true, false, true)
+            },
+            Case {
+                forced_delete: Some("peer"),
+                ..case("peer still has another object", true, false, true)
+            },
+            Case {
+                version_deletes: false,
+                ..case("the target keeps deleted versions", false, true, false)
+            },
+        ] {
+            let name = case.name;
+            lab.start(name, case.site_peer, case.version_deletes).await;
+            let older = lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let mut purged = vec![marker.version_id];
+            if !case.older_version_left {
+                purged.push(older.version_id);
+            }
+            let forced_delete = Uuid::new_v4();
+            if let Some(prefix) = case.forced_delete {
+                let intent = MrfReplicateEntry {
+                    bucket: ReplayLab::BUCKET.to_owned(),
+                    object: prefix.to_owned(),
+                    target_arns: vec![lab.target.arn.clone()],
+                    force_delete_id: Some(forced_delete),
+                    delete_marker_mtime: Some(1),
+                    op: MrfOpKind::Delete,
+                    ..Default::default()
+                };
+                persist_force_delete_intent(lab.store.clone(), intent)
+                    .await
+                    .expect("record a forced delete");
+                commit_force_delete_intent(lab.store.clone(), forced_delete)
+                    .await
+                    .expect("commit the forced delete");
+            }
+
+            let (store, object) = (lab.store.clone(), lab.object.clone());
+            lab.during("DELETE", async move {
+                for version in purged {
+                    ReplayLab::delete_from(&store, &object, version, None).await.expect("purge");
+                }
+            });
+            assert!(!lab.replay(&marker, true, true).await, "{name}: the record stays for the next replay");
+            assert!(lab.is_gone(&marker).await, "{name}");
+            if case
+                .forced_delete
+                .is_some_and(|prefix| name.starts_with(&format!("{prefix}/")))
+            {
+                assert!(!lab.replay(&marker, true, true).await, "{name}: the forced delete comes first");
+                assert_eq!(lab.sent().len(), 1, "{name}");
+                complete_force_delete_intent(lab.store.clone(), forced_delete)
+                    .await
+                    .expect("complete the forced delete");
+                lab.deletes.lock().expect("request log").push("the marker".to_owned());
+            }
+            lab.refuses_deletes.store(true, Ordering::SeqCst);
+            assert_eq!(lab.replay(&marker, true, true).await, !case.taken_back, "{name}: refused");
+            lab.refuses_deletes.store(false, Ordering::SeqCst);
+            assert!(lab.replay(&marker, true, true).await, "{name}");
+
+            let purge = format!("versionId={}", marker.version_id.expect("marker version"));
+            let sent = lab.sent();
+            assert!(!sent[0].contains(&purge), "{name}: {sent:?}");
+            let taken_back = sent[1..].iter().filter(|line| line.contains(&purge)).count();
+            assert_eq!(taken_back, sent.len() - 1, "{name}: {sent:?}");
+            assert_eq!(taken_back > 0, case.taken_back, "{name}: {sent:?}");
+        }
+        lab.stop();
+    }
+
+    /// After a restart only the target can say whether it keeps the version ids, and so whether a marker that
+    /// was removed here may have arrived there. Until it does, the record is the only trace of that marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_is_not_given_up_before_the_target_answers() {
+        let mut lab = ReplayLab::new().await;
+        for (name, was_sent) in [("sent", true), ("never sent", false)] {
+            lab.start(name, false, true).await;
+            lab.holds_versions.store(was_sent, Ordering::SeqCst);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            *lab.lacks.lock().expect("lacked version") = Some(version);
+            if was_sent {
+                let (store, object) = (lab.store.clone(), lab.object.clone());
+                lab.during("DELETE", async move {
+                    ReplayLab::delete_from(&store, &object, Some(version), None)
+                        .await
+                        .expect("remove the marker");
+                });
+                assert!(!lab.replay(&marker, true, false).await, "{name}: the record stays for the next replay");
+                assert_eq!(lab.sent().len(), 1, "{name}");
+            } else {
+                lab.delete(Some(version), None).await.expect("remove the marker");
+            }
+
+            // The new client knows nothing about the target.
+            let arn = lab.target.arn.clone();
+            lab.target = test_target_client(lab.endpoint.clone());
+            Arc::get_mut(&mut lab.target).expect("unique client").arn = arn;
+            register_test_target(&lab.target).await;
+            lab.is_busy.store(true, Ordering::SeqCst);
+            assert!(!lab.replay(&marker, true, false).await, "{name}: the target has not answered");
+            assert_eq!(lab.sent(), Vec::<String>::new(), "{name}");
+
+            lab.is_busy.store(false, Ordering::SeqCst);
+            assert!(lab.replay(&marker, true, false).await, "{name}");
+            let sent = lab.sent();
+            assert_eq!(sent.len(), usize::from(was_sent), "{name}: {sent:?}");
+            let purge = format!("versionId={version}");
+            assert!(sent.iter().all(|line| line.contains(&purge)), "{name}: {sent:?}");
+        }
+        lab.stop();
+    }
+
+    /// The address of the target was edited while the record waited. A site peer is still the same site there. Any
+    /// other target is a new one, which never got the marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_is_taken_back_from_a_site_peer_that_moved() {
+        let mut lab = ReplayLab::new().await;
+        for (name, site_peer) in [("site peer", true), ("other target", false)] {
+            lab.start(name, site_peer, true).await;
+            let mut former = test_target_client("http://former.example:9000".to_owned());
+            Arc::get_mut(&mut former)
+                .expect("unique client")
+                .site_peer_deployment_id
+                .clone_from(&lab.target.site_peer_deployment_id);
+            lab.former_target = Some(former);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            lab.delete(Some(version), None).await.expect("remove the marker");
+
+            assert!(lab.replay(&marker, true, true).await, "{name}");
+            let sent = lab.sent();
+            assert_eq!(sent.len(), usize::from(site_peer), "{name}: {sent:?}");
+            let purge = format!("versionId={version}");
+            assert!(sent.iter().all(|line| line.contains(&purge)), "{name}: {sent:?}");
+        }
+        lab.stop();
+    }
+
+    /// This node has not heard of an edit yet and still has the client of the former endpoint. Whatever that one
+    /// answers, the target that got the marker has not given it up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_removed_marker_waits_for_the_current_client_of_its_target() {
+        let mut lab = ReplayLab::new().await;
+        let former = PurgedTarget::new();
+        for (name, site_peer) in [("site peer", true), ("other target", false)] {
+            lab.start(name, site_peer, true).await;
+            let mut outdated = test_target_client(former.endpoint.clone());
+            let client = Arc::get_mut(&mut outdated).expect("unique client");
+            client.arn.clone_from(&lab.target.arn);
+            client.site_peer_deployment_id.clone_from(&lab.target.site_peer_deployment_id);
+            lab.put().await;
+            let marker = lab.delete(None, Some(lab.state(&[]))).await.expect("create a marker");
+            let version = marker.version_id.expect("marker version");
+            lab.delete(Some(version), None).await.expect("remove the marker");
+
+            register_test_target(&outdated).await;
+            assert!(!lab.replay(&marker, true, true).await, "{name}: the record stays for the next replay");
+            assert_eq!((lab.sent(), former.asked()), (Vec::new(), 0), "{name}");
+
+            register_test_target(&lab.target).await;
+            assert!(lab.replay(&marker, true, true).await, "{name}");
+            let (sent, purge) = (lab.sent(), format!("versionId={version}"));
+            assert!(sent.len() == 1 && sent[0].contains(&purge), "{name}: {sent:?}");
+            assert_eq!(former.asked(), 0, "{name}");
+        }
+        former.stop();
+        lab.stop();
     }
 
     /// Install the configuration under a mixed fixture, keeping its clients.
@@ -18724,6 +19372,7 @@ mod tests {
                 ledger: HashMap::new(),
                 ledger_corrupt: false,
                 claimed_by_siblings: HashMap::from([(target.arn.clone(), claims)]),
+                may_match_content: true,
             });
 
             let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;
@@ -18776,6 +19425,222 @@ mod tests {
         );
         assert!(seen[2].contains(DRIFTED_ASSIGNED_VERSION_ID), "{}", seen[2]);
         assert_eq!(target.version_identity_capability(), VersionIdentityCapability::MintsOwn);
+    }
+
+    /// A replay keeps the source key locked only for a target on which the
+    /// version has to be found by its content.
+    #[tokio::test]
+    async fn a_replay_holds_the_source_key_only_to_search_by_content() {
+        use VersionIdentityCapability::{Adopts, MintsOwn, Unknown};
+        use VersionPurgeStatusType::{Complete, Pending};
+
+        #[derive(Clone)]
+        struct Case {
+            name: &'static str,
+            capability: VersionIdentityCapability,
+            status: VersionPurgeStatusType,
+            site_peer: bool,
+            recorded_as_adopting: bool,
+            target_holds_version: bool,
+            in_ledger: bool,
+            unchanged: bool,
+            client_outdated: bool,
+            creates_marker: bool,
+            held: bool,
+        }
+        let mints = Case {
+            name: "the replica has an unknown id",
+            capability: MintsOwn,
+            status: Pending,
+            site_peer: false,
+            recorded_as_adopting: false,
+            target_holds_version: false,
+            in_ledger: false,
+            unchanged: true,
+            client_outdated: false,
+            creates_marker: false,
+            held: true,
+        };
+        let released = Case {
+            held: false,
+            ..mints.clone()
+        };
+        let unknown = Case {
+            capability: Unknown,
+            ..released.clone()
+        };
+        for case in [
+            mints.clone(),
+            Case {
+                name: "asked again",
+                status: Complete,
+                ..mints.clone()
+            },
+            Case {
+                name: "nothing proves the ids",
+                held: true,
+                ..unknown.clone()
+            },
+            Case {
+                name: "the source recorded the id",
+                in_ledger: true,
+                ..released.clone()
+            },
+            Case {
+                name: "its rule is gone or its endpoint was replaced",
+                unchanged: false,
+                ..released.clone()
+            },
+            Case {
+                name: "this node has the client of another endpoint",
+                client_outdated: true,
+                ..released.clone()
+            },
+            Case {
+                name: "the client is outdated since the target confirmed",
+                client_outdated: true,
+                status: Complete,
+                ..released.clone()
+            },
+            Case {
+                name: "a marker is created",
+                creates_marker: true,
+                ..released.clone()
+            },
+            Case {
+                name: "keeps the ids",
+                capability: Adopts,
+                ..released.clone()
+            },
+            Case {
+                name: "a site peer",
+                site_peer: true,
+                ..unknown.clone()
+            },
+            Case {
+                name: "known at admission",
+                recorded_as_adopting: true,
+                ..unknown.clone()
+            },
+            Case {
+                name: "holds the version",
+                target_holds_version: true,
+                ..unknown.clone()
+            },
+            Case {
+                name: "unknown and asked again",
+                status: Complete,
+                ..unknown.clone()
+            },
+        ] {
+            let name = case.name;
+            let holds_version = case.target_holds_version;
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                let version = line
+                    .split_once("versionId=")
+                    .and_then(|(_, rest)| rest.split(['&', ' ']).next());
+                match version.filter(|_| holds_version && line.starts_with("HEAD ")) {
+                    Some(version) => format!(
+                        "HTTP/1.1 200 OK\r\nx-amz-version-id: {version}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    None => empty_response("404 Not Found"),
+                }
+            });
+            let mut target = test_target_client(endpoint.clone());
+            if case.site_peer {
+                Arc::get_mut(&mut target).expect("unique client").site_peer_deployment_id = "peer".to_string();
+            }
+            register_test_target(&target).await;
+            if case.capability != Unknown {
+                target.record_version_identity_capability(case.capability);
+            }
+
+            let mut delete = version_purge_dobj(&target.arn);
+            if let Some(state) = delete.delete_object.replication_state.as_mut() {
+                state.purge_targets.insert(target.arn.clone(), case.status);
+            }
+            if case.creates_marker {
+                delete.delete_object.delete_marker = true;
+                delete.delete_object.delete_marker_version_id = delete.delete_object.version_id.take();
+            }
+            let mut metadata = HashMap::new();
+            if case.in_ledger {
+                let key = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{}", target.arn);
+                insert_str(&mut metadata, &key, DRIFTED_ASSIGNED_VERSION_ID.to_string());
+            }
+            let source = ObjectInfo {
+                data_blocks: 1,
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            };
+            let recorded = DeleteRetryTarget {
+                fingerprint: if case.client_outdated {
+                    [0; 32]
+                } else {
+                    replication_destination_fingerprint(&target)
+                },
+                adopts_source_version: case.recorded_as_adopting,
+            };
+            let unchanged = case.unchanged.then(|| (target.arn.clone(), recorded)).into_iter().collect();
+            let held = purge_matches_content(&delete, &source, &unchanged, None).await;
+
+            stop_scripted_target_server(&endpoint);
+            server.join().expect("test HTTP server should finish");
+            assert_eq!(held, case.held, "{name}");
+            if holds_version {
+                assert_eq!(target.version_identity_capability(), Adopts, "{name}: the proof must be remembered");
+            }
+        }
+    }
+
+    /// Once the source key is released, another version with the same content
+    /// may exist on the target. No replica may be deleted for its content then.
+    #[tokio::test]
+    async fn a_released_source_key_is_never_purged_by_content() {
+        use VersionIdentityCapability::{Adopts, MintsOwn, Unknown};
+        use VersionPurgeStatusType::{Complete, Failed};
+
+        let gone = || {
+            xml_response(
+                "404 Not Found",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchVersion</Code><Message>The specified version does not exist.</Message></Error>".to_string(),
+            )
+        };
+        for (held, capability, rejects_ids, status, learned, deletes) in [
+            // The target keeps the source ids: its answer is final.
+            (true, Adopts, false, Complete, Adopts, 1),
+            (false, Adopts, false, Complete, Adopts, 1),
+            (false, Unknown, false, Complete, Unknown, 1),
+            // It turns out not to. The next replay holds the key.
+            (false, Unknown, true, Failed, MintsOwn, 1),
+            (false, MintsOwn, false, Failed, MintsOwn, 0),
+        ] {
+            let answer = if rejects_ids { invalid_version_id_response() } else { gone() };
+            let (endpoint, server) = spawn_scripted_target_server(usize::MAX, move |line| {
+                if line.starts_with("DELETE ") {
+                    answer.clone()
+                } else {
+                    list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+                }
+            });
+            let target = test_target_client(endpoint.clone());
+            register_test_target(&target).await;
+            if capability != Unknown {
+                target.record_version_identity_capability(capability);
+            }
+            let mut source = purge_source(&target, &[]);
+            Arc::get_mut(&mut source).expect("unique source").may_match_content = held;
+
+            let rinfo = replicate_delete_to_target(&version_purge_dobj(&target.arn), target.clone(), Some(source)).await;
+
+            stop_scripted_target_server(&endpoint);
+            let seen = server.join().expect("test HTTP server should finish");
+            let case = format!("held: {held}, {capability:?}, rejects ids: {rejects_ids}, {seen:?}");
+            assert_eq!(rinfo.version_purge_status, status, "{case}");
+            assert_eq!(target.version_identity_capability(), learned, "{case}");
+            assert_eq!(seen.len(), deletes, "{case}");
+            assert!(seen.iter().all(|line| line.starts_with("DELETE ")), "{case}");
+        }
     }
 
     /// The same refusal with two same-bytes replicas and no ledger: the purge
@@ -18857,6 +19722,7 @@ mod tests {
             ledger: HashMap::new(),
             ledger_corrupt: false,
             claimed_by_siblings: HashMap::from([(target.arn.clone(), Ok(sibling_claims(&[DRIFTED_ASSIGNED_VERSION_ID], true)))]),
+            may_match_content: true,
         });
 
         let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;
@@ -18895,6 +19761,7 @@ mod tests {
                 ledger: HashMap::new(),
                 ledger_corrupt: false,
                 claimed_by_siblings: claims.into_iter().map(|claims| (target.arn.clone(), claims)).collect(),
+                may_match_content: true,
             });
 
             let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;
@@ -18996,6 +19863,7 @@ mod tests {
             ledger: HashMap::new(),
             ledger_corrupt: true,
             claimed_by_siblings: HashMap::new(),
+            may_match_content: true,
         });
 
         let rinfo = replicate_delete_to_target(&dobj, target.clone(), Some(source)).await;

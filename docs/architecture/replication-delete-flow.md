@@ -88,6 +88,14 @@ Batch deletes (`DeleteObjects`) take the same path per key through `schedule_rep
 
 For each record, `replay_one` takes, in this order: the replication lock, the bucket incarnation fence, the bucket metadata transaction guard, and the object read lock. It then reads the source version history to confirm that the delete is still current and rebuilds the delete from the source rather than from the record alone.
 
+The object read lock covers only that read, and it is free while a target is contacted. The receiving site needs the write lock of the same key, so two sites that deleted different versions of one key would otherwise each wait for the lock the other one holds, and clients of both would get `503`. The other three stay held until the results are in. Without the object lock three things can happen meanwhile:
+
+- The state of the version is written again, for example by a second request to delete it. `delete_state_changed` compares it before the writeback, and a changed one is left for the next pass.
+- Another site removes a delete marker here while it is on its way to a target. The record stays, and the next replay finds the marker gone and removes it from the targets of the record (`take_back_marker`). A target keeps the marker if the bucket does not replicate the removal. If no older version is left here either, removing the marker alone could show a version on the target that is deleted here. Only site peers lose the marker then, and only after the forced deletes of the key that this site owes them. A site peer is asked at its current address, as its ARN names the site. If this node has no client for the current definition of a target, the record stays until it does. If it is not known whether another target keeps the version ids, and the target gives no clear answer (`keeps_source_version_ids`), the record stays until it does or its rule is removed.
+- Another site purges the same version here, see [the receiving site](#5-the-receiving-site-commits-the-replica).
+
+One kind of delete takes the object lock again, reads the history once more and keeps the lock while it is sent (`purge_matches_content`): a version purge for a target of which nothing says under which id it keeps the version. The source did not record an id, and the target neither is known to keep the ids of the source nor proves it by holding this or an older version under its id. The replica is then found by its content, and a version with the same content must not appear meanwhile. The lock lasts for the whole delivery. In a bucket that replicates to such a target as well as to other sites, two sites can therefore still wait for each other until the lock wait times out.
+
 `replicate_delete_attempt_inner` sends one request per target concurrently. Before sending:
 
 - a target the heartbeat marked offline is recorded as `FAILED` without a network call (`target_is_offline`);
@@ -103,6 +111,8 @@ For each record, `replay_one` takes, in this order: the replication lock, the bu
 Redelivery is idempotent (`redelivers_replica_delete_marker_create`): sending the same marker creation again does not remove and recreate it.
 
 The receiver does not forward along site replication rules. `replica_delete_fanout_state_from_config` skips every rule that names a current site peer, because the originating site already delivers to all peers and forwarding would echo the delete back. An operator-written rule with replica modifications enabled still forwards, which is what makes a chained A → B → C layout work.
+
+A version that was deleted here as well and is still owed to a target is not removed for the other site (`replica_purge_of_purged_version`). The request is answered as done, and the version leaves once this site's own deliveries are confirmed. Otherwise two sites that delete one version while a third is away would each remove the other's only record of what the third is owed.
 
 A replicated version delete is still subject to object lock on the receiver. Governance retention is bypassed only when the replication credential holds `s3:BypassGovernanceRetention` (`delete_may_bypass_governance`); see [replication target permissions](../operations/replication-target-permissions.md).
 
@@ -181,7 +191,7 @@ When a rule names a given-up target again, the dropped statuses are not restored
 
 During replay, a target that is no longer owed is handled by shape. For a delete marker the target is skipped, and the record retires when no target is left. If the rule comes back while the record still waits for another target, the marker no longer has a status for the restored one. The heal leaves every target of the record to the journal, so the replay treats it as pending and delivers the marker. For a version delete the target is settled as abandoned so the source version can be released.
 
-When the ARN is the same but the fingerprint changed, the stored definition tells whether it is still the recorded target (`recorded_target_as_defined`). A site peer that moved to another address is, because its ARN names the deployment and the bucket: the replay sends to the new address. So is an endpoint that only spells the default port of its scheme differently. Any other endpoint is not: the record is kept and a warning is logged, as the replay never sends to an endpoint the record was not admitted for. That holds for a target that has confirmed a version delete as well: once its ARN points at another endpoint, it is not asked again (`unchanged_targets`) and stays `COMPLETED`. If the definition is still the recorded target but this node has a client for an earlier address, nothing is sent through that client and the record waits for the next replay.
+When the ARN is the same but the fingerprint changed, the stored definition tells whether it is still the recorded target (`recorded_target_as_defined`). A site peer that moved to another address is, because its ARN names the deployment and the bucket: the replay sends to the new address. So is an endpoint that only spells the default port of its scheme differently. Any other endpoint is not: the record is kept and a warning is logged, as the replay never sends a delete to an endpoint the record was not admitted for. That holds for a target that has confirmed a version delete as well: once its ARN points at another endpoint, it is not asked again (`unchanged_targets`) and stays `COMPLETED`. If the definition is still the recorded target but this node has a client for an earlier address, nothing is sent through that client and the record waits for the next replay.
 
 After a record retires, a source version still marked `PENDING` or `FAILED` belongs to the scanner.
 
@@ -213,6 +223,7 @@ A resync walks every version for one target and re-drives it for that target, in
 
 - The client is answered before replication. A delete acknowledged on one site is not yet visible on the others.
 - When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
+- A site knows only the forced deletes that it accepted itself. If another site force-deletes a key while a marker for it is under way, and cannot reach the target yet, the marker can be taken back there before the versions below it are removed.
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
 - The replay of a prefix force delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule.

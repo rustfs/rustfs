@@ -5240,6 +5240,16 @@ pub(in crate::set_disk) fn replica_of_purged_version(
     (opts.replication_request && purged && !is_null).then_some(StorageError::ObjectVersionPurged { explicit_version: true })
 }
 
+/// Another site purges a version that was purged here too, and that this site still owes to a target.
+/// The version is the only record of that, so it stays until this site's own deliveries are confirmed.
+fn replica_purge_of_purged_version(opts: &ObjectOptions, existing: &ObjectInfo) -> bool {
+    opts.version_id.is_some()
+        && !opts.data_movement
+        && opts.version_purge_status().is_empty()
+        && opts.delete_marker_replication_status() == ReplicationStatusType::Replica
+        && existing.version_purge_status.is_pending()
+}
+
 /// True when an authorized replication write carries at least one per-category
 /// source timestamp, i.e. receiver-side LWW has something to judge.
 pub(in crate::set_disk) fn replication_lww_applicable(opts: &ObjectOptions) -> bool {
@@ -16015,6 +16025,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         if version_found {
+            if replica_purge_of_purged_version(&opts, &goi) {
+                return Err(StorageError::ObjectVersionPurged { explicit_version: true });
+            }
             opts.precondition_check(&goi)?;
             check_object_lock_delete(&self.ctx, bucket, object, &goi, &opts).await?;
         }
@@ -19498,6 +19511,70 @@ mod replication_lww_tests {
             assert!(info.version_purge_status.is_empty(), "multipart: {multipart}");
             assert_eq!(info.mod_time, Some(made_again), "multipart: {multipart}");
         }
+    }
+
+    /// Two sites purge one version while a third is away. If each removed it for the other, neither
+    /// would know that the third still has it.
+    #[tokio::test]
+    async fn a_purge_from_another_site_does_not_end_the_purge_of_this_one() {
+        use crate::bucket::replication::{ReplicationState, VersionPurgeStatusType};
+
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let (bucket, object) = ("purged-twice", "object");
+        make_bucket(&disk_stores, bucket).await;
+        let version_id = Uuid::new_v4().to_string();
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, HashMap::new())).await;
+        let arn = "arn:minio:replication::away:purged-twice";
+        let own = |status: VersionPurgeStatusType| ObjectOptions {
+            delete_replication: Some(ReplicationState {
+                version_purge_status_internal: Some(format!("{arn}={};", status.as_str())),
+                purge_targets: HashMap::from([(arn.to_owned(), status)]),
+                ..Default::default()
+            }),
+            ..versioned_opts(&version_id, HashMap::new())
+        };
+        let mut from_peer = ObjectOptions {
+            replication_request: true,
+            ..versioned_opts(&version_id, HashMap::new())
+        };
+        from_peer.set_replica_status(ReplicationStatusType::Replica);
+
+        for status in [VersionPurgeStatusType::Pending, VersionPurgeStatusType::Failed] {
+            set_disks
+                .delete_object(bucket, object, own(status.clone()))
+                .await
+                .expect("record the purge");
+            let answer = set_disks.delete_object(bucket, object, from_peer.clone()).await;
+            // The request layer answers 204 to it.
+            assert!(answer.is_err_and(|error| is_err_version_not_found(&error)), "{status:?}");
+            let kept = version_info(&set_disks, bucket, object, &version_id).await;
+            assert!(kept.version_purge_status.is_pending(), "{status:?}: the owed purge is lost");
+        }
+
+        set_disks
+            .delete_object(bucket, object, own(VersionPurgeStatusType::Complete))
+            .await
+            .expect("finish the purge");
+        let gone = set_disks
+            .get_object_info(bucket, object, &versioned_opts(&version_id, HashMap::new()))
+            .await;
+        assert!(gone.is_err(), "{gone:?}");
+
+        // Without a purge of its own, the site removes the version for the other one.
+        let version_id = Uuid::new_v4().to_string();
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, HashMap::new())).await;
+        let from_peer = ObjectOptions {
+            version_id: Some(version_id.clone()),
+            ..from_peer
+        };
+        set_disks
+            .delete_object(bucket, object, from_peer)
+            .await
+            .expect("purge a replica");
+        let gone = set_disks
+            .get_object_info(bucket, object, &versioned_opts(&version_id, HashMap::new()))
+            .await;
+        assert!(gone.is_err(), "{gone:?}");
     }
 
     #[tokio::test]
