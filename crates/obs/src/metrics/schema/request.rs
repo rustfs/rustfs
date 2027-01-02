@@ -83,112 +83,61 @@ metric_descriptors! {
         "Total number of incoming requests",
         &["type"],
     );
+}
 
-    API_REQUESTS_IN_FLIGHT_TOTAL_MD = new_gauge_md(
-        MetricName::ApiRequestsInFlightTotal,
+metric_descriptors! {
+    MetricSubsystem::ApiRequests, &API_NAME_TYPE_LABELS, by_server: &API_SERVER_NAME_TYPE_LABELS;
+
+    API_REQUESTS_IN_FLIGHT_TOTAL_MD, API_REQUESTS_IN_FLIGHT_TOTAL_BY_SERVER_MD = new_gauge_md(
+        MetricName::ApiRequestsInFlightTotal => "requests_in_flight_total_by_server",
         "Total number of requests currently in flight",
-        &API_NAME_TYPE_LABELS,
     );
 
-    API_REQUESTS_IN_FLIGHT_TOTAL_BY_SERVER_MD = new_gauge_md(
-        "requests_in_flight_total_by_server",
-        "Total number of requests currently in flight by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
-
-    API_REQUESTS_TOTAL_MD = new_counter_md(
-        MetricName::ApiRequestsTotal,
+    API_REQUESTS_TOTAL_MD, API_REQUESTS_TOTAL_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequestsTotal => "requests_total_by_server",
         "Total number of requests",
-        &API_NAME_TYPE_LABELS,
     );
 
-    API_REQUESTS_TOTAL_BY_SERVER_MD = new_counter_md(
-        "requests_total_by_server",
-        "Total number of requests by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
-
-    API_REQUESTS_ERRORS_TOTAL_MD = new_counter_md(
-        MetricName::ApiRequestsErrorsTotal,
+    API_REQUESTS_ERRORS_TOTAL_MD, API_REQUESTS_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequestsErrorsTotal => "requests_errors_total_by_server",
         "Total number of requests with (4xx and 5xx) errors",
-        &API_NAME_TYPE_LABELS,
     );
 
-    API_REQUESTS_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
-        "requests_errors_total_by_server",
-        "Total number of requests with (4xx and 5xx) errors by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
-
-    API_REQUESTS_5XX_ERRORS_TOTAL_MD = new_counter_md(
-        MetricName::ApiRequests5xxErrorsTotal,
+    API_REQUESTS_5XX_ERRORS_TOTAL_MD, API_REQUESTS_5XX_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequests5xxErrorsTotal => "requests_5xx_errors_total_by_server",
         "Total number of requests with 5xx errors",
-        &API_NAME_TYPE_LABELS,
     );
 
-    API_REQUESTS_5XX_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
-        "requests_5xx_errors_total_by_server",
-        "Total number of requests with 5xx errors by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
-
-    API_REQUESTS_4XX_ERRORS_TOTAL_MD = new_counter_md(
-        MetricName::ApiRequests4xxErrorsTotal,
+    API_REQUESTS_4XX_ERRORS_TOTAL_MD, API_REQUESTS_4XX_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequests4xxErrorsTotal => "requests_4xx_errors_total_by_server",
         "Total number of requests with 4xx errors",
-        &API_NAME_TYPE_LABELS,
     );
 
-    API_REQUESTS_4XX_ERRORS_TOTAL_BY_SERVER_MD = new_counter_md(
-        "requests_4xx_errors_total_by_server",
-        "Total number of requests with 4xx errors by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
-
-    API_REQUESTS_CANCELED_TOTAL_MD = new_counter_md(
-        MetricName::ApiRequestsCanceledTotal,
+    API_REQUESTS_CANCELED_TOTAL_MD, API_REQUESTS_CANCELED_TOTAL_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequestsCanceledTotal => "requests_canceled_total_by_server",
         "Total number of requests canceled by the client",
-        &API_NAME_TYPE_LABELS,
     );
+}
 
-    API_REQUESTS_CANCELED_TOTAL_BY_SERVER_MD = new_counter_md(
-        "requests_canceled_total_by_server",
-        "Total number of requests canceled by the client by server",
-        &API_SERVER_NAME_TYPE_LABELS,
-    );
+metric_descriptors! {
+    MetricSubsystem::ApiRequests, &API_NAME_TYPE_LE_LABELS, by_server: &API_SERVER_NAME_TYPE_LE_LABELS;
 
-    API_REQUESTS_TTFB_SECONDS_DISTRIBUTION_MD = new_counter_md(
-        MetricName::ApiRequestsTTFBSecondsDistribution,
+    API_REQUESTS_TTFB_SECONDS_DISTRIBUTION_MD, API_REQUESTS_TTFB_SECONDS_DISTRIBUTION_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiRequestsTTFBSecondsDistribution => "requests_ttfb_seconds_distribution_by_server",
         "Distribution of time to first byte across API calls",
-        &API_NAME_TYPE_LE_LABELS,
     );
+}
 
-    API_REQUESTS_TTFB_SECONDS_DISTRIBUTION_BY_SERVER_MD = new_counter_md(
-        "requests_ttfb_seconds_distribution_by_server",
-        "Distribution of time to first byte across API calls by server",
-        &API_SERVER_NAME_TYPE_LE_LABELS,
-    );
+metric_descriptors! {
+    MetricSubsystem::ApiRequests, &API_TYPE_LABELS, by_server: &API_SERVER_TYPE_LABELS;
 
-    API_TRAFFIC_SENT_BYTES_MD = new_counter_md(
-        MetricName::ApiTrafficSentBytes,
+    API_TRAFFIC_SENT_BYTES_MD, API_TRAFFIC_SENT_BYTES_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiTrafficSentBytes => "traffic_sent_bytes_by_server",
         "Total number of bytes sent",
-        &API_TYPE_LABELS,
     );
 
-    API_TRAFFIC_SENT_BYTES_BY_SERVER_MD = new_counter_md(
-        "traffic_sent_bytes_by_server",
-        "Total number of bytes sent by server",
-        &API_SERVER_TYPE_LABELS,
-    );
-
-    API_TRAFFIC_RECV_BYTES_MD = new_counter_md(
-        MetricName::ApiTrafficRecvBytes,
+    API_TRAFFIC_RECV_BYTES_MD, API_TRAFFIC_RECV_BYTES_BY_SERVER_MD = new_counter_md(
+        MetricName::ApiTrafficRecvBytes => "traffic_recv_bytes_by_server",
         "Total number of bytes received",
-        &API_TYPE_LABELS,
-    );
-
-    API_TRAFFIC_RECV_BYTES_BY_SERVER_MD = new_counter_md(
-        "traffic_recv_bytes_by_server",
-        "Total number of bytes received by server",
-        &API_SERVER_TYPE_LABELS,
     );
 }
