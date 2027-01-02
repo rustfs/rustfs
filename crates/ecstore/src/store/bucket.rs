@@ -2755,8 +2755,15 @@ impl ECStore {
         let lock_newly_enabled = opts.lock_enabled && !meta.lock_enabled;
         if opts.lock_enabled && !continuing_creation {
             meta.lock_enabled = true;
-            meta.object_lock_config_xml = crate::bucket::utils::serialize(&*crate::store::ENABLED_OBJECT_LOCK_CONFIG)?;
-            meta.versioning_config_xml = crate::bucket::utils::serialize::<VersioningConfiguration>(&ENABLED_VERSIONING_CONFIG)?;
+            // A replay says that the bucket is locked, not how: it must not
+            // reset the default retention of a bucket that has one.
+            if meta.object_lock_config_xml.is_empty() {
+                meta.object_lock_config_xml = crate::bucket::utils::serialize(&*crate::store::ENABLED_OBJECT_LOCK_CONFIG)?;
+            }
+            if lock_newly_enabled || meta.versioning_config_xml.is_empty() {
+                meta.versioning_config_xml =
+                    crate::bucket::utils::serialize::<VersioningConfiguration>(&ENABLED_VERSIONING_CONFIG)?;
+            }
         }
 
         if let Some(settings) = &initial {
@@ -9612,6 +9619,42 @@ mod tests {
         assert!(
             !meta.versioning_config_xml.is_empty(),
             "Object Lock requires versioning, so that must be persisted too"
+        );
+
+        // A repair replays the same make later: the retention configured since must survive it.
+        let retention = b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+        metadata_sys::update_in(&ecstore.ctx, &bucket, crate::bucket::metadata::OBJECT_LOCK_CONFIG, retention.clone())
+            .await
+            .expect("default retention should be stored");
+        // The time counts as well: with a newer one, the source's own configuration would be judged stale.
+        let versioning = b"<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>tmp/</Prefix></ExcludedPrefixes></VersioningConfiguration>".to_vec();
+        let versioned_at = metadata_sys::update_in(
+            &ecstore.ctx,
+            &bucket,
+            crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+            versioning.clone(),
+        )
+        .await
+        .expect("versioning with excluded prefixes should be stored");
+        ecstore
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    force_create: true,
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a replayed force create should succeed");
+        let meta = metadata_sys::get_in(&ecstore.ctx, &bucket)
+            .await
+            .expect("metadata should load after the replay");
+        assert_eq!(meta.object_lock_config_xml, retention, "a replay must not reset the default retention");
+        assert_eq!(
+            (&meta.versioning_config_xml, meta.versioning_config_updated_at),
+            (&versioning, versioned_at),
+            "a replay must not rewrite the versioning configuration"
         );
     }
 

@@ -3321,6 +3321,54 @@ fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() 
     });
 }
 
+/// A repair and the retry queue send the creation of a bucket that the peer has already.
+#[tokio::test]
+#[serial]
+async fn a_replayed_bucket_creation_keeps_the_versioning_configuration() {
+    use crate::admin::operation::test_support::TestRequest;
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "site-peer-root".to_owned(),
+        secret_key: "site-peer-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let root = context.action_credentials().get().expect("root credentials");
+    let replicator = root.access_key.clone();
+    seed_two_peer_state_for_iam_apply().await;
+    update_site_replication_state(move |state| {
+        state.service_account_access_key = replicator;
+        Ok(())
+    })
+    .await
+    .expect("let the test act as a peer");
+    let bucket = "replayed-creation";
+    context
+        .object_store()
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("bucket");
+    let versioning = b"<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>tmp/</Prefix></ExcludedPrefixes></VersioningConfiguration>".to_vec();
+    let versioned_at = metadata_sys::update(bucket, BUCKET_VERSIONING_CONFIG, versioning.clone())
+        .await
+        .expect("versioning with excluded prefixes");
+
+    let uri = format!("/rustfs/admin/peer/v5/siteReplication/bucketOperations?bucket={bucket}&operation=make-with-versioning");
+    let request = TestRequest::new(Method::PUT, &uri)
+        .credentials(&root.access_key, &root.secret_key, None)
+        .body("{}".to_string())
+        .build();
+    let response = SRPeerBucketOpsHandler {}.call(request, Params::new()).await.expect("replay");
+    assert_eq!(response.into_parts().0, StatusCode::OK);
+    let metadata = metadata_sys::get(bucket).await.expect("bucket metadata");
+    assert_eq!(
+        (metadata.versioning_config_xml.clone(), metadata.versioning_config_updated_at),
+        (versioning, versioned_at),
+        "a newer time would make the configuration of the source look stale"
+    );
+    clear_seeded_state().await;
+}
+
 #[test]
 fn ghsa_99r2_peer_join_rejects_foreign_parent_and_non_replicator_accounts() {
     let enabled = SiteReplicationState {
