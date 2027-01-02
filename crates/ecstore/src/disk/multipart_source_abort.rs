@@ -107,6 +107,95 @@ pub enum MultipartAbortProofKind {
     CleanupTarget,
 }
 
+// Each version defines its own body and validation rules. Both authenticate
+// that exact body and carry local origin evidence in the same way.
+macro_rules! abort_proof_authentication {
+    ($kind:ident) => {
+        pub fn verify(&self) -> Result<()> {
+            self.verify_with_authority(&ProofVerificationContext::RpcOnly)
+        }
+
+        pub fn verify_with_authority(&self, authority: &ProofVerificationContext) -> Result<()> {
+            self.validate()?;
+            let body = self.body()?;
+            match &self.authentication {
+                ProofAuthentication::ClusterHmac(mac) => {
+                    crate::cluster::rpc::verify_tonic_rpc_response_proof(&body, mac).map_err(DiskError::from)
+                }
+                ProofAuthentication::NativeLocal => {
+                    let ProofVerificationContext::Local(expected) = authority else {
+                        return Err(DiskError::FileCorrupt);
+                    };
+                    let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
+                    if !Arc::ptr_eq(expected, &origin.authority) || origin.body_sha256 != <[u8; 32]>::from(Sha256::digest(body)) {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        pub(in crate::disk) fn issue(
+            authority: &ProofVerificationContext,
+            kind: $kind,
+            challenge: Uuid,
+            round: MultipartAbortRound,
+            snapshot: MultipartSourceSnapshot,
+            certificate_sha256: Option<[u8; 32]>,
+            publication: Option<PublicationIdentity>,
+        ) -> Result<Self> {
+            let mut proof = Self {
+                kind,
+                challenge,
+                round,
+                snapshot,
+                certificate_sha256,
+                publication,
+                authentication: ProofAuthentication::NativeLocal,
+                native_origin: None,
+            };
+            proof.validate()?;
+            match authority {
+                ProofVerificationContext::Local(local) => proof.attach_origin(local)?,
+                ProofVerificationContext::RpcOnly => {
+                    proof.authentication = ProofAuthentication::ClusterHmac(
+                        crate::cluster::rpc::sign_tonic_rpc_response_proof(&proof.body()?)
+                            .map_err(DiskError::from)?
+                            .try_into()
+                            .map_err(|_| DiskError::FileCorrupt)?,
+                    )
+                }
+            }
+            Ok(proof)
+        }
+
+        fn attach_origin(&mut self, authority: &Arc<LocalMultipartProofAuthority>) -> Result<()> {
+            self.validate()?;
+            self.native_origin = Some(Arc::new(NativeOriginWitness {
+                authority: authority.clone(),
+                body_sha256: Sha256::digest(self.body()?).into(),
+            }));
+            Ok(())
+        }
+
+        pub(super) fn prepare_wire(&mut self) -> Result<()> {
+            self.validate()?;
+            if let ProofAuthentication::NativeLocal = self.authentication {
+                let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
+                self.verify_with_authority(&ProofVerificationContext::Local(origin.authority.clone()))?;
+                self.authentication = ProofAuthentication::ClusterHmac(
+                    crate::cluster::rpc::sign_tonic_rpc_response_proof(&self.body()?)
+                        .map_err(DiskError::from)?
+                        .try_into()
+                        .map_err(|_| DiskError::FileCorrupt)?,
+                );
+                self.native_origin = None;
+            }
+            self.verify()
+        }
+    };
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultipartAbortProof {
@@ -179,84 +268,8 @@ impl MultipartAbortProof {
         }
         Ok(())
     }
-    pub fn verify(&self) -> Result<()> {
-        self.verify_with_authority(&ProofVerificationContext::RpcOnly)
-    }
-    pub fn verify_with_authority(&self, authority: &ProofVerificationContext) -> Result<()> {
-        self.validate()?;
-        let body = self.body()?;
-        match &self.authentication {
-            ProofAuthentication::ClusterHmac(mac) => {
-                crate::cluster::rpc::verify_tonic_rpc_response_proof(&body, mac).map_err(DiskError::from)
-            }
-            ProofAuthentication::NativeLocal => {
-                let ProofVerificationContext::Local(expected) = authority else {
-                    return Err(DiskError::FileCorrupt);
-                };
-                let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
-                if !Arc::ptr_eq(expected, &origin.authority) || origin.body_sha256 != <[u8; 32]>::from(Sha256::digest(body)) {
-                    return Err(DiskError::FileCorrupt);
-                }
-                Ok(())
-            }
-        }
-    }
-    pub(in crate::disk) fn issue(
-        authority: &ProofVerificationContext,
-        kind: MultipartAbortProofKind,
-        challenge: Uuid,
-        round: MultipartAbortRound,
-        snapshot: MultipartSourceSnapshot,
-        certificate_sha256: Option<[u8; 32]>,
-        publication: Option<PublicationIdentity>,
-    ) -> Result<Self> {
-        let mut proof = Self {
-            kind,
-            challenge,
-            round,
-            snapshot,
-            certificate_sha256,
-            publication,
-            authentication: ProofAuthentication::NativeLocal,
-            native_origin: None,
-        };
-        proof.validate()?;
-        match authority {
-            ProofVerificationContext::Local(local) => proof.attach_origin(local)?,
-            ProofVerificationContext::RpcOnly => {
-                proof.authentication = ProofAuthentication::ClusterHmac(
-                    crate::cluster::rpc::sign_tonic_rpc_response_proof(&proof.body()?)
-                        .map_err(DiskError::from)?
-                        .try_into()
-                        .map_err(|_| DiskError::FileCorrupt)?,
-                )
-            }
-        }
-        Ok(proof)
-    }
-    fn attach_origin(&mut self, authority: &Arc<LocalMultipartProofAuthority>) -> Result<()> {
-        self.validate()?;
-        self.native_origin = Some(Arc::new(NativeOriginWitness {
-            authority: authority.clone(),
-            body_sha256: Sha256::digest(self.body()?).into(),
-        }));
-        Ok(())
-    }
-    pub(super) fn prepare_wire(&mut self) -> Result<()> {
-        self.validate()?;
-        if let ProofAuthentication::NativeLocal = self.authentication {
-            let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
-            self.verify_with_authority(&ProofVerificationContext::Local(origin.authority.clone()))?;
-            self.authentication = ProofAuthentication::ClusterHmac(
-                crate::cluster::rpc::sign_tonic_rpc_response_proof(&self.body()?)
-                    .map_err(DiskError::from)?
-                    .try_into()
-                    .map_err(|_| DiskError::FileCorrupt)?,
-            );
-            self.native_origin = None;
-        }
-        self.verify()
-    }
+
+    abort_proof_authentication!(MultipartAbortProofKind);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -446,84 +459,8 @@ impl MultipartAbortV2Proof {
         }
         Ok(())
     }
-    pub fn verify(&self) -> Result<()> {
-        self.verify_with_authority(&ProofVerificationContext::RpcOnly)
-    }
-    pub fn verify_with_authority(&self, authority: &ProofVerificationContext) -> Result<()> {
-        self.validate()?;
-        let body = self.body()?;
-        match &self.authentication {
-            ProofAuthentication::ClusterHmac(mac) => {
-                crate::cluster::rpc::verify_tonic_rpc_response_proof(&body, mac).map_err(DiskError::from)
-            }
-            ProofAuthentication::NativeLocal => {
-                let ProofVerificationContext::Local(expected) = authority else {
-                    return Err(DiskError::FileCorrupt);
-                };
-                let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
-                if !Arc::ptr_eq(expected, &origin.authority) || origin.body_sha256 != <[u8; 32]>::from(Sha256::digest(body)) {
-                    return Err(DiskError::FileCorrupt);
-                }
-                Ok(())
-            }
-        }
-    }
-    pub(in crate::disk) fn issue(
-        authority: &ProofVerificationContext,
-        kind: MultipartAbortV2ProofKind,
-        challenge: Uuid,
-        round: MultipartAbortRound,
-        snapshot: MultipartSourceSnapshot,
-        certificate_sha256: Option<[u8; 32]>,
-        publication: Option<PublicationIdentity>,
-    ) -> Result<Self> {
-        let mut proof = Self {
-            kind,
-            challenge,
-            round,
-            snapshot,
-            certificate_sha256,
-            publication,
-            authentication: ProofAuthentication::NativeLocal,
-            native_origin: None,
-        };
-        proof.validate()?;
-        match authority {
-            ProofVerificationContext::Local(local) => proof.attach_origin(local)?,
-            ProofVerificationContext::RpcOnly => {
-                proof.authentication = ProofAuthentication::ClusterHmac(
-                    crate::cluster::rpc::sign_tonic_rpc_response_proof(&proof.body()?)
-                        .map_err(DiskError::from)?
-                        .try_into()
-                        .map_err(|_| DiskError::FileCorrupt)?,
-                )
-            }
-        }
-        Ok(proof)
-    }
-    fn attach_origin(&mut self, authority: &Arc<LocalMultipartProofAuthority>) -> Result<()> {
-        self.validate()?;
-        self.native_origin = Some(Arc::new(NativeOriginWitness {
-            authority: authority.clone(),
-            body_sha256: Sha256::digest(self.body()?).into(),
-        }));
-        Ok(())
-    }
-    pub(super) fn prepare_wire(&mut self) -> Result<()> {
-        self.validate()?;
-        if let ProofAuthentication::NativeLocal = self.authentication {
-            let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
-            self.verify_with_authority(&ProofVerificationContext::Local(origin.authority.clone()))?;
-            self.authentication = ProofAuthentication::ClusterHmac(
-                crate::cluster::rpc::sign_tonic_rpc_response_proof(&self.body()?)
-                    .map_err(DiskError::from)?
-                    .try_into()
-                    .map_err(|_| DiskError::FileCorrupt)?,
-            );
-            self.native_origin = None;
-        }
-        self.verify()
-    }
+
+    abort_proof_authentication!(MultipartAbortV2ProofKind);
 }
 
 #[non_exhaustive]
