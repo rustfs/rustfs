@@ -26,6 +26,7 @@ use std::time::Duration;
 use tracing::debug;
 
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _};
+use super::replication_filemeta_boundary::ReplicationType;
 use super::replication_object_config::get_replication_config;
 use super::replication_storage_boundary::ObjectOptions;
 use super::replication_target_boundary::{ReplicationTargetStore, TargetClient};
@@ -72,6 +73,40 @@ pub async fn get_proxy_targets(bucket: &str, object: &str, opts: &ObjectOptions)
     });
 
     online_proxy_targets(bucket, object, arns).await
+}
+
+/// The targets for a proxied change of `bucket/object`. Empty unless every target of the object can
+/// be asked and is told about version deletes.
+///
+/// A target that has the object where another does not may simply not know yet that the version was
+/// deleted, and it would replicate the change, and with it the version, back to all others. So the
+/// caller also has to see the same version of the object on each of these targets before it changes
+/// that version on one.
+pub async fn get_proxy_write_targets(bucket: &str, object: &str, opts: &ObjectOptions) -> Vec<Arc<TargetClient>> {
+    if opts.proxy_request || opts.proxy_header_set || opts.version_suspended {
+        return Vec::new();
+    }
+    let Ok(Some(cfg)) = get_replication_config(bucket).await else {
+        return Vec::new();
+    };
+    let object_opts = |op_type| ObjectOpts {
+        name: object.to_string(),
+        op_type,
+        version_id: Some(uuid::Uuid::max()),
+        ..Default::default()
+    };
+    let arns = cfg.filter_target_arns(&object_opts(ReplicationType::Object));
+    let told_about_deletes: Vec<_> = cfg
+        .filter_target_replication_decisions(&object_opts(ReplicationType::Delete))
+        .into_iter()
+        .filter_map(|(arn, replicates)| replicates.then_some(arn))
+        .collect();
+    if !arns.iter().all(|arn| told_about_deletes.contains(arn)) {
+        return Vec::new();
+    }
+    let expected = arns.len();
+    let targets = online_proxy_targets(bucket, object, arns).await;
+    if targets.len() == expected { targets } else { Vec::new() }
 }
 
 async fn online_proxy_targets(bucket: &str, object: &str, arns: Vec<String>) -> Vec<Arc<TargetClient>> {
@@ -121,6 +156,7 @@ pub async fn proxied_request<T>(target: &Arc<TargetClient>, request: impl Future
 
 #[cfg(test)]
 mod tests {
+    use super::super::runtime_boundary as runtime_sources;
     use super::*;
 
     fn opts() -> ObjectOptions {
@@ -205,6 +241,68 @@ mod tests {
             "answer"
         };
         assert_eq!(proxied_request(&old, slow).await, Some("answer"));
+    }
+
+    /// A target that is not told about version deletes, or that cannot be asked, may hold a version that is deleted
+    /// elsewhere. No target may change its tags then.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_change_is_proxied_only_if_every_target_knows_about_deletes() {
+        use super::super::replication_metadata_boundary::{
+            bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in,
+            test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_storage_boundary::{BucketOperations, MakeBucketOptions};
+
+        let bucket = "write-proxy-targets";
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        runtime_sources::set_test_object_layer(store.clone()).await;
+        let versioned = MakeBucketOptions {
+            versioning_enabled: true,
+            ..Default::default()
+        };
+        store.make_bucket(bucket, &versioned).await.expect("create bucket");
+        let targets = [published_target(bucket).await, published_target(bucket).await];
+        let install = async |version_deletes: [&str; 2]| {
+            let rules: String = targets
+                .iter()
+                .zip(version_deletes)
+                .enumerate()
+                .map(|(index, (target, status))| {
+                    format!(
+                        "<Rule><ID>rule-{index}</ID><Priority>{}</Priority><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>{status}</Status></DeleteReplication><Destination><Bucket>{}</Bucket></Destination></Rule>",
+                        index + 1,
+                        target.arn
+                    )
+                })
+                .collect();
+            let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+            let mut metadata = (*sys.read().await.get(bucket).await.expect("bucket metadata")).clone();
+            metadata.replication_config_xml =
+                format!("<ReplicationConfiguration><Role></Role>{rules}</ReplicationConfiguration>").into_bytes();
+            set_bucket_metadata_in(&store.ctx, metadata).await.expect("install the rules");
+            // Loading a configuration that names no target drops the clients.
+            for target in &targets {
+                ReplicationTargetStore::register_test_target(target).await;
+            }
+        };
+
+        install(["Enabled", "Disabled"]).await;
+        assert_eq!(get_proxy_targets(bucket, "object", &opts()).await.len(), 2, "a read asks both");
+        assert!(get_proxy_write_targets(bucket, "object", &opts()).await.is_empty());
+
+        install(["Enabled", "Enabled"]).await;
+        assert_eq!(get_proxy_write_targets(bucket, "object", &opts()).await.len(), 2);
+        let proxied = ObjectOptions {
+            proxy_request: true,
+            ..opts()
+        };
+        assert!(get_proxy_write_targets(bucket, "object", &proxied).await.is_empty());
+
+        ReplicationTargetStore::mark_target_offline_for_test(&targets[1]).await;
+        assert!(get_proxy_write_targets(bucket, "object", &opts()).await.is_empty());
+        assert_eq!(get_proxy_targets(bucket, "object", &opts()).await.len(), 1, "a read asks the other one");
     }
 
     /// Anti-loop: a request that was already proxied by a peer must never be

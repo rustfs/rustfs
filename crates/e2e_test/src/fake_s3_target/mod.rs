@@ -576,6 +576,9 @@ struct StoreState {
     /// target received it, never the forwarded source mtime, so a re-sent
     /// older generation becomes the key's current version.
     stamp_own_upload_times: bool,
+    /// Models MinIO: GetObjectTagging names the version it read only if the
+    /// request asked for one.
+    omit_unrequested_tagging_version: bool,
     /// Models MinIO and its derivatives (Storj): `X-Minio-Internal-` is a reserved
     /// metadata prefix, so a PutObject or UploadPart carrying any such request
     /// header is refused with `InvalidArgument` (rustfs#8362).
@@ -1104,6 +1107,12 @@ impl FakeS3Target {
     /// upload of a key is its current version.
     pub fn stamp_own_upload_times(&self, enabled: bool) {
         lock(&self.backend.store).stamp_own_upload_times = enabled;
+    }
+
+    /// MinIO mode: a GetObjectTagging without `versionId` is answered without
+    /// `x-amz-version-id`.
+    pub fn omit_unrequested_tagging_version(&self, enabled: bool) {
+        lock(&self.backend.store).omit_unrequested_tagging_version = enabled;
     }
 
     /// Refuse every PutObject / UploadPart that carries an `x-minio-internal-*`
@@ -3109,6 +3118,16 @@ mod tests {
             .send()
             .await?;
         assert_eq!(held.content_length(), Some(4));
+
+        // The other switch for reads: a tagging answer leaves out a version that the request does not name.
+        let version = put.version_id().expect("PUT must return a version");
+        let tagging = || client.get_object_tagging().bucket("target-bucket").key("key");
+        assert_eq!(tagging().send().await?.version_id(), Some(version));
+        target.omit_unrequested_tagging_version(true);
+        assert_eq!(tagging().send().await?.version_id(), None);
+        assert_eq!(tagging().version_id(version).send().await?.version_id(), Some(version));
+        let head = client.head_object().bucket("target-bucket").key("key").send().await?;
+        assert_eq!(head.version_id(), Some(version));
 
         target.shutdown().await;
         Ok(())

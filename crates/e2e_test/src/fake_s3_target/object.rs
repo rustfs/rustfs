@@ -256,11 +256,12 @@ impl FakeBackend {
         let fault = request_fault(&req);
         apply_non_body_fault(fault.as_ref(), &self.control).await?;
         let input = req.input;
-        let (version, versioned) = {
+        let (version, names_version) = {
             let state = lock(&self.store);
             (
                 find_version(&state, input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref())?,
-                bucket_versioned(&state, input.bucket.as_str()),
+                bucket_versioned(&state, input.bucket.as_str())
+                    && (input.version_id.is_some() || !state.omit_unrequested_tagging_version),
             )
         };
         let tag_set = version
@@ -274,7 +275,7 @@ impl FakeBackend {
         Ok(apply_response_fault(
             TargetResponse::new(dto::GetObjectTaggingOutput {
                 tag_set,
-                version_id: versioned.then_some(version.version_id),
+                version_id: names_version.then_some(version.version_id),
             }),
             fault.as_ref(),
         ))

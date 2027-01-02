@@ -11628,6 +11628,16 @@ impl TagProxyLab {
             .filter(|target| target.fake.count_requests(operation, key) > 0)
             .count()
     }
+
+    /// The versions that the targets were asked to change with `operation`, one per request.
+    fn changed_versions(&self, operation: FakeTargetOperation, key: &str) -> Vec<Option<String>> {
+        self.targets
+            .iter()
+            .flat_map(|target| target.fake.requests())
+            .filter(|request| request.operation == operation && request.key.as_deref() == Some(key))
+            .map(|request| request.version_id)
+            .collect()
+    }
 }
 
 /// A target that applied a tag change and goes offline before it answers is waited for. If the
@@ -11710,6 +11720,76 @@ async fn test_proxied_tag_change_without_an_answer_reaches_no_other_target() -> 
                 "{operation:?} must not reach a second target after {fault:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// Two targets can both have an object and still serve different versions of it, one of which may be
+/// deleted elsewhere. A tag change without a version goes to neither then. Once they agree, it goes
+/// to exactly the version they agreed on. None of this depends on how many of the targets leave the
+/// version out of their tagging answer.
+#[tokio::test]
+async fn test_proxied_tag_change_needs_one_version_on_all_targets() -> TestResult {
+    init_logging();
+    let lab = TagProxyLab::start("tag-proxy-versions-src").await?;
+    for omitting in 0..=lab.targets.len() {
+        for (index, target) in lab.targets.iter().enumerate() {
+            target.fake.omit_unrequested_tagging_version(index < omitting);
+            target.fake.take_requests();
+        }
+        let (old, current) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
+            lab.targets[0].seed(key, &old).await?;
+            lab.targets[1].seed(key, &old).await?;
+            lab.targets[1].seed(key, &current).await?;
+        }
+
+        for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+            assert_eq!(error.as_deref(), Some("NoSuchKey"), "{operation:?} with {omitting} omitting");
+            assert!(
+                lab.changed_versions(operation, key).is_empty(),
+                "{operation:?} must reach no target with {omitting} omitting"
+            );
+        }
+
+        for key in [TAG_PROXY_PUT_KEY, TAG_PROXY_DELETE_KEY] {
+            lab.targets[0].seed(key, &current).await?;
+        }
+        for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+            assert_eq!(error, None, "{operation:?} with {omitting} omitting");
+            assert_eq!(
+                lab.changed_versions(operation, key),
+                [Some(current.clone())],
+                "{operation:?} with {omitting} omitting"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A target that lost the version after it was asked for it has applied a deletion that the other
+/// target may not know of, so the other target does not get the tag change instead.
+#[tokio::test]
+async fn test_proxied_tag_change_stops_at_a_target_that_lost_the_version() -> TestResult {
+    init_logging();
+    let lab = TagProxyLab::start("tag-proxy-lost-src").await?;
+    let version = uuid::Uuid::new_v4().to_string();
+    for target in &lab.targets {
+        target.seed(TAG_PROXY_PUT_KEY, &version).await?;
+        target.seed(TAG_PROXY_DELETE_KEY, &version).await?;
+        for operation in [
+            FakeTargetOperation::PutObjectTagging,
+            FakeTargetOperation::DeleteObjectTagging,
+        ] {
+            target
+                .fake
+                .inject(operation, FakeTargetFault::Status(StatusCode::NOT_FOUND), 1);
+        }
+    }
+
+    for ProxiedTagChange { operation, key, error } in lab.change_tags().await? {
+        assert_eq!(error.as_deref(), Some("NoSuchKey"), "{operation:?}");
+        assert_eq!(lab.targets_asked(operation, key), 1, "{operation:?} must not reach a second target");
     }
     Ok(())
 }

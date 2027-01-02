@@ -18,7 +18,7 @@ use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
 use crate::app::storage_api::object_usecase::bucket::replication::{
-    ProxyTargetClient, ReplicateDecision, get_read_proxy_targets,
+    ProxyTargetClient, ReplicateDecision, get_proxy_write_targets, get_read_proxy_targets,
 };
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
 use rustfs_gateway_types::ChecksumAlgorithm;
@@ -267,6 +267,28 @@ pub(crate) async fn replication_proxy_targets_for_miss(
     opts: &ObjectOptions,
 ) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
     let targets = get_read_proxy_targets(bucket, key, opts).await;
+    confirm_local_absence(store, bucket, key, opts, targets).await
+}
+
+/// [`replication_proxy_targets_for_miss`] for a request that changes the object, see
+/// [`get_proxy_write_targets`].
+pub(crate) async fn replication_proxy_write_targets_for_miss(
+    store: &ECStore,
+    bucket: &str,
+    key: &str,
+    opts: &ObjectOptions,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+    let targets = get_proxy_write_targets(bucket, key, opts).await;
+    confirm_local_absence(store, bucket, key, opts, targets).await
+}
+
+async fn confirm_local_absence(
+    store: &ECStore,
+    bucket: &str,
+    key: &str,
+    opts: &ObjectOptions,
+    targets: Vec<Arc<ProxyTargetClient>>,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
     if targets.is_empty() {
         return Ok(targets);
     }
