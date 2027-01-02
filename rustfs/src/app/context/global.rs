@@ -50,50 +50,75 @@ fn object_retention_admission_from_env() -> Option<Arc<AdaptiveAdmission>> {
         .map(|limit| AdaptiveAdmission::new(limit, u32::from(limit.get())))
 }
 
-/// Application-layer context with explicit dependencies.
-#[derive(Clone)]
-pub struct AppContext {
-    object_store: Arc<ECStore>,
-    iam: Arc<dyn IamInterface>,
-    federated_identity: Arc<dyn FederatedIdentityInterface>,
-    kms: Arc<dyn KmsInterface>,
-    kms_runtime: Arc<dyn KmsRuntimeInterface>,
-    outbound_tls_runtime: Arc<dyn OutboundTlsRuntimeInterface>,
-    notify: Arc<dyn NotifyInterface>,
-    notification_system: Arc<dyn NotificationSystemInterface>,
-    bucket_metadata: Arc<dyn BucketMetadataInterface>,
-    bucket_monitor: Arc<dyn BucketMonitorInterface>,
-    replication_pool: Arc<dyn ReplicationPoolInterface>,
-    replication_stats: Arc<dyn ReplicationStatsInterface>,
-    boot_time: Arc<dyn BootTimeInterface>,
-    scanner_metrics: Arc<dyn ScannerMetricsInterface>,
-    endpoints: Arc<dyn EndpointsInterface>,
-    deployment_id: Arc<dyn DeploymentIdInterface>,
-    runtime_port: Arc<dyn RuntimePortInterface>,
-    lock_client: Arc<dyn LockClientInterface>,
-    lock_clients: Arc<dyn LockClientsInterface>,
-    performance_metrics: Arc<dyn PerformanceMetricsInterface>,
-    internode_metrics: Arc<dyn InternodeMetricsInterface>,
-    s3select_db: Arc<dyn S3SelectDbInterface>,
-    local_node_name: Arc<dyn LocalNodeNameInterface>,
-    action_credentials: Arc<dyn ActionCredentialInterface>,
-    region: Arc<dyn RegionInterface>,
-    tier_config: Arc<dyn TierConfigInterface>,
-    expiry_state: Arc<dyn ExpiryStateInterface>,
-    transition_state: Arc<dyn TransitionStateInterface>,
-    server_config: Arc<dyn ServerConfigInterface>,
-    storage_class: Arc<dyn StorageClassInterface>,
-    buffer_config: Arc<dyn BufferConfigInterface>,
-    object_data_cache: Arc<ObjectDataCacheAdapter>,
-    object_traffic_health: Arc<ObjectTrafficHealth>,
-    // Shared by clones and topology rebinds of this node only. Odd revisions
-    // reject new S3 writes. Each transition advances the same atomic fence.
-    s3_freeze_revision: Arc<AtomicU64>,
-    object_retention_admission: Option<Arc<AdaptiveAdmission>>,
-    table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
-    vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
-    vector_bucket_directory_runtime: Arc<crate::table_catalog::VectorBucketDirectoryRuntime>,
-    vector_diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+// Each accessor names a private Arc field. Visibility applies only to the method.
+macro_rules! define_app_context {
+    (
+        accessors { $($vis:vis fn $handle:ident(&self) -> Arc<$service:ty>;)+ }
+        internal { $($field:ident: $ty:ty,)+ }
+    ) => {
+        /// Application-layer context with explicit dependencies.
+        #[derive(Clone)]
+        pub struct AppContext {
+            $($handle: Arc<$service>,)+
+            $($field: $ty,)+
+        }
+
+        impl AppContext {
+            $(
+                $vis fn $handle(&self) -> Arc<$service> {
+                    self.$handle.clone()
+                }
+            )+
+        }
+    };
+}
+
+define_app_context! {
+    accessors {
+        pub fn object_store(&self) -> Arc<ECStore>;
+        pub fn iam(&self) -> Arc<dyn IamInterface>;
+        pub fn federated_identity(&self) -> Arc<dyn FederatedIdentityInterface>;
+        pub fn kms(&self) -> Arc<dyn KmsInterface>;
+        pub fn kms_runtime(&self) -> Arc<dyn KmsRuntimeInterface>;
+        pub fn outbound_tls_runtime(&self) -> Arc<dyn OutboundTlsRuntimeInterface>;
+        pub fn notify(&self) -> Arc<dyn NotifyInterface>;
+        pub fn notification_system(&self) -> Arc<dyn NotificationSystemInterface>;
+        pub fn bucket_metadata(&self) -> Arc<dyn BucketMetadataInterface>;
+        pub fn bucket_monitor(&self) -> Arc<dyn BucketMonitorInterface>;
+        pub(crate) fn replication_pool(&self) -> Arc<dyn ReplicationPoolInterface>;
+        pub(crate) fn replication_stats(&self) -> Arc<dyn ReplicationStatsInterface>;
+        pub fn boot_time(&self) -> Arc<dyn BootTimeInterface>;
+        pub fn scanner_metrics(&self) -> Arc<dyn ScannerMetricsInterface>;
+        pub fn endpoints(&self) -> Arc<dyn EndpointsInterface>;
+        pub fn deployment_id(&self) -> Arc<dyn DeploymentIdInterface>;
+        pub fn runtime_port(&self) -> Arc<dyn RuntimePortInterface>;
+        pub fn lock_client(&self) -> Arc<dyn LockClientInterface>;
+        pub fn lock_clients(&self) -> Arc<dyn LockClientsInterface>;
+        pub fn performance_metrics(&self) -> Arc<dyn PerformanceMetricsInterface>;
+        pub fn internode_metrics(&self) -> Arc<dyn InternodeMetricsInterface>;
+        pub fn s3select_db(&self) -> Arc<dyn S3SelectDbInterface>;
+        pub fn local_node_name(&self) -> Arc<dyn LocalNodeNameInterface>;
+        pub fn action_credentials(&self) -> Arc<dyn ActionCredentialInterface>;
+        pub fn region(&self) -> Arc<dyn RegionInterface>;
+        pub fn tier_config(&self) -> Arc<dyn TierConfigInterface>;
+        pub fn expiry_state(&self) -> Arc<dyn ExpiryStateInterface>;
+        pub fn transition_state(&self) -> Arc<dyn TransitionStateInterface>;
+        pub fn server_config(&self) -> Arc<dyn ServerConfigInterface>;
+        pub fn storage_class(&self) -> Arc<dyn StorageClassInterface>;
+        pub fn buffer_config(&self) -> Arc<dyn BufferConfigInterface>;
+    }
+    internal {
+        object_data_cache: Arc<ObjectDataCacheAdapter>,
+        object_traffic_health: Arc<ObjectTrafficHealth>,
+        // Shared by clones and topology rebinds of this node only. Odd revisions
+        // reject new S3 writes. Each transition advances the same atomic fence.
+        s3_freeze_revision: Arc<AtomicU64>,
+        object_retention_admission: Option<Arc<AdaptiveAdmission>>,
+        table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
+        vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
+        vector_bucket_directory_runtime: Arc<crate::table_catalog::VectorBucketDirectoryRuntime>,
+        vector_diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+    }
 }
 
 impl AppContext {
@@ -177,10 +202,6 @@ impl AppContext {
         next
     }
 
-    pub fn object_store(&self) -> Arc<ECStore> {
-        self.object_store.clone()
-    }
-
     pub(crate) fn s3_freeze_revision(&self) -> u64 {
         self.s3_freeze_revision.load(Ordering::Acquire)
     }
@@ -221,104 +242,12 @@ impl AppContext {
     pub(crate) fn table_catalog_registration_cache(&self) -> crate::table_catalog::TableCatalogRegistrationCache {
         self.table_catalog_registration_cache.clone()
     }
-    pub fn iam(&self) -> Arc<dyn IamInterface> {
-        self.iam.clone()
-    }
-
-    pub fn federated_identity(&self) -> Arc<dyn FederatedIdentityInterface> {
-        self.federated_identity.clone()
-    }
-
     pub fn publish_federated_identity_runtime(
         &self,
         service: Arc<FederatedIdentityService>,
         oidc_config_query: Arc<dyn OidcConfigQuery>,
     ) -> bool {
         self.federated_identity.publish_runtime(service, oidc_config_query)
-    }
-
-    pub fn kms(&self) -> Arc<dyn KmsInterface> {
-        self.kms.clone()
-    }
-
-    pub fn kms_runtime(&self) -> Arc<dyn KmsRuntimeInterface> {
-        self.kms_runtime.clone()
-    }
-
-    pub fn outbound_tls_runtime(&self) -> Arc<dyn OutboundTlsRuntimeInterface> {
-        self.outbound_tls_runtime.clone()
-    }
-
-    pub fn notify(&self) -> Arc<dyn NotifyInterface> {
-        self.notify.clone()
-    }
-
-    pub fn notification_system(&self) -> Arc<dyn NotificationSystemInterface> {
-        self.notification_system.clone()
-    }
-
-    pub fn bucket_metadata(&self) -> Arc<dyn BucketMetadataInterface> {
-        self.bucket_metadata.clone()
-    }
-
-    pub fn bucket_monitor(&self) -> Arc<dyn BucketMonitorInterface> {
-        self.bucket_monitor.clone()
-    }
-
-    pub(crate) fn replication_pool(&self) -> Arc<dyn ReplicationPoolInterface> {
-        self.replication_pool.clone()
-    }
-
-    pub(crate) fn replication_stats(&self) -> Arc<dyn ReplicationStatsInterface> {
-        self.replication_stats.clone()
-    }
-
-    pub fn boot_time(&self) -> Arc<dyn BootTimeInterface> {
-        self.boot_time.clone()
-    }
-
-    pub fn scanner_metrics(&self) -> Arc<dyn ScannerMetricsInterface> {
-        self.scanner_metrics.clone()
-    }
-
-    pub fn endpoints(&self) -> Arc<dyn EndpointsInterface> {
-        self.endpoints.clone()
-    }
-
-    pub fn deployment_id(&self) -> Arc<dyn DeploymentIdInterface> {
-        self.deployment_id.clone()
-    }
-
-    pub fn runtime_port(&self) -> Arc<dyn RuntimePortInterface> {
-        self.runtime_port.clone()
-    }
-
-    pub fn lock_client(&self) -> Arc<dyn LockClientInterface> {
-        self.lock_client.clone()
-    }
-
-    pub fn lock_clients(&self) -> Arc<dyn LockClientsInterface> {
-        self.lock_clients.clone()
-    }
-
-    pub fn performance_metrics(&self) -> Arc<dyn PerformanceMetricsInterface> {
-        self.performance_metrics.clone()
-    }
-
-    pub fn internode_metrics(&self) -> Arc<dyn InternodeMetricsInterface> {
-        self.internode_metrics.clone()
-    }
-
-    pub fn s3select_db(&self) -> Arc<dyn S3SelectDbInterface> {
-        self.s3select_db.clone()
-    }
-
-    pub fn local_node_name(&self) -> Arc<dyn LocalNodeNameInterface> {
-        self.local_node_name.clone()
-    }
-
-    pub fn action_credentials(&self) -> Arc<dyn ActionCredentialInterface> {
-        self.action_credentials.clone()
     }
 
     pub fn action_credentials_ref(&self) -> &dyn ActionCredentialInterface {
@@ -330,36 +259,8 @@ impl AppContext {
         self.action_credentials.publish(credentials)
     }
 
-    pub fn region(&self) -> Arc<dyn RegionInterface> {
-        self.region.clone()
-    }
-
     pub fn region_ref(&self) -> &dyn RegionInterface {
         self.region.as_ref()
-    }
-
-    pub fn tier_config(&self) -> Arc<dyn TierConfigInterface> {
-        self.tier_config.clone()
-    }
-
-    pub fn expiry_state(&self) -> Arc<dyn ExpiryStateInterface> {
-        self.expiry_state.clone()
-    }
-
-    pub fn transition_state(&self) -> Arc<dyn TransitionStateInterface> {
-        self.transition_state.clone()
-    }
-
-    pub fn server_config(&self) -> Arc<dyn ServerConfigInterface> {
-        self.server_config.clone()
-    }
-
-    pub fn storage_class(&self) -> Arc<dyn StorageClassInterface> {
-        self.storage_class.clone()
-    }
-
-    pub fn buffer_config(&self) -> Arc<dyn BufferConfigInterface> {
-        self.buffer_config.clone()
     }
 
     pub(crate) fn object_data_cache(&self) -> Arc<ObjectDataCacheAdapter> {
