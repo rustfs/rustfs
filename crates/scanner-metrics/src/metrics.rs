@@ -735,64 +735,45 @@ struct ScannerActiveBucketDriveValue {
 // Metrics
 // ---------------------------------------------------------------------------
 
-/// A remote-tier request a warm backend issues on the cluster's behalf.
-///
-/// The set is closed on purpose: these values become metric labels, so a new
-/// operation is a deliberate schema change rather than something a call site
-/// can invent.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum TierRequestOperation {
-    Put,
-    Get,
-    Remove,
-    Probe,
-    InUse,
+counter_dimension! {
+    /// A remote-tier request a warm backend issues on the cluster's behalf.
+    ///
+    /// The set is closed on purpose: these values become metric labels, so a new
+    /// operation is a deliberate schema change rather than something a call site
+    /// can invent.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum TierRequestOperation {
+        Put => "put",
+        Get => "get",
+        Remove => "remove",
+        Probe => "probe",
+        InUse => "in_use",
+    }
 }
 
 impl TierRequestOperation {
-    pub const ALL: [Self; 5] = [Self::Put, Self::Get, Self::Remove, Self::Probe, Self::InUse];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Put => "put",
-            Self::Get => "get",
-            Self::Remove => "remove",
-            Self::Probe => "probe",
-            Self::InUse => "in_use",
-        }
-    }
-
     const fn index(self) -> usize {
         self as usize
     }
 }
 
-/// How a remote-tier request ended.
-///
-/// This classifies the request only. A transition whose remote PUT succeeded
-/// and whose local commit then failed is a `Success` here: the remote service
-/// did perform the request, and reporting it as a tier failure would hide a
-/// leaked remote object behind an apparent backend outage.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum TierRequestOutcome {
-    Success,
-    BackendError,
-    Timeout,
-    Cancelled,
+counter_dimension! {
+    /// How a remote-tier request ended.
+    ///
+    /// This classifies the request only. A transition whose remote PUT succeeded
+    /// and whose local commit then failed is a `Success` here: the remote service
+    /// did perform the request, and reporting it as a tier failure would hide a
+    /// leaked remote object behind an apparent backend outage.
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub enum TierRequestOutcome {
+        Success => "success",
+        BackendError => "backend_error",
+        Timeout => "timeout",
+        Cancelled => "cancelled",
+    }
 }
 
 impl TierRequestOutcome {
-    pub const ALL: [Self; 4] = [Self::Success, Self::BackendError, Self::Timeout, Self::Cancelled];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::BackendError => "backend_error",
-            Self::Timeout => "timeout",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
     const fn index(self) -> usize {
         self as usize
     }
