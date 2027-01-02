@@ -707,9 +707,7 @@ impl<'a, B> TableCommitLockPublication<'a, B> {
 
     pub fn attach_catalog_migration_read_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
         if guard.is_lock_lost() {
-            return Err(TableCatalogStoreError::Conflict(
-                "table-bucket catalog migration read permit was lost".to_string(),
-            ));
+            return Err(error::conflict("table-bucket catalog migration read permit was lost"));
         }
         let mut state = self.state.lock();
         if state.migration_read_guard.is_some() || state.table_bucket.is_some() || state.table.is_some() {
@@ -727,7 +725,7 @@ impl<'a, B> TableCommitLockPublication<'a, B> {
         guard: TableCatalogLockGuard,
     ) -> TableCatalogStoreResult<()> {
         if guard.is_lock_lost() {
-            return Err(TableCatalogStoreError::Conflict("table maintenance bucket permit was lost".to_string()));
+            return Err(error::conflict("table maintenance bucket permit was lost"));
         }
         let mut state = self.state.lock();
         if state.table_bucket.is_some() || state.table.is_some() {
@@ -742,7 +740,7 @@ impl<'a, B> TableCommitLockPublication<'a, B> {
 
     pub fn attach_catalog_write_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
         if guard.is_lock_lost() {
-            return Err(TableCatalogStoreError::Conflict("table catalog write lock was lost".to_string()));
+            return Err(error::conflict("table catalog write lock was lost"));
         }
         let mut state = self.state.lock();
         if state.table_bucket.is_none() || state.table.is_some() {
@@ -779,9 +777,7 @@ where
                 .as_ref()
                 .is_some_and(|guard| guard.lock().is_lock_lost())
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "table-bucket catalog migration read permit was lost".to_string(),
-                ));
+                return Err(error::conflict("table-bucket catalog migration read permit was lost"));
             }
             if state.table_bucket.as_deref() == Some(table_bucket) {
                 return Ok(());
@@ -1587,9 +1583,7 @@ impl TableCatalogObjectPaths {
 
     fn validate_table_entry(&self, entry: &TableEntry) -> TableCatalogStoreResult<()> {
         if entry.purge.is_some() && (self.scope != CatalogScope::Table || entry.state != TableCatalogEntryState::Deleting) {
-            return Err(TableCatalogStoreError::Invalid(
-                "purge inventory requires a deleting Iceberg table".into(),
-            ));
+            return Err(error::invalid("purge inventory requires a deleting Iceberg table"));
         }
         if self.scope == CatalogScope::Table {
             return validate_table_entry_version_and_id(entry);
@@ -2260,13 +2254,13 @@ where
             && !metadata.bucket_incarnation_id.is_nil()
             && metadata.bucket_incarnation_id != expected.incarnation().as_uuid()
         {
-            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+            return Err(error::conflict("managed bucket identity changed"));
         }
         let current = metadata
             .bucket_handle(expected.account_namespace_id(), expected.region())
             .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))?;
         if current != *expected {
-            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+            return Err(error::conflict("managed bucket identity changed"));
         }
         Ok(())
     }

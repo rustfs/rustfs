@@ -259,16 +259,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     || (owner.table_id == candidate.table_id
                         && (owner.namespace != candidate.namespace || owner.table != candidate.table))
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "table id is already registered in this table bucket".to_string(),
-                    ));
+                    return Err(error::conflict("table id is already registered in this table bucket"));
                 }
                 if owner.table_id != candidate.table_id
                     && warehouse_object_prefixes_overlap(&owner.warehouse_object_prefix, &candidate.warehouse_object_prefix)
                 {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "table warehouse location overlaps an active table".to_string(),
-                    ));
+                    return Err(error::conflict("table warehouse location overlaps an active table"));
                 }
                 owners.insert((owner.namespace.clone(), owner.table.clone()), owner);
             }
@@ -281,7 +277,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .windows(2)
                 .any(|pair| warehouse_object_prefixes_overlap(pair[0], pair[1]))
             {
-                return Err(TableCatalogStoreError::Conflict("active table warehouse locations overlap".to_string()));
+                return Err(error::conflict("active table warehouse locations overlap"));
             }
             let state_path = self.paths.warehouse_index_state_path(&entry.table_bucket);
             let has_state = indexes.iter().any(|object| object.key == state_path);
@@ -301,9 +297,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             owner.table_id == index.table_id && owner.warehouse_object_prefix == index.warehouse_object_prefix
                         })
                     {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "table warehouse location overlaps an active table".to_string(),
-                        ));
+                        return Err(error::conflict("table warehouse location overlaps an active table"));
                     }
                 }
             }

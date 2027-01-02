@@ -38,9 +38,7 @@ impl<B> TableCommitLockPublication<'_, B> {
                 .is_none_or(|held| bucket.is_some_and(|bucket| held.0 != bucket))
             || state.guards.is_empty()
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "catalog publication reader has no matching prepared table".into(),
-            ));
+            return Err(error::conflict("catalog publication reader has no matching prepared table"));
         }
         let guards: PublicationReadLease = state
             .migration_read_guard
@@ -49,7 +47,7 @@ impl<B> TableCommitLockPublication<'_, B> {
             .cloned()
             .collect();
         if guards.iter().any(|guard| guard.lock().is_lock_lost()) {
-            return Err(TableCatalogStoreError::Conflict("catalog publication reader lost its guard".into()));
+            return Err(error::conflict("catalog publication reader lost its guard"));
         }
         Ok(guards)
     }
@@ -57,7 +55,7 @@ impl<B> TableCommitLockPublication<'_, B> {
     fn validate_reader_lease(&self, bucket: &str, lease: &PublicationReadLease) -> TableCatalogStoreResult<()> {
         let current = self.reader_lease(Some(bucket))?;
         if current.len() != lease.len() || current.iter().zip(lease).any(|(current, held)| !Arc::ptr_eq(current, held)) {
-            return Err(TableCatalogStoreError::Conflict("catalog publication changed during object read".into()));
+            return Err(error::conflict("catalog publication changed during object read"));
         }
         Ok(())
     }

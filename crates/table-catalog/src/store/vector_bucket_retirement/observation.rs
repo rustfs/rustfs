@@ -123,9 +123,7 @@ pub fn observe_catalog_retirement(
         .filter_map(Weak::upgrade)
         .any(|observer| observer.bucket == bucket)
     {
-        return Err(TableCatalogStoreError::Conflict(
-            "Catalog retirement identity already has an observer".into(),
-        ));
+        return Err(error::conflict("Catalog retirement identity already has an observer"));
     }
     let registration = Arc::new(Registration {
         bucket,

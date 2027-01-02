@@ -341,9 +341,7 @@ where
                     serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid table bucket in catalog backup"))?;
                 validate_table_bucket_entry_object(&self.paths, &object.object, &entry)?;
                 if entry.state != TableCatalogEntryState::Active || entry.active_rename_id.is_some() {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "catalog backup requires a stable active table bucket".to_string(),
-                    ));
+                    return Err(error::conflict("catalog backup requires a stable active table bucket"));
                 }
                 has_bucket = true;
             } else if object.object.ends_with(NAMESPACE_ENTRY_FILE) {
@@ -355,9 +353,7 @@ where
                     serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid table in catalog backup"))?;
                 validate_table_entry_object(&self.paths, &object.object, &entry)?;
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "catalog backup contains a pending table operation".to_string(),
-                    ));
+                    return Err(error::conflict("catalog backup contains a pending table operation"));
                 }
                 if entry.state == TableCatalogEntryState::Active {
                     let path = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
@@ -369,9 +365,7 @@ where
                     serde_json::from_slice(&object.data).map_err(|_| error::invalid("invalid view in catalog backup"))?;
                 validate_view_entry_object(&self.paths, &object.object, &entry)?;
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "catalog backup contains a pending view operation".to_string(),
-                    ));
+                    return Err(error::conflict("catalog backup contains a pending view operation"));
                 }
             } else {
                 self.validate_backup_sidecar(table_bucket, relative, object)?;
@@ -638,7 +632,7 @@ where
                     TableCatalogStoreError::Unavailable("catalog restore record disappeared after write".to_string())
                 })?;
             if stored.data != encoded {
-                return Err(TableCatalogStoreError::Conflict("catalog restore record changed after write".to_string()));
+                return Err(error::conflict("catalog restore record changed after write"));
             }
             stored
                 .etag

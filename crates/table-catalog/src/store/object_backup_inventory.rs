@@ -100,9 +100,7 @@ where
                     return Err(error::invalid("catalog backup table identity is invalid or duplicated"));
                 }
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "catalog backup requires a stable table operation".to_string(),
-                    ));
+                    return Err(error::conflict("catalog backup requires a stable table operation"));
                 }
             } else if object.object.ends_with(VIEW_ENTRY_FILE) {
                 let entry: ViewEntry = serde_json::from_slice(&object.data)
@@ -112,9 +110,7 @@ where
                     return Err(error::invalid("catalog backup view identity is invalid or duplicated"));
                 }
                 if matches!(entry.state, TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting) {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "catalog backup requires a stable view operation".to_string(),
-                    ));
+                    return Err(error::conflict("catalog backup requires a stable view operation"));
                 }
                 if entry.state == TableCatalogEntryState::Active {
                     views.push(entry);

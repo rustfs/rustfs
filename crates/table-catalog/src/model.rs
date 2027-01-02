@@ -1440,7 +1440,7 @@ impl CatalogGeneration {
         self.0
             .checked_add(1)
             .map(Self)
-            .ok_or_else(|| TableCatalogStoreError::Conflict("catalog generation overflow".to_string()))
+            .ok_or_else(|| error::conflict("catalog generation overflow"))
     }
 }
 
@@ -1665,9 +1665,7 @@ impl CatalogMetadataRef {
             || (self.body_revision.is_some() && self.body_revision != read.body_revision)
             || (self.etag.is_some() && self.etag != read.etag)
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "catalog candidate metadata changed after preparation".to_string(),
-            ));
+            return Err(error::conflict("catalog candidate metadata changed after preparation"));
         }
         Ok(())
     }
@@ -1885,7 +1883,7 @@ impl PreparedCatalogCommit {
         if fingerprint.as_deref().is_some_and(|value| {
             self.resource_identity.format() != CatalogFormat::Iceberg || !rustfs_utils::crypto::is_sha256_checksum(value)
         }) {
-            return Err(TableCatalogStoreError::Invalid("invalid Iceberg request fingerprint".into()));
+            return Err(error::invalid("invalid Iceberg request fingerprint"));
         }
         self.request_fingerprint = fingerprint;
         self.request_digest = catalog_prepared_request_digest(&self)?;
@@ -3547,7 +3545,7 @@ impl CatalogHead {
         head.validate()?;
         let (identity, metadata, format_descriptor) = head.binding().validate()?;
         if identity != resource.identity()? {
-            return Err(TableCatalogStoreError::Conflict("maintenance head belongs to another resource".into()));
+            return Err(error::conflict("maintenance head belongs to another resource"));
         }
         Ok(Self {
             resource_identity: identity,
@@ -3653,7 +3651,7 @@ impl RestMutationIdempotencyReceipt {
             ));
         }
         if matches!(&self.outcome, RestMutationReceiptOutcome::Purging { table_id } if table_id.is_empty()) {
-            return Err(TableCatalogStoreError::Invalid("missing purge table identity".into()));
+            return Err(error::invalid("missing purge table identity"));
         }
         if self.expires_at_unix_secs < self.created_at_unix_secs {
             return Err(error::invalid("REST idempotency receipt expiration precedes creation timestamp"));

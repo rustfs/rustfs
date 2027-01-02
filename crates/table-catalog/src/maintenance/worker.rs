@@ -277,34 +277,28 @@ pub fn validate_conditional_table_maintenance_claim(
         || job.current_metadata_location != entry.metadata_location
         || job.current_generation != entry.generation
     {
-        return Err(TableCatalogStoreError::Conflict(
-            "maintenance job identity or catalog state changed before conditional worker claim".to_string(),
+        return Err(error::conflict(
+            "maintenance job identity or catalog state changed before conditional worker claim",
         ));
     }
     if conditional_table_maintenance_is_replay(report, worker_id, condition) {
         if matches!(job.status, TableMetadataMaintenanceJobStatus::Running) {
             if !table_maintenance_job_lease_is_active(job, effective.config.worker_lease_timeout_seconds, now) {
-                return Err(TableCatalogStoreError::Conflict(
-                    "conditional maintenance does not take over an expired worker; inspect the persisted job".to_string(),
+                return Err(error::conflict(
+                    "conditional maintenance does not take over an expired worker; inspect the persisted job",
                 ));
             }
         } else if job.finished_at.as_deref().and_then(parse_maintenance_timestamp).is_none() {
-            return Err(TableCatalogStoreError::Conflict(
-                "maintenance terminal report is incomplete; inspect the persisted job".to_string(),
-            ));
+            return Err(error::conflict("maintenance terminal report is incomplete; inspect the persisted job"));
         }
         return Ok(true);
     }
     if job.attempt != condition.expected_attempt {
-        return Err(TableCatalogStoreError::Conflict(
-            "maintenance attempt changed before conditional worker claim".to_string(),
-        ));
+        return Err(error::conflict("maintenance attempt changed before conditional worker claim"));
     }
     let config = &effective.config;
     if !config.background_enabled || config.worker_paused {
-        return Err(TableCatalogStoreError::Conflict(
-            "conditional maintenance is disabled or paused".to_string(),
-        ));
+        return Err(error::conflict("conditional maintenance is disabled or paused"));
     }
     if job.retain_recent_metadata_files != config.retain_recent_metadata_files
         || job.quarantine_enabled != config.quarantine_enabled
@@ -312,13 +306,11 @@ pub fn validate_conditional_table_maintenance_claim(
         || job.config_source != effective.source
         || (matches!(job.operation, TableMetadataMaintenanceOperation::Delete) && !config.delete_enabled)
     {
-        return Err(TableCatalogStoreError::Conflict(
-            "maintenance policy changed before conditional worker claim".to_string(),
-        ));
+        return Err(error::conflict("maintenance policy changed before conditional worker claim"));
     }
     if job.quarantined_object_count > 0 || job.max_retry_attempts > 10 {
-        return Err(TableCatalogStoreError::Conflict(
-            "maintenance quarantine or invalid persisted attempt budget requires operator recovery".to_string(),
+        return Err(error::conflict(
+            "maintenance quarantine or invalid persisted attempt budget requires operator recovery",
         ));
     }
     match job.status {
@@ -334,31 +326,24 @@ pub fn validate_conditional_table_maintenance_claim(
                 .finished_at
                 .as_deref()
                 .and_then(parse_maintenance_timestamp)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Conflict(
-                        "maintenance failed report is incomplete; inspect the persisted job".to_string(),
-                    )
-                })?;
+                .ok_or_else(|| error::conflict("maintenance failed report is incomplete; inspect the persisted job"))?;
             let retry_after = job
                 .next_retry_after
                 .as_deref()
                 .and_then(parse_maintenance_timestamp)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Conflict("maintenance retry is not scheduled; inspect the persisted job".to_string())
-                })?;
+                .ok_or_else(|| error::conflict("maintenance retry is not scheduled; inspect the persisted job"))?;
             if retry_after < finished_at || job.lease_id.is_empty() || job.worker_id.as_deref().is_none_or(str::is_empty) {
-                return Err(TableCatalogStoreError::Conflict(
-                    "maintenance failed attempt has invalid retry or lease state; inspect the persisted job".to_string(),
+                return Err(error::conflict(
+                    "maintenance failed attempt has invalid retry or lease state; inspect the persisted job",
                 ));
             }
             if retry_after > now {
-                return Err(TableCatalogStoreError::Conflict("maintenance retry backoff has not elapsed".to_string()));
+                return Err(error::conflict("maintenance retry backoff has not elapsed"));
             }
         }
         _ => {
-            return Err(TableCatalogStoreError::Conflict(
-                "maintenance job is not eligible for a conditional claim; inspect its status and persisted attempt budget"
-                    .to_string(),
+            return Err(error::conflict(
+                "maintenance job is not eligible for a conditional claim; inspect its status and persisted attempt budget",
             ));
         }
     }
@@ -1176,9 +1161,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             let guard = Arc::new(store.begin_vector_maintenance_dispatch(work.lease()).await?);
             let current = store.read_vector_maintenance_job_with_guard(&guard).await?;
             if current.job().resource() != &resource || current.job().execution_identity() != &identity {
-                return Err(
-                    TableCatalogStoreError::Conflict("maintenance resource or identity changed after recovery".into()).into(),
-                );
+                return Err(error::conflict("maintenance resource or identity changed after recovery").into());
             }
             source.check_admission(&identity).await?;
             let policy = work.snapshot().job().policy();
@@ -1260,7 +1243,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             // The admitted owner records its exact completed result even after new admissions are revoked.
             let latest = store.read_vector_maintenance_job_with_guard(&guard).await?;
             if *latest.job().attempt() != lease.attempt() || latest.job().execution_identity() != &identity {
-                return Err(TableCatalogStoreError::Conflict("maintenance attempt changed before finish".into()).into());
+                return Err(error::conflict("maintenance attempt changed before finish").into());
             }
             #[cfg(any(test, feature = "test-support"))]
             fault_observation::phase(ObservedPhase::Finish);
