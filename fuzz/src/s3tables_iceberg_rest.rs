@@ -37,11 +37,17 @@ use rustfs_s3tables_protocol::s3tables::{
     claims_tables_control_plane, is_valid_table_bucket_name, list_type_includes_customer, serves, table_bucket_arn,
     table_bucket_error_to_handler, table_bucket_name_from_arn, table_bucket_name_from_path, validate_table_bucket_name,
 };
+use serde_json::json;
 
 const MAX_BYTES: usize = 32 * 1024;
 
 pub fn fuzz_s3tables_and_iceberg_rest(data: &[u8]) {
     let capped = if data.len() > MAX_BYTES { &data[..MAX_BYTES] } else { data };
+
+    if let [size, head, tail @ ..] = capped {
+        check_snapshot_selection(*size, *head, tail);
+        check_table_pages(tail);
+    }
 
     // 1. Raw JSON deserialization across strict S3 Tables, Iceberg REST, and admin_ext DTOs.
     let _ = serde_json::from_slice::<CreateTableBucketRequest>(capped);
@@ -185,4 +191,96 @@ pub fn fuzz_s3tables_and_iceberg_rest(data: &[u8]) {
         hdrs.insert(HeaderName::from_static("x-iceberg-access-delegation"), hv);
     }
     let _ = requests_vended_credentials(&hdrs);
+}
+
+fn check_snapshot_selection(size: u8, head: u8, targets: &[u8]) {
+    let count = usize::from(size % 12) + 1;
+    let current = usize::from(head) % count;
+    // Use positions for the reference model so it is independent of the wire IDs.
+    let mut keep = vec![false; count];
+    keep[current] = true;
+    let id = |i: usize| (1_u64 << 54) + 257 * i as u64 + u64::from(size);
+    let mut refs = json!({});
+    if size & 0x80 == 0 {
+        refs["main"] = json!({"type": "branch", "snapshot-id": id(current)});
+    }
+    for (i, &target) in targets.iter().take(6).enumerate() {
+        let position = usize::from(target) % count;
+        keep[position] = true;
+        let kind = if target & 0x80 == 0 { "tag" } else { "branch" };
+        refs[format!("ref-{i}")] = json!({"type": kind, "snapshot-id": id(position)});
+    }
+
+    let mut history = Vec::with_capacity(count);
+    let mut selected = Vec::new();
+    for (i, &referenced) in keep.iter().enumerate() {
+        let mut snapshot = json!({"snapshot-id": id(i), "sequence-number": i + 1});
+        if i > 0 {
+            snapshot["parent-snapshot-id"] = json!(id(i - 1));
+        }
+        if referenced {
+            selected.push(snapshot.clone());
+        }
+        history.push(snapshot);
+    }
+    let mut metadata = json!({"current-snapshot-id": id(current), "refs": refs, "snapshots": history});
+    let mut expected = metadata.clone();
+    for path in ["/table", "/table?snapshots=all"] {
+        let selection = parse_snapshot_selection_query(&Uri::from_static(path)).expect("valid snapshot selector");
+        apply_rest_table_snapshot_selection(&mut metadata, selection);
+        assert_eq!(metadata, expected, "snapshot selection {path}");
+    }
+    expected["snapshots"] = selected.into();
+    let refs = parse_snapshot_selection_query(&Uri::from_static("/table?snapshots=refs")).expect("refs selector");
+    apply_rest_table_snapshot_selection(&mut metadata, refs);
+    assert_eq!(metadata, expected, "retain exactly the referenced snapshots in order");
+    apply_rest_table_snapshot_selection(&mut metadata, refs);
+    assert_eq!(metadata, expected, "refs projection must be idempotent");
+}
+
+fn check_table_pages(sizes: &[u8]) {
+    let context = RestPageContext {
+        resource: "tables",
+        warehouse: "warehouse",
+        namespace: Some("analytics"),
+    };
+    let mut token = String::new();
+    let mut cursor = None;
+    let sizes = &sizes[..sizes.len().min(5)];
+    // Consume the final continuation at the maximum supported page size.
+    for i in 0..=sizes.len() {
+        let limit = sizes.get(i).map_or(1000, |&size| usize::from(size) + 1);
+        let uri = format!("/tables?pageSize={limit}{token}").parse().expect("page URI");
+        let page = rest_pagination_from_query(&uri, context).expect("valid page request");
+        let (resume, actual_limit) = page.page_request().expect("paginated");
+        assert_eq!(resume, cursor.as_deref());
+        assert_eq!(actual_limit.get(), limit);
+        if i == sizes.len() {
+            assert_eq!(page.next_page_token(None).expect("last page"), None);
+            break;
+        }
+        cursor = Some(format!("table-{i}-{limit}"));
+        let next = page
+            .next_page_token(cursor.clone())
+            .expect("encode continuation")
+            .expect("next page");
+        token = format!("&pageToken={next}");
+    }
+}
+
+#[test]
+fn randomized_snapshot_selection() {
+    check_snapshot_selection(0, 0, &[]);
+    check_snapshot_selection(0x83, 2, &[0, 0x80, 0]);
+    for [size, head, targets @ ..] in crate::protocol_cases() {
+        check_snapshot_selection(size, head, &targets);
+    }
+}
+
+#[test]
+fn randomized_table_pagination() {
+    check_table_pages(&[0, 255, 0]);
+    for sizes in crate::protocol_cases() {
+        check_table_pages(&sizes);
+    }
 }

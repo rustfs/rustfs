@@ -21,7 +21,6 @@ core = [
     "dep:ipnetwork",
     "dep:nkeys",
     "dep:prost",
-    "dep:rand",
     "dep:rsa",
     "dep:russh-sftp",
     "dep:rustfs-cgroup-resources",
@@ -53,8 +52,7 @@ core = [
     "dep:rustfs-rio-v2",
     "dep:rustfs-s3-types",
     "dep:rustfs-s3express",
-    "dep:rustfs-s3tables-protocol",
-    "dep:rustfs-s3vectors-protocol",
+    "s3-protocols",
     "dep:rustfs-scanner",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
@@ -70,6 +68,7 @@ core = [
     "dep:tower",
     "dep:zstd",
 ]
+s3-protocols = ["dep:rand", "dep:rustfs-s3tables-protocol", "dep:rustfs-s3vectors-protocol"]
 s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
 
 [dependencies]
@@ -645,7 +644,7 @@ bench = false
 [[bin]]
 name = "fuzz_s3tables_and_iceberg_rest"
 path = "fuzz_targets/fuzz_s3tables_and_iceberg_rest.rs"
-required-features = ["core"]
+required-features = ["s3-protocols"]
 test = false
 doc = false
 bench = false
@@ -653,7 +652,7 @@ bench = false
 [[bin]]
 name = "fuzz_s3vectors_protocol"
 path = "fuzz_targets/fuzz_s3vectors_protocol.rs"
-required-features = ["core"]
+required-features = ["s3-protocols"]
 test = false
 doc = false
 bench = false
