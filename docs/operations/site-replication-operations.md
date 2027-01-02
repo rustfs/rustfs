@@ -129,6 +129,8 @@ and allow the reconciler to resume it. Do not manually delete either candidate
 credential during this window: doing so can remove the only credential that a
 not-yet-acknowledged peer accepts.
 
+Until then the retry queue serves the peers that accepted the new secret. Do not rotate again on another site while the marker is present: the sites would end up with different secrets, and running `replicate add` again with the root credentials of every site is the only way to repair that.
+
 After the marker clears, verify `replicate status` from every site, then retire
 any separately retained old credential material according to local policy.
 

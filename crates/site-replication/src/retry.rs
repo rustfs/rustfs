@@ -1590,6 +1590,15 @@ fn retry_peer_is_registered(state: &SiteReplicationState, event: &SiteReplicatio
     !event.peer_deployment_id.is_empty() && state.peers.contains_key(&event.peer_deployment_id)
 }
 
+/// Whether the peer has not taken the secret of a pending rotation yet. It refuses every request that
+/// is signed with the new one.
+fn awaits_rotated_secret(state: &SiteReplicationState, deployment_id: &str) -> bool {
+    state
+        .pending_rotation
+        .as_ref()
+        .is_some_and(|rotation| !rotation.acked_deployment_ids.contains(deployment_id))
+}
+
 /// The subset of the retry queue the background drain is allowed to touch.
 pub fn actionable_site_replication_retry_events(
     state: &SiteReplicationState,
@@ -1601,6 +1610,7 @@ pub fn actionable_site_replication_retry_events(
         .retry_queue
         .iter()
         .filter(|event| retry_peer_is_registered(state, event))
+        .filter(|event| !awaits_rotated_secret(state, &event.peer_deployment_id))
         .filter_map(|event| Some((event, classify_site_replication_retry_event(event)?)))
         .collect::<Vec<_>>();
     let pending_makes = replayable
@@ -1643,6 +1653,7 @@ pub fn deferred_site_replication_retry_events(
         .iter()
         .filter(|event| classify_site_replication_retry_event(event).is_some())
         .filter(|event| retry_peer_is_registered(state, event))
+        .filter(|event| !awaits_rotated_secret(state, &event.peer_deployment_id))
         .filter(|event| !site_replication_retry_backoff_elapsed(event, now))
         .filter(|event| {
             event.updated_at.is_none_or(|updated_at| {
@@ -1872,10 +1883,7 @@ fn drain_site_replication_retry_queue_lightweight_inner(
             return Ok(());
         };
         log_site_replication_retry_liabilities(&runtime.state);
-        if runtime.state.pending_endpoint_refresh.is_some()
-            || runtime.state.removal_pending()
-            || runtime.state.pending_rotation.is_some()
-        {
+        if runtime.state.pending_endpoint_refresh.is_some() || runtime.state.removal_pending() {
             return Ok(());
         }
         let now = OffsetDateTime::now_utc();
@@ -1897,10 +1905,7 @@ fn drain_site_replication_retry_queue_lightweight_inner(
                 let Some(runtime) = runtime_site_replication_targets(host).await? else {
                     return Ok(Box::new(()) as BoxedAny);
                 };
-                if runtime.state.pending_endpoint_refresh.is_some()
-                    || runtime.state.removal_pending()
-                    || runtime.state.pending_rotation.is_some()
-                {
+                if runtime.state.pending_endpoint_refresh.is_some() || runtime.state.removal_pending() {
                     return Ok(Box::new(()) as BoxedAny);
                 }
                 let now = OffsetDateTime::now_utc();
@@ -1937,10 +1942,7 @@ pub fn drain_site_replication_retry_queue_inner(host: &'static dyn SiteReplicati
         if !host.is_storage_ready() {
             return Ok(());
         }
-        if runtime.state.pending_endpoint_refresh.is_some()
-            || runtime.state.removal_pending()
-            || runtime.state.pending_rotation.is_some()
-        {
+        if runtime.state.pending_endpoint_refresh.is_some() || runtime.state.removal_pending() {
             // The tick-level gate ran before the reconcilers; a multi-step flow
             // (endpoint refresh commits its pending marker without the lifecycle
             // guard) may have started since. Re-check on the fresh state.
@@ -1996,10 +1998,7 @@ fn drain_under_repair_lock(host: &'static dyn SiteReplicationHost, iam_only: boo
                 let Some(runtime) = runtime_site_replication_targets(host).await? else {
                     return Ok(Box::new(()) as BoxedAny);
                 };
-                if runtime.state.pending_endpoint_refresh.is_some()
-                    || runtime.state.removal_pending()
-                    || runtime.state.pending_rotation.is_some()
-                {
+                if runtime.state.pending_endpoint_refresh.is_some() || runtime.state.removal_pending() {
                     return Ok(Box::new(()) as BoxedAny);
                 }
                 let runtime = if runtime.state.pending_iam_removal.is_some() {
@@ -2010,7 +2009,6 @@ fn drain_under_repair_lock(host: &'static dyn SiteReplicationHost, iam_only: boo
                     if fresh.state.pending_iam_removal.is_some()
                         || fresh.state.pending_endpoint_refresh.is_some()
                         || fresh.state.removal_pending()
-                        || fresh.state.pending_rotation.is_some()
                     {
                         return Ok(Box::new(()) as BoxedAny);
                     }

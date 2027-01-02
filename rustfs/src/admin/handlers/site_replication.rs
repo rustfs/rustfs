@@ -429,6 +429,9 @@ struct SRPeerJoinResponse {
     /// used to be indistinguishable from success (rustfs/rustfs#5963).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<bool>,
+    /// The peer renews the secret in its bucket targets on its own after this rotation.
+    #[serde(rename = "refreshesTargets", default, skip_serializing_if = "std::ops::Not::not")]
+    refreshes_targets: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -439,6 +442,9 @@ struct SRPeerJoinEnvelope {
     defer_sync_state_enable: bool,
     #[serde(rename = "deferInitialSync", default, skip_serializing_if = "std::ops::Not::not")]
     defer_initial_sync: bool,
+    /// The join only delivers a new secret of the replication account.
+    #[serde(rename = "rotation", default, skip_serializing_if = "std::ops::Not::not")]
+    rotation: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2429,7 +2435,7 @@ fn reconcile_site_replication_retry_drain(_shutdown: CancellationToken) -> BoxFu
         }
         match load_site_replication_state().await {
             Ok(state) => {
-                if state.pending_endpoint_refresh.is_some() || state.pending_rotation.is_some() || state.removal_pending() {
+                if state.pending_endpoint_refresh.is_some() || state.removal_pending() {
                     return;
                 }
             }
@@ -2489,6 +2495,10 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
                 // else re-drives it; push it forward like the removal below.
                 if let Some(pending_rotation) = state.pending_rotation.clone() {
                     resume_pending_rotation(&state, &pending_rotation).await;
+                    // The peers that hold the new secret keep getting what they missed. One that is
+                    // away must not hold back a deletion of a user on the others.
+                    drop(lifecycle);
+                    drain_site_replication_retry_queue().await;
                     return;
                 }
                 // A removal whose peers were unreachable is the one pending
@@ -4629,14 +4639,22 @@ fn drive_pending_rotation<'a>(
         set_site_replicator_service_account_secret(&pending.parent, pending.new_secret_key.clone()).await?;
         refresh_bucket_targets_after_service_account_rotation().await;
 
-        let join_req = SRPeerJoinReq {
-            svc_acct_access_key: pending.access_key.clone(),
-            svc_acct_secret_key: pending.new_secret_key.clone(),
-            svc_acct_parent: pending.parent.clone(),
-            peers: pending.peers.clone(),
-            updated_at: pending.updated_at,
+        // The peer answers once it holds the secret. Its bucket synchronisation can take longer than
+        // this request may, and a rotation gives it nothing to synchronise.
+        let join_req = SRPeerJoinEnvelope {
+            request: SRPeerJoinReq {
+                svc_acct_access_key: pending.access_key.clone(),
+                svc_acct_secret_key: pending.new_secret_key.clone(),
+                svc_acct_parent: pending.parent.clone(),
+                peers: pending.peers.clone(),
+                updated_at: pending.updated_at,
+            },
+            defer_sync_state_enable: false,
+            defer_initial_sync: true,
+            rotation: true,
         };
 
+        let mut older_peers = Vec::new();
         let mut peer_errors = Vec::new();
         for peer in pending_peers_awaiting_notification(&pending.peers, local_peer, &pending.acked_deployment_ids) {
             // A superseded join returns BEFORE `apply_iam`, so a no-op answer
@@ -4662,6 +4680,10 @@ fn drive_pending_rotation<'a>(
                         Some("peer did not confirm the requested rotation".to_owned())
                     }
                     Err(_) if require_confirmation => Some("peer returned an invalid rotation acknowledgement".to_owned()),
+                    Ok(response) if response.applied == Some(true) && !response.refreshes_targets => {
+                        older_peers.push(peer.clone());
+                        None
+                    }
                     // Preserve legacy rotation's handling of empty MinIO replies.
                     Ok(_) | Err(_) => None,
                 },
@@ -4683,7 +4705,47 @@ fn drive_pending_rotation<'a>(
         }
 
         let complete = finalize_pending_rotation_if_complete(&pending.id, local_peer).await?;
+        // These take their time with many buckets, and the rotation does not depend on them.
+        tokio::spawn(async move {
+            for peer in &older_peers {
+                refresh_peer_targets_after_rotation(peer, &secret_candidates, &join_req).await;
+            }
+        });
         Ok((peer_errors, complete))
+    })
+}
+
+/// A peer of an older version took the secret but left the old one in its bucket targets until its next reconcile pass.
+/// Its initial sync renews them. The rotation does not depend on the answer.
+fn refresh_peer_targets_after_rotation<'a>(
+    peer: &'a PeerInfo,
+    secret_candidates: &'a [String],
+    join_req: &'a SRPeerJoinEnvelope,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let request = SRPeerJoinEnvelope {
+            defer_initial_sync: false,
+            ..join_req.clone()
+        };
+        let path = format!("{SITE_REPLICATION_PEER_JOIN_PATH}?initial-sync=true");
+        let result = async {
+            let connection = runtime_peer_admin_connection(peer).await?;
+            PeerAdminRequest::put(&connection, &path, &join_req.request.svc_acct_access_key)
+                .send_with_secret_candidates(secret_candidates, &request)
+                .await
+        }
+        .await;
+        if let Err(err) = result {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                peer = %peer.endpoint,
+                result = "service_account_rotation_target_refresh_failed",
+                error = %summarize_peer_error_detail(&err.to_string()),
+                "admin site replication state"
+            );
+        }
     })
 }
 
@@ -7702,6 +7764,7 @@ fn parse_peer_join_response(body: &[u8], fallback_peer: PeerInfo) -> Result<SRPe
             initial_sync_error_message: String::new(),
             initial_sync_deferred: false,
             applied: None,
+            refreshes_targets: false,
         });
     }
     serde_json::from_slice(body)
@@ -7864,6 +7927,7 @@ async fn execute_site_add(
                     },
                     defer_sync_state_enable: true,
                     defer_initial_sync: true,
+                    rotation: false,
                 };
                 let mut peer_join_path = with_site_replication_bootstrap_token(
                     SITE_REPLICATION_PEER_JOIN_PATH,
@@ -8410,7 +8474,10 @@ where
             move |_write_guard| async move {
                 let fresh = load_site_replication_state().await?;
                 let fresh_local_peer = local_peer_at_endpoint(local_endpoint.clone(), &fresh);
-                if fresh.pending_remove_v2.is_some() {
+                // A join that changes nothing any more is answered also during a removal. It can be the repeated join of a
+                // rotation whose answer was lost, and the sender refuses the removal until it has that answer.
+                let superseded = join_request_is_superseded(&fresh, join_req.updated_at);
+                if fresh.pending_remove_v2.is_some() && !superseded {
                     return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
                 }
                 if !fresh.remove_v2_receipts.is_empty()
@@ -8419,7 +8486,7 @@ where
                 {
                     return Err(s3_error!(PreconditionFailed, "join does not include this deployment"));
                 }
-                if join_request_is_superseded(&fresh, join_req.updated_at) {
+                if superseded {
                     let peer = fresh
                         .peers
                         .get(&fresh_local_peer.deployment_id)
@@ -8530,6 +8597,27 @@ fn apply_peer_join_service_account(
     })
 }
 
+/// Whether a join that is not newer than the local topology has nothing left to deliver: it is the
+/// repetition of a rotation whose answer got lost, and this site already holds the secret. Without
+/// this the sender would wait forever for an acknowledgement, with every topology change blocked.
+///
+/// A join from an older sender does not say that it is a rotation. It counts as delivered only if the
+/// group has the same members. A join of `replicate add` never counts: it can carry other settings for
+/// the same members, and its sender relies on the refusal (rustfs/rustfs#5963). Every sender that reads
+/// the verdict also defers something in such a join or sends a bootstrap token with it.
+fn rotation_join_already_applied(
+    join: &SRPeerJoinEnvelope,
+    has_bootstrap_token: bool,
+    local_peers: &BTreeMap<String, PeerInfo>,
+    installed_secret: Option<&str>,
+) -> bool {
+    let secret = &join.request.svc_acct_secret_key;
+    let marked_as_add = join.defer_sync_state_enable || join.defer_initial_sync || has_bootstrap_token;
+    !secret.is_empty()
+        && installed_secret.is_some_and(|installed| crate::auth::constant_time_eq(installed, secret))
+        && (join.rotation || (!marked_as_add && local_peers.keys().eq(join.request.peers.keys())))
+}
+
 /// The answer to a join this site refused to apply because it had already
 /// moved past the sender's snapshot. Split out so the verdict itself is
 /// testable: answering `applied: Some(true)` here (or omitting the field) is
@@ -8541,6 +8629,7 @@ fn superseded_join_response(peer: PeerInfo) -> SRPeerJoinResponse {
         initial_sync_error_message: String::new(),
         initial_sync_deferred: false,
         applied: Some(false),
+        refreshes_targets: false,
     }
 }
 
@@ -8551,6 +8640,7 @@ fn applied_join_response(peer: PeerInfo, initial_sync_error_message: String) -> 
         initial_sync_error_message,
         initial_sync_deferred: false,
         applied: Some(true),
+        refreshes_targets: false,
     }
 }
 
@@ -8576,6 +8666,8 @@ impl Operation for SRPeerJoinHandler {
         let join_envelope: SRPeerJoinEnvelope = read_site_replication_json(req, &cred.secret_key, true).await?;
         let defer_sync_state_enable = join_envelope.defer_sync_state_enable;
         let defer_initial_sync = join_envelope.defer_initial_sync;
+        let rotation = join_envelope.rotation;
+        let received = join_envelope.clone();
         let mut join_req = join_envelope.request;
         if !caller.is_owner() {
             // Steady-state peer rotation sends the initiating site's local
@@ -8609,6 +8701,15 @@ impl Operation for SRPeerJoinHandler {
         let (state, local_peer) = match committed {
             PeerJoinOutcome::Applied(state, local_peer) => (*state, local_peer),
             PeerJoinOutcome::Superseded(peer) => {
+                let installed = site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+                    .await
+                    .ok();
+                let local_peers = load_site_replication_state().await?.peers;
+                if rotation_join_already_applied(&received, bootstrap_token.is_some(), &local_peers, installed.as_deref()) {
+                    let mut response = applied_join_response(peer, String::new());
+                    response.refreshes_targets = true;
+                    return owned_json_response(StatusCode::OK, &response);
+                }
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
@@ -8620,9 +8721,14 @@ impl Operation for SRPeerJoinHandler {
             }
         };
         if defer_initial_sync && !initial_sync_only {
+            if rotation {
+                // Replication from this site signs with the secret stored in the bucket targets.
+                tokio::spawn(refresh_bucket_targets_after_service_account_rotation());
+            }
             let mut response =
                 applied_join_response(state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer), String::new());
             response.initial_sync_deferred = true;
+            response.refreshes_targets = rotation;
             return owned_json_response(StatusCode::OK, &response);
         }
         // Fix 1 (receiving side): ensure the joining peer also sets up replication for any

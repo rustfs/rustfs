@@ -8317,6 +8317,7 @@ fn test_parse_peer_join_response_tolerates_empty_minio_success_body() {
         initial_sync_error_message: "sync failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        refreshes_targets: false,
     })
     .expect("serialize join response");
     let response = parse_peer_join_response(&json, fallback.clone()).expect("parse join response body");
@@ -9264,6 +9265,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: "bucket setup failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        refreshes_targets: false,
     })
     .expect("serialize peer join response");
     assert_eq!(value.get("initialSyncErrorMessage").and_then(Value::as_str), Some("bucket setup failed"));
@@ -9276,6 +9278,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: String::new(),
         initial_sync_deferred: false,
         applied: None,
+        refreshes_targets: false,
     })
     .expect("serialize peer join response");
     assert!(value.get("applied").is_none(), "an unset verdict must be omitted: {value}");
@@ -10090,6 +10093,153 @@ async fn durable_iam_state_test_peer_join_admission_serializes_across_separate_n
         Some(now),
         "the persisted state must end on join B, matching the last IAM write"
     );
+}
+
+/// The answer to a rotation join can get lost after the peer installed the secret. The repetition is
+/// not newer than the topology it created there, and must still end the rotation.
+#[test]
+fn a_repeated_rotation_join_is_acknowledged_only_if_its_secret_is_installed() {
+    let peers =
+        |ids: &[&str]| -> BTreeMap<String, PeerInfo> { ids.iter().map(|id| (id.to_string(), PeerInfo::default())).collect() };
+    // An older sender rotates with a join that says nothing about its purpose.
+    let unmarked = SRPeerJoinEnvelope {
+        request: SRPeerJoinReq {
+            svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            svc_acct_secret_key: "rotated-secret-key".to_string(),
+            svc_acct_parent: String::new(),
+            peers: peers(&["a", "b"]),
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+        ..Default::default()
+    };
+    let rotation = SRPeerJoinEnvelope {
+        defer_initial_sync: true,
+        rotation: true,
+        ..unmarked.clone()
+    };
+    let (same, grown) = (peers(&["a", "b"]), peers(&["a", "b", "c"]));
+    let installed = Some("rotated-secret-key");
+    assert!(rotation_join_already_applied(&rotation, false, &same, installed));
+    assert!(rotation_join_already_applied(&rotation, false, &grown, installed), "a site joined since");
+    for other in [None, Some("previous-secret-key")] {
+        assert!(!rotation_join_already_applied(&rotation, false, &same, other));
+    }
+    assert!(rotation_join_already_applied(&unmarked, false, &same, installed));
+    assert!(!rotation_join_already_applied(&unmarked, false, &grown, installed));
+
+    // `replicate add` has to learn that its topology was refused, also if it names the same members.
+    let defers_initial_sync = SRPeerJoinEnvelope {
+        defer_initial_sync: true,
+        ..unmarked.clone()
+    };
+    let defers_sync_state = SRPeerJoinEnvelope {
+        defer_sync_state_enable: true,
+        ..unmarked.clone()
+    };
+    assert!(!rotation_join_already_applied(&defers_initial_sync, false, &same, installed));
+    assert!(!rotation_join_already_applied(&defers_sync_state, false, &same, installed));
+    assert!(!rotation_join_already_applied(&unmarked, true, &same, installed));
+}
+
+/// Sends `join` to this site as the owner, and returns the answer with the state that it leaves.
+async fn deliver_peer_join(join: &SRPeerJoinEnvelope) -> (SRPeerJoinResponse, SiteReplicationState) {
+    let root = rustfs_credentials::get_global_action_cred().expect("root credentials should be published");
+    let request =
+        crate::admin::operation::test_support::TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join")
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(serde_json::to_string(join).expect("serialize join"))
+            .build();
+    let response = SRPeerJoinHandler {}
+        .call(request, Params::new())
+        .await
+        .expect("the join is answered");
+    let (_, _, mut body) = response.into_parts();
+    let body = body
+        .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
+        .await
+        .expect("read join response");
+    let response = parse_peer_join_response(&body, PeerInfo::default()).expect("parse join response");
+    (response, load_site_replication_state().await.expect("reload state"))
+}
+
+/// A group is added again with other settings for the same members, while this site is ahead of the sender. Both hold the same
+/// secret, so only the purpose of the join tells the refused topology from a rotation that is complete.
+#[test]
+#[serial]
+fn durable_iam_state_an_add_with_the_same_members_learns_that_it_was_superseded() {
+    crate::app::gating_test_env::run_large_stack_test("site-join-superseded-add", || async {
+        publish_ready_iam_context().await;
+        clear_seeded_state().await;
+        let root = rustfs_credentials::get_global_action_cred()
+            .expect("root credentials should be published")
+            .access_key;
+        let local_id = current_local_runtime_peer(&SiteReplicationState::default()).deployment_id;
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0).expect("truncate nanos");
+        let site = |id: &str, name: &str, endpoint: &str| {
+            let peer = PeerInfo {
+                deployment_id: id.to_string(),
+                ..peer(name, endpoint)
+            };
+            (id.to_string(), peer)
+        };
+        let add = |remote_name: &str, updated_at: OffsetDateTime| SRPeerJoinEnvelope {
+            request: SRPeerJoinReq {
+                svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+                svc_acct_secret_key: "shared-replicator-secret-1234567890".to_string(),
+                svc_acct_parent: root.clone(),
+                peers: BTreeMap::from([
+                    site(&local_id, "local", "https://local.example:9000"),
+                    site("remote-dep", remote_name, "https://remote.example:9000"),
+                ]),
+                updated_at: Some(updated_at),
+            },
+            defer_sync_state_enable: true,
+            defer_initial_sync: true,
+            ..Default::default()
+        };
+        let minute = Duration::from_secs(60);
+
+        let (response, joined) = deliver_peer_join(&add("remote", now)).await;
+        assert_eq!(response.applied, Some(true));
+        let joined = serde_json::to_value(joined).expect("serialize state");
+
+        let late = add("renamed", now - minute);
+        let (response, state) = deliver_peer_join(&late).await;
+        assert_eq!(response.applied, Some(false), "the new name was not stored");
+        assert!(!response.initial_sync_deferred);
+        assert!(ensure_initial_sync_join_current(&state, &late.request).is_err());
+        assert_eq!(serde_json::to_value(state).expect("serialize state"), joined);
+
+        // The repeated join of a rotation has nothing but the secret to deliver, and that is here.
+        let rotation = SRPeerJoinEnvelope {
+            defer_sync_state_enable: false,
+            rotation: true,
+            ..late.clone()
+        };
+        let older_rotation = SRPeerJoinEnvelope {
+            request: late.request,
+            ..Default::default()
+        };
+        for join in [rotation, older_rotation] {
+            let (response, state) = deliver_peer_join(&join).await;
+            assert_eq!(response.applied, Some(true));
+            assert_eq!(serde_json::to_value(state).expect("serialize state"), joined);
+        }
+
+        // The operator runs the add again. Now the sender has to ask for the second pass, the initial sync.
+        let repeated = add("renamed", now + minute);
+        let (response, state) = deliver_peer_join(&repeated).await;
+        assert_eq!(response.applied, Some(true));
+        assert!(response.initial_sync_deferred);
+        assert_eq!(state.peers["remote-dep"].name, "renamed");
+        ensure_initial_sync_join_current(&state, &repeated.request).expect("the second pass is accepted");
+
+        let iam = current_iam_handle().expect("test IAM");
+        iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
+            .await
+            .expect("remove the replicator account");
+        clear_seeded_state().await;
+    });
 }
 
 /// P1-15 PR2: the three-way contract of `finalize_pending_rotation_if_complete`

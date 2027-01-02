@@ -4294,6 +4294,35 @@ fn test_site_replication_state_does_not_serialize_service_account_secret() {
     assert!(json.get("service_account_access_key").is_some());
 }
 
+/// One peer that is away during a rotation must not hold back what the others missed.
+#[test]
+fn a_pending_rotation_holds_back_only_the_peers_without_the_new_secret() {
+    let event = |peer: &str| SiteReplicationRetryEvent {
+        id: format!("event-{peer}"),
+        peer_deployment_id: peer.to_string(),
+        path: SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH.to_string(),
+        ..Default::default()
+    };
+    let mut state = SiteReplicationState {
+        peers: ["has-secret", "away"].map(|id| (id.to_string(), PeerInfo::default())).into(),
+        retry_queue: vec![event("has-secret"), event("away")],
+        pending_rotation: Some(PendingRotation {
+            acked_deployment_ids: ["has-secret".to_string()].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let now = OffsetDateTime::now_utc();
+    let peers = |state: &SiteReplicationState| -> Vec<String> {
+        let mut events = actionable_site_replication_retry_events(state, now);
+        events.extend(deferred_site_replication_retry_events(state, now));
+        events.into_iter().map(|event| event.peer_deployment_id).collect()
+    };
+    assert_eq!(peers(&state), ["has-secret"]);
+    state.pending_rotation = None;
+    assert_eq!(peers(&state), ["has-secret", "away"]);
+}
+
 #[test]
 fn test_pending_rotation_serializes_temporary_secret_until_cleanup() {
     let state = SiteReplicationState {
