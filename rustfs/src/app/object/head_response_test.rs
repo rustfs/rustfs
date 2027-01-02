@@ -20,6 +20,18 @@ use crate::app::test_seams::{head_envelope, head_object_input};
 use http::Method;
 
 #[test]
+fn head_proxy_decodes_stored_encoded_word_metadata_once() {
+    let remote = aws_sdk_s3::operation::head_object::HeadObjectOutput::builder()
+        .set_metadata(Some(std::collections::HashMap::from([(
+            "name".to_owned(),
+            "=?UTF-8?B?w7xidW5nLnR4dA==?=".to_owned(),
+        )])))
+        .build();
+    let facts = DefaultObjectUsecase::proxy_sdk_head_output(remote);
+    assert_eq!(facts.dto.metadata.get("name").map(String::as_str), Some("übung.txt"));
+}
+
+#[test]
 fn head_stored_etag_facts_and_http_projection_preserve_spelling() {
     head_stored_etag_facts_preserve_spelling();
     head_etag_http_projection_preserves_spelling();

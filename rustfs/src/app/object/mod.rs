@@ -101,7 +101,7 @@ use super::storage_api::object_usecase::options::{
     extract_metadata, extract_metadata_from_mime_with_object_name, get_content_sha256_with_query, get_opts,
     has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
     preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-    validate_archive_content_encoding,
+    response_user_metadata_value, validate_archive_content_encoding,
 };
 use super::storage_api::object_usecase::request_context::{self, spawn_traced, spawn_traced_join};
 use super::storage_api::object_usecase::s3_api::multipart::parse_list_parts_params;

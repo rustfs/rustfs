@@ -1508,6 +1508,8 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     root.put_object()
         .bucket(KMS_GP)
         .key("gp-secret.txt")
+        .metadata("caption", "=?UTF-8?B?5Lit?=")
+        .metadata("literal", "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=")
         .body(ByteStream::from_static(b"gp-kms-bucket-key-body"))
         .send()
         .await
@@ -1551,6 +1553,27 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         .expect("collect GP->Dir body")
         .into_bytes();
     assert_eq!(copied_to_dir.as_ref(), b"gp-kms-bucket-key-body");
+    root.copy_object()
+        .bucket(KMS_GP)
+        .key("metadata-round-trip.txt")
+        .copy_source(format!("{KMS_DIR}/from-gp.txt"))
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("copy metadata back to GP");
+    let copied_back = root
+        .head_object()
+        .bucket(KMS_GP)
+        .key("metadata-round-trip.txt")
+        .send()
+        .await
+        .expect("read copied metadata");
+    let copied_metadata = copied_back.metadata().expect("user metadata survived both copies");
+    for (key, expected) in [("caption", "中"), ("literal", "=?UTF-8?B?5Lit?=")] {
+        let text = rustfs_gateway_http::decode_metadata_value(&copied_metadata[key]).expect("response metadata");
+        assert_eq!(text, expected, "{key}");
+    }
 
     // Dir -> GP CopyObject must apply GP bucket default SSE-KMS + Bucket Key + requested checksum + tags
     // without post-commit duplicate Bucket-Key header 500!

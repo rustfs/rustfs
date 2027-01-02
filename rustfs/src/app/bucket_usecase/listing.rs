@@ -19,6 +19,7 @@ use super::*;
 use crate::app::metadata_listing::{MetadataListQuery, ObjectsQuery, VersionsQuery};
 use crate::app::storage_api::bucket_usecase::access::{versioned_read_action, versioned_tagging_action};
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
+use crate::app::storage_api::bucket_usecase::response_user_metadata_value;
 use quick_xml::{
     Writer,
     events::{BytesDecl, BytesText, Event},
@@ -364,6 +365,7 @@ fn build_metadata_extension_user_metadata(user_defined: &HashMap<String, String>
     let mut items = extract_user_defined_metadata(user_defined)
         .into_iter()
         .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key, response_user_metadata_value(value)))
         .collect::<Vec<_>>();
     items.sort_by(|left, right| left.0.cmp(&right.0));
 
@@ -850,6 +852,18 @@ mod tests {
     use super::*;
     use crate::app::bucket_usecase::test_support::owned_envelope;
     use http::Method;
+
+    #[test]
+    fn metadata_listing_decodes_stored_encoded_words_once() {
+        let stored = HashMap::from([
+            ("caption".to_owned(), "=?UTF-8?B?5Lit5paH?=".to_owned()),
+            ("literal".to_owned(), "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=".to_owned()),
+        ]);
+        let items = build_metadata_extension_user_metadata(&stored).expect("metadata items");
+        let items: HashMap<_, _> = items.into_iter().collect();
+        assert_eq!(items.get("caption").map(String::as_str), Some("中文"));
+        assert_eq!(items.get("literal").map(String::as_str), Some("=?UTF-8?B?5Lit?="));
+    }
 
     #[test]
     fn metadata_listings_match_the_legacy_xml_bytes() {
