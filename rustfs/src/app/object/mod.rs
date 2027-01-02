@@ -97,11 +97,11 @@ use super::storage_api::object_usecase::object_cache::{GetObjectBodyCacheHookLoo
 #[cfg(test)]
 use super::storage_api::object_usecase::options::filter_object_metadata;
 use super::storage_api::object_usecase::options::{
-    collect_object_metadata_btree, copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning,
-    extract_metadata, extract_metadata_from_mime_with_object_name, get_content_sha256_with_query, get_opts,
-    has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
+    collect_object_response_metadata_btree, copy_dst_opts_with_replication_authorization, copy_src_opts,
+    del_opts_with_versioning, extract_metadata, extract_metadata_from_mime_with_object_name, get_content_sha256_with_query,
+    get_opts, has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
     preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-    validate_archive_content_encoding,
+    response_user_metadata_value, validate_archive_content_encoding,
 };
 use super::storage_api::object_usecase::request_context::{self, spawn_traced, spawn_traced_join};
 use super::storage_api::object_usecase::s3_api::multipart::parse_list_parts_params;
