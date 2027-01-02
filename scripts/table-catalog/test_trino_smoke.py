@@ -14,6 +14,11 @@ from unittest.mock import Mock, patch
 
 import trino_smoke as smoke
 
+TRINO_ERRORS = SimpleNamespace(**{
+    name: type(name, (Exception,), {})
+    for name in ("TrinoQueryError", "TrinoConnectionError", "Http502Error", "Http503Error", "Http504Error")
+})
+
 
 class TrinoSmokeTest(unittest.TestCase):
     def setUp(self):
@@ -138,8 +143,7 @@ class TrinoSmokeTest(unittest.TestCase):
             cursor.execute.side_effect = execute
             return Mock(cursor=Mock(return_value=cursor))
 
-        modules = {"trino.dbapi": SimpleNamespace(connect=connect),
-                   "trino.exceptions": SimpleNamespace(TrinoQueryError=type("TrinoQueryError", (Exception,), {}))}
+        modules = {"trino.dbapi": SimpleNamespace(connect=connect), "trino.exceptions": TRINO_ERRORS}
         response = {"namespace": [namespace or self.args.namespace]}
         with tempfile.TemporaryDirectory() as temp:
             self.args.live_evidence_output = Path(temp) / "evidence.json"
@@ -198,15 +202,42 @@ class TrinoSmokeTest(unittest.TestCase):
                 self.assertEqual(checks, 1)
                 self.assertEqual(result["schema_cleanup"]["status"], "failed")
 
+    def test_lost_drop_response_verifies_absence_without_repeating_drop(self):
+        for error in (TRINO_ERRORS.TrinoConnectionError("lost response"), TRINO_ERRORS.Http504Error("gateway timeout"),
+                      TimeoutError("read timeout"), json.JSONDecodeError("truncated response", "", 0)):
+            with self.subTest(error=error):
+                result, statements, checks = self.failed_create(["FINISHED"], drop_error=error)
+                self.assertEqual(statements[1:], [f"DROP SCHEMA {self.run.schema} RESTRICT"])
+                self.assertEqual(checks, 2)
+                self.assertEqual(result["schema_cleanup"]["status"], "removed")
+                self.assertEqual(result["schema_cleanup"]["drop_error"], str(error))
+
+    def test_lost_drop_response_requires_confirmed_absence(self):
+        for error in (RuntimeError("still present"), PermissionError("cannot verify"), TimeoutError("GET timed out")):
+            with self.subTest(error=error):
+                result, statements, checks = self.failed_create(
+                    ["FINISHED"], drop_error=TRINO_ERRORS.TrinoConnectionError("lost DROP response"), verify_error=error)
+                self.assertEqual(statements[1:], [f"DROP SCHEMA {self.run.schema} RESTRICT"])
+                self.assertEqual(checks, 2)
+                self.assertEqual(result["schema_cleanup"]["status"], "failed")
+                self.assertEqual(result["schema_cleanup"]["drop_error"], "lost DROP response")
+                self.assertEqual(result["schema_cleanup"]["error"], str(error))
+
     def test_schema_cleanup_errors_are_separate_from_the_create_failure(self):
-        for failure in ("permission denied", "schema not empty", "still present"):
+        for failure in ("PERMISSION_DENIED", "SCHEMA_NOT_EMPTY", "still present"):
             verify = failure == "still present"
             with self.subTest(failure=failure):
-                error = RuntimeError(failure)
-                result, statements, checks = self.failed_create(["FINISHED"], drop_error=None if verify else error,
-                                                               verify_error=error if verify else None)
+                if verify:
+                    result, statements, checks = self.failed_create(["FINISHED"], verify_error=RuntimeError(failure))
+                else:
+                    error = TRINO_ERRORS.TrinoQueryError(failure)
+                    error.error_name = failure
+                    error.query_id = "drop_1"
+                    result, statements, checks = self.failed_create(["FINISHED"], drop_error=error)
                 self.assertEqual(statements[1:], [f"DROP SCHEMA {self.run.schema} RESTRICT"])
                 self.assertEqual(checks, 2 if verify else 1)
+                self.assertEqual(result["schema_cleanup"]["status"], "failed")
+                self.assertNotIn("drop_error", result["schema_cleanup"])
                 self.assertEqual(result["schema_cleanup"]["error"], failure)
 
     def test_unregister_is_verified_before_dropping_the_namespace(self):

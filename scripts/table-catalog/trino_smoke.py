@@ -344,12 +344,19 @@ class Smoke:
         try:
             if not self.create_query_id or not self.create_confirmed():
                 return
+            from trino.exceptions import Http502Error, Http503Error, Http504Error, TrinoConnectionError
+
             # No table was created by this run. Never unregister one during recovery.
             args = argparse.Namespace(**vars(self.args))
             args.timeout = min(args.timeout, RECOVERY_TIMEOUT)
             namespace = rest.signed_rest_request(args, self.deps, "GET", self.ns_path)
             expect(namespace["namespace"], [args.namespace], "created namespace")
-            self.sql(f"DROP SCHEMA {self.schema} RESTRICT", recovery=True)
+            try:
+                self.sql(f"DROP SCHEMA {self.schema} RESTRICT", recovery=True)
+            except (TrinoConnectionError, Http502Error, Http503Error, Http504Error,
+                    TimeoutError, ConnectionError, json.JSONDecodeError) as error:
+                # DROP may have committed. Verify absence without issuing another mutation.
+                result["drop_error"] = failure_message(error, self.args, stop=create_error)
             rest.signed_rest_request_expect_error(args, self.deps, "GET", self.ns_path, expected_statuses={404})
             result["status"] = "removed"
         except Exception as error:
