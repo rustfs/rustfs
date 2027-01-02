@@ -59,33 +59,15 @@ pub enum CaptureMode {
     Live,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalLogConsent {
-    pub consent_uid: String,
-    pub policy_revision: u64,
-    pub expires_at_unix: i64,
-    pub confirmed: bool,
-}
-
 super::provenance::define_provenance!(LogProvenance, OsFamily, Architecture);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogCaptureRequest {
-    pub organization_name: String,
-    pub cluster_name: String,
-    pub device_name: String,
-    pub run_uid: String,
-    pub artifact_uid: String,
-    pub schema_version: u16,
-    pub capability: String,
-    pub consent: LocalLogConsent,
-    pub produced_at_unix: i64,
-    pub expires_at_unix: i64,
-    pub nonce: [u8; 32],
-    pub mode: CaptureMode,
-    pub duration: Duration,
-    pub max_events: usize,
-    pub provenance: LogProvenance,
+super::artifact::define_local_request! {
+    LogCaptureRequest(consent: LocalLogConsent) {
+        mode: CaptureMode,
+        duration: Duration,
+        max_events: usize,
+        provenance: LogProvenance,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
