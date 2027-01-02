@@ -20,7 +20,7 @@ use crate::storage::authorization::{
     ObjectTagConditions, authorize_missing_object_disclosure, authorize_object_request, authorize_request,
 };
 use crate::storage::authorization_actions::{versioned_read_action, versioned_tagging_action};
-use crate::storage::options::{collect_object_response_metadata_btree, get_opts_with_versioning};
+use crate::storage::options::{collect_object_metadata_btree, get_opts_with_versioning};
 use crate::storage::sse::{read_response_etag, validate_sse_headers_for_read, validate_ssec_for_read};
 use crate::storage::storage_api::{
     StorageObjectInfo, StorageObjectOptions, decode_tags_to_map, ecstore_bucket::utils::check_object_args,
@@ -136,7 +136,7 @@ async fn metadata(bucket: &str, key: &str, info: &StorageObjectInfo) -> S3Result
     if let Some(fields) = fields.as_object_mut() {
         fields.retain(|_, value| !value.is_null());
     }
-    let visible = collect_object_response_metadata_btree(info.user_defined.clone());
+    let visible = collect_object_metadata_btree(info.user_defined.clone());
     if !visible.is_empty() {
         fields["userMetadata"] = json!(visible);
     }

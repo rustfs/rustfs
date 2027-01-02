@@ -5342,7 +5342,7 @@ impl DefaultObjectUsecase {
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_OUTPUT_STRUCT_BUILD, output_struct_start);
         let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        output.dto.metadata = collect_object_response_metadata_btree(info.user_defined);
+        output.dto.metadata = collect_object_metadata_btree(info.user_defined);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
 
         Ok(GetObjectOutputContext {

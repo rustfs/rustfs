@@ -985,7 +985,7 @@ impl DefaultObjectUsecase {
                     response.headers.insert(header_name, header_value);
                 }
 
-                response.output.dto.metadata = collect_object_response_metadata_btree(info.user_defined);
+                response.output.dto.metadata = collect_object_metadata_btree(info.user_defined);
                 Ok(response)
             }
             .await;
