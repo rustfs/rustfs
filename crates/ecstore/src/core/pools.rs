@@ -10767,15 +10767,15 @@ impl PoolMeta {
             ..Default::default()
         };
 
-        let mut new_pool_indices = HashMap::with_capacity(pools.len());
-        for (idx, pool) in pools.iter().enumerate() {
-            new_pool_indices.entry(pool.endpoints.cmd_line.as_str()).or_insert(idx);
-        }
-        let mut previous_pool_cmd_lines = HashMap::with_capacity(prev_meta.pools.len());
-        for pool in &prev_meta.pools {
-            match previous_pool_cmd_lines.entry(pool.id) {
+        let single_pool_promoted = prev_meta.single_pool_cmd_line_promotion(pools).is_some();
+        let (active_to_persisted, persisted_to_active) =
+            match_persisted_pools_to_active(&prev_meta.pools, pools, single_pool_promoted);
+
+        let mut previous_id_to_old_index = HashMap::with_capacity(prev_meta.pools.len());
+        for (old_idx, pool) in prev_meta.pools.iter().enumerate() {
+            match previous_id_to_old_index.entry(pool.id) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(Some(pool.cmd_line.as_str()));
+                    entry.insert(Some(old_idx));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     entry.insert(None);
@@ -10783,21 +10783,15 @@ impl PoolMeta {
             }
         }
         let remap_pool_index = |pool_index: usize| {
-            previous_pool_cmd_lines
+            previous_id_to_old_index
                 .get(&pool_index)
                 .copied()
                 .flatten()
-                .and_then(|cmd_line| new_pool_indices.get(cmd_line).copied())
+                .and_then(|old_idx| persisted_to_active[old_idx])
         };
 
-        let promoted_pool = prev_meta.single_pool_cmd_line_promotion(pools);
         for (idx, pool) in pools.iter().enumerate() {
-            let Some(current_pool) = prev_meta
-                .pools
-                .iter()
-                .find(|current_pool| current_pool.cmd_line == pool.endpoints.cmd_line)
-                .or_else(|| promoted_pool.filter(|_| idx == 0))
-            else {
+            let Some(current_pool) = active_to_persisted[idx].map(|old_idx| &prev_meta.pools[old_idx]) else {
                 new_meta.pools.push(PoolStatus {
                     cmd_line: pool.endpoints.cmd_line.clone(),
                     id: idx,
@@ -10863,8 +10857,8 @@ impl PoolMeta {
             new_meta.pools.push(retained_pool);
         }
 
-        for pool in &prev_meta.pools {
-            if new_pool_indices.contains_key(pool.cmd_line.as_str()) {
+        for (old_idx, pool) in prev_meta.pools.iter().enumerate() {
+            if persisted_to_active[old_idx].is_some() {
                 continue;
             }
             if pool.decommission.as_ref().is_some_and(|info| {
@@ -12228,7 +12222,7 @@ impl PoolMeta {
             decom_started: bool,
         }
 
-        let mut remembered_pools = HashMap::new();
+        let mut remembered_pools = Vec::with_capacity(self.pools.len());
         for (idx, pool) in self.pools.iter().enumerate() {
             let mut complete = false;
             let mut decom_started = false;
@@ -12240,28 +12234,31 @@ impl PoolMeta {
                 unresolved = decommission.unresolved_entries.len();
                 decom_started = true;
             }
-            remembered_pools.insert(
-                pool.cmd_line.clone(),
-                PoolInfo {
-                    position: idx,
-                    completed: complete,
-                    unresolved,
-                    decom_started,
-                },
-            );
+            remembered_pools.push(PoolInfo {
+                position: idx,
+                completed: complete,
+                unresolved,
+                decom_started,
+            });
         }
 
-        let mut specified_pools = HashMap::new();
-        for (idx, pool) in pools.iter().enumerate() {
-            specified_pools.insert(pool.endpoints.cmd_line.clone(), idx);
+        // Reject duplicate command lines within the active configuration before matching.
+        let mut seen_active_cmds = HashSet::with_capacity(pools.len());
+        let mut has_duplicate_active_cmds = false;
+        for pool in &pools {
+            if !seen_active_cmds.insert(pool.endpoints.cmd_line.as_str()) {
+                has_duplicate_active_cmds = true;
+            }
         }
 
         // Pool ids are positional metadata. A completed pool can be removed from
         // the launch configuration, so an existing status may retain the old id
         // even when its command line still matches the current topology.
-        let mut update = !self.pool_ids_are_indexed();
+        let mut update = !self.pool_ids_are_indexed() || has_duplicate_active_cmds;
 
         let single_pool_cmd_line_promotion = self.single_pool_cmd_line_promotion(&pools).is_some();
+        let (active_to_persisted, persisted_to_active) =
+            match_persisted_pools_to_active(&self.pools, &pools, single_pool_cmd_line_promotion);
 
         let mut added_indices = Vec::new();
         let mut retained_old_positions = Vec::new();
@@ -12269,12 +12266,13 @@ impl PoolMeta {
 
         for (idx, pool) in pools.iter().enumerate() {
             let cmd = &pool.endpoints.cmd_line;
-            if let Some(pi) = remembered_pools.get(cmd) {
+            if let Some(old_pos) = active_to_persisted[idx] {
+                let pi = &remembered_pools[old_pos];
                 ensure_pool_not_left_in_cmdline_after_decommission(pi.position, cmd, pi.completed)?;
+                if self.pools[old_pos].cmd_line != *cmd {
+                    update = true;
+                }
                 retained_old_positions.push((pi.position, idx, cmd.as_str()));
-            } else if single_pool_cmd_line_promotion && idx == 0 {
-                retained_old_positions.push((0, 0, cmd.as_str()));
-                update = true;
             } else {
                 added_indices.push((idx, cmd.as_str()));
                 update = true;
@@ -12282,7 +12280,7 @@ impl PoolMeta {
         }
 
         for (idx, pool) in self.pools.iter().enumerate() {
-            if !specified_pools.contains_key(&pool.cmd_line) && !(single_pool_cmd_line_promotion && idx == 0) {
+            if persisted_to_active[idx].is_none() {
                 removed_remembered.push((idx, pool.cmd_line.as_str()));
                 update = true;
             }
@@ -12329,7 +12327,7 @@ impl PoolMeta {
 
         // On removal, every removed pool must have completed decommission with zero unresolved entries.
         for (old_pos, cmd) in &removed_remembered {
-            let pi = remembered_pools.get(*cmd).expect("remembered pool entry exists");
+            let pi = &remembered_pools[*old_pos];
             if !pi.completed {
                 return Err(Error::InvalidArgument(
                     "pool".to_owned(),
@@ -12350,7 +12348,7 @@ impl PoolMeta {
         }
 
         if !update {
-            update = specified_pools.len() != remembered_pools.len();
+            update = pools.len() != remembered_pools.len();
         }
 
         Ok(update)
@@ -12806,6 +12804,51 @@ fn invalidate_decommission_fast_capacity_grants_for_target(store_id: uuid::Uuid,
     }
 }
 
+pub(super) fn match_persisted_pools_to_active(
+    persisted: &[PoolStatus],
+    active: &[Arc<Sets>],
+    single_pool_promoted: bool,
+) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut active_to_persisted = vec![None; active.len()];
+    let mut persisted_to_active = vec![None; persisted.len()];
+
+    // Pass 1: exact `cmd_line` match (binds first matching persisted index, preserving
+    // prior HashMap semantics when no scheme transition occurred).
+    for (new_idx, pool) in active.iter().enumerate() {
+        if let Some((old_idx, _)) = persisted
+            .iter()
+            .enumerate()
+            .find(|(old_idx, old_pool)| persisted_to_active[*old_idx].is_none() && old_pool.cmd_line == pool.endpoints.cmd_line)
+        {
+            active_to_persisted[new_idx] = Some(old_idx);
+            persisted_to_active[old_idx] = Some(new_idx);
+        }
+    }
+
+    // Pass 2: HTTP <-> HTTPS scheme-neutral pool identity match (same syntax style
+    // and identical ordered `(host, explicit_port, normalized_path)` endpoints).
+    for (new_idx, pool) in active.iter().enumerate() {
+        if active_to_persisted[new_idx].is_some() {
+            continue;
+        }
+        if let Some((old_idx, _)) = persisted.iter().enumerate().find(|(old_idx, old_pool)| {
+            persisted_to_active[*old_idx].is_none()
+                && crate::layout::endpoints::pool_cmd_lines_match_modulo_http_scheme(&old_pool.cmd_line, &pool.endpoints.cmd_line)
+        }) {
+            active_to_persisted[new_idx] = Some(old_idx);
+            persisted_to_active[old_idx] = Some(new_idx);
+        }
+    }
+
+    // Pass 3: single-pool legacy explicit/path -> ellipsis promotion at index 0.
+    if single_pool_promoted && active_to_persisted.first() == Some(&None) && persisted_to_active.first() == Some(&None) {
+        active_to_persisted[0] = Some(0);
+        persisted_to_active[0] = Some(0);
+    }
+
+    (active_to_persisted, persisted_to_active)
+}
+
 fn matches_single_pool_cmd_line_promotion(old_cmd: &str, p0: &crate::layout::endpoints::PoolEndpoints) -> bool {
     if !old_cmd.contains("://") {
         return matches_single_pool_path_promotion(old_cmd, p0);
@@ -12822,11 +12865,19 @@ fn matches_single_pool_cmd_line_promotion(old_cmd: &str, p0: &crate::layout::end
     // The legacy command stores explicit arguments joined with a space. An
     // endpoint whose port is absent after URL parsing used the listen port,
     // which is not available from the persisted command on its own.
-    let old_arguments = old_cmd.split(' ');
-    old_arguments
-        .clone()
-        .all(|raw| url::Url::parse(raw).is_ok_and(|url| url.port().is_some()))
-        && old_arguments.eq(layout.pools.iter().flat_map(|pool| pool.iter().flatten().map(String::as_str)))
+    let old_arguments: Vec<&str> = old_cmd.split(' ').collect();
+    let expanded_arguments: Vec<&str> = layout
+        .pools
+        .iter()
+        .flat_map(|pool| pool.iter().flatten().map(String::as_str))
+        .collect();
+    old_arguments.len() == expanded_arguments.len()
+        && old_arguments
+            .iter()
+            .all(|raw| url::Url::parse(raw).is_ok_and(|url| url.port().is_some()))
+        && old_arguments.iter().zip(&expanded_arguments).all(|(old_raw, new_raw)| {
+            old_raw == new_raw || crate::layout::endpoints::url_endpoints_match_modulo_http_scheme(old_raw, new_raw)
+        })
 }
 
 fn matches_single_pool_path_promotion(old_cmd: &str, p0: &crate::layout::endpoints::PoolEndpoints) -> bool {
@@ -23298,18 +23349,67 @@ impl ECStore {
         Ok(ret)
     }
 
+    async fn has_existing_durable_ilm_receipt_artifacts_for_run(&self, source_pool_idx: usize, run_token: &str) -> Result<bool> {
+        let manifest_path = decommission_durable_ilm_manifest_path(run_token);
+        if let Some(source_pool) = self.pools.get(source_pool_idx)
+            && read_config_limited_preserve_empty(source_pool.clone(), &manifest_path, 1024 * 1024)
+                .await
+                .is_ok()
+        {
+            return Ok(true);
+        }
+        let prefix = decommission_durable_ilm_receipt_run_prefix(run_token);
+        for pool_idx in 0..self.pools.len() {
+            if !self
+                .list_decommission_durable_ilm_receipt_paths_in_pool(pool_idx, &prefix)
+                .await?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn resolve_durable_ilm_receipt_run_token(
+        &self,
+        source_pool_idx: usize,
+        cmd_line: &str,
+        generation: OffsetDateTime,
+    ) -> Result<String> {
+        let primary = decommission_durable_ilm_receipt_run_token(cmd_line, generation);
+        if let Some(alt_cmd) = crate::layout::endpoints::alternate_http_scheme_pool_cmd_line(cmd_line) {
+            let alt_token = decommission_durable_ilm_receipt_run_token(&alt_cmd, generation);
+            if alt_token != primary
+                && !self
+                    .has_existing_durable_ilm_receipt_artifacts_for_run(source_pool_idx, &primary)
+                    .await?
+                && self
+                    .has_existing_durable_ilm_receipt_artifacts_for_run(source_pool_idx, &alt_token)
+                    .await?
+            {
+                return Ok(alt_token);
+            }
+        }
+        Ok(primary)
+    }
+
     async fn durable_ilm_receipt_run_token(&self, source_pool_idx: usize) -> Result<String> {
-        let pool_meta = self.pool_meta.read().await;
-        let pool = pool_meta
-            .pools
-            .get(source_pool_idx)
-            .ok_or_else(|| invalid_decommission_pool_index_error(pool_meta.pools.len(), source_pool_idx))?;
-        let start_time = pool
-            .decommission
-            .as_ref()
-            .and_then(|info| info.start_time)
-            .ok_or_else(|| Error::other(format!("decommission run identity is missing for pool {source_pool_idx}")))?;
-        Ok(decommission_durable_ilm_receipt_run_token(&pool.cmd_line, start_time))
+        let (cmd_line, start_time) = {
+            let pool_meta = self.pool_meta.read().await;
+            let pool = pool_meta
+                .pools
+                .get(source_pool_idx)
+                .ok_or_else(|| invalid_decommission_pool_index_error(pool_meta.pools.len(), source_pool_idx))?;
+            let start_time = pool
+                .decommission
+                .as_ref()
+                .and_then(|info| info.start_time)
+                .ok_or_else(|| Error::other(format!("decommission run identity is missing for pool {source_pool_idx}")))?;
+            (pool.cmd_line.clone(), start_time)
+        };
+        self.resolve_durable_ilm_receipt_run_token(source_pool_idx, &cmd_line, start_time)
+            .await
     }
 
     async fn durable_ilm_receipt_run_token_for_generation(
@@ -23317,13 +23417,17 @@ impl ECStore {
         source_pool_idx: usize,
         generation: OffsetDateTime,
     ) -> Result<String> {
-        let pool_meta = self.pool_meta.read().await;
-        ensure_decommission_generation(&pool_meta, source_pool_idx, generation)?;
-        let pool = pool_meta
-            .pools
-            .get(source_pool_idx)
-            .ok_or_else(|| invalid_decommission_pool_index_error(pool_meta.pools.len(), source_pool_idx))?;
-        Ok(decommission_durable_ilm_receipt_run_token(&pool.cmd_line, generation))
+        let cmd_line = {
+            let pool_meta = self.pool_meta.read().await;
+            ensure_decommission_generation(&pool_meta, source_pool_idx, generation)?;
+            let pool = pool_meta
+                .pools
+                .get(source_pool_idx)
+                .ok_or_else(|| invalid_decommission_pool_index_error(pool_meta.pools.len(), source_pool_idx))?;
+            pool.cmd_line.clone()
+        };
+        self.resolve_durable_ilm_receipt_run_token(source_pool_idx, &cmd_line, generation)
+            .await
     }
 
     async fn load_decommissioned_durable_ilm_target(
@@ -24094,7 +24198,7 @@ impl ECStore {
         terminal: bool,
     ) -> Result<Option<Vec<usize>>> {
         async move {
-            let active_runs = {
+            let active_candidates = {
                 let pool_meta = self.pool_meta.read().await;
                 pool_meta
                     .pools
@@ -24105,12 +24209,19 @@ impl ECStore {
                             .as_ref()
                             .filter(|info| info.has_decommission_state() && !info.complete)
                             .and_then(|info| info.start_time)
-                            .map(|start_time| (pool_idx, decommission_durable_ilm_receipt_run_token(&pool.cmd_line, start_time)))
+                            .map(|start_time| (pool_idx, pool.cmd_line.clone(), start_time))
                     })
                     .collect::<Vec<_>>()
             };
-            if active_runs.is_empty() {
+            if active_candidates.is_empty() {
                 return Ok(None);
+            }
+            let mut active_runs = Vec::with_capacity(active_candidates.len());
+            for (pool_idx, cmd_line, start_time) in active_candidates {
+                let run_token = self
+                    .resolve_durable_ilm_receipt_run_token(pool_idx, &cmd_line, start_time)
+                    .await?;
+                active_runs.push((pool_idx, run_token));
             }
 
             let stage = if terminal { "terminal" } else { "progress" };
@@ -24169,9 +24280,9 @@ impl ECStore {
         next_data: &[u8],
         expected_etag: &str,
     ) -> Result<Option<Vec<DecommissionDurableIlmCheckpointTarget>>> {
-        let active_runs = {
+        let active_candidates = {
             let pool_meta = self.pool_meta.read().await;
-            let mut active_runs = Vec::new();
+            let mut active_candidates = Vec::new();
             for (source_pool_index, pool) in pool_meta.pools.iter().enumerate() {
                 let Some(info) = pool
                     .decommission
@@ -24193,16 +24304,19 @@ impl ECStore {
                         "active decommission source pool {source_pool_index} has a released reservation for durable ILM checkpoint"
                     )));
                 }
-                active_runs.push((
-                    source_pool_index,
-                    decommission_durable_ilm_receipt_run_token(&pool.cmd_line, start_time),
-                    reservation,
-                ));
+                active_candidates.push((source_pool_index, pool.cmd_line.clone(), start_time, reservation));
             }
-            active_runs
+            active_candidates
         };
-        if active_runs.is_empty() {
+        if active_candidates.is_empty() {
             return Ok(None);
+        }
+        let mut active_runs = Vec::with_capacity(active_candidates.len());
+        for (source_pool_index, cmd_line, start_time, reservation) in active_candidates {
+            let run_token = self
+                .resolve_durable_ilm_receipt_run_token(source_pool_index, &cmd_line, start_time)
+                .await?;
+            active_runs.push((source_pool_index, run_token, reservation));
         }
 
         let next_record = validate_durable_ilm_record(path, next_data)?;
@@ -24419,7 +24533,7 @@ impl ECStore {
         let namespace = classify_durable_ilm_record(path)?
             .ok_or_else(|| Error::other_with_context("path is not a durable ILM record", format!("path `{path}`")))?;
         let source_record = validate_durable_ilm_record(path, data)?;
-        let active_runs = {
+        let active_candidates = {
             let pool_meta = self.pool_meta.read().await;
             pool_meta
                 .pools
@@ -24430,12 +24544,17 @@ impl ECStore {
                         .as_ref()
                         .filter(|info| info.has_decommission_state() && !info.complete)
                         .and_then(|info| info.start_time)
-                        .map(|start_time| {
-                            (source_pool_index, decommission_durable_ilm_receipt_run_token(&pool.cmd_line, start_time))
-                        })
+                        .map(|start_time| (source_pool_index, pool.cmd_line.clone(), start_time))
                 })
                 .collect::<Vec<_>>()
         };
+        let mut active_runs = Vec::with_capacity(active_candidates.len());
+        for (source_pool_index, cmd_line, start_time) in active_candidates {
+            let run_token = self
+                .resolve_durable_ilm_receipt_run_token(source_pool_index, &cmd_line, start_time)
+                .await?;
+            active_runs.push((source_pool_index, run_token));
+        }
         let mut covered_active_source = false;
         for (source_pool_index, run_token) in active_runs {
             let source_data =
@@ -37369,12 +37488,68 @@ mod pools_tests {
             persisted_old.pools[0].cmd_line.replace("drive2", "other2"),
             persisted_old.pools[0].cmd_line.replace("127.0.0.1", "127.0.0.2"),
             persisted_old.pools[0].cmd_line.replace(":9000", ":9003"),
-            persisted_old.pools[0].cmd_line.replace("http:", "https:"),
         ] {
             let mut changed = persisted_old.clone();
             changed.pools[0].cmd_line = changed_cmd;
             reject_add_remove(&changed, both.to_vec());
         }
+        // Switching HTTP <-> HTTPS while promoting explicit port-qualified single-pool
+        // endpoints to ellipsis expansion must retain pool 0 and update its cmd_line.
+        let mut https_persisted = persisted_old.clone();
+        https_persisted.pools[0].cmd_line = persisted_old.pools[0].cmd_line.replace("http:", "https:");
+        assert!(
+            https_persisted
+                .validate(both.to_vec())
+                .expect("scheme transition during single-pool promotion must be valid")
+        );
+        let https_rebuilt = PoolMeta::new(&both, &https_persisted).expect("rebuild across scheme transition");
+        assert_eq!(https_rebuilt.pools[0].cmd_line, expanded_cmds[0]);
+        assert_eq!(https_rebuilt.pools[0].last_update, last_update);
+
+        // Single-pool and multi-pool bidirectional HTTP <-> HTTPS restarts must mark
+        // `update = true`, preserve timestamps and decommission state, and rewrite cmd_line.
+        let mut https_both_meta = restored.clone();
+        for pool in &mut https_both_meta.pools {
+            pool.cmd_line = pool.cmd_line.replace("http://", "https://");
+        }
+        https_both_meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            queued: true,
+            start_time: Some(last_update),
+            unresolved_entries: vec![super::DecommissionUnresolvedEntry {
+                bucket: "b".to_owned(),
+                object: "k".to_owned(),
+                pool_index: 0,
+                set_index: 0,
+                source_generation: last_update,
+                candidate_count: 1,
+                disk_error_count: 1,
+                observed_at: last_update,
+                reason: "transient".to_owned(),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            https_both_meta
+                .validate(both.to_vec())
+                .expect("HTTPS -> HTTP restart on multi-pool topology must succeed")
+        );
+        let switched_to_http = PoolMeta::new(&both, &https_both_meta).expect("rebuild HTTPS -> HTTP metadata");
+        assert_eq!(switched_to_http.pools[0].cmd_line, expanded_cmds[0]);
+        assert_eq!(switched_to_http.pools[1].cmd_line, expanded_cmds[1]);
+        assert_eq!(
+            switched_to_http.pools[0]
+                .decommission
+                .as_ref()
+                .map(|info| info.unresolved_entries.len()),
+            Some(1),
+            "active decommission state must survive HTTP <-> HTTPS protocol transitions"
+        );
+        // Simultaneous scheme switch + cold pool append (2 HTTPS pools -> 3 HTTP pools).
+        assert!(
+            https_both_meta
+                .validate(pools.clone())
+                .expect("scheme switch combined with cold pool append must retain prefix pools")
+        );
         for unresolved_port in ["", ":80"] {
             let mut first_endpoints = first.endpoints.clone();
             first_endpoints.cmd_line = first_endpoints.cmd_line.replace(":9000", unresolved_port);

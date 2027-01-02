@@ -1893,6 +1893,26 @@ impl RustFSTestClusterEnvironment {
         Ok(())
     }
 
+    /// Disable TLS on a stopped cluster, switching node URLs back to `http://`
+    /// and removing `RUSTFS_TLS_PATH` from cluster process environment overrides.
+    pub fn disable_tls(&mut self) -> std::io::Result<()> {
+        if self.nodes.iter().any(|node| node.process.is_some()) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "disable cluster TLS only while all nodes are stopped",
+            ));
+        }
+        self.extra_env.retain(|(key, _)| key != "RUSTFS_TLS_PATH");
+        for node_env in &mut self.node_extra_env {
+            node_env.retain(|(key, _)| key != "RUSTFS_TLS_PATH");
+        }
+        for node in &mut self.nodes {
+            node.url = format!("http://{}", node.address);
+        }
+        self.tls_ca_pem = None;
+        Ok(())
+    }
+
     /// Add an extra environment variable applied to every cluster node process.
     pub fn set_env<K, V>(&mut self, key: K, value: V)
     where

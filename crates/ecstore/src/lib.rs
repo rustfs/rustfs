@@ -118,6 +118,9 @@ pub mod fuzz_exports {
     }
 
     pub use crate::disk::DeleteOptions;
+    pub use crate::layout::endpoints::{
+        alternate_http_scheme_pool_cmd_line, pool_cmd_lines_match_modulo_http_scheme, url_endpoints_match_modulo_http_scheme,
+    };
 
     /// Exercise the delete log segment and record decoders.
     pub fn fuzz_delete_log_record(data: &[u8]) {

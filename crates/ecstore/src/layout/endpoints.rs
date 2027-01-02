@@ -910,6 +910,146 @@ fn explicit_url_port(raw: &str) -> Result<Option<u16>> {
     port.parse().map(Some).map_err(|_| invalid())
 }
 
+const MAX_SCHEME_IDENTITY_EXPANDED_ENDPOINTS: usize = 65_536;
+
+fn http_scheme_prefix(raw: &str) -> Option<&'static str> {
+    if raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")) {
+        Some("http")
+    } else if raw.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) {
+        Some("https")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when two concrete HTTP/HTTPS endpoint URLs refer to the exact
+/// same `(host, explicit_port, normalized_path)` endpoint while allowing the
+/// scheme to differ between `http` and `https`.
+pub fn url_endpoints_match_modulo_http_scheme(left_raw: &str, right_raw: &str) -> bool {
+    let (Ok(left_port), Ok(right_port)) = (explicit_url_port(left_raw), explicit_url_port(right_raw)) else {
+        return false;
+    };
+    if left_port != right_port {
+        return false;
+    }
+    let (Ok(left_ep), Ok(right_ep)) = (Endpoint::try_from(left_raw), Endpoint::try_from(right_raw)) else {
+        return false;
+    };
+    left_ep.get_type() == EndpointType::Url
+        && right_ep.get_type() == EndpointType::Url
+        && left_ep.url.host() == right_ep.url.host()
+        && left_ep.url.path() == right_ep.url.path()
+}
+
+fn expand_http_pool_cmd_line_endpoints(cmd_line: &str) -> Option<Vec<String>> {
+    if cmd_line.is_empty()
+        || cmd_line.trim() != cmd_line
+        || cmd_line.contains('\\')
+        || cmd_line.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = cmd_line.split(' ').collect();
+    if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
+        return None;
+    }
+    let first_scheme = http_scheme_prefix(tokens[0])?;
+    if tokens[1..]
+        .iter()
+        .any(|token| http_scheme_prefix(token) != Some(first_scheme))
+    {
+        return None;
+    }
+
+    let uses_ellipses = rustfs_utils::string::has_ellipses(&tokens);
+    if uses_ellipses {
+        if tokens.iter().any(|token| !rustfs_utils::string::has_ellipses(&[*token])) {
+            return None;
+        }
+        let mut patterns = Vec::with_capacity(tokens.len());
+        let mut total_expanded = 0usize;
+        for token in &tokens {
+            let arg_pattern = rustfs_utils::string::find_ellipses_patterns(token).ok()?;
+            let count = arg_pattern
+                .as_ref()
+                .iter()
+                .try_fold(1usize, |acc, pat| acc.checked_mul(pat.len()))?;
+            total_expanded = total_expanded.checked_add(count)?;
+            if total_expanded == 0 || total_expanded > MAX_SCHEME_IDENTITY_EXPANDED_ENDPOINTS {
+                return None;
+            }
+            patterns.push(arg_pattern);
+        }
+        let mut expanded = Vec::with_capacity(total_expanded);
+        for arg_pattern in &patterns {
+            for parts in arg_pattern.expand() {
+                expanded.push(parts.join(""));
+            }
+        }
+        Some(expanded)
+    } else {
+        if tokens.len() > MAX_SCHEME_IDENTITY_EXPANDED_ENDPOINTS {
+            return None;
+        }
+        Some(tokens.into_iter().map(str::to_owned).collect())
+    }
+}
+
+/// Returns `true` when two pool `cmd_line` specifications use the same syntax
+/// style (ellipsis vs. explicit URL list) and expand to the exact same ordered
+/// sequence of `(host, explicit_port, normalized_path)` HTTP(S) endpoints,
+/// differing only in `http` vs. `https` scheme (or domain ASCII casing).
+pub fn pool_cmd_lines_match_modulo_http_scheme(left_cmd: &str, right_cmd: &str) -> bool {
+    let left_tokens: Vec<&str> = left_cmd.split(' ').collect();
+    let right_tokens: Vec<&str> = right_cmd.split(' ').collect();
+    if left_tokens.len() != right_tokens.len()
+        || rustfs_utils::string::has_ellipses(&left_tokens) != rustfs_utils::string::has_ellipses(&right_tokens)
+    {
+        return false;
+    }
+    let (Some(left_expanded), Some(right_expanded)) = (
+        expand_http_pool_cmd_line_endpoints(left_cmd),
+        expand_http_pool_cmd_line_endpoints(right_cmd),
+    ) else {
+        return false;
+    };
+    !left_expanded.is_empty()
+        && left_expanded.len() == right_expanded.len()
+        && left_expanded
+            .iter()
+            .zip(&right_expanded)
+            .all(|(left, right)| url_endpoints_match_modulo_http_scheme(left, right))
+}
+
+/// Returns the alternate HTTP/HTTPS `cmd_line` (swapping `http://` <-> `https://`
+/// on every token) when `cmd_line` consists of uniform HTTP(S) URL tokens.
+pub fn alternate_http_scheme_pool_cmd_line(cmd_line: &str) -> Option<String> {
+    if cmd_line.is_empty()
+        || cmd_line.trim() != cmd_line
+        || cmd_line.contains('\\')
+        || cmd_line.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = cmd_line.split(' ').collect();
+    if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
+        return None;
+    }
+    let first_scheme = http_scheme_prefix(tokens[0])?;
+    let mut swapped = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if http_scheme_prefix(token) != Some(first_scheme) {
+            return None;
+        }
+        if first_scheme == "http" {
+            swapped.push(format!("https://{}", &token[7..]));
+        } else {
+            swapped.push(format!("http://{}", &token[8..]));
+        }
+    }
+    Some(swapped.join(" "))
+}
+
 fn is_url_topology_with_non_literal_hosts(disks_layout: &DisksLayout) -> Result<bool> {
     let mut endpoints = disks_layout
         .pools
@@ -3750,5 +3890,60 @@ mod test {
             assert!(ret.is_ok(), "expected MINIO_CI alias to bypass disk validation, got {ret:?}");
         })
         .await;
+    }
+
+    #[test]
+    fn pool_cmd_lines_match_modulo_http_scheme_preserves_host_port_path_and_order_invariants() {
+        assert!(super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}",
+            "https://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}",
+        ));
+        assert!(super::pool_cmd_lines_match_modulo_http_scheme(
+            "https://P0-N{1...4}.RUSTFS.COM.CN:9000/data/rustfs{1...4}",
+            "http://p0-n{1...4}.rustfs.com.cn:9000/data/rustfs{1...4}",
+        ));
+        assert!(super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://node{1...4}.rustfs.com.cn/data{1...4}",
+            "https://node{1...4}.rustfs.com.cn/data{1...4}",
+        ));
+        assert!(super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://127.0.0.1:9000/d1 http://127.0.0.1:9000/d2",
+            "https://127.0.0.1:9000/d1 https://127.0.0.1:9000/d2",
+        ));
+
+        // Reject port, host, path, order, drive-count, and style mutations.
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://node{1...4}.rustfs.com.cn:80/data{1...4}",
+            "https://node{1...4}.rustfs.com.cn/data{1...4}",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://node{1...4}.rustfs.com.cn:9000/data{1...4}",
+            "https://node{1...4}.rustfs.com.cn:9443/data{1...4}",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://node{1...4}.rustfs.com.cn:9000/data{1...4}",
+            "https://other{1...4}.rustfs.com.cn:9000/data{1...4}",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://node{1...4}.rustfs.com.cn:9000/data{1...4}",
+            "https://node{1...4}.rustfs.com.cn:9000/other{1...4}",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://127.0.0.1:9000/d1 http://127.0.0.1:9000/d2",
+            "https://127.0.0.1:9000/d2 https://127.0.0.1:9000/d1",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme(
+            "http://127.0.0.1:9000/d1 http://127.0.0.1:9000/d2",
+            "https://127.0.0.1:9000/d{1...2}",
+        ));
+        assert!(!super::pool_cmd_lines_match_modulo_http_scheme("/data{1...4}", "/data{1...4}"));
+        assert_eq!(
+            super::alternate_http_scheme_pool_cmd_line("http://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}").as_deref(),
+            Some("https://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}"),
+        );
+        assert_eq!(
+            super::alternate_http_scheme_pool_cmd_line("https://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}").as_deref(),
+            Some("http://p0-n{1...3}.rustfs.com.cn:9000/data{1...2}"),
+        );
     }
 }

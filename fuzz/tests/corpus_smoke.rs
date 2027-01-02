@@ -1194,3 +1194,13 @@ fn smoke_fuzz_post_policy_lifetime_issue_10856() {
     rustfs_fuzz::fuzz_post_policy_lifetime(&[0u8; 16]);
     rustfs_fuzz::fuzz_post_policy_lifetime(&[0xFFu8; 16]);
 }
+
+#[test]
+fn smoke_fuzz_pool_endpoint_scheme_identity() {
+    for (_, input) in committed_corpus("fuzz_pool_endpoint_scheme_identity") {
+        rustfs_fuzz::fuzz_pool_endpoint_scheme_identity(&input);
+    }
+    for input in synthetic_corpus(0x7155_C0DE_CAFE, 192) {
+        rustfs_fuzz::fuzz_pool_endpoint_scheme_identity(&input);
+    }
+}

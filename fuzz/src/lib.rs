@@ -138,6 +138,10 @@ pub use s3_express::{
     fuzz_express_append_meta, fuzz_express_binding, fuzz_express_listing, fuzz_express_rename_journal, fuzz_express_session,
 };
 #[cfg(feature = "core")]
+mod pool_endpoint_scheme_identity;
+#[cfg(feature = "core")]
+pub use pool_endpoint_scheme_identity::fuzz_pool_endpoint_scheme_identity;
+#[cfg(feature = "core")]
 pub use s3_headers_governance::fuzz_s3_headers_tagging_and_governance;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
