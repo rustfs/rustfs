@@ -8,10 +8,11 @@
 use super::{
     AdminAction, AdminRequest, AdminResponse, ApiError, BucketOperations, BucketOptions, Operation, Params, PeerInfo, S3Error,
     S3Result, SITE_REPL_RESYNC_CANCEL, SITE_REPL_RESYNC_START, SRResyncOpStatus, SiteReplicationLifecycleGuard,
-    SiteReplicationState, app_context_from_envelope, cancel_site_bucket_resync, current_deployment_id,
-    current_replication_pool_handle, load_site_replication_state, observe_site_resync_bucket, owned_json_response,
+    SiteReplicationState, app_context_from_envelope, cancel_recorded_site_bucket_resync, current_deployment_id,
+    current_replication_pool_handle, load_site_replication_state, observe_open_site_resync_bucket, owned_json_response,
     persist_site_resync_status, read_site_resync_status, recorded_site_resync_status, reject_site_replicator_on_public_admin,
-    site_bucket_resync_manifest_entry, site_resync_is_active, start_site_bucket_resync, summarize_peer_error_detail,
+    settle_site_bucket_resync_cancel, settle_site_bucket_resync_start, site_bucket_resync_manifest_entry,
+    site_bucket_resync_preceded, site_resync_is_active, start_site_bucket_resync, summarize_peer_error_detail,
     summarize_site_resync_progress, summarize_site_resync_status, update_site_replication_state,
     validate_site_replication_admin_request, with_config_object_write_lock,
 };
@@ -237,9 +238,8 @@ async fn cancel(store: &Arc<ECStore>, state: &SiteReplicationState, local: &str,
     let (peer, mut status) = recorded_site_resync_status(state.clone(), local, run)?;
     let previous = snapshot(state, local, &peer)?;
     let pool = current_replication_pool_handle().ok_or_else(unavailable)?;
-    // Unlike GET, cancellation cannot proceed on a recorded snapshot when
-    // a target has since been claimed by a different bucket resync.
     let mut changed = false;
+    let created = status.created_at;
     for bucket in &mut status.buckets {
         if !matches!(bucket.status.as_str(), "pending" | "running" | "started" | "conflict") {
             continue;
@@ -248,15 +248,19 @@ async fn cancel(store: &Arc<ECStore>, state: &SiteReplicationState, local: &str,
             .get_bucket_resync_status(&bucket.bucket)
             .await
             .map_err(|_| unavailable())?;
+        if observe_open_site_resync_bucket(bucket, run, created, &live) {
+            status.updated_at = status.updated_at.max(bucket.updated_at);
+            changed = true;
+            continue;
+        }
+        // Unlike GET, cancellation cannot proceed on a recorded snapshot while
+        // a different bucket resync works on a target and is not known to have
+        // come later. An open bucket passes once that resync has ended.
         if live.targets_map.get(&bucket.target_arn).is_some_and(|target| {
-            (!target.resync_id.is_empty() && target.resync_id != run)
+            (!target.resync_id.is_empty() && target.resync_id != run && !site_bucket_resync_preceded(target, created))
                 || (!target.bucket.is_empty() && target.bucket != bucket.bucket)
         }) {
             return Err(etag_mismatch());
-        }
-        if observe_site_resync_bucket(bucket, run, &live) {
-            status.updated_at = status.updated_at.max(bucket.updated_at);
-            changed = true;
         }
     }
     if changed {
@@ -291,26 +295,27 @@ impl Plan {
             if guard.is_lock_lost() {
                 return Err(unavailable());
             }
-            let mut result = if cancel {
-                cancel_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await
+            let result = if cancel {
+                let canceled = cancel_recorded_site_bucket_resync(previous, &self.status.resync_id, self.status.generation).await;
+                // No later request of this API finishes the cancel, so a run that is left at work would go on to its end.
+                settle_site_bucket_resync_cancel(canceled, &self.status.resync_id).await
             } else {
-                start_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await
+                let started = start_site_bucket_resync(&previous.bucket, &previous.target_arn, &self.status.resync_id).await;
+                // No later request of this API starts a bucket, so one that is left waiting would keep the run open.
+                let mut result = settle_site_bucket_resync_start(started, &self.status.resync_id).await;
+                if result.status == "conflict" {
+                    // Another run has the target. This one was not admitted, and nothing here notices the end of the other.
+                    result.status = "failed".to_owned();
+                }
+                result.created_at = previous.created_at;
+                result.started_at = Some(OffsetDateTime::now_utc());
+                result.updated_at = result.started_at;
+                result.generation = self.status.generation;
+                result.err_detail = summarize_peer_error_detail(&result.err_detail);
+                result
             };
-            let now = OffsetDateTime::now_utc();
-            result.created_at = previous.created_at;
-            result.started_at = if cancel { previous.started_at } else { Some(now) };
-            result.updated_at = Some(now);
-            if cancel {
-                result.completed_at = Some(now);
-                result.replicated_objects = previous.replicated_objects;
-                result.replicated_bytes = previous.replicated_bytes;
-                result.failed_objects = previous.failed_objects;
-                result.failed_bytes = previous.failed_bytes;
-            }
-            result.generation = self.status.generation;
-            result.err_detail = summarize_peer_error_detail(&result.err_detail);
             self.status.buckets[index] = result;
-            summarize_site_resync_status(&mut self.status, now);
+            summarize_site_resync_status(&mut self.status, OffsetDateTime::now_utc());
             persist_site_resync_status(&self.peer, &self.status).await?;
         }
         Ok(())

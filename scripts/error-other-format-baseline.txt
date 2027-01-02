@@ -10,7 +10,7 @@
 2|crates/ecstore/src/bucket/lifecycle/metadata_boundary.rs
 4|crates/ecstore/src/bucket/lifecycle/tier_delete_journal.rs
 1|crates/ecstore/src/bucket/lifecycle/transition_transaction.rs
-26|crates/ecstore/src/bucket/metadata.rs
+25|crates/ecstore/src/bucket/metadata.rs
 22|crates/ecstore/src/bucket/metadata_sys.rs
 3|crates/ecstore/src/bucket/msgp_decode.rs
 1|crates/ecstore/src/bucket/object_lock/objectlock_sys.rs
