@@ -9,6 +9,7 @@ use super::{
     module_disabled_block_reason, plugin_instance_domain_context,
 };
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::pagination_v5::FilteredPageQuery as Query;
 use crate::admin::handlers::{
     admin_v5::single_node_deployment,
     bucket_settings_v5::authenticate_settings_request,
@@ -31,7 +32,7 @@ use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_targets::{TargetDomain, arn::TargetID, builtin_extension_schemas, builtin_target_extension_schemas};
 use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -44,14 +45,6 @@ pub(in crate::admin::handlers) struct GetPluginInstanceV5Handler;
 
 fn invalid() -> S3Error {
     s3_error!(InvalidArgument, "invalid plugin directory selector")
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
 }
 
 #[derive(Serialize)]

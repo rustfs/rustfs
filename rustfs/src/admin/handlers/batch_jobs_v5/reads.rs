@@ -6,20 +6,13 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::list_operation_ids;
+pub(super) use crate::admin::handlers::pagination_v5::FilteredPageQuery as ListQuery;
 use crate::admin::handlers::pagination_v5::{PageScope, page_size};
 use replication::{BucketReplicationResyncStatus, ResyncStatusType, TargetReplicationResyncStatus};
 
 pub(in crate::admin::handlers) struct GetBatchJobV5Handler;
 pub(in crate::admin::handlers) struct GetBatchJobStatusV5Handler;
 pub(in crate::admin::handlers) struct ListBatchJobsV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ListQuery {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cursor {

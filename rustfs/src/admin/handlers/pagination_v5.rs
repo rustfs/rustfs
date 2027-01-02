@@ -15,7 +15,7 @@ use rand::RngExt;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::crypto::{HmacSha256, Mac};
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -23,6 +23,22 @@ use zeroize::Zeroizing;
 
 const MAX_TOKEN_LEN: usize = 16 * 1024;
 const NONCE_LEN: usize = 12;
+
+// Keep the wire shapes separate. Unfiltered lists must reject a supplied filter.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PageQuery {
+    pub(super) page_size: Option<String>,
+    pub(super) page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct FilteredPageQuery {
+    pub(super) filter: Option<String>,
+    pub(super) page_size: Option<String>,
+    pub(super) page_token: Option<String>,
+}
 
 pub(super) fn valid_escapes(raw: &str) -> bool {
     raw.split('%').skip(1).all(|part| {

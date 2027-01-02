@@ -14,7 +14,9 @@ use crate::admin::handlers::operation_claims_v5::{
     OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, list_replication_operation_ids,
     read_replication_operation, replication_operation_resource,
 };
-use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use crate::admin::handlers::pagination_v5::{
+    FilteredPageQuery as ResultsQuery, PageScope, invalid_page_token, page_size, parse_query,
+};
 use crate::admin::handlers::{
     artifact_v5::{diagnostic_report_v5 as diagnostics, profile_v5 as profiles},
     bucket_meta_v5 as imports,
@@ -248,14 +250,6 @@ struct ResultsCursor {
     issued_at: OffsetDateTime,
     #[serde(default)]
     upper: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResultsQuery {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
 }
 
 fn filter_state(expression: &str) -> S3Result<String> {

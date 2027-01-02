@@ -8,7 +8,7 @@ use super::bucket_settings_v5::{
     authenticate_settings_request, iam_access, present_value, settings_etag_mismatch, valid_settings_etag, without_nulls,
 };
 use super::mutation_receipt_v5::{Admission, Request};
-use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
+use super::pagination_v5::{DirectoryPage, FilteredPageQuery as ListQuery, parse_query, valid_id};
 use super::replication::remove_remote_target;
 use super::system::ReplicationCapabilities;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
@@ -62,14 +62,6 @@ const READ_RULES: S3Action = S3Action::GetReplicationConfigurationAction;
 const WRITE_RULES: S3Action = S3Action::PutReplicationConfigurationAction;
 const LIST_METHOD: &str = "ListReplicationTargets";
 const REMOVE_METHOD: &str = "RemoveBucketReplicationRule";
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ListQuery {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

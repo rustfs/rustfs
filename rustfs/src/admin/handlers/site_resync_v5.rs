@@ -4,7 +4,7 @@
 //! Read a named run without invoking the legacy recovery path. The write
 //! handlers use this same manifest, revision and pagination contract.
 
-use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query, valid_id};
+use super::pagination_v5::{PageQuery as Query, PageScope, invalid_page_token, page_size, parse_query, valid_id};
 use super::site_replication::read_site_resync_status;
 pub(super) use super::site_replication::resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
@@ -18,7 +18,6 @@ use matchit::Params;
 use rustfs_madmin::{ResyncBucketStatus, SRResyncOpStatus};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -26,13 +25,6 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub(super) struct GetSiteResyncV5Handler;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
 
 pub(super) fn resource_id(raw: &str) -> S3Result<&str> {
     if !valid_id(raw)

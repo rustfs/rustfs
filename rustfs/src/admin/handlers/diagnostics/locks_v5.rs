@@ -8,7 +8,7 @@ use super::super::cluster_v5::{authenticate, authorize_with_credentials, authori
 use super::super::mutation_receipt_v5::{Admission, Request};
 use super::super::mutation_v5::present_request_id;
 use super::super::operation_claims_v5::credential_digest;
-use super::super::pagination_v5::{DirectoryPage, parse_query};
+use super::super::pagination_v5::{DirectoryPage, FilteredPageQuery as Query, parse_query};
 use super::super::recovery_identity;
 use crate::admin::auth::AdminResourceScope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -59,14 +59,6 @@ async fn active(req: &AdminRequest, app: &Arc<AppContext>, method: &'static str)
     }
     recovery_identity::require_active(req, app)?;
     local_manager(&store).ok_or_else(|| s3_error!(ServiceUnavailable))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    filter: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
