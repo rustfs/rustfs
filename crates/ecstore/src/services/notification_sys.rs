@@ -2172,123 +2172,57 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                 .topology_conflict;
             if topology_conflict {
                 revoke_all_fleet_capability_proofs();
-            } else if let Some(err) = publish_fleet_capability_probe_result(
-                remote_version_state_fleet_proof_slot(),
-                topology_fingerprint,
-                result,
-                Instant::now(),
-            ) {
-                debug!(error = %err, "remote version state fleet capability probe failed closed");
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    cross_pool_fence_fleet_proof_slot(),
+            } else {
+                if let Some(err) = publish_fleet_capability_probe_result(
+                    remote_version_state_fleet_proof_slot(),
                     topology_fingerprint,
-                    fence_result,
+                    result,
                     Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "cross_pool_fence",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
-                );
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    ilm_recovery_export_fleet_proof_slot(),
-                    topology_fingerprint,
-                    recovery_export_result,
-                    Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "ilm_recovery_export_v1",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
-                );
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    transition_transaction_compaction_fleet_proof_slot(),
-                    topology_fingerprint,
+                ) {
+                    debug!(error = %err, "remote version state fleet capability probe failed closed");
+                }
+
+                // Keep a separate tracing callsite and file log budget for each capability.
+                macro_rules! publish_capability {
+                    ($slot:ident, $result:ident, $capability:literal) => {
+                        if let Some(err) = publish_fleet_capability_probe_result(
+                            $slot(),
+                            topology_fingerprint,
+                            $result,
+                            Instant::now(),
+                        ) {
+                            debug!(
+                                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                                capability = $capability,
+                                state = "failed_closed",
+                                error = %err,
+                                "notification capability probe"
+                            );
+                        }
+                    };
+                }
+
+                publish_capability!(cross_pool_fence_fleet_proof_slot, fence_result, "cross_pool_fence");
+                publish_capability!(ilm_recovery_export_fleet_proof_slot, recovery_export_result, "ilm_recovery_export_v1");
+                publish_capability!(
+                    transition_transaction_compaction_fleet_proof_slot,
                     transition_transaction_compaction_result,
-                    Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "transition_transaction_compaction_v1",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
+                    "transition_transaction_compaction_v1"
                 );
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    tier_delete_journal_fleet_proof_slot(),
-                    topology_fingerprint,
-                    journal_result,
-                    Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "tier_delete_journal_v6_policy",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
-                );
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    decommission_target_fence_fleet_proof_slot(),
-                    topology_fingerprint,
+                publish_capability!(tier_delete_journal_fleet_proof_slot, journal_result, "tier_delete_journal_v6_policy");
+                publish_capability!(
+                    decommission_target_fence_fleet_proof_slot,
                     decommission_target_fence_result,
-                    Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "decommission_target_fence_v2",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
+                    "decommission_target_fence_v2"
                 );
-            }
-            if !topology_conflict
-                && let Some(err) = publish_fleet_capability_probe_result(
-                    legacy_transition_state_reconcile_fleet_proof_slot(),
-                    topology_fingerprint,
+                publish_capability!(
+                    legacy_transition_state_reconcile_fleet_proof_slot,
                     reconcile_result,
-                    Instant::now(),
-                )
-            {
-                debug!(
-                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                    capability = "legacy_transition_state_reconcile_v1",
-                    state = "failed_closed",
-                    error = %err,
-                    "notification capability probe"
+                    "legacy_transition_state_reconcile_v1"
                 );
-            }
-            if !topology_conflict {
+
                 let _ = publish_fleet_capability_probe_result(
                     sharded_quota_fleet_proof_slot(),
                     topology_fingerprint,
