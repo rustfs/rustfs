@@ -210,63 +210,131 @@ impl NotifyInterface for NotifyHandle {
     }
 }
 
-/// Default notification system handle adapter.
-#[derive(Default)]
-pub struct NotificationSystemHandle;
+// A stateless handle reads its runtime source on every call. Each factory still returns a fresh Arc.
+macro_rules! runtime_handles {
+    ($(
+        $(#[$doc:meta])*
+        $name:ident: $interface:ident {
+            $(#[$factory_doc:meta])*
+            factory: $visibility:vis $factory:ident;
+            $getter:ident => $source:ident() -> $output:ty;
+        }
+    )+) => {
+        $(
+            $(#[$doc])*
+            #[derive(Default)]
+            pub struct $name;
 
-impl NotificationSystemInterface for NotificationSystemHandle {
-    fn handle(&self) -> Option<Arc<NotificationSys>> {
-        runtime_sources::notification_system()
-    }
+            impl $interface for $name {
+                fn $getter(&self) -> $output {
+                    runtime_sources::$source()
+                }
+            }
+
+            $(#[$factory_doc])*
+            $visibility fn $factory() -> Arc<dyn $interface> {
+                Arc::new($name)
+            }
+        )+
+    };
 }
 
-/// Default bucket metadata interface adapter.
-#[derive(Default)]
-pub struct BucketMetadataHandle;
-
-impl BucketMetadataInterface for BucketMetadataHandle {
-    fn handle(&self) -> Option<Arc<RwLock<BucketMetadataSys>>> {
-        runtime_sources::bucket_metadata()
+runtime_handles! {
+    /// Default notification system handle adapter.
+    NotificationSystemHandle: NotificationSystemInterface {
+        factory: pub default_notification_system_interface;
+        handle => notification_system() -> Option<Arc<NotificationSys>>;
     }
-}
 
-/// Default bucket monitor interface adapter.
-#[derive(Default)]
-pub struct BucketMonitorHandle;
-
-impl BucketMonitorInterface for BucketMonitorHandle {
-    fn handle(&self) -> Option<Arc<BucketBandwidthMonitor>> {
-        runtime_sources::bucket_monitor()
+    /// Default bucket metadata interface adapter.
+    BucketMetadataHandle: BucketMetadataInterface {
+        factory: pub default_bucket_metadata_interface;
+        handle => bucket_metadata() -> Option<Arc<RwLock<BucketMetadataSys>>>;
     }
-}
 
-/// Default replication pool interface adapter.
-#[derive(Default)]
-pub struct ReplicationPoolHandle;
-
-impl ReplicationPoolInterface for ReplicationPoolHandle {
-    fn handle(&self) -> Option<Arc<DynReplicationPool>> {
-        runtime_sources::replication_pool()
+    /// Default bucket monitor interface adapter.
+    BucketMonitorHandle: BucketMonitorInterface {
+        factory: pub default_bucket_monitor_interface;
+        handle => bucket_monitor() -> Option<Arc<BucketBandwidthMonitor>>;
     }
-}
 
-/// Default replication statistics interface adapter.
-#[derive(Default)]
-pub struct ReplicationStatsHandle;
-
-impl ReplicationStatsInterface for ReplicationStatsHandle {
-    fn handle(&self) -> Option<Arc<ReplicationStats>> {
-        runtime_sources::replication_stats()
+    /// Default replication pool interface adapter.
+    ReplicationPoolHandle: ReplicationPoolInterface {
+        factory: pub(crate) default_replication_pool_interface;
+        handle => replication_pool() -> Option<Arc<DynReplicationPool>>;
     }
-}
 
-/// Default boot time interface adapter.
-#[derive(Default)]
-pub struct BootTimeHandle;
+    /// Default replication statistics interface adapter.
+    ReplicationStatsHandle: ReplicationStatsInterface {
+        factory: pub(crate) default_replication_stats_interface;
+        handle => replication_stats() -> Option<Arc<ReplicationStats>>;
+    }
 
-impl BootTimeInterface for BootTimeHandle {
-    fn get(&self) -> Option<SystemTime> {
-        runtime_sources::boot_time()
+    /// Default boot time interface adapter.
+    BootTimeHandle: BootTimeInterface {
+        factory: pub default_boot_time_interface;
+        get => boot_time() -> Option<SystemTime>;
+    }
+
+    /// Default endpoints interface adapter.
+    EndpointsHandle: EndpointsInterface {
+        factory: pub default_endpoints_interface;
+        handle => endpoints() -> Option<EndpointServerPools>;
+    }
+
+    /// Default deployment identity interface adapter.
+    DeploymentIdHandle: DeploymentIdInterface {
+        factory: pub default_deployment_id_interface;
+        get => deployment_id() -> Option<String>;
+    }
+
+    /// Default runtime port interface adapter.
+    RuntimePortHandle: RuntimePortInterface {
+        factory: pub default_runtime_port_interface;
+        get => runtime_port() -> u16;
+    }
+
+    /// Default lock client interface adapter.
+    LockClientHandle: LockClientInterface {
+        factory: pub default_lock_client_interface;
+        handle => lock_client() -> Option<Arc<dyn LockClient>>;
+    }
+
+    /// Default performance metrics interface adapter.
+    PerformanceMetricsHandle: PerformanceMetricsInterface {
+        factory: pub default_performance_metrics_interface;
+        handle => performance_metrics() -> Arc<PerformanceMetrics>;
+    }
+
+    /// Default internode metrics interface adapter.
+    InternodeMetricsHandle: InternodeMetricsInterface {
+        factory: pub default_internode_metrics_interface;
+        handle => internode_metrics() -> Arc<InternodeMetrics>;
+    }
+
+    /// Ambient region adapter for callers without an explicit application context.
+    RegionHandle: RegionInterface {
+        /// Resolve the process-default region for ambient callers.
+        factory: pub default_region_interface;
+        get => region() -> Option<rustfs_s3_types::Region>;
+    }
+
+    /// Default tier config interface adapter.
+    TierConfigHandle: TierConfigInterface {
+        factory: pub default_tier_config_interface;
+        handle => tier_config() -> Arc<RwLock<TierConfigMgr>>;
+    }
+
+    /// Default lifecycle expiry state interface adapter.
+    ExpiryStateHandle: ExpiryStateInterface {
+        factory: pub default_expiry_state_interface;
+        handle => expiry_state() -> Arc<RwLock<ExpiryState>>;
+    }
+
+    /// Default buffer profile config interface adapter.
+    BufferConfigHandle: BufferConfigInterface {
+        factory: pub default_buffer_config_interface;
+        get => buffer_config() -> RustFSBufferConfig;
     }
 }
 
@@ -281,46 +349,6 @@ impl ScannerMetricsInterface for ScannerMetricsHandle {
     }
 }
 
-/// Default endpoints interface adapter.
-#[derive(Default)]
-pub struct EndpointsHandle;
-
-impl EndpointsInterface for EndpointsHandle {
-    fn handle(&self) -> Option<EndpointServerPools> {
-        runtime_sources::endpoints()
-    }
-}
-
-/// Default deployment identity interface adapter.
-#[derive(Default)]
-pub struct DeploymentIdHandle;
-
-impl DeploymentIdInterface for DeploymentIdHandle {
-    fn get(&self) -> Option<String> {
-        runtime_sources::deployment_id()
-    }
-}
-
-/// Default runtime port interface adapter.
-#[derive(Default)]
-pub struct RuntimePortHandle;
-
-impl RuntimePortInterface for RuntimePortHandle {
-    fn get(&self) -> u16 {
-        runtime_sources::runtime_port()
-    }
-}
-
-/// Default lock client interface adapter.
-#[derive(Default)]
-pub struct LockClientHandle;
-
-impl LockClientInterface for LockClientHandle {
-    fn handle(&self) -> Option<Arc<dyn LockClient>> {
-        runtime_sources::lock_client()
-    }
-}
-
 /// Default lock clients interface adapter.
 #[derive(Default)]
 pub struct LockClientsHandle;
@@ -332,26 +360,6 @@ impl LockClientsInterface for LockClientsHandle {
 
     fn snapshot(&self) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
         runtime_sources::lock_clients()
-    }
-}
-
-/// Default performance metrics interface adapter.
-#[derive(Default)]
-pub struct PerformanceMetricsHandle;
-
-impl PerformanceMetricsInterface for PerformanceMetricsHandle {
-    fn handle(&self) -> Arc<PerformanceMetrics> {
-        runtime_sources::performance_metrics()
-    }
-}
-
-/// Default internode metrics interface adapter.
-#[derive(Default)]
-pub struct InternodeMetricsHandle;
-
-impl InternodeMetricsInterface for InternodeMetricsHandle {
-    fn handle(&self) -> Arc<InternodeMetrics> {
-        runtime_sources::internode_metrics()
     }
 }
 
@@ -428,36 +436,6 @@ impl RegionInterface for ECStore {
     }
 }
 
-/// Ambient region adapter for callers without an explicit application context.
-#[derive(Default)]
-pub struct RegionHandle;
-
-impl RegionInterface for RegionHandle {
-    fn get(&self) -> Option<rustfs_s3_types::Region> {
-        runtime_sources::region()
-    }
-}
-
-/// Default tier config interface adapter.
-#[derive(Default)]
-pub struct TierConfigHandle;
-
-impl TierConfigInterface for TierConfigHandle {
-    fn handle(&self) -> Arc<RwLock<TierConfigMgr>> {
-        runtime_sources::tier_config()
-    }
-}
-
-/// Default lifecycle expiry state interface adapter.
-#[derive(Default)]
-pub struct ExpiryStateHandle;
-
-impl ExpiryStateInterface for ExpiryStateHandle {
-    fn handle(&self) -> Arc<RwLock<ExpiryState>> {
-        runtime_sources::expiry_state()
-    }
-}
-
 /// Default lifecycle transition state interface adapter.
 #[derive(Default)]
 pub struct TransitionStateHandle;
@@ -512,26 +490,12 @@ impl StorageClassInterface for StorageClassHandle {
     }
 }
 
-/// Default buffer profile config interface adapter.
-#[derive(Default)]
-pub struct BufferConfigHandle;
-
-impl BufferConfigInterface for BufferConfigHandle {
-    fn get(&self) -> RustFSBufferConfig {
-        runtime_sources::buffer_config()
-    }
-}
-
 pub fn default_notify_interface() -> Arc<dyn NotifyInterface> {
     Arc::new(NotifyHandle)
 }
 
 pub(crate) fn default_object_data_cache_handle() -> Arc<crate::app::object_data_cache::ObjectDataCacheAdapter> {
     crate::app::object_data_cache::ObjectDataCacheAdapter::disabled_arc()
-}
-
-pub fn default_notification_system_interface() -> Arc<dyn NotificationSystemInterface> {
-    Arc::new(NotificationSystemHandle)
 }
 
 pub fn default_kms_runtime_interface() -> Arc<dyn KmsRuntimeInterface> {
@@ -544,56 +508,12 @@ pub fn default_outbound_tls_runtime_interface() -> Arc<dyn OutboundTlsRuntimeInt
     Arc::new(OutboundTlsRuntimeHandle)
 }
 
-pub fn default_bucket_metadata_interface() -> Arc<dyn BucketMetadataInterface> {
-    Arc::new(BucketMetadataHandle)
-}
-
-pub fn default_bucket_monitor_interface() -> Arc<dyn BucketMonitorInterface> {
-    Arc::new(BucketMonitorHandle)
-}
-
-pub(crate) fn default_replication_pool_interface() -> Arc<dyn ReplicationPoolInterface> {
-    Arc::new(ReplicationPoolHandle)
-}
-
-pub(crate) fn default_replication_stats_interface() -> Arc<dyn ReplicationStatsInterface> {
-    Arc::new(ReplicationStatsHandle)
-}
-
-pub fn default_boot_time_interface() -> Arc<dyn BootTimeInterface> {
-    Arc::new(BootTimeHandle)
-}
-
 pub fn default_scanner_metrics_interface() -> Arc<dyn ScannerMetricsInterface> {
     Arc::new(ScannerMetricsHandle)
 }
 
-pub fn default_endpoints_interface() -> Arc<dyn EndpointsInterface> {
-    Arc::new(EndpointsHandle)
-}
-
-pub fn default_deployment_id_interface() -> Arc<dyn DeploymentIdInterface> {
-    Arc::new(DeploymentIdHandle)
-}
-
-pub fn default_runtime_port_interface() -> Arc<dyn RuntimePortInterface> {
-    Arc::new(RuntimePortHandle)
-}
-
-pub fn default_lock_client_interface() -> Arc<dyn LockClientInterface> {
-    Arc::new(LockClientHandle)
-}
-
 pub fn default_lock_clients_interface() -> Arc<dyn LockClientsInterface> {
     Arc::new(LockClientsHandle)
-}
-
-pub fn default_performance_metrics_interface() -> Arc<dyn PerformanceMetricsInterface> {
-    Arc::new(PerformanceMetricsHandle)
-}
-
-pub fn default_internode_metrics_interface() -> Arc<dyn InternodeMetricsInterface> {
-    Arc::new(InternodeMetricsHandle)
 }
 
 pub fn default_s3select_db_interface() -> Arc<dyn S3SelectDbInterface> {
@@ -633,19 +553,6 @@ pub fn federated_identity_runtime_interface(
     Arc::new(FederatedIdentityHandle::with_runtime(runtime))
 }
 
-/// Resolve the process-default region for ambient callers.
-pub fn default_region_interface() -> Arc<dyn RegionInterface> {
-    Arc::new(RegionHandle)
-}
-
-pub fn default_tier_config_interface() -> Arc<dyn TierConfigInterface> {
-    Arc::new(TierConfigHandle)
-}
-
-pub fn default_expiry_state_interface() -> Arc<dyn ExpiryStateInterface> {
-    Arc::new(ExpiryStateHandle)
-}
-
 pub fn default_transition_state_interface() -> Arc<dyn TransitionStateInterface> {
     Arc::new(TransitionStateHandle)
 }
@@ -656,10 +563,6 @@ pub fn default_server_config_interface() -> Arc<dyn ServerConfigInterface> {
 
 pub fn default_storage_class_interface() -> Arc<dyn StorageClassInterface> {
     Arc::new(StorageClassHandle)
-}
-
-pub fn default_buffer_config_interface() -> Arc<dyn BufferConfigInterface> {
-    Arc::new(BufferConfigHandle)
 }
 
 #[cfg(test)]
