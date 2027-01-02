@@ -168,7 +168,7 @@ pub const ENV_HTTP1_HEADER_READ_TIMEOUT: &str = "RUSTFS_HTTP1_HEADER_READ_TIMEOU
 pub const DEFAULT_HTTP1_HEADER_READ_TIMEOUT: u64 = 75;
 
 /// Environment variable for HTTP/1.1 max buffer size (bytes)
-/// Default: 65536 (64 KB)
+/// Default: 65536 (64 KB). Values below 8192 are raised to 8192 (hyper's minimum HTTP/1 buffer).
 pub const ENV_HTTP1_MAX_BUF_SIZE: &str = "RUSTFS_HTTP1_MAX_BUF_SIZE";
 pub const DEFAULT_HTTP1_MAX_BUF_SIZE: usize = 64 * 1024; // 64 KB
 

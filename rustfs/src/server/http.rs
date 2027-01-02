@@ -203,6 +203,9 @@ type TcpInternodeService = tower::util::BoxCloneService<HttpRequest<Incoming>, R
 use tracing::{Instrument as _, Span, debug, error, info, trace, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+/// hyper panics when a connection is created with an HTTP/1 max buffer size
+/// below its 8 KiB minimum, which would abort the spawned listener task.
+const MIN_HTTP1_MAX_BUF_SIZE: usize = 8 * 1024;
 const LABEL_HTTP_METHOD: &str = "method";
 const LABEL_HTTP_STATUS_CLASS: &str = "status_class";
 const METRIC_HTTP_SERVER_REQUESTS_TOTAL: &str = "rustfs_http_server_requests_total";
@@ -3071,8 +3074,7 @@ async fn start_http_server_inner(
             rustfs_config::ENV_HTTP1_HEADER_READ_TIMEOUT,
             rustfs_config::DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
         );
-        let http1_max_buf_size =
-            rustfs_utils::get_env_usize(rustfs_config::ENV_HTTP1_MAX_BUF_SIZE, rustfs_config::DEFAULT_HTTP1_MAX_BUF_SIZE);
+        let http1_max_buf_size = configured_http1_max_buf_size();
 
         info!(
             event = EVENT_HTTP_TRANSPORT_PARAMETERS,
@@ -3427,6 +3429,11 @@ struct Http2TransportParams {
     keep_alive_timeout_secs: u64,
 }
 
+fn configured_http1_max_buf_size() -> usize {
+    rustfs_utils::get_env_usize(rustfs_config::ENV_HTTP1_MAX_BUF_SIZE, rustfs_config::DEFAULT_HTTP1_MAX_BUF_SIZE)
+        .max(MIN_HTTP1_MAX_BUF_SIZE)
+}
+
 fn build_http_conn_builder<E>(
     executor: E,
     http1_header_read_timeout: u64,
@@ -3442,7 +3449,7 @@ fn build_http_conn_builder<E>(
         .timer(TokioTimer::new())
         .keep_alive(true)
         .header_read_timeout(Duration::from_secs(http1_header_read_timeout))
-        .max_buf_size(http1_max_buf_size)
+        .max_buf_size(http1_max_buf_size.max(MIN_HTTP1_MAX_BUF_SIZE))
         .writev(true);
 
     // Optimize for HTTP/2 (AI/Data Lake high concurrency synchronization)
@@ -13032,6 +13039,66 @@ mod tests {
                 "retired s3s compat layer `{retired}` must not be mounted on the gateway stack: {rendered:?}"
             );
         }
+    }
+
+    #[test]
+    fn http1_max_buf_size_clamps_below_hyper_minimum() {
+        for (raw, expected) in [
+            ("0", MIN_HTTP1_MAX_BUF_SIZE),
+            ("1", MIN_HTTP1_MAX_BUF_SIZE),
+            ("8191", MIN_HTTP1_MAX_BUF_SIZE),
+            ("8192", 8192),
+            ("131072", 131072),
+        ] {
+            temp_env::with_var(rustfs_config::ENV_HTTP1_MAX_BUF_SIZE, Some(raw), || {
+                assert_eq!(configured_http1_max_buf_size(), expected, "raw value {raw}");
+            });
+        }
+        temp_env::with_var_unset(rustfs_config::ENV_HTTP1_MAX_BUF_SIZE, || {
+            assert_eq!(configured_http1_max_buf_size(), rustfs_config::DEFAULT_HTTP1_MAX_BUF_SIZE);
+        });
+    }
+
+    #[tokio::test]
+    async fn http1_listener_serves_when_max_buf_size_is_below_hyper_minimum() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let h2_params = Http2TransportParams {
+            stream_window: rustfs_config::DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE,
+            conn_window: rustfs_config::DEFAULT_H2_INITIAL_CONN_WINDOW_SIZE,
+            max_frame_size: rustfs_config::DEFAULT_H2_MAX_FRAME_SIZE,
+            max_header_list_size: rustfs_config::DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+            max_concurrent_streams: rustfs_config::DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+            keep_alive_interval_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_INTERVAL,
+            keep_alive_timeout_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_TIMEOUT,
+        };
+        let builder = build_http_conn_builder(
+            TokioExecutor::new(),
+            rustfs_config::DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+            1,
+            h2_params,
+            rustfs_config::DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+        );
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept client");
+            let service = hyper::service::service_fn(|_req: HttpRequest<Incoming>| async move {
+                Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(Bytes::from_static(b"ok"))))
+            });
+            let _ = builder.serve_connection(TokioIo::new(socket), service).await;
+        });
+        let mut stream = TcpStream::connect(addr).await.expect("connect to test server");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("send HTTP/1 request");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("read response before timeout")
+            .expect("read response");
+        let response = String::from_utf8(response).expect("utf-8 response");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "unexpected response: {response}");
+        server_task.await.expect("listener task must not panic");
     }
 
     #[tokio::test]
