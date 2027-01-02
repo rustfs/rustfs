@@ -29,8 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::profile_cpu::{
     LocalProfileConsent, LocalRuntimeProfileRequest, MAX_ARCHIVE_BYTES, MAX_PROFILE_DURATION, ProfileCaptureRequest,
-    ProfileError, ProfileOutcome, ProfileReasonCode, ProfileTool, SignedProfileExport, encode_signed_profile_export,
+    ProfileError, ProfileOutcome, ProfileProvenance, ProfileReasonCode, ProfileTool, SignedProfileExport,
+    encode_signed_profile_export,
 };
+use crate::encoding::is_lower_hex_sha256;
 use base64_simd::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -1026,6 +1028,19 @@ fn handle_network_capture(
     })
 }
 
+async fn local_capture_provenance_and_nonce() -> Result<(ProfileProvenance, [u8; 32]), RuntimeErrorCode> {
+    use rand::{TryRng as _, rngs::SysRng};
+
+    let provenance = super::job_delivery::executable_provenance()
+        .await
+        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+    let mut nonce = [0_u8; 32];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+    Ok((provenance, nonce))
+}
+
 fn capture_local_network<'a>(
     state_root: &'a Path,
     protocol_version: u16,
@@ -1038,15 +1053,8 @@ fn capture_local_network<'a>(
             NETWORK_SCHEMA_VERSION, NetworkOutcome, NetworkPerformanceRequest, NetworkProvenance, measure_network,
             runtime_network_peer_aliases, sign_network_export,
         };
-        use rand::{TryRng as _, rngs::SysRng};
 
-        if protocol_version != PROTOCOL_VERSION
-            || input.offline_key_id.len() != 64
-            || !input
-                .offline_key_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if protocol_version != PROTOCOL_VERSION || !is_lower_hex_sha256(&input.offline_key_id) {
             return Err(RuntimeErrorCode::InvalidRequest);
         }
         if cancel.is_cancelled() {
@@ -1083,13 +1091,7 @@ fn capture_local_network<'a>(
             .checked_div(peer_count)
             .filter(|bytes| *bytes > 0)
             .ok_or(RuntimeErrorCode::LimitExceeded)?;
-        let provenance = super::job_delivery::executable_provenance()
-            .await
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let mut nonce = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let (provenance, nonce) = local_capture_provenance_and_nonce().await?;
         let request = NetworkPerformanceRequest {
             organization_name: input.organization_name,
             cluster_name: input.cluster_name,
@@ -1153,13 +1155,8 @@ fn capture_local_health<'a>(
 ) -> futures::future::BoxFuture<'a, Result<super::health::SignedHealthExport, RuntimeErrorCode>> {
     Box::pin(async move {
         use super::health::{HEALTH_SERVICE_CAPABILITY, HealthServiceRequest, LocalHealthConsent};
-        use rand::{TryRng as _, rngs::SysRng};
         if protocol_version != PROTOCOL_VERSION
-            || input.offline_key_id.len() != 64
-            || !input
-                .offline_key_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !is_lower_hex_sha256(&input.offline_key_id)
             || input.schema_version != 1
             || input.capability != HEALTH_SERVICE_CAPABILITY
         {
@@ -1179,13 +1176,7 @@ fn capture_local_health<'a>(
             return Err(RuntimeErrorCode::Expired);
         }
         let key = load_offline_key(state_root, &input.offline_key_id)?;
-        let provenance = super::job_delivery::executable_provenance()
-            .await
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let mut nonce = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let (provenance, nonce) = local_capture_provenance_and_nonce().await?;
         let request = HealthServiceRequest {
             organization_name: input.organization_name,
             cluster_name: input.cluster_name,
@@ -1247,13 +1238,7 @@ fn capture_local_top<'a>(
 ) -> futures::future::BoxFuture<'a, Result<super::top_api::SignedTopExport, RuntimeErrorCode>> {
     Box::pin(async move {
         use super::top_api::{LocalTopConsent, TOP_CLASSIFICATION, TopCaptureLimits, TopCaptureRequest, TopCaptureScope};
-        if protocol_version != PROTOCOL_VERSION
-            || input.offline_key_id.len() != 64
-            || !input
-                .offline_key_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if protocol_version != PROTOCOL_VERSION || !is_lower_hex_sha256(&input.offline_key_id) {
             return Err(RuntimeErrorCode::InvalidRequest);
         }
         if cancel.is_cancelled() {
@@ -1413,14 +1398,66 @@ pub fn load_selected_offline_key(
     state_root: &Path,
     offline_key_id: &str,
 ) -> Result<crate::DeviceIdentity, LocalTraceCaptureError> {
-    if offline_key_id.len() != 64
-        || !offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_lower_hex_sha256(offline_key_id) {
         return Err(LocalTraceCaptureError::OfflineIdentity);
     }
     load_offline_key(state_root, offline_key_id).map_err(|_| LocalTraceCaptureError::OfflineIdentity)
+}
+
+// Runtime and native requests check schema and capability at different points to preserve error precedence.
+fn check_profile_consent_and_limits(
+    input: &LocalRuntimeProfileRequest,
+    cancel: &CancellationToken,
+) -> Result<(), RuntimeErrorCode> {
+    if cancel.is_cancelled() {
+        return Err(RuntimeErrorCode::Cancelled);
+    }
+    if !input.acknowledge_l3 || input.policy_revision == 0 {
+        return Err(RuntimeErrorCode::ConsentRequired);
+    }
+    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+    if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
+        return Err(RuntimeErrorCode::ConsentExpired);
+    }
+    if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::validation::MAX_VALIDITY_SECONDS {
+        return Err(RuntimeErrorCode::Expired);
+    }
+    if input.duration_millis == 0
+        || input.duration_millis > 30_000
+        || input.sample_period_micros == 0
+        || input.sample_period_micros > input.duration_millis * 1_000
+    {
+        return Err(RuntimeErrorCode::LimitExceeded);
+    }
+    Ok(())
+}
+
+fn local_profile_request(
+    input: LocalRuntimeProfileRequest,
+    provenance: ProfileProvenance,
+    nonce: [u8; 32],
+) -> Result<ProfileCaptureRequest, RuntimeErrorCode> {
+    Ok(ProfileCaptureRequest {
+        organization_name: input.organization_name,
+        cluster_name: input.cluster_name,
+        device_name: input.device_name,
+        run_uid: input.run_uid,
+        artifact_uid: input.artifact_uid,
+        schema_version: input.schema_version,
+        capability: input.capability,
+        consent: LocalProfileConsent {
+            consent_uid: input.consent_uid,
+            policy_revision: input.policy_revision,
+            expires_at_unix: input.consent_expires_at_unix,
+            confirmed: input.acknowledge_l3,
+        },
+        produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
+        expires_at_unix: input.expires_at_unix,
+        nonce,
+        duration: Duration::from_millis(input.duration_millis),
+        sample_period: Duration::from_micros(input.sample_period_micros),
+        provenance,
+    })
 }
 
 fn capture_local_runtime_profile<'a>(
@@ -1430,36 +1467,10 @@ fn capture_local_runtime_profile<'a>(
     cancel: &'a CancellationToken,
 ) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, RuntimeErrorCode>> {
     Box::pin(async move {
-        use rand::{TryRng as _, rngs::SysRng};
-        if protocol_version != PROTOCOL_VERSION
-            || input.offline_key_id.len() != 64
-            || !input
-                .offline_key_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if protocol_version != PROTOCOL_VERSION || !is_lower_hex_sha256(&input.offline_key_id) {
             return Err(RuntimeErrorCode::InvalidRequest);
         }
-        if cancel.is_cancelled() {
-            return Err(RuntimeErrorCode::Cancelled);
-        }
-        if !input.acknowledge_l3 || input.policy_revision == 0 {
-            return Err(RuntimeErrorCode::ConsentRequired);
-        }
-        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-            return Err(RuntimeErrorCode::ConsentExpired);
-        }
-        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::validation::MAX_VALIDITY_SECONDS {
-            return Err(RuntimeErrorCode::Expired);
-        }
-        if input.duration_millis == 0
-            || input.duration_millis > 30_000
-            || input.sample_period_micros == 0
-            || input.sample_period_micros > input.duration_millis * 1_000
-        {
-            return Err(RuntimeErrorCode::LimitExceeded);
-        }
+        check_profile_consent_and_limits(&input, cancel)?;
         let tool = match input.capability.as_str() {
             super::profile_cpu::THREAD_PROFILE_CAPABILITY => ProfileTool::Threads,
             super::profile_cpu::MEMORY_PROFILE_CAPABILITY => ProfileTool::Memory,
@@ -1470,34 +1481,8 @@ fn capture_local_runtime_profile<'a>(
             return Err(RuntimeErrorCode::InvalidRequest);
         }
         let key = load_offline_key(state_root, &input.offline_key_id)?;
-        let provenance = super::job_delivery::executable_provenance()
-            .await
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let mut nonce = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let request = ProfileCaptureRequest {
-            organization_name: input.organization_name,
-            cluster_name: input.cluster_name,
-            device_name: input.device_name,
-            run_uid: input.run_uid,
-            artifact_uid: input.artifact_uid,
-            schema_version: input.schema_version,
-            capability: input.capability,
-            consent: LocalProfileConsent {
-                consent_uid: input.consent_uid,
-                policy_revision: input.policy_revision,
-                expires_at_unix: input.consent_expires_at_unix,
-                confirmed: input.acknowledge_l3,
-            },
-            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-            expires_at_unix: input.expires_at_unix,
-            nonce,
-            duration: Duration::from_millis(input.duration_millis),
-            sample_period: Duration::from_micros(input.sample_period_micros),
-            provenance,
-        };
+        let (provenance, nonce) = local_capture_provenance_and_nonce().await?;
+        let request = local_profile_request(input, provenance, nonce)?;
         match tool {
             ProfileTool::Memory => super::profile_memory::export_memory_profile(&request, &key, cancel)
                 .await
@@ -1538,67 +1523,17 @@ fn capture_local_native_threads_profile<'a>(
     cancel: &'a CancellationToken,
 ) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, RuntimeErrorCode>> {
     Box::pin(async move {
-        use rand::{TryRng as _, rngs::SysRng};
         if protocol_version != PROTOCOL_VERSION
-            || input.offline_key_id.len() != 64
-            || !input
-                .offline_key_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !is_lower_hex_sha256(&input.offline_key_id)
             || input.schema_version != 1
             || input.capability != super::profile_cpu::THREAD_PROFILE_CAPABILITY
         {
             return Err(RuntimeErrorCode::InvalidRequest);
         }
-        if cancel.is_cancelled() {
-            return Err(RuntimeErrorCode::Cancelled);
-        }
-        if !input.acknowledge_l3 || input.policy_revision == 0 {
-            return Err(RuntimeErrorCode::ConsentRequired);
-        }
-        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-            return Err(RuntimeErrorCode::ConsentExpired);
-        }
-        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::validation::MAX_VALIDITY_SECONDS {
-            return Err(RuntimeErrorCode::Expired);
-        }
-        if input.duration_millis == 0
-            || input.duration_millis > 30_000
-            || input.sample_period_micros == 0
-            || input.sample_period_micros > input.duration_millis * 1_000
-        {
-            return Err(RuntimeErrorCode::LimitExceeded);
-        }
+        check_profile_consent_and_limits(&input, cancel)?;
         let key = load_offline_key(state_root, &input.offline_key_id)?;
-        let provenance = super::job_delivery::executable_provenance()
-            .await
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let mut nonce = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-        let request = ProfileCaptureRequest {
-            organization_name: input.organization_name,
-            cluster_name: input.cluster_name,
-            device_name: input.device_name,
-            run_uid: input.run_uid,
-            artifact_uid: input.artifact_uid,
-            schema_version: input.schema_version,
-            capability: input.capability,
-            consent: LocalProfileConsent {
-                consent_uid: input.consent_uid,
-                policy_revision: input.policy_revision,
-                expires_at_unix: input.consent_expires_at_unix,
-                confirmed: input.acknowledge_l3,
-            },
-            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-            expires_at_unix: input.expires_at_unix,
-            nonce,
-            duration: Duration::from_millis(input.duration_millis),
-            sample_period: Duration::from_micros(input.sample_period_micros),
-            provenance,
-        };
+        let (provenance, nonce) = local_capture_provenance_and_nonce().await?;
+        let request = local_profile_request(input, provenance, nonce)?;
         let cancel = cancel.clone();
         // The blocking collector runs in this serving process; joining it also releases its lease.
         tokio::task::spawn_blocking(move || {
