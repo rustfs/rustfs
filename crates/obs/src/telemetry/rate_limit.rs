@@ -21,23 +21,28 @@
 //!
 //! Token accounting executes strictly in [`Layer::on_event`] (never for spans,
 //! and only after upstream `EnvFilter` / target filters have admitted the
-//! event), using lock-free single-word atomic fixed-window counters:
-//! - a global file-sink ceiling across all call sites;
-//! - a fixed-size per-callsite fairness table (zero heap growth) so one noisy
-//!   site cannot starve infrequent errors from other call sites.
+//! event). Each static tracing callsite has a separate budget. Cached sites
+//! update atomic counters without taking a lock. The overflow map only
+//! tracks distinct callsites admitted in a single window.
 
 use crate::config::OtelConfig;
 use crate::global::METRIC_LOG_CLEANER_SINK_DROPPED_EVENTS_TOTAL;
 use metrics::counter;
 use rustfs_config::observability::DEFAULT_OBS_LOG_SINK_MAX_EVENTS_PER_SEC;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+use tracing::callsite::Identifier;
 use tracing::{Dispatch, Event, Metadata, Subscriber, span, subscriber::Interest};
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
-/// Number of fixed direct-mapped callsite fairness slots (power of two).
-const CALLSITE_SLOTS: usize = 256;
+// One byte of the callsite hash selects a group. Its size only affects
+// lookup cost. A full group cannot merge two callsites' budgets.
+const CALLSITE_GROUPS: usize = 1 << u8::BITS;
+const SITES_PER_GROUP: usize = 32;
+
 /// Number of low bits reserved for the per-window event counter (`2^24 - 1`).
 const COUNT_BITS: u32 = 24;
 const COUNT_MASK: u64 = (1u64 << COUNT_BITS) - 1;
@@ -60,8 +65,13 @@ impl MonotonicSecondClock {
 
 impl WindowClock for MonotonicSecondClock {
     fn current_window(&self) -> u64 {
-        self.started.elapsed().as_secs() & WINDOW_MASK
+        self.started.elapsed().as_secs()
     }
+}
+
+// Seconds wrap modulo 2^40. Delayed events cannot reopen a previous window.
+fn window_precedes(window: u64, current: u64) -> bool {
+    window.wrapping_sub(current) & WINDOW_MASK > WINDOW_MASK / 2
 }
 
 /// Lock-free fixed-window counter packed into one `AtomicU64`:
@@ -76,15 +86,16 @@ impl PackedWindowBucket {
         if limit == 0 {
             return true;
         }
-        let capped_limit = limit.min(COUNT_MASK);
-        let window = window & WINDOW_MASK;
         let mut packed = self.state.load(Ordering::Acquire);
         loop {
             let stored_window = packed >> COUNT_BITS;
             let stored_count = packed & COUNT_MASK;
             let next = if stored_window != window {
+                if stored_count != 0 && window_precedes(window, stored_window) {
+                    return false;
+                }
                 (window << COUNT_BITS) | 1
-            } else if stored_count < capped_limit {
+            } else if stored_count < limit {
                 (window << COUNT_BITS) | (stored_count + 1)
             } else {
                 return false;
@@ -100,16 +111,34 @@ impl PackedWindowBucket {
     }
 }
 
+#[derive(Default)]
+struct CallsiteSlot {
+    owner: OnceLock<Identifier>,
+    bucket: PackedWindowBucket,
+}
+
+#[derive(Default)]
+struct OverflowWindow {
+    window: u64,
+    counts: HashMap<Identifier, u64>,
+}
+
+struct CallsiteLimits {
+    limit: u64,
+    hasher: RandomState,
+    groups: Box<[[CallsiteSlot; SITES_PER_GROUP]]>,
+    overflow: Mutex<OverflowWindow>,
+}
+
 struct RateLimiterState {
     global_limit_per_sec: u64,
-    per_callsite_limit_per_sec: u64,
     global_bucket: PackedWindowBucket,
-    callsite_buckets: Box<[PackedWindowBucket; CALLSITE_SLOTS]>,
+    callsites: Option<CallsiteLimits>,
     dropped_events: AtomicU64,
     clock: Box<dyn WindowClock>,
 }
 
-/// Lock-free global and per-callsite event rate limiter backing [`RateLimitedLayer`].
+/// Global and per-callsite event rate limiter backing [`RateLimitedLayer`].
 #[derive(Clone)]
 pub(crate) struct FileSinkRateLimitFilter {
     state: Arc<RateLimiterState>,
@@ -142,13 +171,22 @@ impl FileSinkRateLimitFilter {
     }
 
     fn with_clock(global_limit_per_sec: u64, per_callsite_limit_per_sec: u64, clock: Box<dyn WindowClock>) -> Self {
-        let callsite_buckets = Box::new(std::array::from_fn(|_| PackedWindowBucket::default()));
+        let global_limit_per_sec = global_limit_per_sec.min(COUNT_MASK);
+        let limit = per_callsite_limit_per_sec.min(COUNT_MASK);
+        // A per-site ceiling at or above the global limit cannot reject another event.
+        let callsites = (limit != 0 && (global_limit_per_sec == 0 || limit < global_limit_per_sec)).then(|| CallsiteLimits {
+            limit,
+            hasher: RandomState::new(),
+            groups: std::iter::repeat_with(|| std::array::from_fn(|_| CallsiteSlot::default()))
+                .take(CALLSITE_GROUPS)
+                .collect(),
+            overflow: Mutex::default(),
+        });
         Self {
             state: Arc::new(RateLimiterState {
                 global_limit_per_sec,
-                per_callsite_limit_per_sec,
                 global_bucket: PackedWindowBucket::default(),
-                callsite_buckets,
+                callsites,
                 dropped_events: AtomicU64::new(0),
                 clock,
             }),
@@ -161,55 +199,54 @@ impl FileSinkRateLimitFilter {
         self.state.dropped_events.load(Ordering::Acquire)
     }
 
-    fn callsite_slot(meta: &Metadata<'_>) -> usize {
-        // Deterministic FNV-1a hash of (target, file, line) into
-        // `[0, CALLSITE_SLOTS)` so slot mapping is stable across runs/ASLR.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in meta.target().as_bytes() {
-            h ^= u64::from(*byte);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        if let Some(file) = meta.file() {
-            for byte in file.as_bytes() {
-                h ^= u64::from(*byte);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        h ^= u64::from(meta.line().unwrap_or(0));
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        h ^= h >> 32;
-        (h as usize) & (CALLSITE_SLOTS - 1)
-    }
-
     fn allow_event(&self, meta: &Metadata<'_>) -> bool {
-        if self.state.global_limit_per_sec == 0 && self.state.per_callsite_limit_per_sec == 0 {
+        if self.state.global_limit_per_sec == 0 && self.state.callsites.is_none() {
             return true;
         }
-        let window = self.state.clock.current_window();
+        if self.try_admit(meta) {
+            return true;
+        }
 
-        // Check per-callsite fairness first so a single stormy site is dropped
-        // before it can consume the shared global budget reserved for other sites.
-        if self.state.per_callsite_limit_per_sec > 0 {
-            let slot = Self::callsite_slot(meta);
-            if !self.state.callsite_buckets[slot].try_admit(window, self.state.per_callsite_limit_per_sec) {
-                self.record_drop();
-                return false;
+        // Record drops outside the overflow lock. Metrics may call other layers.
+        self.state.dropped_events.fetch_add(1, Ordering::Relaxed);
+        counter!(METRIC_LOG_CLEANER_SINK_DROPPED_EVENTS_TOTAL).increment(1);
+        false
+    }
+
+    fn try_admit(&self, meta: &Metadata<'_>) -> bool {
+        let window = self.state.clock.current_window() & WINDOW_MASK;
+        let admit_global = || self.state.global_bucket.try_admit(window, self.state.global_limit_per_sec);
+        let Some(sites) = &self.state.callsites else {
+            return admit_global();
+        };
+
+        let id = meta.callsite();
+        let index = usize::from(sites.hasher.hash_one(&id).to_le_bytes()[0]);
+        // Owners never change. Racing first events for one callsite must
+        // converge on the same counter, even if the group fills concurrently.
+        for slot in &sites.groups[index] {
+            if slot.owner.get_or_init(|| id.clone()) == &id {
+                return slot.bucket.try_admit(window, sites.limit) && admit_global();
             }
         }
 
-        if self.state.global_limit_per_sec > 0 && !self.state.global_bucket.try_admit(window, self.state.global_limit_per_sec) {
-            self.record_drop();
+        // Full groups fall back to exact identities. Never evict a site and
+        // give it a second counter while its current budget is in use.
+        let mut overflow = sites.overflow.lock().unwrap_or_else(|err| err.into_inner());
+        if overflow.window != window {
+            if !overflow.counts.is_empty() && window_precedes(window, overflow.window) {
+                return false;
+            }
+            overflow.window = window;
+            overflow.counts.clear();
+        }
+        let count = overflow.counts.get(&id).copied().unwrap_or_default();
+        if count >= sites.limit || !admit_global() {
             return false;
         }
-
+        // Only insert after admission so the global ceiling bounds the map.
+        overflow.counts.insert(id, count + 1);
         true
-    }
-
-    fn record_drop(&self) {
-        self.state.dropped_events.fetch_add(1, Ordering::Relaxed);
-        counter!(METRIC_LOG_CLEANER_SINK_DROPPED_EVENTS_TOTAL).increment(1);
     }
 }
 
