@@ -17801,19 +17801,31 @@ async fn test_scan_dir_marker_with_children_emits_sorted_stream() {
 
 #[cfg(target_os = "linux")]
 async fn scan_cached_entries(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<MetaCacheEntry> {
+    scan_listing_entries(disk, bucket, forward_to, limit, "", true).await
+}
+
+#[cfg(target_os = "linux")]
+async fn scan_listing_entries(
+    disk: &LocalDisk,
+    bucket: &str,
+    forward_to: Option<&str>,
+    limit: i32,
+    prefix: &str,
+    recursive: bool,
+) -> Vec<MetaCacheEntry> {
     use rustfs_filemeta::MetacacheReader;
     let (reader, mut writer) = tokio::io::duplex(1 << 20);
     let mut out = MetacacheWriter::new(&mut writer);
     let opts = WalkDirOptions {
         bucket: bucket.to_string(),
         base_dir: "".to_string(),
-        recursive: true,
+        recursive,
         forward_to: forward_to.map(str::to_string),
         limit,
         ..Default::default()
     };
     let mut objs_returned = 0;
-    disk.scan_dir("".to_string(), "".to_string(), &opts, &mut out, &mut objs_returned, false, None)
+    disk.scan_dir("".to_string(), prefix.to_owned(), &opts, &mut out, &mut objs_returned, false, None)
         .await
         .expect("scan");
     out.close().await.expect("close");
@@ -18472,6 +18484,7 @@ struct FrozenBucket {
 async fn frozen_bucket(keys: usize) -> FrozenBucket {
     let dir = tempfile::tempdir().expect("tempdir");
     let bucket_dir = dir.path().join(FROZEN_BUCKET);
+    std::fs::create_dir_all(&bucket_dir).expect("bucket");
     let live: std::collections::BTreeSet<String> = (0..keys).map(frozen_key).collect();
     for key in &live {
         put_raw_object(&bucket_dir, key);
@@ -18652,6 +18665,85 @@ async fn scan_dir_cached_listing_follows_every_namespace_mutation_route() {
         stale.is_empty(),
         "mutations that left the bucket listing valid with an unchanged stamp: {stale:?}"
     );
+}
+
+/// Set RUSTFS_TEST_WIDE_XLDIR=1 and RUSTFS_LIST_OBJECT_CACHE_ENABLE=false for the 580,000-object timing run.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xldir_wide_walk() {
+    let wide = std::env::var("RUSTFS_TEST_WIDE_XLDIR").as_deref() == Ok("1");
+    let count = if wide { 580_000 } else { 1100 };
+    let middle = count / 2;
+    let b = frozen_bucket(0).await;
+    let path = b.dir.path().join(FROZEN_BUCKET);
+    for i in 0..count {
+        put_raw_object(&path, &format!("{i:072}"));
+    }
+    put_raw_object(&path, &format!("{:072}{GLOBAL_DIR_SUFFIX}", middle));
+    let marker = format!("{:072}", middle - 500);
+    let scan = || scan_cached_stream(&b.disk, FROZEN_BUCKET, Some(&marker), 1000);
+    let start = std::time::Instant::now();
+    let expected = dir_listing_cache::bypassed(scan()).await;
+    eprintln!("bypassed: {:?}", start.elapsed());
+    let repeats = if wide { 5 } else { 1 };
+    for _ in 1..repeats {
+        let start = std::time::Instant::now();
+        let actual = dir_listing_cache::bypassed(scan()).await;
+        eprintln!("bypassed: {:?}", start.elapsed());
+        assert_eq!(actual, expected);
+    }
+    assert!(expected.contains(&(format!("{:072}/", middle), true)));
+    for i in 0..=repeats {
+        let start = std::time::Instant::now();
+        let actual = scan().await;
+        let elapsed = start.elapsed();
+        assert!(dir_listing_cache::is_cached(&b.listing_dir), "missing snapshot after page {i}");
+        assert_eq!(actual, expected);
+        if wide {
+            eprintln!("page {i}: {elapsed:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xldir_cache_matches_fresh_walk_across_marker_and_chunk_boundaries() {
+    let b = frozen_bucket(1100).await;
+    let path = b.dir.path().join(FROZEN_BUCKET);
+    for name in ["k-01022", "k-01023", "z", "x", "é"] {
+        put_raw_object(&path, &format!("{name}{GLOBAL_DIR_SUFFIX}"));
+    }
+    for name in ["k-01022/child", "k-01022-x", "k-010220", "x/child"] {
+        put_raw_object(&path, name);
+    }
+    let scan = |marker, limit| scan_cached_stream(&b.disk, FROZEN_BUCKET, marker, limit);
+    let fresh = dir_listing_cache::bypassed(scan(None, 0)).await;
+    assert!(fresh.contains(&("k-01022/".to_owned(), true)));
+    assert_eq!(scan(None, 0).await, fresh);
+    if !dir_listing_cache::is_cached(&b.listing_dir) {
+        b.install().await;
+    }
+    for marker in [
+        None,
+        Some("x/"),
+        Some("k-01022"),
+        Some("k-01022-x"),
+        Some("k-01022/child"),
+        Some("z/"),
+        Some("é"),
+    ] {
+        for limit in [0, 2, 1024] {
+            let expected = dir_listing_cache::bypassed(scan(marker, limit)).await;
+            assert_eq!(scan(marker, limit).await, expected, "marker={marker:?} limit={limit}");
+        }
+    }
+    for prefix in ["", "k-01022", "k-01022_", "z", "missing"] {
+        let list = || scan_listing_entries(&b.disk, FROZEN_BUCKET, None, 0, prefix, false);
+        let fresh = dir_listing_cache::bypassed(list()).await;
+        let cached = list().await;
+        let stream = |entries: Vec<MetaCacheEntry>| entries.into_iter().map(|e| (e.name, e.metadata)).collect::<Vec<_>>();
+        assert_eq!(stream(cached), stream(fresh), "prefix={prefix:?}");
+    }
 }
 
 #[cfg(target_os = "linux")]
