@@ -30,7 +30,7 @@ use crate::{
     server::ADMIN_PREFIX,
 };
 use futures::future::BoxFuture;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use hyper::Method;
 use matchit::Params;
@@ -1255,10 +1255,7 @@ impl Operation for RebalanceStop {
             ));
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        header.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 

@@ -17,6 +17,7 @@ pub(super) mod mutations_v5;
 
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::utils::decode_query_or_default;
 use crate::{
     admin::runtime_sources::current_action_credentials,
     admin::{
@@ -45,7 +46,6 @@ use rustfs_policy::policy::{
 };
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
-use serde_urlencoded::from_bytes;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -91,15 +91,7 @@ impl Operation for ListCannedPolicies {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListUserPoliciesAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: BucketQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                BucketQuery::default()
-            }
-        };
+        let query: BucketQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
@@ -167,15 +159,7 @@ impl Operation for AddCannedPolicy {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::CreatePolicyAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: PolicyNameQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                PolicyNameQuery::default()
-            }
-        };
+        let query: PolicyNameQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         validate_policy_name(&query.name)?;
 
@@ -263,10 +247,7 @@ impl Operation for AddCannedPolicy {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -280,15 +261,7 @@ impl Operation for InfoCannedPolicy {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetPolicyAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: PolicyNameQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                PolicyNameQuery::default()
-            }
-        };
+        let query: PolicyNameQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         validate_policy_name(&query.name)?;
 
@@ -333,15 +306,7 @@ impl Operation for RemoveCannedPolicy {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DeletePolicyAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: PolicyNameQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                PolicyNameQuery::default()
-            }
-        };
+        let query: PolicyNameQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         validate_policy_name(&query.name)?;
 
@@ -386,10 +351,7 @@ impl Operation for RemoveCannedPolicy {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -414,15 +376,7 @@ impl Operation for SetPolicyForUserOrGroup {
 
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::AttachPolicyAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: SetPolicyForUserOrGroupQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                SetPolicyForUserOrGroupQuery::default()
-            }
-        };
+        let query: SetPolicyForUserOrGroupQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         if query.user_or_group.is_empty() {
             return Err(s3_error!(InvalidArgument, "user or group is required"));
@@ -578,10 +532,7 @@ impl Operation for SetPolicyForUserOrGroup {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 

@@ -185,6 +185,18 @@ impl AdminResponse {
         response
     }
 
+    /// Legacy admin acknowledgements carry both JSON content type and explicit zero length.
+    pub(super) fn empty_json(status: StatusCode) -> Self {
+        let mut response = Self::new(status, Body::empty());
+        response
+            .headers
+            .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
+        response
+            .headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
+        response
+    }
+
     pub(crate) fn oidc_redirect(location: http::HeaderValue, state_cookie: http::HeaderValue) -> Self {
         let mut response = Self::new(StatusCode::FOUND, Body::empty());
         response.headers.insert(http::header::LOCATION, location);

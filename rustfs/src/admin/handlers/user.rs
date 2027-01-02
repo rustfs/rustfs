@@ -15,6 +15,7 @@
 use super::iam_error::iam_error_to_s3_error;
 use super::{account_info, group, service_account, user_iam, user_lifecycle, user_policy_binding};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::utils::decode_query_or_default;
 use crate::{
     admin::runtime_sources::current_action_credentials,
     admin::{
@@ -45,7 +46,6 @@ use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::path::path_join_buf;
 use serde::Deserialize;
-use serde_urlencoded::from_bytes;
 use std::io::{Read as _, Write};
 use std::{collections::HashMap, io::Cursor, str::from_utf8};
 use tracing::{debug, warn};
@@ -246,15 +246,7 @@ fn self_rotation_secret(check_deny_only: bool, secret: Option<&str>) -> S3Result
 #[async_trait::async_trait]
 impl Operation for AddUser {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddUserQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddUserQuery::default()
-            }
-        };
+        let query: AddUserQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -426,10 +418,7 @@ impl Operation for AddUser {
             revocation?;
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -437,15 +426,7 @@ pub struct SetUserStatus {}
 #[async_trait::async_trait]
 impl Operation for SetUserStatus {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddUserQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddUserQuery::default()
-            }
-        };
+        let query: AddUserQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let ak = query.access_key.as_deref().unwrap_or_default();
 
@@ -520,10 +501,7 @@ impl Operation for SetUserStatus {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -542,15 +520,7 @@ impl Operation for ListUsers {
 
         let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ListUsersAdminAction)]).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: BucketQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                BucketQuery::default()
-            }
-        };
+        let query: BucketQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
@@ -592,15 +562,7 @@ impl Operation for RemoveUser {
         let actions = vec![Action::AdminAction(AdminAction::DeleteUserAdminAction)];
         let cred = authorize_admin_envelope(req.envelope(), actions).await?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddUserQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddUserQuery::default()
-            }
-        };
+        let query: AddUserQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let ak = query.access_key.as_deref().unwrap_or_default();
 
@@ -662,10 +624,7 @@ impl Operation for RemoveUser {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 
@@ -673,15 +632,7 @@ pub struct GetUserInfo {}
 #[async_trait::async_trait]
 impl Operation for GetUserInfo {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AddUserQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                AddUserQuery::default()
-            }
-        };
+        let query: AddUserQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let ak = query.access_key.as_deref().unwrap_or_default();
 

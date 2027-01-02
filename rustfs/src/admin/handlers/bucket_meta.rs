@@ -28,6 +28,7 @@ use crate::admin::storage_api::bucket::{
 };
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
 use crate::admin::storage_api::error::StorageError;
+use crate::admin::utils::decode_query_or_default;
 use crate::app::bucket_usecase::{
     validate_object_lock_configuration_input, validate_versioning_configuration_shape, versioning_configuration_excludes_keys,
 };
@@ -64,7 +65,6 @@ use rustfs_policy::policy::{
 };
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use rustfs_utils::path::{SLASH_SEPARATOR, path_join_buf};
-use serde_urlencoded::from_bytes;
 use std::{
     collections::{BTreeSet, HashMap},
     io::{Cursor, Read as _, Write as _},
@@ -366,15 +366,7 @@ pub fn register_bucket_meta_route(r: &mut S3Router<AdminOperation>) -> std::io::
 #[async_trait::async_trait]
 impl Operation for ExportBucketMetadata {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: ExportBucketMetadataQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "failed to decode query"))?;
-                input
-            } else {
-                ExportBucketMetadataQuery::default()
-            }
-        };
+        let query: ExportBucketMetadataQuery = decode_query_or_default(req.uri(), "failed to decode query")?;
 
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -855,10 +847,7 @@ impl Operation for ImportBucketMetadata {
             }
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::OK))
     }
 }
 

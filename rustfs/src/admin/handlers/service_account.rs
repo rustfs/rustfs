@@ -20,7 +20,9 @@ use crate::admin::access_key_identity;
 use crate::admin::handlers::site_replication::{encode_service_account_replication_policy, site_replication_iam_change_hook};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::current_action_credentials;
-use crate::admin::utils::{encode_compatible_admin_payload, has_space_be, is_compat_admin_request, read_compatible_admin_body};
+use crate::admin::utils::{
+    decode_query_or_default, encode_compatible_admin_payload, has_space_be, is_compat_admin_request, read_compatible_admin_body,
+};
 use crate::auth::{constant_time_eq, get_condition_values_with_client_info, get_session_token};
 use crate::server::ADMIN_PREFIX;
 use crate::{
@@ -29,7 +31,6 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use http::HeaderMap;
-use http::header::CONTENT_LENGTH;
 use http::header::CONTENT_TYPE;
 use hyper::{Method, StatusCode};
 use matchit::Params;
@@ -49,7 +50,6 @@ use rustfs_policy::policy::{Args, DEFAULT_VERSION, Policy, SVC_TARGET_USER};
 use rustfs_s3_types::{Body, S3ErrorCode::InvalidRequest};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
-use serde_urlencoded::from_bytes;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use tracing::{debug, warn};
@@ -681,15 +681,7 @@ pub struct UpdateServiceAccount {}
 #[async_trait::async_trait]
 impl Operation for UpdateServiceAccount {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AccessKeyQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get body failed1"))?;
-                input
-            } else {
-                AccessKeyQuery::default()
-            }
-        };
+        let query: AccessKeyQuery = decode_query_or_default(req.uri(), "get body failed1")?;
 
         if query.access_key.is_empty() {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
@@ -819,10 +811,7 @@ impl Operation for UpdateServiceAccount {
         }
         revocation?;
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::NO_CONTENT, Body::empty(), header))
+        Ok(AdminResponse::empty_json(StatusCode::NO_CONTENT))
     }
 }
 
@@ -830,15 +819,7 @@ pub struct InfoServiceAccount {}
 #[async_trait::async_trait]
 impl Operation for InfoServiceAccount {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AccessKeyQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get body failed1"))?;
-                input
-            } else {
-                AccessKeyQuery::default()
-            }
-        };
+        let query: AccessKeyQuery = decode_query_or_default(req.uri(), "get body failed1")?;
 
         if query.access_key.is_empty() {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
@@ -923,15 +904,7 @@ pub struct TemporaryAccountInfo {}
 #[async_trait::async_trait]
 impl Operation for TemporaryAccountInfo {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AccessKeyQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get body failed1"))?;
-                input
-            } else {
-                AccessKeyQuery::default()
-            }
-        };
+        let query: AccessKeyQuery = decode_query_or_default(req.uri(), "get body failed1")?;
 
         if query.access_key.is_empty() {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
@@ -992,15 +965,7 @@ pub struct InfoAccessKey {}
 #[async_trait::async_trait]
 impl Operation for InfoAccessKey {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AccessKeyQuery =
-                    from_bytes(query.as_bytes()).map_err(|_e| s3_error!(InvalidArgument, "get body failed1"))?;
-                input
-            } else {
-                AccessKeyQuery::default()
-            }
-        };
+        let query: AccessKeyQuery = decode_query_or_default(req.uri(), "get body failed1")?;
 
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
@@ -1094,15 +1059,7 @@ pub struct ListServiceAccount {}
 #[async_trait::async_trait]
 impl Operation for ListServiceAccount {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: ListServiceAccountQuery = from_bytes(query.as_bytes())
-                    .map_err(|_e| s3_error!(InvalidArgument, "invalid service account query parameters"))?;
-                input
-            } else {
-                ListServiceAccountQuery::default()
-            }
-        };
+        let query: ListServiceAccountQuery = decode_query_or_default(req.uri(), "invalid service account query parameters")?;
 
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
@@ -1477,15 +1434,7 @@ impl Operation for DeleteServiceAccount {
                     s3_error!(InternalError, "check key failed")
                 })?;
 
-        let query = {
-            if let Some(query) = req.uri().query() {
-                let input: AccessKeyQuery = from_bytes(query.as_bytes())
-                    .map_err(|_e| s3_error!(InvalidArgument, "invalid access key query parameters"))?;
-                input
-            } else {
-                AccessKeyQuery::default()
-            }
-        };
+        let query: AccessKeyQuery = decode_query_or_default(req.uri(), "invalid access key query parameters")?;
 
         if query.access_key.is_empty() {
             return Err(s3_error!(InvalidArgument, "access key is empty"));
@@ -1618,14 +1567,7 @@ impl Operation for DeleteServiceAccount {
             revocation?;
         }
 
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(
-            delete_service_account_success_status(req.uri().path()),
-            Body::empty(),
-            header,
-        ))
+        Ok(AdminResponse::empty_json(delete_service_account_success_status(req.uri().path())))
     }
 }
 
