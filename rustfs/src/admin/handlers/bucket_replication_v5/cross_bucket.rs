@@ -7,6 +7,7 @@
 use super::*;
 use crate::admin::auth::{action_credentials_from_envelope, ready_iam_handle_from_envelope};
 use crate::admin::handlers::pagination_v5::{Filter, PageScope, invalid_page_token, page_size};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::auth::get_scoped_admin_condition_values;
@@ -16,10 +17,6 @@ use serde::Serialize;
 use std::sync::Arc;
 
 const MAX_BUCKETS_PER_PAGE: usize = 50;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn source_bucket(filter: &Option<Filter>) -> S3Result<Option<&str>> {
     let Some(Filter::Equal(name)) = filter else { return Ok(None) };

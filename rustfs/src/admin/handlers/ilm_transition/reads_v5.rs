@@ -4,6 +4,7 @@
 use super::jobs_v5::TierAccess;
 use super::*;
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
@@ -11,13 +12,6 @@ pub(in crate::admin::handlers) struct GetTransitionJobV5Handler;
 pub(in crate::admin::handlers) struct GetTransitionTransactionV5Handler;
 pub(in crate::admin::handlers) struct ListRecoveryRecordsV5Handler;
 pub(in crate::admin::handlers) struct GetRecoveryRecordV5Handler;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 async fn authorized(req: &AdminRequest, action: AdminAction, allow_query: bool) -> S3Result<Arc<ECStore>> {
     let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;

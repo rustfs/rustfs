@@ -167,6 +167,18 @@ mod vector_keys_v5;
 mod vector_query_v5;
 pub mod version_check;
 
+mod request_error {
+    use rustfs_s3_types::{S3Error, s3_error};
+
+    pub(super) fn invalid() -> S3Error {
+        s3_error!(InvalidArgument)
+    }
+
+    pub(super) fn unavailable() -> S3Error {
+        s3_error!(ServiceUnavailable)
+    }
+}
+
 /// Serialize `payload` as the body of an admin JSON response.
 ///
 /// Routes reached through the `/minio/admin` compat prefix carry an encrypted

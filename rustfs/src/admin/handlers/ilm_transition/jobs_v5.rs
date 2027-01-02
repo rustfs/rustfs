@@ -18,6 +18,7 @@ use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::mutation_v5::RequestIdQuery as CreateQuery;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
 use crate::admin::handlers::pagination_v5::parse_query;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
@@ -52,10 +53,6 @@ struct Cancel {
     etag: String,
     #[serde(default, deserialize_with = "present_value")]
     request_id: Option<String>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn conflict() -> S3Error {

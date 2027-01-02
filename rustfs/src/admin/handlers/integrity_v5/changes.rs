@@ -11,9 +11,10 @@ use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_valida
 use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::mutation_v5::RequestIdQuery;
 use crate::admin::handlers::operation_claims_v5::credential_digest;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
 use crate::storage::storage_api::{ECStore, ecstore_error::Error as StorageError, with_config_object_write_lock};
-use rustfs_s3_types::{S3Error, s3_error};
+use rustfs_s3_types::s3_error;
 use serde::Serialize;
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -92,10 +93,6 @@ fn validate_manifest_admission(request: &service::JobRequest) -> S3Result<()> {
         }
     }
     Ok(())
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn create_query(raw: Option<&str>) -> S3Result<Option<Uuid>> {

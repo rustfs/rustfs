@@ -10,11 +10,12 @@ use super::operation_claims_v5::{
     TERMINAL_RETENTION, caller_digest, read_bounded_operation_record, write_bounded_operation_record,
 };
 use super::upload_v5::{request_id, request_id_reused};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::storage::storage_api::{ECStore, contract::object::HTTPPreconditions};
 use rustfs_protos::IamCacheRevision;
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::S3Result;
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,10 +28,6 @@ use zeroize::Zeroizing;
 // Allow for the response projection, encryption and base64 framing. Keep
 // this separate from the much smaller operation-admission limit.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 pub(super) struct Request(Option<Key>);
 

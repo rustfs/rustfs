@@ -3,11 +3,12 @@
 
 //! Read-only inventory in the serving store's physical topology order.
 
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::app::storage_api::capacity::{PoolDecommissionInfo, PoolStatus};
 use crate::storage_api::pool_reload::{compute_heal_topology_fingerprint, storageclass};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::S3Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,10 +24,6 @@ pub(super) struct Inventory {
     pub(super) etag: String,
     pub(super) generation: u64,
     pub(super) decommission_available: bool,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn digest(fields: &impl Serialize) -> S3Result<String> {

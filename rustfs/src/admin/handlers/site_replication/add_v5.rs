@@ -15,6 +15,7 @@ use super::{
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body},
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
+    request_error::unavailable,
     site_resync_v5::check_context,
     upload_v5::{canonical_id, request_id_reused},
 };
@@ -70,10 +71,6 @@ pub(super) struct Admission {
     etag: String,
     digest: [u8; 32],
     pins: Pins,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn check_topology(state: &SiteReplicationState, endpoints: &RegistrationTable, etag: &str) -> S3Result<Value> {

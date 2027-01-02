@@ -15,6 +15,7 @@ use super::groups_v5::batch::owner;
 use super::pagination_v5::parse_query;
 use super::s3_extension;
 use super::upload_v5::{canonical_id, request_id, request_id_reused};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{current_object_store_handle, current_replication_pool_handle};
 use crate::admin::storage_api::bucket::{
@@ -42,14 +43,6 @@ pub(super) struct CreateBatchJobV5Handler;
 pub(super) struct CancelBatchJobV5Handler;
 
 const BODY_LIMIT: usize = 16 * 1024;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn conflict() -> S3Error {
     let mut error = s3_error!(OperationAborted, "another batch job is active for this target");

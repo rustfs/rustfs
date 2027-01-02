@@ -16,6 +16,7 @@ use crate::admin::handlers::{
     extensions,
     iam_directory_v5::{member, name},
     pagination_v5::{DirectoryPage, parse_query, valid_id},
+    request_error::unavailable,
     target_descriptor::RuntimeHealthStatus,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -40,10 +41,6 @@ pub(in crate::admin::handlers) struct ListExtensionInstancesV5Handler;
 pub(in crate::admin::handlers) struct ListPluginsV5Handler;
 pub(in crate::admin::handlers) struct ListPluginInstancesV5Handler;
 pub(in crate::admin::handlers) struct GetPluginInstanceV5Handler;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn invalid() -> S3Error {
     s3_error!(InvalidArgument, "invalid plugin directory selector")
