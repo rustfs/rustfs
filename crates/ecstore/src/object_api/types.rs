@@ -1593,6 +1593,9 @@ pub struct ObjectOptions {
     /// request; None when the source never modified the category. Only the
     /// replication-authorized options builders may set these.
     pub replication_tagging_timestamp: Option<OffsetDateTime>,
+    /// The source sends no time when it removes all tags of a version, as MinIO does. A write without
+    /// tags then removes them here as well. RustFS sources always send the time of the removal.
+    pub replication_tag_removal_unstamped: bool,
     /// Restricts the metadata-only repair operation to a confirmed replica.
     /// Must come from the authorized replica tag repair handler.
     pub replica_tag_repair: Option<ReplicaTagRepairCondition>,

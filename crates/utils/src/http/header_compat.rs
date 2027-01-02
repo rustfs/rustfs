@@ -129,6 +129,11 @@ fn minio_key(suffix: &str) -> String {
     format!("{MINIO_PREFIX}{suffix}")
 }
 
+/// Whether the request carries `suffix` under the prefix of this product.
+pub fn has_rustfs_header(headers: &HeaderMap, suffix: &str) -> bool {
+    headers.contains_key(rustfs_key(suffix))
+}
+
 /// Reads `x-rustfs-force-delete` / `x-minio-force-delete`.
 ///
 /// `Ok(None)` means the header is absent. `Ok(Some(_))` is a boolean accepted

@@ -22,7 +22,7 @@ use rustfs_utils::http::{
     SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_PROXY_REQUEST, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP,
     SUFFIX_SOURCE_REPLICATION_REQUEST, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP,
     SUFFIX_SOURCE_REPLICATION_TAGGING_TIMESTAMP, SUFFIX_SOURCE_VERSION_ID, SUFFIX_TAGGING_TIMESTAMP, get_header,
-    insert_header_map, insert_str, metadata_compat::starts_with_ignore_ascii_case,
+    has_rustfs_header, insert_header_map, insert_str, metadata_compat::starts_with_ignore_ascii_case,
 };
 use rustfs_utils::http::{AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER};
 
@@ -682,6 +682,8 @@ fn apply_replication_timestamps_from_headers(headers: &HeaderMap<HeaderValue>, o
     opts.replication_tagging_timestamp = replication_timestamp_header(headers, SUFFIX_SOURCE_REPLICATION_TAGGING_TIMESTAMP);
     opts.replication_retention_timestamp = replication_timestamp_header(headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP);
     opts.replication_legalhold_timestamp = replication_timestamp_header(headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP);
+    // RustFS sends each of its headers under both prefixes, MinIO only under its own.
+    opts.replication_tag_removal_unstamped = !has_rustfs_header(headers, SUFFIX_SOURCE_MTIME);
 
     // Persist into the internal metadata keys so a later outbound replication
     // pass (replication_target_boundary) reads the source's modification
