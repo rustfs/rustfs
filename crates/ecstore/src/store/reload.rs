@@ -803,21 +803,56 @@ pub fn analyze_topology_transition(
     let current_by_cmd: HashMap<&str, &PoolGeometrySummary> = current_pools.iter().map(|p| (p.cmd_line.as_str(), p)).collect();
     let target_by_cmd: HashMap<&str, &PoolGeometrySummary> = target_pools.iter().map(|p| (p.cmd_line.as_str(), p)).collect();
 
+    // Detect an HTTP <-> HTTPS scheme change on any active pool before classifying
+    // added/removed pools. Live maintenance hot-reload keeps the existing process
+    // TCP/TLS listener bound, so changing endpoint scheme requires a cluster restart.
+    let mut scheme_changed_pools = Vec::new();
+    for target_pool in &target_pools {
+        if current_by_cmd.contains_key(target_pool.cmd_line.as_str()) {
+            continue;
+        }
+        if let Some(matching_current) = current_pools.iter().find(|cur_pool| {
+            cur_pool.cmd_line != target_pool.cmd_line
+                && crate::layout::endpoints::pool_cmd_lines_match_modulo_http_scheme(&cur_pool.cmd_line, &target_pool.cmd_line)
+        }) {
+            scheme_changed_pools.push((matching_current.cmd_line.clone(), target_pool.cmd_line.clone()));
+        }
+    }
+
     let mut added_pools = Vec::new();
     let mut removed_pools = Vec::new();
     let mut retained_pools = Vec::new();
 
-    for (idx, pool) in target_pools.iter().enumerate() {
-        if current_by_cmd.contains_key(pool.cmd_line.as_str()) || (promoted_pool0 && idx == 0) {
-            retained_pools.push(pool.clone());
-        } else {
-            added_pools.push(pool.clone());
+    if !scheme_changed_pools.is_empty() {
+        for (old_cmd, new_cmd) in &scheme_changed_pools {
+            errors.push(format!(
+                "changing endpoint URL scheme between http and https (`{old_cmd}` -> `{new_cmd}`) cannot be applied via live maintenance reload; restart the cluster nodes to reinitialize TLS listeners and peer channels"
+            ));
         }
-    }
+        for pool in &target_pools {
+            if current_by_cmd.contains_key(pool.cmd_line.as_str())
+                || current_pools
+                    .iter()
+                    .any(|cur| crate::layout::endpoints::pool_cmd_lines_match_modulo_http_scheme(&cur.cmd_line, &pool.cmd_line))
+            {
+                retained_pools.push(pool.clone());
+            } else {
+                added_pools.push(pool.clone());
+            }
+        }
+    } else {
+        for (idx, pool) in target_pools.iter().enumerate() {
+            if current_by_cmd.contains_key(pool.cmd_line.as_str()) || (promoted_pool0 && idx == 0) {
+                retained_pools.push(pool.clone());
+            } else {
+                added_pools.push(pool.clone());
+            }
+        }
 
-    for (idx, pool) in current_pools.iter().enumerate() {
-        if !target_by_cmd.contains_key(pool.cmd_line.as_str()) && !(promoted_pool0 && idx == 0) {
-            removed_pools.push(pool.clone());
+        for (idx, pool) in current_pools.iter().enumerate() {
+            if !target_by_cmd.contains_key(pool.cmd_line.as_str()) && !(promoted_pool0 && idx == 0) {
+                removed_pools.push(pool.clone());
+            }
         }
     }
 
@@ -879,29 +914,33 @@ pub fn analyze_topology_transition(
     }
 
     // Classify transition kind.
-    let kind = match (added_pools.is_empty(), removed_pools.is_empty()) {
-        (true, true) => {
-            // Check whether pool ordering changed.
-            let order_changed = current_pools
-                .iter()
-                .zip(target_pools.iter())
-                .any(|(a, b)| a.cmd_line != b.cmd_line);
-            if order_changed {
-                errors.push("reordering existing pools without expansion or decommission is not permitted".to_string());
-                TopologyTransitionKind::Invalid
-            } else {
-                warnings.push("target configuration is identical to the active in-memory pool topology".to_string());
-                TopologyTransitionKind::Noop
+    let kind = if !scheme_changed_pools.is_empty() {
+        TopologyTransitionKind::Invalid
+    } else {
+        match (added_pools.is_empty(), removed_pools.is_empty()) {
+            (true, true) => {
+                // Check whether pool ordering changed.
+                let order_changed = current_pools
+                    .iter()
+                    .zip(target_pools.iter())
+                    .any(|(a, b)| a.cmd_line != b.cmd_line);
+                if order_changed {
+                    errors.push("reordering existing pools without expansion or decommission is not permitted".to_string());
+                    TopologyTransitionKind::Invalid
+                } else {
+                    warnings.push("target configuration is identical to the active in-memory pool topology".to_string());
+                    TopologyTransitionKind::Noop
+                }
             }
-        }
-        (false, true) => TopologyTransitionKind::Expand,
-        (true, false) => TopologyTransitionKind::Decommission,
-        (false, false) => {
-            errors.push(
-                "cannot simultaneously add new pools and remove existing pools in a single maintenance reload; execute expansion and decommission as separate operations"
-                    .to_string(),
-            );
-            TopologyTransitionKind::Invalid
+            (false, true) => TopologyTransitionKind::Expand,
+            (true, false) => TopologyTransitionKind::Decommission,
+            (false, false) => {
+                errors.push(
+                    "cannot simultaneously add new pools and remove existing pools in a single maintenance reload; execute expansion and decommission as separate operations"
+                        .to_string(),
+                );
+                TopologyTransitionKind::Invalid
+            }
         }
     };
 
@@ -3093,5 +3132,40 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn analyze_topology_transition_reports_restart_guidance_on_http_https_scheme_change() {
+        let (current, _) = EndpointServerPools::from_volumes(
+            "127.0.0.1:9000",
+            vec!["http://127.0.0.1:9000/reload-scheme-test/d{1...4}".to_string()],
+        )
+        .await
+        .expect("current HTTP endpoints should parse");
+        let (target, _) = EndpointServerPools::from_volumes(
+            "127.0.0.1:9000",
+            vec!["https://127.0.0.1:9000/reload-scheme-test/d{1...4}".to_string()],
+        )
+        .await
+        .expect("target HTTPS endpoints should parse");
+
+        let diff = analyze_topology_transition(&current, &target, &PoolMeta::default(), None);
+        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff.errors
+                .iter()
+                .any(|err| err.contains("changing endpoint URL scheme between http and https")
+                    && err.contains("restart the cluster nodes")),
+            "expected explicit restart guidance on live scheme change, got errors: {:?}",
+            diff.errors
+        );
+        assert!(
+            !diff
+                .errors
+                .iter()
+                .any(|err| err.contains("cannot simultaneously add new pools and remove existing pools")),
+            "must not emit misleading add+remove pool error on scheme change: {:?}",
+            diff.errors
+        );
     }
 }

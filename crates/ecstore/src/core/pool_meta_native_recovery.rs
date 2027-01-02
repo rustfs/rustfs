@@ -486,14 +486,15 @@ pub(super) async fn repair(
     state
         .validate_selection(&selection)
         .map_err(|error| latch_validation(state, known_validation(error, "native_metadata_validation")))?;
+    let native_promoted = selection.meta.single_pool_cmd_line_promotion(&store.pools).is_some();
+    let (active_to_persisted, _) = super::match_persisted_pools_to_active(&selection.meta.pools, &store.pools, native_promoted);
     if selection.meta.pools.len() != store.pools.len()
         || selection
             .meta
             .pools
             .iter()
-            .zip(&store.pools)
             .enumerate()
-            .any(|(index, (meta, pool))| meta.id != index || meta.cmd_line != pool.endpoints.cmd_line)
+            .any(|(index, meta)| meta.id != index || active_to_persisted.get(index).copied().flatten() != Some(index))
     {
         return Err(invalid());
     }

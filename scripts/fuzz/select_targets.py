@@ -79,6 +79,7 @@ ALL_TARGETS = (
     "fuzz_multipart_read_ranges",
     "fuzz_multipool_read_quorum",
     "fuzz_multiprotocol_wire",
+    "fuzz_pool_endpoint_scheme_identity",
     "fuzz_rio_v2_compress_and_dare",
     "fuzz_s3_headers_tagging_and_governance",
     "fuzz_s3_select_sql",
@@ -170,6 +171,12 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/ecstore/src/disk/error_reduce.rs",
     ),
     "fuzz_multiprotocol_wire": ("crates/protocols/**",),
+    "fuzz_pool_endpoint_scheme_identity": (
+        "crates/ecstore/src/layout/endpoints.rs",
+        "crates/ecstore/src/core/pools.rs",
+        "crates/ecstore/src/core/pool_meta_native_recovery.rs",
+        "crates/ecstore/src/store/reload.rs",
+    ),
     "fuzz_rio_v2_compress_and_dare": ("crates/rio-v2/**", "crates/rio/**"),
     "fuzz_s3_headers_tagging_and_governance": (
         "crates/ecstore/**",

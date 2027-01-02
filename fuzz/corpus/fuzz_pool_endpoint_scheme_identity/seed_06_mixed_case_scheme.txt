@@ -1,0 +1,1 @@
+httP://p0-n{1...4}.rustfs.com.cn:9000/data{1...4}

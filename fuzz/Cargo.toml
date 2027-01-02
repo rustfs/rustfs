@@ -777,3 +777,11 @@ required-features = ["core"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_pool_endpoint_scheme_identity"
+path = "fuzz_targets/fuzz_pool_endpoint_scheme_identity.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
