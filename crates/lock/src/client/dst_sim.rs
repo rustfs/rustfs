@@ -519,6 +519,10 @@ enum RpcCallFailure {
 
 #[async_trait]
 impl LockClient for DstSimRemoteLockClient {
+    fn acquire_rpc_timeout(&self) -> Option<Duration> {
+        Some(self.rpc_timeout())
+    }
+
     async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
         let mut bounded = request.clone();
         bounded.acquire_timeout = bounded.acquire_timeout.min(self.rpc_timeout);
