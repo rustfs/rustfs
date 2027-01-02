@@ -81,8 +81,7 @@ pub struct RestGetNamespaceHandler {}
 #[async_trait::async_trait]
 impl Operation for RestGetNamespaceHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableNamespaceAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -97,8 +96,7 @@ pub struct RestDropNamespaceHandler {}
 #[async_trait::async_trait]
 impl Operation for RestDropNamespaceHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal =
             authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableNamespaceAction).await?;
@@ -131,8 +129,7 @@ pub struct RestUpdateNamespacePropertiesHandler {}
 #[async_trait::async_trait]
 impl Operation for RestUpdateNamespacePropertiesHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal =
             authorize_table_catalog_resource_request(&req, &resource, AdminAction::UpdateTableNamespacePropertiesAction).await?;
@@ -175,8 +172,7 @@ pub struct RestNamespaceExistsHandler {}
 #[async_trait::async_trait]
 impl Operation for RestNamespaceExistsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableNamespaceAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;

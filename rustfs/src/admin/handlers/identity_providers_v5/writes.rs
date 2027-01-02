@@ -12,6 +12,7 @@ use super::{
     StatusCode, binding, load_oidc_config_snapshot, owned_json_response, parse_query, project_at,
     read_optional_admin_server_config, revision_key,
 };
+use crate::admin::handlers::mutation_v5::{DeleteQuery, UpdateQuery};
 use crate::admin::{
     handlers::{
         admin_v5::{
@@ -22,6 +23,7 @@ use crate::admin::{
         iam_directory_v5::{confirm_iam_change, provider_target_id},
         mutation_receipt_v5::{Admission, Request},
         operation_claims_v5::credential_digest,
+        request_error::{invalid, unavailable},
         service_account::request_user_name,
         supervise_admin_mutation,
     },
@@ -33,7 +35,7 @@ use crate::admin::{
     },
 };
 use crate::app::express_usecase::revoke_express_principal_cluster_wide;
-use input::{Create, CreateQuery, DeleteQuery, Revoke, Update, UpdateQuery};
+use input::{Create, CreateQuery, Revoke, Update};
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_iam::oidc::{
     OidcConfigError, OidcProviderConfigInput, build_upsert_provider_config, delete_persisted_provider_config,
@@ -53,14 +55,6 @@ pub(in crate::admin::handlers) enum IdentityProviderWriteV5Handler {
 }
 
 const MAX_BYTES: usize = 64 * 1024;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn oidc_only(provider_type: ProviderType) -> S3Result<()> {
     if provider_type != ProviderType::Oidc {

@@ -18,16 +18,16 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -211,6 +211,7 @@ pub enum NetworkPerformanceError {
 }
 
 artifact::impl_export_errors!(NetworkPerformanceError);
+super::capture::impl_capture_error!(NetworkPerformanceError, timestamp_format: InvalidRequest);
 
 /// Return the current native capability state without generating test traffic.
 pub fn measure_network<'a>(
@@ -363,63 +364,14 @@ fn measure_network_with_harness_at<'a>(
     })
 }
 
-pub fn sign_network_export(
-    request: &NetworkPerformanceRequest,
-    measurement: &NetworkMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedNetworkExport, NetworkPerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if !matches!(result.outcome, NetworkOutcome::Succeeded | NetworkOutcome::Partial)
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != NETWORK_SCHEMA_VERSION
-        || result.tool_id != NETWORK_TOOL_ID
-        || result.capability != NETWORK_CAPABILITY
-    {
-        return Err(NetworkPerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| NetworkPerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: NETWORK_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_network_export(NetworkPerformanceRequest, NetworkMeasurement) -> Result<SignedNetworkExport, NetworkPerformanceError> {
+        accepted: NetworkOutcome::Succeeded | NetworkOutcome::Partial,
         schema_version: NETWORK_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: NETWORK_TOOL_ID,
+        capability: NETWORK_CAPABILITY,
+        result_limit: MAX_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(NetworkPerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedNetworkExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_network_export(
@@ -545,28 +497,6 @@ fn valid_peer_aliases(aliases: &[String]) -> bool {
         .iter()
         .enumerate()
         .all(|(index, alias)| alias == &format!("peer-{}", index + 1))
-}
-
-fn timestamp(unix: i64) -> Result<String, NetworkPerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, NetworkPerformanceError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| NetworkPerformanceError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), NetworkPerformanceError> {
-    if cancel.is_cancelled() {
-        Err(NetworkPerformanceError::Cancelled)
-    } else {
-        Ok(())
-    }
 }
 
 fn elapsed_millis(duration: Duration) -> u64 {

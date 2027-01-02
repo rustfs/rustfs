@@ -16,6 +16,7 @@ use crate::admin::handlers::{
     bucket_settings_v5::{named_fields, present_value},
     operation_claims_v5::credential_digest,
     pagination_v5::parse_query,
+    request_error::unavailable,
     site_resync_v5::{check_context, resource_id},
     upload_v5::{request_id, request_id_reused},
 };
@@ -121,10 +122,6 @@ impl Edit {
             },
         ))
     }
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]

@@ -15,6 +15,7 @@ use super::bucket_settings_v5::{
 use super::operation_claims_v5::caller_digest;
 use super::quota::positive_quota_limit;
 use super::upload_v5::{canonical_id, request_id_reused};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, current_notification_system_for_context};
 use crate::admin::storage_api::bucket::{
@@ -73,10 +74,6 @@ struct Resume {
 
 fn optional_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<Option<T>, D::Error> {
     named_fields(decoder).map(Some)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn not_found() -> S3Error {

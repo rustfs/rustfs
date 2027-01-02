@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -30,11 +30,11 @@ use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -193,7 +193,7 @@ impl S3ObjectProbe {
         session_token: Zeroizing<String>,
         timeout: Duration,
     ) -> Result<Self, ObjectPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(ObjectPerformanceError::InvalidEndpoint)?;
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(ObjectPerformanceError::InvalidCredential);
         }
@@ -207,7 +207,7 @@ impl S3ObjectProbe {
             builder = builder.add_root_certificate(certificate);
         }
         if let Some(proxy) = proxy {
-            let proxy_url = proxy_url(proxy)?;
+            let proxy_url = super::performance::http_url(proxy).ok_or(ObjectPerformanceError::InvalidProxy)?;
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|_| ObjectPerformanceError::InvalidProxy)?);
         }
         let client = builder.build().map_err(|_| ObjectPerformanceError::TransportConfiguration)?;
@@ -549,6 +549,7 @@ pub enum ObjectPerformanceError {
 }
 
 artifact::impl_export_errors!(ObjectPerformanceError);
+super::capture::impl_capture_error!(ObjectPerformanceError, timestamp_format: Encoding);
 
 pub fn measure_object<'a>(
     request: &'a ObjectPerformanceRequest,
@@ -586,63 +587,14 @@ pub fn measure_object<'a>(
     })
 }
 
-pub fn sign_object_export(
-    request: &ObjectPerformanceRequest,
-    measurement: &ObjectMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedObjectExport, ObjectPerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if result.outcome != ObjectOutcome::Succeeded
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != OBJECT_SCHEMA_VERSION
-        || result.tool_id != OBJECT_TOOL_ID
-        || result.capability != OBJECT_CAPABILITY
-    {
-        return Err(ObjectPerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| ObjectPerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_OBJECT_RESULT_BYTES {
-        return Err(ObjectPerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: OBJECT_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_object_export(ObjectPerformanceRequest, ObjectMeasurement) -> Result<SignedObjectExport, ObjectPerformanceError> {
+        accepted: ObjectOutcome::Succeeded,
         schema_version: OBJECT_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: OBJECT_TOOL_ID,
+        capability: OBJECT_CAPABILITY,
+        result_limit: MAX_OBJECT_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(ObjectPerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(ObjectPerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedObjectExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_object_export(
@@ -746,65 +698,5 @@ fn target_reason(error: ObjectProbeError) -> ObjectTargetReasonCode {
         ObjectProbeError::NamespaceConflict => ObjectTargetReasonCode::NamespaceConflict,
         ObjectProbeError::CleanupFailed => ObjectTargetReasonCode::CleanupFailed,
         ObjectProbeError::ProtocolFailure => ObjectTargetReasonCode::ProtocolFailure,
-    }
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidEndpoint);
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn proxy_url(value: &str) -> Result<Url, ObjectPerformanceError> {
-    let url = Url::parse(value).map_err(|_| ObjectPerformanceError::InvalidProxy)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ObjectPerformanceError::InvalidProxy);
-    }
-    Ok(url)
-}
-
-fn unix_now() -> Result<i64, ObjectPerformanceError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ObjectPerformanceError::InvalidRequest)
-        .and_then(|duration| i64::try_from(duration.as_secs()).map_err(|_| ObjectPerformanceError::InvalidRequest))
-}
-
-fn timestamp(unix: i64) -> Result<String, ObjectPerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| ObjectPerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| ObjectPerformanceError::Encoding)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), ObjectPerformanceError> {
-    if cancel.is_cancelled() {
-        Err(ObjectPerformanceError::Cancelled)
-    } else {
-        Ok(())
     }
 }

@@ -18,6 +18,7 @@ use super::groups_v5::batch::owner;
 use super::inspection_v5::Inspect;
 use super::pagination_v5::{PageScope, page_size, parse_query};
 use super::upload_v5::{canonical_id, request_id_reused};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::utils::check_valid_bucket_name_strict;
@@ -50,14 +51,6 @@ pub(crate) struct DeleteObjectUploadHandler;
 
 const MAX_CREATE_BODY: usize = 64 * 1024;
 const MAX_COMPLETE_BODY: usize = 4096;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
 
 fn conflict() -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom(UPLOAD_STATE_CHANGED.into()));

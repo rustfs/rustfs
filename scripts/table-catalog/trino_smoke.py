@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
@@ -19,6 +20,9 @@ from urllib.parse import urlsplit
 
 import engine_compatibility as engines
 import pyiceberg_smoke as rest
+
+TRINO_SOURCE = "rustfs-trino-smoke"
+RECOVERY_TIMEOUT = 5
 
 
 def parse_args(argv=None):
@@ -168,6 +172,9 @@ class Smoke:
         self.args = args
         self.deps = deps
         self.schema = ".".join(map(engines.quote_double_identifier, [args.catalog_name, args.namespace]))
+        self.create_sql = f"CREATE SCHEMA {self.schema}"
+        self.create_query_id = None
+        self.schema_cleanup = None
         self.table = f'{self.schema}."events"'
         self.path = rest.table_endpoint_path(args)
         self.ns_path = rest.namespace_endpoint_path(args, args.namespace)
@@ -175,22 +182,32 @@ class Smoke:
         self.queries = []
         self.metadata = {}
 
-    def sql(self, statement):
+    def sql(self, statement, *, recovery=False):
         from trino.dbapi import connect
         from trino.exceptions import TrinoQueryError
 
         args = self.args
-        with closing(connect(host=args.trino_server, user=args.trino_user, source="rustfs-trino-smoke",
-                             request_timeout=args.timeout, encoding=None)) as connection:
-            cursor = connection.cursor()
-            try:
+        options = {"request_timeout": args.timeout}
+        if recovery:
+            options.update(max_attempts=1, request_timeout=min(args.timeout, RECOVERY_TIMEOUT),
+                           session_properties={"query_max_run_time": f"{RECOVERY_TIMEOUT}s"})
+        cursor = None
+        try:
+            with closing(connect(host=args.trino_server, user=args.trino_user,
+                                 source=TRINO_SOURCE, encoding=None, **options)) as connection:
+                cursor = connection.cursor()
                 cursor.execute(statement)
                 rows = cursor.fetchall()
-            except TrinoQueryError as error:
-                self.queries.append({"sql": statement, "query_id": error.query_id, "error": error.error_name})
-                raise
-            self.queries.append({"sql": statement, "query_id": cursor.query_id, "rows": rows})
-            return rows
+                self.queries.append({"sql": statement, "query_id": cursor.query_id, "rows": rows})
+                return rows
+        except TrinoQueryError as error:
+            self.queries.append({"sql": statement, "query_id": error.query_id, "error": error.error_name})
+            raise
+        except Exception:
+            # execute() may have received the ID before fetching the final DDL result.
+            if statement == self.create_sql and cursor is not None:
+                self.create_query_id = cursor.query_id
+            raise
 
     def state(self, stage):
         result = table_state(rest.signed_rest_request(self.args, self.deps, "GET", self.path), self.args.bucket)
@@ -304,12 +321,57 @@ class Smoke:
         self.sql(f"DROP SCHEMA {self.schema}")
         rest.signed_rest_request_expect_error(self.args, self.deps, "GET", self.ns_path, expected_statuses={404})
 
+    def create_confirmed(self):
+        lookup = (
+            "SELECT state FROM system.runtime.queries "
+            f"WHERE query_id = {engines.sql_string(self.create_query_id)} "
+            f'AND "user" = current_user AND source = {engines.sql_string(TRINO_SOURCE)} '
+            f'AND "query" = {engines.sql_string(self.create_sql)}'
+        )
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.1)
+            rows = self.sql(lookup, recovery=True)
+            if rows == [["FINISHED"]]:
+                return True
+            if len(rows) != 1 or rows == [["FAILED"]]:
+                break
+        return False
+
+    def recover_schema(self, create_error):
+        result = {"query_id": self.create_query_id, "status": "unconfirmed"}
+        self.schema_cleanup = result
+        try:
+            if not self.create_query_id or not self.create_confirmed():
+                return
+            from trino.exceptions import Http502Error, Http503Error, Http504Error, TrinoConnectionError
+
+            # No table was created by this run. Never unregister one during recovery.
+            args = argparse.Namespace(**vars(self.args))
+            args.timeout = min(args.timeout, RECOVERY_TIMEOUT)
+            namespace = rest.signed_rest_request(args, self.deps, "GET", self.ns_path)
+            expect(namespace["namespace"], [args.namespace], "created namespace")
+            try:
+                self.sql(f"DROP SCHEMA {self.schema} RESTRICT", recovery=True)
+            except (TrinoConnectionError, Http502Error, Http503Error, Http504Error,
+                    TimeoutError, ConnectionError, json.JSONDecodeError) as error:
+                # DROP may have committed. Verify absence without issuing another mutation.
+                result["drop_error"] = failure_message(error, self.args, stop=create_error)
+            rest.signed_rest_request_expect_error(args, self.deps, "GET", self.ns_path, expected_statuses={404})
+            result["status"] = "removed"
+        except Exception as error:
+            result.update(status="failed", error=failure_message(error, self.args, stop=create_error))
+
     def run(self):
         args = self.args
         expect(self.sql("SELECT version()"), [[args.trino_version]], "Trino server version")
         rest.discover_catalog_backing(args, self.deps)
         rest.signed_rest_request_expect_error(args, self.deps, "GET", self.ns_path, expected_statuses={404})
-        self.sql(f"CREATE SCHEMA {self.schema}")
+        try:
+            self.sql(self.create_sql)
+        except Exception as error:
+            self.recover_schema(error)
+            raise
         try:
             rest.signed_rest_request(args, self.deps, "GET", self.ns_path)
             return self.exercise()
@@ -331,9 +393,9 @@ def write_record(args, smoke, location, count):
     return record
 
 
-def failure_message(error, args):
+def failure_message(error, args, *, stop=None):
     messages = []
-    while error:
+    while error and error is not stop:
         messages.append(str(error))
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
     return ": ".join(messages).replace(args.access_key, "<redacted>").replace(args.secret_key, "<redacted>")
@@ -344,6 +406,7 @@ def main():
     for endpoint in (args.endpoint, args.trino_server):
         rest.ensure_local_proxy_bypass(endpoint)
     document = {"namespace": args.namespace, "rest_path": args.rest_path}
+    smoke = None
     try:
         with args.live_evidence_output.open("x", encoding="utf-8") if args.live_evidence_output else nullcontext() as output:
             try:
@@ -359,6 +422,9 @@ def main():
                 document["status"] = "pass"
             except Exception as error:
                 document.update(status="fail", error=failure_message(error, args))
+                if smoke and smoke.schema_cleanup:
+                    document["schema_cleanup"] = smoke.schema_cleanup
+                    print(f"Schema cleanup: {json.dumps(smoke.schema_cleanup)}", file=sys.stderr)
                 raise
             finally:
                 if output:

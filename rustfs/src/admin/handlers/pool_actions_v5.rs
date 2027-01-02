@@ -18,6 +18,7 @@ use super::pool_operations_v5::maintenance_view;
 use super::pools_v5::pool_id;
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, object_store_from_envelope};
 use crate::admin::utils::owned_json_response;
@@ -75,13 +76,6 @@ struct Exit {
 enum Change {
     Enter(Enter),
     Exit(Exit),
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn native_error(error: PoolReloadError) -> S3Error {

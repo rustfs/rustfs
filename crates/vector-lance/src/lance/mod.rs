@@ -182,6 +182,26 @@ pub enum LanceManifestError {
 }
 
 impl LanceManifestError {
+    const fn corrupt_manifest(reason: &'static str) -> Self {
+        Self::CorruptManifest { reason }
+    }
+
+    fn unsupported_format(reason: &'static str) -> Self {
+        Self::UnsupportedFormat { reason }
+    }
+
+    fn schema_mismatch(reason: &'static str) -> Self {
+        Self::SchemaMismatch { reason }
+    }
+
+    fn resource_mismatch(reason: &'static str) -> Self {
+        Self::ResourceMismatch { reason }
+    }
+
+    fn reference_mismatch(reason: &'static str) -> Self {
+        Self::ReferenceMismatch { reason }
+    }
+
     fn engine(operation: &'static str, source: lance_core::Error) -> Self {
         Self::Engine { operation, source }
     }

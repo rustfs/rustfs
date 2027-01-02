@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -30,11 +30,11 @@ use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -185,7 +185,10 @@ impl HttpClientProbe {
         session_token: Zeroizing<String>,
         timeout: Duration,
     ) -> Result<Self, ClientPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let mut endpoint = super::performance::deployment_endpoint(endpoint).ok_or(ClientPerformanceError::InvalidEndpoint)?;
+        if !endpoint.path().ends_with('/') {
+            endpoint.set_path(&format!("{}/", endpoint.path()));
+        }
         if access_key.is_empty() || secret_key.is_empty() {
             return Err(ClientPerformanceError::InvalidCredential);
         }
@@ -199,7 +202,7 @@ impl HttpClientProbe {
             builder = builder.add_root_certificate(certificate);
         }
         if let Some(proxy) = proxy {
-            let proxy_url = proxy_url(proxy)?;
+            let proxy_url = super::performance::http_url(proxy).ok_or(ClientPerformanceError::InvalidProxy)?;
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|_| ClientPerformanceError::InvalidProxy)?);
         }
         let client = builder.build().map_err(|_| ClientPerformanceError::TransportConfiguration)?;
@@ -397,6 +400,7 @@ pub enum ClientPerformanceError {
 }
 
 artifact::impl_export_errors!(ClientPerformanceError);
+super::capture::impl_capture_error!(ClientPerformanceError, timestamp_format: Encoding);
 
 pub fn measure_client<'a>(
     request: &'a ClientPerformanceRequest,
@@ -440,63 +444,14 @@ pub fn measure_client<'a>(
     })
 }
 
-pub fn sign_client_export(
-    request: &ClientPerformanceRequest,
-    measurement: &ClientMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedClientExport, ClientPerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if result.outcome != ClientOutcome::Succeeded
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != CLIENT_SCHEMA_VERSION
-        || result.tool_id != CLIENT_TOOL_ID
-        || result.capability != CLIENT_CAPABILITY
-    {
-        return Err(ClientPerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| ClientPerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_CLIENT_RESULT_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: CLIENT_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_client_export(ClientPerformanceRequest, ClientMeasurement) -> Result<SignedClientExport, ClientPerformanceError> {
+        accepted: ClientOutcome::Succeeded,
         schema_version: CLIENT_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: CLIENT_TOOL_ID,
+        capability: CLIENT_CAPABILITY,
+        result_limit: MAX_CLIENT_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(ClientPerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(ClientPerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedClientExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_client_export(
@@ -594,64 +549,5 @@ fn target_reason(error: ClientProbeError) -> ClientTargetReasonCode {
         ClientProbeError::TimedOut => ClientTargetReasonCode::TimedOut,
         ClientProbeError::Cancelled => ClientTargetReasonCode::Cancelled,
         ClientProbeError::ProtocolFailure => ClientTargetReasonCode::ProtocolFailure,
-    }
-}
-
-fn deployment_endpoint(value: &str) -> Result<Url, ClientPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| ClientPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ClientPerformanceError::InvalidEndpoint);
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
-}
-
-fn proxy_url(value: &str) -> Result<Url, ClientPerformanceError> {
-    let url = Url::parse(value).map_err(|_| ClientPerformanceError::InvalidProxy)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ClientPerformanceError::InvalidProxy);
-    }
-    Ok(url)
-}
-
-fn unix_now() -> Result<i64, ClientPerformanceError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ClientPerformanceError::InvalidRequest)
-        .and_then(|duration| i64::try_from(duration.as_secs()).map_err(|_| ClientPerformanceError::InvalidRequest))
-}
-
-fn timestamp(unix: i64) -> Result<String, ClientPerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| ClientPerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| ClientPerformanceError::Encoding)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), ClientPerformanceError> {
-    if cancel.is_cancelled() {
-        Err(ClientPerformanceError::Cancelled)
-    } else {
-        Ok(())
     }
 }

@@ -108,35 +108,18 @@ where
                 return Ok(response);
             }
 
-            let (parts, body) = response.into_parts();
-            let response = match body {
-                HybridBody::Rest { rest_body } if !is_bounded_xml_body(&rest_body) => {
-                    Response::from_parts(parts, HybridBody::Rest { rest_body })
-                }
-                HybridBody::Rest { rest_body } => {
+            let (mut parts, body) = response.into_parts();
+            let body = match body {
+                HybridBody::Rest { rest_body } if is_bounded_xml_body(&rest_body) => {
                     let rest_body = rewrite_location_body(rest_body, &scheme, host.as_deref(), virtual_hosted_bucket.as_deref())
                         .await
                         .map_err(Into::into)?;
-                    let mut parts = parts;
                     parts.headers.remove(header::CONTENT_LENGTH);
-                    Response::from_parts(parts, HybridBody::Rest { rest_body })
+                    HybridBody::Rest { rest_body }
                 }
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                } => Response::from_parts(
-                    parts,
-                    HybridBody::Grpc {
-                        grpc_body,
-                        first_frame_started,
-                        body_started,
-                        first_frame_recorded,
-                    },
-                ),
+                other => other,
             };
-            Ok(response)
+            Ok(Response::from_parts(parts, body))
         }))
     }
 }

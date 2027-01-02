@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{ProviderType, invalid};
-use crate::admin::handlers::{
-    admin_v5::valid_etag,
-    bucket_settings_v5::{present_request_id, present_value},
-    pagination_v5::valid_id,
-};
+use crate::admin::handlers::mutation_v5::present_request_id;
+use crate::admin::handlers::{admin_v5::valid_etag, bucket_settings_v5::present_value, pagination_v5::valid_id};
 use rustfs_iam::oidc::{OidcProviderConfig, OidcProviderValidationInput};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::{
@@ -20,22 +17,6 @@ use std::collections::BTreeSet;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct CreateQuery {
     pub provider_id: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    pub request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct UpdateQuery {
-    pub update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    pub request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct DeleteQuery {
-    pub etag: String,
     #[serde(default, deserialize_with = "present_request_id")]
     pub request_id: Option<String>,
 }

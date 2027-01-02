@@ -52,9 +52,9 @@ impl DeletionFileKind {
         match tag {
             0 => Ok(Self::ArrowArray),
             1 => Ok(Self::Bitmap),
-            _ => Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact deletion file type tag is invalid",
-            }),
+            _ => Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact deletion file type tag is invalid",
+            )),
         }
     }
 
@@ -86,20 +86,17 @@ impl FragmentDeletionState {
             return Ok(None);
         };
         if deletion.is_inline() || deletion.path.is_some() || deletion.base_id.is_some() || deletion.read_version == 0 {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "inverted index requires standard external Lance deletion files",
-            });
+            return Err(LanceManifestError::unsupported_format(
+                "inverted index requires standard external Lance deletion files",
+            ));
         }
         let num_deleted_rows = match deletion.num_deleted_rows {
-            Some(count) => u32::try_from(count).map_err(|_| LanceManifestError::CorruptManifest {
-                reason: "fragment deleted row count exceeds u32",
-            })?,
+            Some(count) => u32::try_from(count)
+                .map_err(|_| LanceManifestError::corrupt_manifest("fragment deleted row count exceeds u32"))?,
             None => 0,
         };
         if num_deleted_rows > physical_rows {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "fragment deleted row count exceeds physical rows",
-            });
+            return Err(LanceManifestError::corrupt_manifest("fragment deleted row count exceeds physical rows"));
         }
         Ok(Some(Self {
             file_kind: DeletionFileKind::from_lance(&deletion.file_type),
@@ -181,7 +178,6 @@ impl<'a> PostingValidator<'a> {
         stats: &FragmentBm25Stats,
         doc_lengths: &'a [RowFieldLength],
     ) -> Result<Self, LanceManifestError> {
-        let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
         if header.bucket_incarnation.is_nil()
             || header.table_id.is_empty()
             || header.table_id.len() > usize::from(u16::MAX)
@@ -189,37 +185,41 @@ impl<'a> PostingValidator<'a> {
             || header.fragment_id > u64::from(u32::MAX)
             || header.physical_rows == 0
         {
-            return Err(corrupt("inverted artifact header identity or fragment range is invalid"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact header identity or fragment range is invalid",
+            ));
         }
         let field_chars = header.field_name.chars().count();
         if !(1..=63).contains(&field_chars) || header.field_name.len() > usize::from(u16::MAX) {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "inverted artifact field name length is invalid",
-            });
+            return Err(LanceManifestError::schema_mismatch("inverted artifact field name length is invalid"));
         }
         if let Some(lang) = header.language.as_deref()
             && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
         {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "inverted artifact analyzer language is unsupported",
-            });
+            return Err(LanceManifestError::schema_mismatch("inverted artifact analyzer language is unsupported"));
         }
         let max_live_rows = if let Some(deletion) = &header.deletion {
             if deletion.read_version == 0 || deletion.num_deleted_rows > header.physical_rows {
-                return Err(corrupt("inverted artifact deletion state is invalid"));
+                return Err(LanceManifestError::corrupt_manifest("inverted artifact deletion state is invalid"));
             }
             header.physical_rows - deletion.num_deleted_rows
         } else {
             header.physical_rows
         };
         if stats.live_rows > max_live_rows {
-            return Err(corrupt("inverted artifact live row count exceeds fragment capacity"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact live row count exceeds fragment capacity",
+            ));
         }
         if stats.num_docs > stats.live_rows {
-            return Err(corrupt("inverted artifact field doc count exceeds live rows"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact field doc count exceeds live rows",
+            ));
         }
         if stats.num_docs == 0 && (stats.total_tokens != 0 || stats.term_count != 0) {
-            return Err(corrupt("empty inverted artifact carries non-zero tokens or terms"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "empty inverted artifact carries non-zero tokens or terms",
+            ));
         }
 
         let mut prev_doc_offset: Option<u32> = None;
@@ -229,15 +229,19 @@ impl<'a> PostingValidator<'a> {
                 || entry.field_len == 0
                 || prev_doc_offset.is_some_and(|prev| entry.row_offset <= prev)
             {
-                return Err(corrupt("inverted artifact doc length table is unsorted or out of bounds"));
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted artifact doc length table is unsorted or out of bounds",
+                ));
             }
             prev_doc_offset = Some(entry.row_offset);
             expected_total_tokens = expected_total_tokens
                 .checked_add(u64::from(entry.field_len))
-                .ok_or_else(|| corrupt("inverted artifact total token count overflowed"))?;
+                .ok_or_else(|| LanceManifestError::corrupt_manifest("inverted artifact total token count overflowed"))?;
         }
         if expected_total_tokens != stats.total_tokens {
-            return Err(corrupt("inverted artifact total_tokens differs from doc_lengths sum"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact total_tokens differs from doc_lengths sum",
+            ));
         }
 
         Ok(Self {
@@ -251,17 +255,16 @@ impl<'a> PostingValidator<'a> {
 
     fn begin_term(&mut self, term: &'a str, doc_freq: u32) -> Result<usize, LanceManifestError> {
         if term.is_empty() || term.len() > MAX_TERM_BYTES || self.prev_term.is_some_and(|prev| term <= prev) {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact term dictionary is empty, oversized, or unsorted",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact term dictionary is empty, oversized, or unsorted",
+            ));
         }
-        let count = usize::try_from(doc_freq).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact postings count exceeds address space",
-        })?;
+        let count = usize::try_from(doc_freq)
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact postings count exceeds address space"))?;
         if count == 0 || count > self.doc_lengths.len() {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact doc_freq differs from postings length",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact doc_freq differs from postings length",
+            ));
         }
         self.prev_term = Some(term);
         self.prev_posting_offset = None;
@@ -269,30 +272,31 @@ impl<'a> PostingValidator<'a> {
     }
 
     fn observe(&mut self, posting: InvertedPosting) -> Result<usize, LanceManifestError> {
-        let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
         if posting.tf == 0
             || posting.row_offset >= self.physical_rows
             || self.prev_posting_offset.is_some_and(|prev| posting.row_offset <= prev)
         {
-            return Err(corrupt("inverted artifact postings are unsorted or contain zero tf"));
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact postings are unsorted or contain zero tf",
+            ));
         }
         self.prev_posting_offset = Some(posting.row_offset);
         let doc_idx = self
             .doc_lengths
             .binary_search_by_key(&posting.row_offset, |doc| doc.row_offset)
-            .map_err(|_| corrupt("inverted artifact posting references a missing or deleted row"))?;
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact posting references a missing or deleted row"))?;
         self.observed_doc_tokens[doc_idx] = self.observed_doc_tokens[doc_idx]
             .checked_add(posting.tf)
-            .ok_or_else(|| corrupt("inverted artifact per-row token sum overflowed"))?;
+            .ok_or_else(|| LanceManifestError::corrupt_manifest("inverted artifact per-row token sum overflowed"))?;
         Ok(doc_idx)
     }
 
     fn finish(self) -> Result<(), LanceManifestError> {
         for (doc, observed) in self.doc_lengths.iter().zip(self.observed_doc_tokens) {
             if doc.field_len != observed {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted artifact per-row field_len differs from postings tf sum",
-                });
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted artifact per-row field_len differs from postings tf sum",
+                ));
             }
         }
         Ok(())
@@ -340,13 +344,16 @@ impl FragmentInvertedIndex {
     /// Returns [`LanceManifestError`] if any header field, row offset, term ordering, posting
     /// frequency, or aggregate token count violates the persisted format contract.
     pub fn validate(&self) -> Result<(), LanceManifestError> {
-        let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
-        u32::try_from(self.doc_lengths.len()).map_err(|_| corrupt("inverted artifact doc count overflow"))?;
-        u32::try_from(self.terms.len()).map_err(|_| corrupt("inverted artifact term count overflow"))?;
+        u32::try_from(self.doc_lengths.len())
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact doc count overflow"))?;
+        u32::try_from(self.terms.len())
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact term count overflow"))?;
         let mut validator = PostingValidator::new(&self.header, &self.stats(), &self.doc_lengths)?;
         for entry in &self.terms {
             if validator.begin_term(&entry.term, entry.doc_freq)? != entry.postings.len() {
-                return Err(corrupt("inverted artifact doc_freq differs from postings length"));
+                return Err(LanceManifestError::corrupt_manifest(
+                    "inverted artifact doc_freq differs from postings length",
+                ));
             }
             for &posting in &entry.postings {
                 validator.observe(posting)?;
@@ -422,12 +429,10 @@ impl FragmentInvertedIndex {
                 buf.extend_from_slice(&deletion.num_deleted_rows.to_le_bytes());
             }
         }
-        let num_docs = u32::try_from(self.doc_lengths.len()).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact doc count overflow",
-        })?;
-        let term_count = u32::try_from(self.terms.len()).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact term count overflow",
-        })?;
+        let num_docs = u32::try_from(self.doc_lengths.len())
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact doc count overflow"))?;
+        let term_count = u32::try_from(self.terms.len())
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact term count overflow"))?;
         buf.extend_from_slice(&self.live_rows.to_le_bytes());
         buf.extend_from_slice(&num_docs.to_le_bytes());
         buf.extend_from_slice(&self.total_tokens.to_le_bytes());
@@ -507,9 +512,9 @@ impl FragmentInvertedIndex {
             }
         }
         if bytes.len() < 12 + FOOTER_SHA256_BYTES {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact is shorter than header and SHA-256 footer",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact is shorter than header and SHA-256 footer",
+            ));
         }
         let (body, footer) = bytes.split_at(bytes.len() - FOOTER_SHA256_BYTES);
         let body_digest: [u8; 32] = Sha256::digest(body).into();
@@ -520,21 +525,15 @@ impl FragmentInvertedIndex {
         let mut cursor = ByteCursor::new(body);
         let magic = cursor.read_array::<8>()?;
         if magic != INVERTED_ARTIFACT_MAGIC {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact magic header is invalid",
-            });
+            return Err(LanceManifestError::corrupt_manifest("inverted artifact magic header is invalid"));
         }
         let version = cursor.read_u16()?;
         if version != INVERTED_ARTIFACT_FORMAT_VERSION {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "unsupported inverted artifact format version",
-            });
+            return Err(LanceManifestError::unsupported_format("unsupported inverted artifact format version"));
         }
         let flags = cursor.read_u16()?;
         if flags != 0 {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "unsupported inverted artifact flags",
-            });
+            return Err(LanceManifestError::unsupported_format("unsupported inverted artifact flags"));
         }
         let bucket_incarnation = Uuid::from_bytes(cursor.read_array::<16>()?);
         let table_id = cursor.read_str_u16()?;
@@ -543,9 +542,7 @@ impl FragmentInvertedIndex {
             0 => None,
             1 => Some(cursor.read_str_u16()?),
             _ => {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted artifact language presence tag is invalid",
-                });
+                return Err(LanceManifestError::corrupt_manifest("inverted artifact language presence tag is invalid"));
             }
         };
         let field_config_version = cursor.read_u64()?;
@@ -566,9 +563,7 @@ impl FragmentInvertedIndex {
                 })
             }
             _ => {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted artifact deletion presence tag is invalid",
-                });
+                return Err(LanceManifestError::corrupt_manifest("inverted artifact deletion presence tag is invalid"));
             }
         };
         let live_rows = cursor.read_u32()?;
@@ -576,16 +571,13 @@ impl FragmentInvertedIndex {
         let total_tokens = cursor.read_u64()?;
         let term_count = cursor.read_u32()?;
 
-        let num_docs_usize = usize::try_from(num_docs).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact doc count exceeds address space",
-        })?;
-        let min_doc_bytes = num_docs_usize.checked_mul(8).ok_or(LanceManifestError::CorruptManifest {
-            reason: "inverted artifact doc table length overflow",
-        })?;
+        let num_docs_usize = usize::try_from(num_docs)
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact doc count exceeds address space"))?;
+        let min_doc_bytes = num_docs_usize
+            .checked_mul(8)
+            .ok_or(LanceManifestError::corrupt_manifest("inverted artifact doc table length overflow"))?;
         if cursor.remaining() < min_doc_bytes {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact truncated in doc length table",
-            });
+            return Err(LanceManifestError::corrupt_manifest("inverted artifact truncated in doc length table"));
         }
         // Charge both row arrays, optional query match flags and the header strings before allocation.
         let name_bytes = table_id.len() + field_name.len() + language.map_or(0, str::len);
@@ -616,17 +608,14 @@ impl FragmentInvertedIndex {
             });
         }
 
-        let term_count_usize = usize::try_from(term_count).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact term count exceeds address space",
-        })?;
+        let term_count_usize = usize::try_from(term_count)
+            .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact term count exceeds address space"))?;
         // Each term requires at least u16 len (2) + 1 byte term + u32 df (4) + 1 posting (8) = 15 bytes.
-        let min_term_bytes = term_count_usize.checked_mul(15).ok_or(LanceManifestError::CorruptManifest {
-            reason: "inverted artifact term dictionary length overflow",
-        })?;
+        let min_term_bytes = term_count_usize
+            .checked_mul(15)
+            .ok_or(LanceManifestError::corrupt_manifest("inverted artifact term dictionary length overflow"))?;
         if cursor.remaining() < min_term_bytes {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact truncated in term dictionary",
-            });
+            return Err(LanceManifestError::corrupt_manifest("inverted artifact truncated in term dictionary"));
         }
         let mut validator = PostingValidator::new(&header, &stats, &doc_lengths)?;
         let mut matched = requested.map(|_| vec![false; num_docs_usize]);
@@ -637,13 +626,11 @@ impl FragmentInvertedIndex {
             let term = cursor.read_str_u16()?;
             let doc_freq = cursor.read_u32()?;
             let postings_count = validator.begin_term(term, doc_freq)?;
-            let postings_bytes = postings_count.checked_mul(8).ok_or(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact postings byte length overflow",
-            })?;
+            let postings_bytes = postings_count
+                .checked_mul(8)
+                .ok_or(LanceManifestError::corrupt_manifest("inverted artifact postings byte length overflow"))?;
             if cursor.remaining() < postings_bytes {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "inverted artifact truncated in postings list",
-                });
+                return Err(LanceManifestError::corrupt_manifest("inverted artifact truncated in postings list"));
             }
             let mut postings =
                 (terms.is_some() && requested.is_none_or(|set| set.contains(term))).then(|| Vec::with_capacity(postings_count));
@@ -669,9 +656,9 @@ impl FragmentInvertedIndex {
             }
         }
         if cursor.remaining() != 0 {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "inverted artifact contains unexpected trailing bytes",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "inverted artifact contains unexpected trailing bytes",
+            ));
         }
         validator.finish()?;
         // Validate every row before compacting the query projection, even for unmatched terms.
@@ -685,9 +672,8 @@ impl FragmentInvertedIndex {
 }
 
 fn write_str_u16(buf: &mut BytesMut, value: &str) -> Result<(), LanceManifestError> {
-    let len = u16::try_from(value.len()).map_err(|_| LanceManifestError::CorruptManifest {
-        reason: "inverted artifact string exceeds u16 length",
-    })?;
+    let len = u16::try_from(value.len())
+        .map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact string exceeds u16 length"))?;
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(value.as_bytes());
     Ok(())
@@ -708,12 +694,14 @@ impl<'a> ByteCursor<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], LanceManifestError> {
-        let end = self.offset.checked_add(len).ok_or(LanceManifestError::CorruptManifest {
-            reason: "inverted artifact read offset overflow",
-        })?;
-        let out = self.slice.get(self.offset..end).ok_or(LanceManifestError::CorruptManifest {
-            reason: "inverted artifact ended unexpectedly",
-        })?;
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(LanceManifestError::corrupt_manifest("inverted artifact read offset overflow"))?;
+        let out = self
+            .slice
+            .get(self.offset..end)
+            .ok_or(LanceManifestError::corrupt_manifest("inverted artifact ended unexpectedly"))?;
         self.offset = end;
         Ok(out)
     }
@@ -744,9 +732,7 @@ impl<'a> ByteCursor<'a> {
     fn read_str_u16(&mut self) -> Result<&'a str, LanceManifestError> {
         let len = usize::from(self.read_u16()?);
         let raw = self.read_bytes(len)?;
-        std::str::from_utf8(raw).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "inverted artifact string is not valid UTF-8",
-        })
+        std::str::from_utf8(raw).map_err(|_| LanceManifestError::corrupt_manifest("inverted artifact string is not valid UTF-8"))
     }
 }
 

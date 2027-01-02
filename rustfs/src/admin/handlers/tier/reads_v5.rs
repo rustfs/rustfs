@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::admin::handlers::pagination_v5::parse_query;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::utils::owned_json_response;
 use rustfs_s3_types::s3_error;
@@ -19,10 +20,6 @@ pub(in crate::admin::handlers) struct GetTierMutationV5Handler;
 #[serde(deny_unknown_fields)]
 struct StatsQuery {
     tier: Option<String>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest) -> S3Result<Arc<AppContext>> {

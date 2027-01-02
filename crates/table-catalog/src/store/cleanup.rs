@@ -14,6 +14,7 @@
 
 use super::object::{next_table_catalog_update_time, validate_commit_idempotency_entry_object, validate_commit_log_entry_object};
 use super::*;
+pub use crate::error::conflict as cleanup_conflict;
 use futures::future::BoxFuture;
 
 pub struct TableBucketDisablement {
@@ -64,10 +65,6 @@ impl EmptyTableBucketCleanup {
     pub fn mutation_fence(&self) -> TableCatalogObjectMutationFence {
         self.fence.clone()
     }
-}
-
-pub fn cleanup_conflict(message: impl Into<String>) -> TableCatalogStoreError {
-    TableCatalogStoreError::Conflict(message.into())
 }
 
 impl TableCatalogCleanupObject {

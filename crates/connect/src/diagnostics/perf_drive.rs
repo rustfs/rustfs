@@ -25,16 +25,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -238,6 +238,7 @@ pub enum DrivePerformanceError {
 }
 
 artifact::impl_export_errors!(DrivePerformanceError);
+super::capture::impl_capture_error!(DrivePerformanceError, timestamp_format: InvalidRequest);
 
 pub fn measure_drive<'a>(
     request: &'a DrivePerformanceRequest,
@@ -320,63 +321,14 @@ pub fn measure_drive<'a>(
     })
 }
 
-pub fn sign_drive_export(
-    request: &DrivePerformanceRequest,
-    measurement: &DriveMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedDriveExport, DrivePerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if result.outcome != DriveOutcome::Succeeded
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != DRIVE_SCHEMA_VERSION
-        || result.tool_id != DRIVE_TOOL_ID
-        || result.capability != DRIVE_CAPABILITY
-    {
-        return Err(DrivePerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| DrivePerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: DRIVE_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_drive_export(DrivePerformanceRequest, DriveMeasurement) -> Result<SignedDriveExport, DrivePerformanceError> {
+        accepted: DriveOutcome::Succeeded,
         schema_version: DRIVE_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: DRIVE_TOOL_ID,
+        capability: DRIVE_CAPABILITY,
+        result_limit: MAX_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(DrivePerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedDriveExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_drive_export(
@@ -778,28 +730,6 @@ pub fn classify_io(error: &std::io::Error) -> DriveTargetReasonCode {
         }
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => DriveTargetReasonCode::SourceUnavailable,
         _ => DriveTargetReasonCode::IoFailure,
-    }
-}
-
-fn timestamp(unix: i64) -> Result<String, DrivePerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, DrivePerformanceError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| DrivePerformanceError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), DrivePerformanceError> {
-    if cancel.is_cancelled() {
-        Err(DrivePerformanceError::Cancelled)
-    } else {
-        Ok(())
     }
 }
 

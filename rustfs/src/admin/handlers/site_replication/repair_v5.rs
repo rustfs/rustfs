@@ -5,8 +5,8 @@
 //! as existing repairs. Keep selection and caller attribution out of v3 history.
 
 use super::{
-    AdminAction, AdminRequest, AdminResponse, Operation, Params, S3Error, S3Result, app_context_from_envelope,
-    current_deployment_id, current_token_signing_key, load_site_replication_state, owned_json_response,
+    AdminAction, AdminRequest, AdminResponse, Operation, Params, S3Result, app_context_from_envelope, current_deployment_id,
+    current_token_signing_key, load_site_replication_state, owned_json_response,
     reads_v5::{render_operation, site_rows},
     reject_site_replicator_on_public_admin, validate_site_replication_admin_request,
 };
@@ -14,6 +14,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body},
     bucket_settings_v5::present_value,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
+    request_error::unavailable,
     site_resync_v5::{check_context, resource_id},
     upload_v5::{request_id, request_id_reused},
 };
@@ -48,10 +49,6 @@ struct Request {
     validate_only: bool,
     #[serde(default, deserialize_with = "present_value")]
     request_id: Option<String>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 impl Request {

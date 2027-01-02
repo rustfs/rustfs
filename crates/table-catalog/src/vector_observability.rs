@@ -232,28 +232,35 @@ pub fn describe_vector_metrics_once() {
 
 // ── Fixed-Cardinality Label Enums ────────────────────────────────────────────
 
-/// Actual query execution mode observed for `QueryVectors`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorQueryMode {
-    ExactScan,
-    Ann,
-    FullText,
-    Hybrid,
-    Pagination,
+macro_rules! vector_metric_dimension {
+    ($(#[$attr:meta])* pub enum $name:ident { $($(#[$variant_attr:meta])* $variant:ident => $label:literal,)+ }) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($(#[$variant_attr])* $variant,)+
+        }
+
+        impl $name {
+            pub const ALL: [Self; [$($label),+].len()] = [$(Self::$variant,)+];
+
+            pub const fn as_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
 }
 
-impl VectorQueryMode {
-    pub const ALL: [Self; 5] = [Self::ExactScan, Self::Ann, Self::FullText, Self::Hybrid, Self::Pagination];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::ExactScan => "exact_scan",
-            Self::Ann => "ann",
-            Self::FullText => "full_text",
-            Self::Hybrid => "hybrid",
-            Self::Pagination => "pagination",
-        }
+vector_metric_dimension! {
+    /// Actual query execution mode observed for `QueryVectors`.
+    pub enum VectorQueryMode {
+        ExactScan => "exact_scan",
+        Ann => "ann",
+        FullText => "full_text",
+        Hybrid => "hybrid",
+        Pagination => "pagination",
     }
 }
 
@@ -281,187 +288,89 @@ impl VectorTextQueryStats {
     }
 }
 
-/// Terminal outcome of a `QueryVectors` execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorQueryOutcome {
-    Success,
-    ValidationError,
-    ExecutionError,
-}
-
-impl VectorQueryOutcome {
-    pub const ALL: [Self; 3] = [Self::Success, Self::ValidationError, Self::ExecutionError];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::ValidationError => "validation_error",
-            Self::ExecutionError => "execution_error",
-        }
+vector_metric_dimension! {
+    /// Terminal outcome of a `QueryVectors` execution.
+    pub enum VectorQueryOutcome {
+        Success => "success",
+        ValidationError => "validation_error",
+        ExecutionError => "execution_error",
     }
 }
 
-/// Closed reason set for why a query fell back from an acceleration index to scan execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorQueryFallbackReason {
-    #[default]
-    None,
-    DatasetNumericIneligible,
-    QueryNumericIneligible,
-    InvalidIndexPartitions,
-    IndexUncovered,
-    AnnCandidateInvalid,
-    InsufficientCandidates,
-    CandidateBoundaryTie,
-    RerankVerificationFailed,
+vector_metric_dimension! {
+    /// Closed reason set for why a query fell back from an acceleration index to scan execution.
+    #[derive(Default)]
+    pub enum VectorQueryFallbackReason {
+        #[default]
+        None => "none",
+        DatasetNumericIneligible => "dataset_numeric_ineligible",
+        QueryNumericIneligible => "query_numeric_ineligible",
+        InvalidIndexPartitions => "invalid_index_partitions",
+        IndexUncovered => "index_uncovered",
+        AnnCandidateInvalid => "ann_candidate_invalid",
+        InsufficientCandidates => "insufficient_candidates",
+        CandidateBoundaryTie => "candidate_boundary_tie",
+        RerankVerificationFailed => "rerank_verification_failed",
+    }
 }
 
 impl VectorQueryFallbackReason {
-    pub const ALL: [Self; 9] = [
-        Self::None,
-        Self::DatasetNumericIneligible,
-        Self::QueryNumericIneligible,
-        Self::InvalidIndexPartitions,
-        Self::IndexUncovered,
-        Self::AnnCandidateInvalid,
-        Self::InsufficientCandidates,
-        Self::CandidateBoundaryTie,
-        Self::RerankVerificationFailed,
-    ];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::DatasetNumericIneligible => "dataset_numeric_ineligible",
-            Self::QueryNumericIneligible => "query_numeric_ineligible",
-            Self::InvalidIndexPartitions => "invalid_index_partitions",
-            Self::IndexUncovered => "index_uncovered",
-            Self::AnnCandidateInvalid => "ann_candidate_invalid",
-            Self::InsufficientCandidates => "insufficient_candidates",
-            Self::CandidateBoundaryTie => "candidate_boundary_tie",
-            Self::RerankVerificationFailed => "rerank_verification_failed",
-        }
-    }
-
     pub const fn is_fallback(self) -> bool {
         !matches!(self, Self::None)
     }
 }
 
-/// Logical acceleration index families managed for S3 Vectors datasets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorIndexKind {
-    IvfFlat,
-    IvfSq,
-    KeyBtree,
-    FullText,
-}
-
-impl VectorIndexKind {
-    pub const ALL: [Self; 4] = [Self::IvfFlat, Self::IvfSq, Self::KeyBtree, Self::FullText];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::IvfFlat => "ivf_flat",
-            Self::IvfSq => "ivf_sq",
-            Self::KeyBtree => "key_btree",
-            Self::FullText => "full_text",
-        }
+vector_metric_dimension! {
+    /// Logical acceleration index families managed for S3 Vectors datasets.
+    pub enum VectorIndexKind {
+        IvfFlat => "ivf_flat",
+        IvfSq => "ivf_sq",
+        KeyBtree => "key_btree",
+        FullText => "full_text",
     }
 }
 
-/// Build eligibility evaluation outcome when checking whether an index should be built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorIndexBuildEligibility {
-    Eligible,
-    BelowThreshold,
-    NumericIneligible,
-    AlreadyCovered,
-}
-
-impl VectorIndexBuildEligibility {
-    pub const ALL: [Self; 4] = [
-        Self::Eligible,
-        Self::BelowThreshold,
-        Self::NumericIneligible,
-        Self::AlreadyCovered,
-    ];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Eligible => "eligible",
-            Self::BelowThreshold => "below_threshold",
-            Self::NumericIneligible => "numeric_ineligible",
-            Self::AlreadyCovered => "already_covered",
-        }
+vector_metric_dimension! {
+    /// Build eligibility evaluation outcome when checking whether an index should be built.
+    pub enum VectorIndexBuildEligibility {
+        Eligible => "eligible",
+        BelowThreshold => "below_threshold",
+        NumericIneligible => "numeric_ineligible",
+        AlreadyCovered => "already_covered",
     }
 }
 
-/// Explicitly distinguishes the three index lifecycle/execution states on a queried snapshot:
-/// 1. `BuildEligible` — build threshold/eligibility reached (`达到构建条件`), not yet built;
-/// 2. `BuildCompletedUnused` — index build completed (`索引构建完成`), but query did not use it;
-/// 3. `QueryUsedIndex` — index build completed AND query actually used the index (`查询实际使用索引`);
-///
-/// Plus `NotEligible` when below build thresholds or unconfigured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorQueryIndexState {
-    NotEligible,
-    BuildEligible,
-    BuildCompletedUnused,
-    QueryUsedIndex,
-}
-
-impl VectorQueryIndexState {
-    pub const ALL: [Self; 4] = [
-        Self::NotEligible,
-        Self::BuildEligible,
-        Self::BuildCompletedUnused,
-        Self::QueryUsedIndex,
-    ];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::NotEligible => "not_eligible",
-            Self::BuildEligible => "build_eligible",
-            Self::BuildCompletedUnused => "build_completed_unused",
-            Self::QueryUsedIndex => "query_used_index",
-        }
+vector_metric_dimension! {
+    /// Explicitly distinguishes the three index lifecycle/execution states on a queried snapshot:
+    /// 1. `BuildEligible` — build threshold/eligibility reached (`达到构建条件`), not yet built;
+    /// 2. `BuildCompletedUnused` — index build completed (`索引构建完成`), but query did not use it;
+    /// 3. `QueryUsedIndex` — index build completed AND query actually used the index (`查询实际使用索引`);
+    ///
+    /// Plus `NotEligible` when below build thresholds or unconfigured.
+    pub enum VectorQueryIndexState {
+        NotEligible => "not_eligible",
+        BuildEligible => "build_eligible",
+        BuildCompletedUnused => "build_completed_unused",
+        QueryUsedIndex => "query_used_index",
     }
 }
 
-/// Fixed maintenance task type label set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorMaintenanceTaskType {
-    TextBuild,
-    AnnBuild,
-    Compaction,
-    CommitRecovery,
-    CreateRecovery,
-    DeleteRecovery,
-    HistoryGc,
-    OrphanGc,
-    Preparation,
+vector_metric_dimension! {
+    /// Fixed maintenance task type label set.
+    pub enum VectorMaintenanceTaskType {
+        TextBuild => "text_build",
+        AnnBuild => "ann_build",
+        Compaction => "compaction",
+        CommitRecovery => "commit_recovery",
+        CreateRecovery => "create_recovery",
+        DeleteRecovery => "delete_recovery",
+        HistoryGc => "history_gc",
+        OrphanGc => "orphan_gc",
+        Preparation => "preparation",
+    }
 }
 
 impl VectorMaintenanceTaskType {
-    pub const ALL: [Self; 9] = [
-        Self::TextBuild,
-        Self::AnnBuild,
-        Self::Compaction,
-        Self::CommitRecovery,
-        Self::CreateRecovery,
-        Self::DeleteRecovery,
-        Self::HistoryGc,
-        Self::OrphanGc,
-        Self::Preparation,
-    ];
-
     pub const fn from_kind(kind: Option<VectorMaintenanceKind>) -> Self {
         match kind {
             Some(VectorMaintenanceKind::TextBuild) => Self::TextBuild,
@@ -475,54 +384,18 @@ impl VectorMaintenanceTaskType {
             None => Self::Preparation,
         }
     }
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::TextBuild => "text_build",
-            Self::AnnBuild => "ann_build",
-            Self::Compaction => "compaction",
-            Self::CommitRecovery => "commit_recovery",
-            Self::CreateRecovery => "create_recovery",
-            Self::DeleteRecovery => "delete_recovery",
-            Self::HistoryGc => "history_gc",
-            Self::OrphanGc => "orphan_gc",
-            Self::Preparation => "preparation",
-        }
-    }
 }
 
-/// Fixed maintenance worker execution outcome label set, explicitly distinguishing completion,
-/// no-op, interruption, retry scheduling, terminal failure, and eligibility skips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorMaintenanceTaskOutcome {
-    Completed,
-    NoWork,
-    Interrupted,
-    RetryScheduled,
-    Failed,
-    Skipped,
-}
-
-impl VectorMaintenanceTaskOutcome {
-    pub const ALL: [Self; 6] = [
-        Self::Completed,
-        Self::NoWork,
-        Self::Interrupted,
-        Self::RetryScheduled,
-        Self::Failed,
-        Self::Skipped,
-    ];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::NoWork => "no_work",
-            Self::Interrupted => "interrupted",
-            Self::RetryScheduled => "retry_scheduled",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-        }
+vector_metric_dimension! {
+    /// Fixed maintenance worker execution outcome label set, explicitly distinguishing completion,
+    /// no-op, interruption, retry scheduling, terminal failure, and eligibility skips.
+    pub enum VectorMaintenanceTaskOutcome {
+        Completed => "completed",
+        NoWork => "no_work",
+        Interrupted => "interrupted",
+        RetryScheduled => "retry_scheduled",
+        Failed => "failed",
+        Skipped => "skipped",
     }
 }
 

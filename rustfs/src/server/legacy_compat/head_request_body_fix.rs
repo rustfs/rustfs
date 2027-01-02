@@ -38,18 +38,7 @@ use tower::{Layer, Service};
 #[derive(Clone)]
 pub struct HeadRequestBodyFixLayer;
 
-impl<S> Layer<S> for HeadRequestBodyFixLayer {
-    type Service = HeadRequestBodyFixService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        HeadRequestBodyFixService { inner }
-    }
-}
-
-#[derive(Clone)]
-pub struct HeadRequestBodyFixService<S> {
-    inner: S,
-}
+compat_service!(HeadRequestBodyFixLayer, HeadRequestBodyFixService);
 
 pin_project_lite::pin_project! {
     pub struct HeadRequestBodyFixFuture<F> {
@@ -68,38 +57,13 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let response = match this.inner.poll(cx) {
-            Poll::Ready(Ok(response)) => response,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
-        };
-        if !*this.is_head {
-            return Poll::Ready(Ok(response));
+        let mut response = std::task::ready!(this.inner.poll(cx))?;
+        if *this.is_head {
+            response.headers_mut().remove(http::header::TRANSFER_ENCODING);
+            if matches!(response.body(), HybridBody::Rest { .. }) {
+                *response.body_mut() = HybridBody::from(Bytes::new());
+            }
         }
-        let (mut parts, body) = response.into_parts();
-        parts.headers.remove(http::header::TRANSFER_ENCODING);
-        let response = match body {
-            HybridBody::Rest { .. } => Response::from_parts(
-                parts,
-                HybridBody::Rest {
-                    rest_body: RestBody::from(Bytes::new()),
-                },
-            ),
-            HybridBody::Grpc {
-                grpc_body,
-                first_frame_started,
-                body_started,
-                first_frame_recorded,
-            } => Response::from_parts(
-                parts,
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                },
-            ),
-        };
         Poll::Ready(Ok(response))
     }
 }

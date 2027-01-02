@@ -22,7 +22,9 @@
 
 use super::{ObjectMetaUsecase, locked_object_info};
 use crate::app::RequestEnvelope;
-use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
+use crate::app::object::shared::{
+    insert_pending_replication, reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation,
+};
 use crate::app::storage_api::object_meta_usecase::contract::ObjectOperations as _;
 use crate::app::storage_api::object_meta_usecase::contract::{BucketOperations as _, BucketOptions};
 use crate::app::storage_api::object_meta_usecase::validate_bucket_object_lock_enabled;
@@ -40,7 +42,7 @@ use rustfs_gateway_types::dto::{PutObjectLegalHoldOutput, RequestCharged};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{EventName, S3Error, S3ErrorCode, S3Result};
 use rustfs_utils::http::headers::AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER;
-use rustfs_utils::http::{SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, insert_str};
+use rustfs_utils::http::insert_str;
 use tracing::error;
 use uuid::Uuid;
 
@@ -130,9 +132,7 @@ impl ObjectMetaUsecase {
             insert_str(&mut eval_metadata, "admin-protection-id", attempt.to_string());
         }
         if dsc.replicate_any() {
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_TIMESTAMP, jiff::ZonedDateTime::now().to_string());
-            insert_str(&mut eval_metadata, SUFFIX_REPLICATION_STATUS, dsc.pending_status().unwrap_or_default());
+            insert_pending_replication(&mut eval_metadata, &dsc);
         }
         popts.expected_protection_revision = envelope.admin_protection_revision;
         popts.admin_publication_id = envelope.admin_publication_id;

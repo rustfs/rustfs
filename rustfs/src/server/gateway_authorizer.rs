@@ -729,158 +729,92 @@ struct RouteRequest<'a> {
     evaluate_table: bool,
 }
 
+// Route checks use the envelope's authorization state. Keep the action-specific
+// table decision, probe defaults, audit and erased receiver visible below.
+macro_rules! forward_to_envelope {
+    ($(fn $name:ident(&self) -> $value:ty;)+) => {
+        $(
+            fn $name(&self) -> $value {
+                AuthorizationRequest::$name(self.inner)
+            }
+        )+
+    };
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $value:ty)?;)+) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) $(-> $value)? {
+                AuthorizationRequest::$name(self.inner $(, $arg)*)
+            }
+        )+
+    };
+}
+
 impl AuthorizationRequest for RouteRequest<'_> {
-    fn headers(&self) -> &HeaderMap {
-        AuthorizationRequest::headers(self.inner)
+    forward_to_envelope! {
+        fn headers(&self) -> &HeaderMap;
+        fn uri(&self) -> &http::Uri;
+        fn remote_addr(&self) -> Option<std::net::SocketAddr>;
+        fn client_info(&self) -> Option<&ClientInfo>;
+        fn server_context(&self) -> Option<&Arc<ServerContextSlot>>;
+        fn req_info(&self) -> Option<&ReqInfo>;
+        fn request_context(&self) -> Option<&RequestContext>;
+        fn bucket_generation(&self) -> Option<&BucketGenerationGuard>;
+        fn pending_delete_bucket_generation(&self) -> Option<&PendingDeleteBucketGenerationGuard>;
+        fn copy_source_bucket_generation(&self) -> Option<&CopySourceBucketGenerationGuard>;
+        fn odm_read_generation(&self) -> Option<&OdmReadGenerationGuard>;
+        fn bucket_config_mutation(&self) -> Option<&BucketConfigMutationSnapshot>;
+        fn internal_object_authorization(&self) -> bool;
+        fn multipart_staging(&self) -> bool;
+        fn staged_multipart_part(&self) -> bool;
+        fn requested_retention(&self) -> Option<&RequestedObjectLockRetention>;
+        fn requested_retain_until(&self) -> Option<&RequestedObjectLockRetainUntil>;
+        fn requested_legal_hold(&self) -> Option<&RequestedObjectLegalHold>;
+        fn requested_object_tags(&self) -> Option<&RequestedObjectTags>;
+        fn requested_copy_source(&self) -> Option<&RequestedCopySource>;
+        fn policy_headers(&self) -> &HeaderMap;
+        fn is_post_object(&self) -> bool;
+        fn object_tag_conditions(&self) -> Option<&ObjectTagConditions>;
+        fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions>;
+        fn multipart_sse_operation(&self) -> Option<MultipartSseOperation>;
+        fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards>;
     }
-    fn headers_mut(&mut self) -> &mut HeaderMap {
-        AuthorizationRequest::headers_mut(self.inner)
+
+    forward_to_envelope! {
+        fn headers_mut(&mut self) -> &mut HeaderMap;
+        fn req_info_mut(&mut self) -> Option<&mut ReqInfo>;
+        fn install_bucket_generation(&mut self, guard: BucketGenerationGuard);
+        fn install_pending_delete_bucket_generation(&mut self, guard: PendingDeleteBucketGenerationGuard);
+        fn install_odm_read_generation(&mut self, guard: OdmReadGenerationGuard);
+        fn install_bucket_config_mutation(&mut self, snapshot: BucketConfigMutationSnapshot);
+        fn set_staged_multipart_part(&mut self, staged: bool);
+        fn take_requested_object_tags(&mut self) -> Option<RequestedObjectTags>;
+        fn install_requested_retention(&mut self, retention: RequestedObjectLockRetention);
+        fn install_requested_retain_until(&mut self, retain_until: Option<RequestedObjectLockRetainUntil>);
+        fn install_requested_legal_hold(&mut self, legal_hold: RequestedObjectLegalHold);
+        fn install_requested_object_tags(&mut self, tags: RequestedObjectTags);
+        fn install_requested_copy_source(&mut self, source: RequestedCopySource);
+        fn install_copy_source_bucket_generation(&mut self, guard: CopySourceBucketGenerationGuard);
+        fn install_post_object_policy_headers(&mut self, headers: PostObjectPolicyHeaders);
+        fn install_post_object_marker(&mut self);
+        fn take_object_tag_conditions(&mut self) -> Option<ObjectTagConditions>;
+        fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions);
+        fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions);
+        fn install_publication_guards(&mut self, guards: TableDataPlanePublicationGuards);
+        fn install_table_list_access(&mut self, access: TableDataPlaneListAccess);
     }
-    fn uri(&self) -> &http::Uri {
-        AuthorizationRequest::uri(self.inner)
-    }
-    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
-        AuthorizationRequest::remote_addr(self.inner)
-    }
-    fn client_info(&self) -> Option<&ClientInfo> {
-        AuthorizationRequest::client_info(self.inner)
-    }
-    fn server_context(&self) -> Option<&Arc<ServerContextSlot>> {
-        AuthorizationRequest::server_context(self.inner)
-    }
-    fn req_info(&self) -> Option<&ReqInfo> {
-        AuthorizationRequest::req_info(self.inner)
-    }
-    fn req_info_mut(&mut self) -> Option<&mut ReqInfo> {
-        AuthorizationRequest::req_info_mut(self.inner)
-    }
-    fn request_context(&self) -> Option<&RequestContext> {
-        AuthorizationRequest::request_context(self.inner)
-    }
-    fn bucket_generation(&self) -> Option<&BucketGenerationGuard> {
-        AuthorizationRequest::bucket_generation(self.inner)
-    }
-    fn install_bucket_generation(&mut self, guard: BucketGenerationGuard) {
-        AuthorizationRequest::install_bucket_generation(self.inner, guard);
-    }
-    fn pending_delete_bucket_generation(&self) -> Option<&PendingDeleteBucketGenerationGuard> {
-        AuthorizationRequest::pending_delete_bucket_generation(self.inner)
-    }
-    fn install_pending_delete_bucket_generation(&mut self, guard: PendingDeleteBucketGenerationGuard) {
-        AuthorizationRequest::install_pending_delete_bucket_generation(self.inner, guard);
-    }
-    fn copy_source_bucket_generation(&self) -> Option<&CopySourceBucketGenerationGuard> {
-        AuthorizationRequest::copy_source_bucket_generation(self.inner)
-    }
-    fn odm_read_generation(&self) -> Option<&OdmReadGenerationGuard> {
-        AuthorizationRequest::odm_read_generation(self.inner)
-    }
-    fn install_odm_read_generation(&mut self, guard: OdmReadGenerationGuard) {
-        AuthorizationRequest::install_odm_read_generation(self.inner, guard);
-    }
-    fn bucket_config_mutation(&self) -> Option<&BucketConfigMutationSnapshot> {
-        AuthorizationRequest::bucket_config_mutation(self.inner)
-    }
-    fn install_bucket_config_mutation(&mut self, snapshot: BucketConfigMutationSnapshot) {
-        AuthorizationRequest::install_bucket_config_mutation(self.inner, snapshot);
-    }
+
     #[cfg(test)]
     fn test_extensions(&self) -> &http::Extensions {
         AuthorizationRequest::test_extensions(self.inner)
     }
-    fn internal_object_authorization(&self) -> bool {
-        AuthorizationRequest::internal_object_authorization(self.inner)
-    }
-    fn multipart_staging(&self) -> bool {
-        AuthorizationRequest::multipart_staging(self.inner)
-    }
-    fn staged_multipart_part(&self) -> bool {
-        AuthorizationRequest::staged_multipart_part(self.inner)
-    }
-    fn set_staged_multipart_part(&mut self, staged: bool) {
-        AuthorizationRequest::set_staged_multipart_part(self.inner, staged);
-    }
-    fn requested_retention(&self) -> Option<&RequestedObjectLockRetention> {
-        AuthorizationRequest::requested_retention(self.inner)
-    }
-    fn requested_retain_until(&self) -> Option<&RequestedObjectLockRetainUntil> {
-        AuthorizationRequest::requested_retain_until(self.inner)
-    }
-    fn requested_legal_hold(&self) -> Option<&RequestedObjectLegalHold> {
-        AuthorizationRequest::requested_legal_hold(self.inner)
-    }
-    fn requested_object_tags(&self) -> Option<&RequestedObjectTags> {
-        AuthorizationRequest::requested_object_tags(self.inner)
-    }
-    fn take_requested_object_tags(&mut self) -> Option<RequestedObjectTags> {
-        AuthorizationRequest::take_requested_object_tags(self.inner)
-    }
-    fn install_requested_retention(&mut self, retention: RequestedObjectLockRetention) {
-        AuthorizationRequest::install_requested_retention(self.inner, retention);
-    }
-    fn install_requested_retain_until(&mut self, retain_until: Option<RequestedObjectLockRetainUntil>) {
-        AuthorizationRequest::install_requested_retain_until(self.inner, retain_until);
-    }
-    fn install_requested_legal_hold(&mut self, legal_hold: RequestedObjectLegalHold) {
-        AuthorizationRequest::install_requested_legal_hold(self.inner, legal_hold);
-    }
-    fn install_requested_object_tags(&mut self, tags: RequestedObjectTags) {
-        AuthorizationRequest::install_requested_object_tags(self.inner, tags);
-    }
-    fn requested_copy_source(&self) -> Option<&RequestedCopySource> {
-        AuthorizationRequest::requested_copy_source(self.inner)
-    }
-    fn install_requested_copy_source(&mut self, source: RequestedCopySource) {
-        AuthorizationRequest::install_requested_copy_source(self.inner, source);
-    }
-    fn install_copy_source_bucket_generation(&mut self, guard: CopySourceBucketGenerationGuard) {
-        AuthorizationRequest::install_copy_source_bucket_generation(self.inner, guard);
-    }
-    fn policy_headers(&self) -> &HeaderMap {
-        AuthorizationRequest::policy_headers(self.inner)
-    }
-    fn is_post_object(&self) -> bool {
-        AuthorizationRequest::is_post_object(self.inner)
-    }
-    fn install_post_object_policy_headers(&mut self, headers: PostObjectPolicyHeaders) {
-        AuthorizationRequest::install_post_object_policy_headers(self.inner, headers);
-    }
-    fn install_post_object_marker(&mut self) {
-        AuthorizationRequest::install_post_object_marker(self.inner);
-    }
-    fn object_tag_conditions(&self) -> Option<&ObjectTagConditions> {
-        AuthorizationRequest::object_tag_conditions(self.inner)
-    }
-    fn take_object_tag_conditions(&mut self) -> Option<ObjectTagConditions> {
-        AuthorizationRequest::take_object_tag_conditions(self.inner)
-    }
-    fn install_object_tag_conditions(&mut self, conditions: ObjectTagConditions) {
-        AuthorizationRequest::install_object_tag_conditions(self.inner, conditions);
-    }
-    fn multipart_sse_conditions(&self) -> Option<&MultipartSseConditions> {
-        AuthorizationRequest::multipart_sse_conditions(self.inner)
-    }
-    fn install_multipart_sse_conditions(&mut self, conditions: MultipartSseConditions) {
-        AuthorizationRequest::install_multipart_sse_conditions(self.inner, conditions);
-    }
-    fn multipart_sse_operation(&self) -> Option<MultipartSseOperation> {
-        AuthorizationRequest::multipart_sse_operation(self.inner)
-    }
-    fn publication_guards(&self) -> Option<&TableDataPlanePublicationGuards> {
-        AuthorizationRequest::publication_guards(self.inner)
-    }
-    fn install_publication_guards(&mut self, guards: TableDataPlanePublicationGuards) {
-        AuthorizationRequest::install_publication_guards(self.inner, guards);
-    }
-    fn install_table_list_access(&mut self, access: TableDataPlaneListAccess) {
-        AuthorizationRequest::install_table_list_access(self.inner, access);
-    }
+
     fn evaluates_table_data_plane(&self) -> bool {
         self.evaluate_table
     }
+
     fn audit_denial(&self, auditor: &DenialAuditor, action: &Action, reason: &'static str) {
         AuthorizationRequest::audit_denial(self.inner, auditor, action, reason);
     }
+
     fn as_dyn_mut(&mut self) -> &mut dyn AuthorizationRequest {
         self
     }

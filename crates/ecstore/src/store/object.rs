@@ -1068,6 +1068,11 @@ impl PreparedGetObjectReader {
         self.metadata.take_object_info()
     }
 
+    /// Read the whole representation without reacquiring the snapshot or its read lock.
+    pub fn clear_range(&mut self) {
+        self.range = None;
+    }
+
     /// Replaces the headers used when this prepared value constructs its body reader.
     #[must_use]
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {

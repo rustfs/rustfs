@@ -28,6 +28,8 @@ use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, LineEnding};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use super::encoding::hex_lower;
+
 /// The 30 US-ASCII octets that open every registration transcript. Case is
 /// significant: a lowercase spelling is a different transcript, and the
 /// protocol publishes it as a reject vector so the two can never be confused.
@@ -152,11 +154,7 @@ impl RegistrationTranscript {
     /// builder without performing any cryptography.
     pub fn sha256_hex(&self) -> String {
         let digest = Sha256::digest(&self.bytes);
-        digest.iter().fold(String::with_capacity(64), |mut out, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+        hex_lower(&digest)
     }
 }
 

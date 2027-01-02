@@ -375,9 +375,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                     )));
                 };
                 if !is_valid_table_metadata_location(&namespace, &table, &entry.metadata_location) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "current metadata location must be inside the table metadata directory".to_string(),
-                    ));
+                    return Err(invalid("current metadata location must be inside the table metadata directory"));
                 }
 
                 self.plan_table_snapshot_expiration_for_entry_with_backend(metadata_backend, &entry, config)
@@ -401,9 +399,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let namespace = parse_namespace_for_store(&entry.namespace)?;
             let table = parse_table_for_store(&entry.table)?;
             if !is_valid_table_metadata_location_for_entry(entry, &entry.metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "current metadata location must be inside the table metadata directory".to_string(),
-                ));
+                return Err(invalid("current metadata location must be inside the table metadata directory"));
             }
 
             let Some(current_metadata) =
@@ -448,9 +444,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                     )));
                 };
                 if !is_valid_table_metadata_location(&namespace, &table, &entry.metadata_location) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "current metadata location must be inside the table metadata directory".to_string(),
-                    ));
+                    return Err(invalid("current metadata location must be inside the table metadata directory"));
                 }
 
                 self.plan_table_compaction_for_entry(&entry, config).await
@@ -469,9 +463,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let namespace = parse_namespace_for_store(&entry.namespace)?;
             let table = parse_table_for_store(&entry.table)?;
             if !is_valid_table_metadata_location_for_entry(entry, &entry.metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "current metadata location must be inside the table metadata directory".to_string(),
-                ));
+                return Err(invalid("current metadata location must be inside the table metadata directory"));
             }
 
             let Some(current_metadata) =
@@ -716,16 +708,12 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let table = parse_table_for_store(&entry.table)?;
             let is_valid_location = |location: &str| is_valid_table_metadata_location_for_entry(entry, location);
             if !is_valid_location(&entry.metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "current metadata location must be inside the table metadata directory".to_string(),
-                ));
+                return Err(invalid("current metadata location must be inside the table metadata directory"));
             }
 
             self.ensure_exclusive_metadata_cleanup_scope(entry, false).await?;
-            let current_object =
-                table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("current metadata location is not a same-bucket object".to_string())
-                })?;
+            let current_object = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                .ok_or_else(|| invalid("current metadata location is not a same-bucket object"))?;
             let Some(current_metadata) = read_table_metadata_value(&self.backend, table_bucket, &current_object).await? else {
                 return Err(TableCatalogStoreError::NotFound(format!(
                     "current metadata object {}",
@@ -740,6 +728,20 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 insert_metadata_maintenance_reason(
                     &mut maintenance_reasons,
                     metadata_location,
+                    TableMetadataMaintenanceReason::MetadataLog,
+                );
+            }
+            for location in self
+                .legacy_commit_metadata_locations(entry, None)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Conflict("incomplete commit inventory".into()))?
+                .into_iter()
+                .filter(|key| is_valid_location(key))
+            {
+                retained.insert(location.clone());
+                insert_metadata_maintenance_reason(
+                    &mut maintenance_reasons,
+                    location,
                     TableMetadataMaintenanceReason::MetadataLog,
                 );
             }
@@ -1186,8 +1188,8 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 }
             };
             if !is_valid_location(&report.current_metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "maintenance report current metadata location must be inside the table metadata directory".to_string(),
+                return Err(invalid(
+                    "maintenance report current metadata location must be inside the table metadata directory",
                 ));
             }
 
@@ -1199,10 +1201,8 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
 
             self.ensure_exclusive_metadata_cleanup_scope(entry, true).await?;
-            let current_object =
-                table_catalog_object_key_from_location(table_bucket, &entry.metadata_location).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("current metadata location is not a same-bucket object".to_string())
-                })?;
+            let current_object = table_catalog_object_key_from_location(table_bucket, &entry.metadata_location)
+                .ok_or_else(|| invalid("current metadata location is not a same-bucket object"))?;
             let Some(current_metadata) = read_table_metadata_value(&self.backend, table_bucket, &current_object).await? else {
                 return Err(TableCatalogStoreError::NotFound(format!(
                     "current metadata object {}",
@@ -1210,7 +1210,16 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                 )));
             };
 
-            let mut protected = metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location);
+            let mut protected = if publication.is_some() {
+                table_metadata_direct_retained_locations(entry, &current_metadata)
+            } else {
+                metadata_log_locations_matching(&current_metadata, table_bucket, is_valid_location)
+            };
+            protected.extend(
+                self.legacy_commit_metadata_locations(entry, None)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::Conflict("incomplete commit inventory".into()))?,
+            );
             protected.insert(current_object);
             protected.extend(report.retained_metadata_locations.iter().cloned());
             protected.extend(
@@ -1231,7 +1240,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let now = OffsetDateTime::now_utc();
             for metadata_location in &report.cleanup_candidate_locations {
                 if !is_valid_location(metadata_location) {
-                    return Err(TableCatalogStoreError::Invalid(format!(
+                    return Err(invalid(format!(
                         "cleanup candidate {metadata_location} must be inside the table metadata directory"
                     )));
                 }
@@ -1325,7 +1334,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
                         table_maintenance_object_kind(&namespace, &table, warehouse_object_prefix.as_deref(), object_location)
                     };
                     if object_kind.is_none() {
-                        return Err(TableCatalogStoreError::Invalid(format!(
+                        return Err(invalid(format!(
                             "cleanup object candidate {object_location} must be inside table metadata, data, or delete directories"
                         )));
                     }
@@ -1745,10 +1754,11 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             let before_status = Some(report.job.status.clone());
             let before_quarantined_object_count = Some(report.job.quarantined_object_count);
             let started_at = maintenance_timestamp(now);
-            report.job.attempt =
-                report.job.attempt.checked_add(1).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("maintenance attempt exceeds its supported range".to_string())
-                })?;
+            report.job.attempt = report
+                .job
+                .attempt
+                .checked_add(1)
+                .ok_or_else(|| invalid("maintenance attempt exceeds its supported range"))?;
             report.job.status = TableMetadataMaintenanceJobStatus::Running;
             report.job.failure_reason = None;
             report.job.worker_id = Some(worker_id);

@@ -16,6 +16,7 @@ use crate::admin::handlers::admin_v5::{deployment_methods, etag_mismatch, read_l
 use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::operation_claims_v5::caller_digest;
 use crate::admin::handlers::pagination_v5::PageScope;
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::handlers::upload_v5::{canonical_id, request_id, request_id_reused};
 use crate::admin::storage_api::bucket::metadata_sys::BucketSettingsSnapshot;
 use crate::admin::storage_api::lifecycle::{
@@ -54,14 +55,6 @@ struct StateRequest {
     plan_id: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
     request_id: Option<String>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
 }
 
 type StateObservation = (LegacyTransitionStateReconcileSelector, Uuid, String, i64);

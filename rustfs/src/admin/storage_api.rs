@@ -164,9 +164,7 @@ pub(crate) type RebalanceCleanupWarningEntry = ecstore_rebalance::RebalanceClean
 #[cfg(test)]
 pub(crate) type RebalanceInfo = ecstore_rebalance::RebalanceInfo;
 
-pub(crate) fn decode_rebalance_stop_propagation_record(message: &str) -> Option<RebalanceStopPropagationRecord> {
-    ecstore_rebalance::decode_rebalance_stop_propagation_record(message)
-}
+pub(crate) use ecstore_rebalance::decode_rebalance_stop_propagation_record;
 
 #[cfg(test)]
 pub(crate) fn encode_rebalance_stop_propagation_record(record: &RebalanceStopPropagationRecord) -> String {
@@ -307,9 +305,7 @@ pub(crate) mod lifecycle {
         })
     }
 
-    pub(crate) fn manual_transition_queue_snapshot() -> ManualTransitionQueueSnapshot {
-        super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::manual_transition_queue_snapshot()
-    }
+    pub(crate) use super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::manual_transition_queue_snapshot;
 
     pub(crate) mod tier_last_day_stats {
         #[cfg(test)]
@@ -464,9 +460,7 @@ pub(crate) mod replication {
         }
     }
 
-    pub(crate) fn resync_start_conflict_id(error: &super::Error) -> Option<&str> {
-        super::ecstore_bucket::replication::resync_start_conflict_id(error)
-    }
+    pub(crate) use super::ecstore_bucket::replication::resync_start_conflict_id;
 
     pub(crate) fn commit_resync_target<'a, Admit, AdmitFuture, Persist, PersistFuture, Activate, ActivateFuture>(
         mut targets: super::target::BucketTargets,
@@ -647,9 +641,7 @@ pub(crate) mod target {
 pub(crate) mod ecstore_utils {
     pub(crate) use super::ecstore_bucket::utils::{deserialize, serialize};
 
-    pub(crate) fn is_valid_object_prefix(object: &str) -> bool {
-        super::ecstore_bucket::utils::is_valid_object_prefix(object)
-    }
+    pub(crate) use super::ecstore_bucket::utils::is_valid_object_prefix;
 }
 
 pub(crate) mod versioning {}
@@ -679,27 +671,14 @@ pub(crate) mod storageclass {
 
     pub(crate) type Config = super::ecstore_config::storageclass::Config;
 
-    pub(crate) fn lookup_config_for_pools(
-        kvs: &rustfs_config::server_config::KVS,
-        set_drive_counts: &[usize],
-    ) -> super::Result<Config> {
-        super::ecstore_config::storageclass::lookup_config_for_pools(kvs, set_drive_counts)
-    }
-
-    pub(crate) fn resolve_persisted_standard_parity(raw_value: &str, drives_per_set: usize) -> super::Result<usize> {
-        super::ecstore_config::storageclass::resolve_persisted_standard_parity(raw_value, drives_per_set)
-    }
-
-    pub(crate) fn resolve_persisted_rrs_parity(raw_value: &str, drives_per_set: usize) -> super::Result<usize> {
-        super::ecstore_config::storageclass::resolve_persisted_rrs_parity(raw_value, drives_per_set)
-    }
+    pub(crate) use super::ecstore_config::storageclass::{
+        lookup_config_for_pools, resolve_persisted_rrs_parity, resolve_persisted_standard_parity,
+    };
 }
 
 pub(crate) type DailyAllTierStats = ecstore_bucket::lifecycle::tier_last_day_stats::DailyAllTierStats;
 
-pub(crate) fn is_reserved_or_invalid_bucket(bucket_entry: &str, strict: bool) -> bool {
-    ecstore_capacity::is_reserved_or_invalid_bucket(bucket_entry, strict)
-}
+pub(crate) use ecstore_capacity::is_reserved_or_invalid_bucket;
 
 pub(crate) fn read_admin_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
     Box::pin(async move { ecstore_config::com::read_config(api, file).await })

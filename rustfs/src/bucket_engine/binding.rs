@@ -176,7 +176,12 @@ async fn bucket_has_objects(store: Arc<ECStore>, bucket: &str) -> S3Result<bool>
 /// Binds `bucket` to the requested engine, or changes the config of its
 /// current engine. Binding needs an empty bucket. Returns whether the stored
 /// binding changed; callers notify peers when it did.
-pub(crate) async fn set_binding(store: Arc<ECStore>, bucket: &str, requested: RequestedBinding) -> S3Result<bool> {
+pub(crate) async fn set_binding(
+    store: Arc<ECStore>,
+    bucket: &str,
+    requested: RequestedBinding,
+    wait_for_attach: bool,
+) -> S3Result<bool> {
     let expected_incarnation_id = capture_bucket_metadata_incarnation(bucket)
         .await
         .map_err(|e| s3_error!(InternalError, "failed to capture bucket incarnation: {}", e))?;
@@ -184,9 +189,9 @@ pub(crate) async fn set_binding(store: Arc<ECStore>, bucket: &str, requested: Re
         return Err(s3_error!(InvalidRequest, "bucket has no incarnation id and cannot be bound to an engine"));
     }
     let state = bucket_state(bucket).await?;
-    match plan_binding(&requested, &state)? {
+    let initial = match plan_binding(&requested, &state)? {
         BindPlan::Unchanged => return Ok(false),
-        BindPlan::Reconfigure => {}
+        BindPlan::Reconfigure => None,
         BindPlan::Bind => {
             if bucket_has_objects(store, bucket).await? {
                 return Err(s3_error!(BucketNotEmpty, "only an empty bucket can be bound to an engine"));
@@ -202,8 +207,9 @@ pub(crate) async fn set_binding(store: Arc<ECStore>, bucket: &str, requested: Re
                 binding: requested.binding.clone(),
             };
             requested.engine.bind(&context).await.map_err(engine_error)?;
+            Some(context)
         }
-    }
+    };
 
     let bytes = requested.binding.to_vec().map_err(engine_error)?;
     // System buckets are rejected by the metadata layer; a bucket deleted or
@@ -211,6 +217,16 @@ pub(crate) async fn set_binding(store: Arc<ECStore>, bucket: &str, requested: Re
     update_if_incarnation(bucket, BUCKET_ENGINE_CONFIG, bytes, expected_incarnation_id)
         .await
         .map_err(|e| s3_error!(InternalError, "failed to store bucket engine binding: {}", e))?;
+    if wait_for_attach && let Some(context) = initial {
+        // The binding is durable. Let the local engine finish opening before the
+        // first overview read, without failing a committed create on a slow disk.
+        // A read still checks the current binding and fails closed if unavailable.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            EngineRegistry::global().wait_for_initial_attachment(&context),
+        )
+        .await;
+    }
     Ok(true)
 }
 

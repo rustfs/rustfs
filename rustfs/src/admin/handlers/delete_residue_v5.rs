@@ -4,12 +4,13 @@
 //! Bounded physical discovery with an exact-key inspection before any discard.
 
 use super::admin_v5::read_json_body_with_validated_query;
-use super::bucket_settings_v5::present_request_id;
 use super::mutation_receipt_v5::{Admission, Request};
+use super::mutation_v5::present_request_id;
 use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use super::pool_inventory_v5::{Inventory, inventory};
 use super::recovery_identity;
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
 use crate::admin::storage_api::bucket::{
@@ -106,10 +107,6 @@ struct Context {
     store: Arc<ECStore>,
     pools: Inventory,
     owner: [u8; 32],
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn storage_error(error: StorageError) -> S3Error {

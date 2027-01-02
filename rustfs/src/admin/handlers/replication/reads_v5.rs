@@ -6,11 +6,12 @@
 
 use super::{
     ARN, AdminAction, AdminRequest, AdminResourceScope, AdminResponse, BucketMetadata, BucketTargetType, Operation, Params,
-    S3Error, S3ErrorCode, S3Result, StatusCode,
+    S3ErrorCode, S3Result, StatusCode,
 };
 use crate::admin::auth::authorize_authenticated_admin_envelope_with_context_and_scope;
 use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query, valid_id};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
@@ -35,14 +36,6 @@ pub(in crate::admin::handlers) use legacy::repair as legacy_repair;
 pub(crate) struct GetReplicationMetricsV5Handler;
 pub(crate) struct ListReplicationFailuresV5Handler;
 pub(crate) struct GetLegacyReplicaMetadataV5Handler;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
 
 fn bucket_id(raw: &str) -> S3Result<&str> {
     let id = raw.strip_prefix("buckets/").unwrap_or(raw);

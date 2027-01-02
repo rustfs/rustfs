@@ -562,9 +562,10 @@ impl Drop for FrozenStamp {
 // Listings
 // ---------------------------------------------------------------------------
 
-/// Names of the subdirectories of one directory, slash stripped, in byte order.
+/// Sorted plain names and the encoded directory markers from the same snapshot.
 pub(crate) struct DirListing {
     keys: Box<[Box<str>]>,
+    pub(crate) markers: Box<[Box<str>]>,
     stamp: Option<Stamp>,
     generation: u64,
     installed: Instant,
@@ -575,11 +576,11 @@ pub(crate) struct DirListing {
 
 impl DirListing {
     /// Builds a listing from raw directory entries, as read by the walker
-    /// (directories carry a trailing slash). Returns `None` unless every entry
-    /// is a plain subdirectory: object metadata files and directory markers
-    /// keep the general path.
+    /// (directories carry a trailing slash). Keep markers in disk form: prefix
+    /// filtering precedes decoding, but ordering uses the decoded name.
     pub(crate) fn from_raw_entries(entries: &[String], dir_suffix: &str, meta_file: &str) -> Option<Self> {
         let mut keys = Vec::with_capacity(entries.len());
+        let mut markers = Vec::new();
         let mut bytes = std::mem::size_of::<Self>();
         for entry in entries {
             if entry.ends_with(meta_file) {
@@ -589,15 +590,21 @@ impl DirListing {
                 // Other plain files never produce listing entries.
                 continue;
             };
-            if entry.ends_with(dir_suffix) || name.is_empty() || name.contains('/') {
+            if name.is_empty() || name.contains('/') {
                 return None;
             }
-            bytes += std::mem::size_of::<Box<str>>() + name.len();
-            keys.push(Box::<str>::from(name));
+            let (target, stored) = if entry.ends_with(dir_suffix) {
+                (&mut markers, entry.as_str())
+            } else {
+                (&mut keys, name)
+            };
+            bytes += std::mem::size_of::<Box<str>>() + stored.len();
+            target.push(Box::<str>::from(stored));
         }
         keys.sort_unstable();
         Some(Self {
             keys: keys.into_boxed_slice(),
+            markers: markers.into_boxed_slice(),
             stamp: None,
             generation: 0,
             installed: Instant::now(),
@@ -970,11 +977,14 @@ mod tests {
     }
 
     #[test]
-    fn listing_refuses_object_files_and_directory_markers() {
+    fn listing_refuses_object_metadata_but_preserves_raw_markers() {
         let raw = vec!["a/".to_string(), "xl.meta".to_string()];
         assert!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").is_none());
         let raw = vec!["a/".to_string(), "m__XLDIR__/".to_string()];
-        assert!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").is_none());
+        let mixed = DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").expect("mixed directory");
+        assert_eq!(mixed.keys.as_ref(), [Box::<str>::from("a")]);
+        assert_eq!(mixed.markers.as_ref(), [Box::<str>::from("m__XLDIR__/")]);
+        assert_eq!(mixed.bytes - listing(&["a"]).bytes, std::mem::size_of::<Box<str>>() + "m__XLDIR__/".len());
         let raw = vec!["a/".to_string(), "notes.txt".to_string()];
         assert_eq!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").map(|l| l.keys.len()), Some(1));
     }

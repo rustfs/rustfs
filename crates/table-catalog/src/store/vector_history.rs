@@ -252,9 +252,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if let Some(index) = identities.get(key).copied() {
                     let previous: &CatalogCommittedVersion = &versions[index];
                     if previous.metadata() != reference || previous.format_descriptor() != version.format_descriptor() {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "committed manifest path has conflicting object identities".into(),
-                        ));
+                        return Err(error::conflict("committed manifest path has conflicting object identities"));
                     }
                     return Ok(());
                 }

@@ -92,14 +92,7 @@ impl TablePublicationPreparation {
         publication: &'a (dyn TableCommitPublication + Sync),
         future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
     ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
-        self.read_boxed(publication, Box::pin(future))
-    }
-
-    fn read_boxed<'a, T: Send + 'a>(
-        &'a self,
-        publication: &'a (dyn TableCommitPublication + Sync),
-        future: BoxFuture<'a, TableCatalogStoreResult<T>>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+        let future: BoxFuture<'a, _> = Box::pin(future);
         Box::pin(async move {
             let mut cleanup = PreparationReadCleanup {
                 publication,
@@ -120,26 +113,21 @@ impl TablePublicationPreparation {
         })
     }
 
-    fn run<'a, T: Send + 'a>(
-        &'a self,
-        mut future: BoxFuture<'a, TableCatalogStoreResult<T>>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
-        Box::pin(async move {
-            let timer = tokio::time::sleep_until(self.deadline());
-            tokio::pin!(timer);
-            std::future::poll_fn(|cx| {
-                // Check before polling new work. A mutation boundary also checks
-                // synchronously, so CPU work cannot publish after an expired timer.
-                if !self.mutation_started.load(Ordering::Acquire) && timer.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Err(Self::expired()));
-                }
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(result) => Poll::Ready(self.check().and(result)),
-                    Poll::Pending => Poll::Pending,
-                }
-            })
-            .await
+    async fn run<T>(&self, mut future: BoxFuture<'_, TableCatalogStoreResult<T>>) -> TableCatalogStoreResult<T> {
+        let timer = tokio::time::sleep_until(self.deadline());
+        tokio::pin!(timer);
+        std::future::poll_fn(|cx| {
+            // Check before polling new work. A mutation boundary also checks
+            // synchronously, so CPU work cannot publish after an expired timer.
+            if !self.mutation_started.load(Ordering::Acquire) && timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(Self::expired()));
+            }
+            match future.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(self.check().and(result)),
+                Poll::Pending => Poll::Pending,
+            }
         })
+        .await
     }
 }
 
@@ -160,13 +148,7 @@ pub(crate) fn publication_preparation<'a, T: Send + 'a>(
     publication: &'a (dyn TableCommitPublication + Sync),
     future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
 ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
-    publication_preparation_boxed(publication, Box::pin(future))
-}
-
-fn publication_preparation_boxed<'a, T: Send + 'a>(
-    publication: &'a (dyn TableCommitPublication + Sync),
-    future: BoxFuture<'a, TableCatalogStoreResult<T>>,
-) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    let future: BoxFuture<'a, _> = Box::pin(future);
     Box::pin(async move {
         let _completion = TableCommitPublicationCompletion::new(publication);
         let preparation = publication.preparation_budget();
@@ -197,12 +179,7 @@ pub(super) fn begin_publication_mutation() -> TableCatalogStoreResult<()> {
 pub(super) fn publication_recovery<'a, T: Send + 'a>(
     future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
 ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
-    publication_recovery_boxed(Box::pin(future))
-}
-
-fn publication_recovery_boxed<'a, T: Send + 'a>(
-    future: BoxFuture<'a, TableCatalogStoreResult<T>>,
-) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    let future: BoxFuture<'a, _> = Box::pin(future);
     Box::pin(async move {
         let preparation = PUBLICATION_PREPARATION.try_with(Arc::clone).ok();
         let already_mutating = preparation

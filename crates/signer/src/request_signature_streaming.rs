@@ -16,7 +16,9 @@ use http::{HeaderMap, HeaderValue, request};
 use time::{OffsetDateTime, macros::format_description};
 use tracing::warn;
 
-use super::request_signature_v4::{SERVICE_TYPE_S3, SignV4Error, get_scope, get_signature, get_signing_key};
+use super::request_signature_v4::{
+    SERVICE_TYPE_S3, SignResult, SignV4Error, get_scope, get_signature, get_signing_key, parse_header,
+};
 use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 
 const STREAMING_SIGN_ALGORITHM: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
@@ -37,18 +39,6 @@ const _TRAILER_SIGNATURE: &str = "x-amz-trailer-signature";
 //     m.insert("content-type".to_string(), true);
 //     m
 // });
-
-#[derive(Debug)]
-struct StreamingSignFailure<B> {
-    request: request::Request<B>,
-    error: SignV4Error,
-}
-
-type StreamingSignOutcome<B> = std::result::Result<request::Request<B>, Box<StreamingSignFailure<B>>>;
-
-fn streaming_fail<B>(request: request::Request<B>, error: SignV4Error) -> StreamingSignOutcome<B> {
-    Err(Box::new(StreamingSignFailure { request, error }))
-}
 
 fn _try_build_chunk_string_to_sign(
     t: OffsetDateTime,
@@ -84,7 +74,7 @@ fn _try_build_chunk_signature(
 
 #[allow(clippy::too_many_arguments)]
 fn streaming_sign_v4_inner<B>(
-    mut req: request::Request<B>,
+    req: &mut request::Request<B>,
     _access_key_id: &str,
     _secret_access_key: &str,
     session_token: &str,
@@ -92,111 +82,45 @@ fn streaming_sign_v4_inner<B>(
     data_len: i64,
     req_time: OffsetDateTime,
     trailer: HeaderMap,
-) -> StreamingSignOutcome<B> {
+) -> SignResult<()> {
     let headers = req.headers_mut();
 
-    if trailer.is_empty() {
-        let value = match HeaderValue::from_str(STREAMING_SIGN_ALGORITHM) {
-            Ok(v) => v,
-            Err(err) => {
-                return streaming_fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "X-Amz-Content-Sha256".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
-        headers.append("X-Amz-Content-Sha256", value);
+    let algorithm = if trailer.is_empty() {
+        STREAMING_SIGN_ALGORITHM
     } else {
-        let trailer_algo = match HeaderValue::from_str(STREAMING_SIGN_TRAILER_ALGORITHM) {
-            Ok(v) => v,
-            Err(err) => {
-                return streaming_fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "X-Amz-Content-Sha256".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
-        headers.append("X-Amz-Content-Sha256", trailer_algo);
+        STREAMING_SIGN_TRAILER_ALGORITHM
+    };
+    headers.append("X-Amz-Content-Sha256", parse_header("X-Amz-Content-Sha256", algorithm)?);
+    if !trailer.is_empty() {
         for (k, _) in &trailer {
-            let parsed = match k.as_str().to_lowercase().parse::<HeaderValue>() {
-                Ok(v) => v,
-                Err(err) => {
-                    return streaming_fail(
-                        req,
-                        SignV4Error::HeaderValueParse {
-                            name: "X-Amz-Trailer".to_string(),
-                            reason: err.to_string(),
-                        },
-                    );
-                }
-            };
+            let parsed = parse_header("X-Amz-Trailer", &k.as_str().to_lowercase())?;
             headers.append("X-Amz-Trailer", parsed);
         }
         headers.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("aws-chunked"));
     }
 
     if !session_token.is_empty() {
-        let token_value = match HeaderValue::from_str(session_token) {
-            Ok(v) => v,
-            Err(err) => {
-                return streaming_fail(
-                    req,
-                    SignV4Error::HeaderValueParse {
-                        name: "X-Amz-Security-Token".to_string(),
-                        reason: err.to_string(),
-                    },
-                );
-            }
-        };
+        let token_value = parse_header("X-Amz-Security-Token", session_token)?;
         headers.insert("X-Amz-Security-Token", token_value);
     }
 
     let format = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]Z");
-    let date_str = match req_time.format(&format) {
-        Ok(v) => v,
-        Err(err) => return streaming_fail(req, SignV4Error::TimeFormat { reason: err.to_string() }),
-    };
-    let date_value = match HeaderValue::from_str(&date_str) {
-        Ok(v) => v,
-        Err(err) => {
-            return streaming_fail(
-                req,
-                SignV4Error::HeaderValueParse {
-                    name: "X-Amz-Date".to_string(),
-                    reason: err.to_string(),
-                },
-            );
-        }
-    };
+    let date_str = req_time
+        .format(&format)
+        .map_err(|err| SignV4Error::TimeFormat { reason: err.to_string() })?;
+    let date_value = parse_header("X-Amz-Date", &date_str)?;
     headers.insert("X-Amz-Date", date_value);
 
     //req.content_length = 100；
-    let decoded_len = match format!("{data_len:010}").parse::<HeaderValue>() {
-        Ok(v) => v,
-        Err(err) => {
-            return streaming_fail(
-                req,
-                SignV4Error::HeaderValueParse {
-                    name: "x-amz-decoded-content-length".to_string(),
-                    reason: err.to_string(),
-                },
-            );
-        }
-    };
+    let decoded_len = parse_header("x-amz-decoded-content-length", &format!("{data_len:010}"))?;
     headers.insert("x-amz-decoded-content-length", decoded_len);
 
-    Ok(req)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_streaming_sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
@@ -205,13 +129,22 @@ pub fn try_streaming_sign_v4<B>(
     req_time: OffsetDateTime,
     trailer: HeaderMap,
 ) -> Result<request::Request<B>, SignV4Error> {
-    streaming_sign_v4_inner(req, access_key_id, secret_access_key, session_token, region, data_len, req_time, trailer)
-        .map_err(|f| f.error)
+    streaming_sign_v4_inner(
+        &mut req,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        region,
+        data_len,
+        req_time,
+        trailer,
+    )?;
+    Ok(req)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn streaming_sign_v4<B>(
-    req: request::Request<B>,
+    mut req: request::Request<B>,
     access_key_id: &str,
     secret_access_key: &str,
     session_token: &str,
@@ -220,11 +153,17 @@ pub fn streaming_sign_v4<B>(
     req_time: OffsetDateTime,
     trailer: HeaderMap,
 ) -> request::Request<B> {
-    match streaming_sign_v4_inner(req, access_key_id, secret_access_key, session_token, region, data_len, req_time, trailer) {
-        Ok(request) => request,
-        Err(failure) => {
-            warn!(error = %failure.error, "failed to sign streaming v4 request");
-            failure.request
-        }
+    if let Err(error) = streaming_sign_v4_inner(
+        &mut req,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        region,
+        data_len,
+        req_time,
+        trailer,
+    ) {
+        warn!(error = %error, "failed to sign streaming v4 request");
     }
+    req
 }

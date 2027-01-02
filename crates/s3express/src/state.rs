@@ -1480,50 +1480,16 @@ impl ZonalStateMachine {
                 account_id,
                 name,
                 policy_json,
-            } => {
-                let ap = self
-                    .access_points
-                    .get_mut(&(account_id, name.clone()))
-                    .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
-                ap.policy_json = Some(policy_json);
-                ap.scope_version = ap.scope_version.saturating_add(1);
-                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
-                self.access_point_scope_floors.insert(alias, ver);
-                CommandResult::Empty
-            }
+            } => self.apply_access_point_update(account_id, name, |ap| ap.policy_json = Some(policy_json))?,
             ZonalCommand::DeleteAccessPointPolicy { account_id, name } => {
-                let ap = self
-                    .access_points
-                    .get_mut(&(account_id, name.clone()))
-                    .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
-                ap.policy_json = None;
-                ap.scope_version = ap.scope_version.saturating_add(1);
-                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
-                self.access_point_scope_floors.insert(alias, ver);
-                CommandResult::Empty
+                self.apply_access_point_update(account_id, name, |ap| ap.policy_json = None)?
             }
             ZonalCommand::PutAccessPointScope { account_id, name, scope } => {
                 scope.validate()?;
-                let ap = self
-                    .access_points
-                    .get_mut(&(account_id, name.clone()))
-                    .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
-                ap.scope = Some(scope);
-                ap.scope_version = ap.scope_version.saturating_add(1);
-                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
-                self.access_point_scope_floors.insert(alias, ver);
-                CommandResult::Empty
+                self.apply_access_point_update(account_id, name, |ap| ap.scope = Some(scope))?
             }
             ZonalCommand::DeleteAccessPointScope { account_id, name } => {
-                let ap = self
-                    .access_points
-                    .get_mut(&(account_id, name.clone()))
-                    .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
-                ap.scope = None;
-                ap.scope_version = ap.scope_version.saturating_add(1);
-                let (alias, ver) = (ap.alias.clone(), ap.scope_version);
-                self.access_point_scope_floors.insert(alias, ver);
-                CommandResult::Empty
+                self.apply_access_point_update(account_id, name, |ap| ap.scope = None)?
             }
             ZonalCommand::TagResource { resource_arn, tags } => {
                 let mut found = false;
@@ -1598,6 +1564,22 @@ impl ZonalStateMachine {
         };
         self.applied_index = self.applied_index.max(commit_index);
         Ok(res)
+    }
+
+    fn apply_access_point_update(
+        &mut self,
+        account_id: String,
+        name: String,
+        update: impl FnOnce(&mut AccessPointRecord),
+    ) -> Result<CommandResult, ExpressError> {
+        let ap = self
+            .access_points
+            .get_mut(&(account_id, name.clone()))
+            .ok_or_else(|| ExpressError::NoSuchConfiguration(format!("Access point '{name}' not found")))?;
+        update(ap);
+        ap.scope_version = ap.scope_version.saturating_add(1);
+        self.access_point_scope_floors.insert(ap.alias.clone(), ap.scope_version);
+        Ok(CommandResult::Empty)
     }
 
     #[allow(clippy::too_many_arguments)]

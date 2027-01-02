@@ -528,11 +528,12 @@ impl From<HTTPRangeError> for StorageError {
     }
 }
 
-// These unit variants have the same identity across layers. Keep payloads,
-// lossy mappings and the decision to reject a conversion at each call site.
-macro_rules! map_unit_errors {
+// Units keep the same identity across layers. The storage-only tuples also
+// share a code and decode with default fields. Keep lossy mappings and
+// non-default payloads explicit at the call site.
+macro_rules! map_error_variants {
     (storage, $($conversion:tt)+) => {
-        map_unit_errors!(@shared [
+        map_error_variants!(@shared [
             NotImplemented,
             StorageFull,
             SlowDown,
@@ -548,13 +549,39 @@ macro_rules! map_unit_errors {
             PreconditionFailed,
             NotModified,
             RemoteNotInitialized,
+        ] tuples [
+            BucketNotFound(bucket),
+            BucketExists(bucket),
+            BucketNotEmpty(bucket),
+            BucketNameInvalid(bucket),
+            ObjectNotFound(bucket, object),
+            ObjectNameInvalid(bucket, object),
+            ObjectNameTooLong(bucket, object),
+            ObjectNamePrefixAsSlash(bucket, object),
+            ObjectExistsAsDirectory(bucket, object),
+            VersionNotFound(bucket, object, version),
+            InvalidVersionID(bucket, object, version),
+            DataMovementOverwriteErr(bucket, object, version),
+            PrefixAccessDenied(bucket, prefix),
+            InvalidUploadID(bucket, object, upload),
+            InvalidUploadIDKeyCombination(upload, key),
+            MalformedUploadID(upload),
+            InvalidPart(number, expected, actual),
+            InvalidPartNumber(number),
+            EntityTooSmall(part, size, minimum),
+            EntityTooLarge(size, limit),
+            InsufficientReadQuorum(bucket, object),
+            InsufficientWriteQuorum(bucket, object),
+            InvalidRangeSpec(range),
+            InvalidArgument(bucket, object, reason),
+            RemoteClientUnavailable(detail),
         ] $($conversion)+)
     };
     (disk, $($conversion:tt)+) => {
-        map_unit_errors!(@shared [] $($conversion)+)
+        map_error_variants!(@shared [] $($conversion)+)
     };
     (@shared [$($extra:ident,)*] $($conversion:tt)+) => {
-        map_unit_errors!(@match [
+        map_error_variants!(@match [
             FaultyDisk,
             DiskFull,
             VolumeNotFound,
@@ -603,6 +630,30 @@ macro_rules! map_unit_errors {
             $($extra,)*
         ] $($conversion)+)
     };
+    (@match $units:tt tuples [$($name:ident($($field:ident),+),)+]
+        $value:expr, StorageError => StorageError, { $($other:tt)* }) => {
+        map_error_variants!(@match $units $value, StorageError => StorageError, {
+            $(StorageError::$name($($field),+) => StorageError::$name($(Clone::clone($field)),+),)+
+            $($other)*
+        })
+    };
+    (@match $units:tt tuples [$($name:ident($($field:ident),+),)+]
+        $value:expr, StorageError => StorageErrorCode, { $($other:tt)* }) => {
+        map_error_variants!(@match $units $value, StorageError => StorageErrorCode, {
+            $(StorageError::$name(..) => StorageErrorCode::$name,)+
+            $($other)*
+        })
+    };
+    (@match $units:tt tuples [$($name:ident($($field:ident),+),)+]
+        $value:expr, StorageErrorCode => StorageError, { $($other:tt)* }) => {
+        map_error_variants!(@match $units $value, StorageErrorCode => StorageError, {
+            $(StorageErrorCode::$name => StorageError::$name($(map_error_variants!(@default $field)),+),)+
+            $($other)*
+        })
+    };
+    (@default $field:ident) => {
+        Default::default()
+    };
     (@match [$($unit:ident,)+] $value:expr, $from:ident => $to:ident, { $($other:tt)* }) => {
         match $value {
             $($from::$unit => $to::$unit,)+
@@ -613,7 +664,7 @@ macro_rules! map_unit_errors {
 
 impl From<DiskError> for StorageError {
     fn from(e: DiskError) -> Self {
-        map_unit_errors!(disk, e, DiskError => StorageError, {
+        map_error_variants!(disk, e, DiskError => StorageError, {
             DiskError::Io(io_error) => StorageError::Io(io_error),
             DiskError::RemoteClientUnavailable(detail) => StorageError::RemoteClientUnavailable(detail),
         })
@@ -633,7 +684,7 @@ impl StorageError {
     /// everything else comes back as `Err(self)` so the caller decides what
     /// crossing the boundary means for it.
     pub fn narrow_to_disk(self) -> core::result::Result<DiskError, StorageError> {
-        Ok(map_unit_errors!(disk, self, StorageError => DiskError, {
+        Ok(map_error_variants!(disk, self, StorageError => DiskError, {
             StorageError::Io(io_error) => io_error.into(),
             StorageError::StorageFull => DiskError::DiskFull,
             StorageError::SlowDown => DiskError::TooManyOpenFiles,
@@ -726,7 +777,7 @@ impl PartialEq for StorageError {
 
 impl Clone for StorageError {
     fn clone(&self) -> Self {
-        map_unit_errors!(storage, self, StorageError => StorageError, {
+        map_error_variants!(storage, self, StorageError => StorageError, {
             StorageError::Io(e) => {
                 if let Some(header) = self.multipart_part_required_checksum_header() {
                     return Self::other(MultipartPartChecksumRequired { header });
@@ -756,16 +807,10 @@ impl Clone for StorageError {
                     StorageError::Io(std::io::Error::new(e.kind(), e.to_string()))
                 }
             }
-            StorageError::InvalidArgument(a, b, c) => StorageError::InvalidArgument(a.clone(), b.clone(), c.clone()),
-            StorageError::BucketNotFound(a) => StorageError::BucketNotFound(a.clone()),
-            StorageError::BucketNotEmpty(a) => StorageError::BucketNotEmpty(a.clone()),
             StorageError::BucketNotEmptyWithDetails { bucket, details } => StorageError::BucketNotEmptyWithDetails {
                 bucket: bucket.clone(),
                 details: details.clone(),
             },
-            StorageError::BucketNameInvalid(a) => StorageError::BucketNameInvalid(a.clone()),
-            StorageError::ObjectNameInvalid(a, b) => StorageError::ObjectNameInvalid(a.clone(), b.clone()),
-            StorageError::BucketExists(a) => StorageError::BucketExists(a.clone()),
             StorageError::DeleteRecoveryGenerationConflict {
                 bucket,
                 object,
@@ -775,27 +820,9 @@ impl Clone for StorageError {
                 object: object.clone(),
                 transaction: *transaction,
             },
-            StorageError::PrefixAccessDenied(a, b) => StorageError::PrefixAccessDenied(a.clone(), b.clone()),
-            StorageError::InvalidUploadIDKeyCombination(a, b) => {
-                StorageError::InvalidUploadIDKeyCombination(a.clone(), b.clone())
-            }
-            StorageError::MalformedUploadID(a) => StorageError::MalformedUploadID(a.clone()),
-            StorageError::ObjectNameTooLong(a, b) => StorageError::ObjectNameTooLong(a.clone(), b.clone()),
-            StorageError::ObjectNamePrefixAsSlash(a, b) => StorageError::ObjectNamePrefixAsSlash(a.clone(), b.clone()),
-            StorageError::ObjectNotFound(a, b) => StorageError::ObjectNotFound(a.clone(), b.clone()),
-            StorageError::VersionNotFound(a, b, c) => StorageError::VersionNotFound(a.clone(), b.clone(), c.clone()),
             StorageError::ObjectVersionPurged { explicit_version } => StorageError::ObjectVersionPurged {
                 explicit_version: *explicit_version,
             },
-            StorageError::InvalidUploadID(a, b, c) => StorageError::InvalidUploadID(a.clone(), b.clone(), c.clone()),
-            StorageError::InvalidVersionID(a, b, c) => StorageError::InvalidVersionID(a.clone(), b.clone(), c.clone()),
-            StorageError::DataMovementOverwriteErr(a, b, c) => {
-                StorageError::DataMovementOverwriteErr(a.clone(), b.clone(), c.clone())
-            }
-            StorageError::ObjectExistsAsDirectory(a, b) => StorageError::ObjectExistsAsDirectory(a.clone(), b.clone()),
-            StorageError::InvalidPart(a, b, c) => StorageError::InvalidPart(*a, b.clone(), c.clone()),
-            StorageError::EntityTooSmall(a, b, c) => StorageError::EntityTooSmall(*a, *b, *c),
-            StorageError::EntityTooLarge(a, b) => StorageError::EntityTooLarge(*a, *b),
             StorageError::MultipartCompletionMismatch(field) => StorageError::MultipartCompletionMismatch(field),
             StorageError::DecommissionCapacity(message) => StorageError::DecommissionCapacity(message.clone()),
             StorageError::DecommissionCapacityBlocked { message } => StorageError::DecommissionCapacityBlocked {
@@ -828,10 +855,6 @@ impl Clone for StorageError {
                 configured_set_drive_count: *configured_set_drive_count,
             },
             StorageError::Lock(e) => StorageError::Lock(e.clone()),
-            StorageError::InsufficientReadQuorum(a, b) => StorageError::InsufficientReadQuorum(a.clone(), b.clone()),
-            StorageError::InsufficientWriteQuorum(a, b) => StorageError::InsufficientWriteQuorum(a.clone(), b.clone()),
-            StorageError::InvalidPartNumber(a) => StorageError::InvalidPartNumber(*a),
-            StorageError::InvalidRangeSpec(a) => StorageError::InvalidRangeSpec(a.clone()),
             StorageError::NamespaceLockQuorumUnavailable {
                 mode,
                 bucket,
@@ -849,7 +872,6 @@ impl Clone for StorageError {
                 current: *current,
                 limit: *limit,
             },
-            StorageError::RemoteClientUnavailable(detail) => StorageError::RemoteClientUnavailable(detail.clone()),
         })
     }
 }
@@ -857,32 +879,14 @@ impl Clone for StorageError {
 impl StorageError {
     /// Stable classification without error payloads or storage paths.
     pub fn code(&self) -> StorageErrorCode {
-        map_unit_errors!(storage, self, StorageError => StorageErrorCode, {
+        map_error_variants!(storage, self, StorageError => StorageErrorCode, {
             StorageError::Io(_) => StorageErrorCode::Io,
-            StorageError::InvalidArgument(_, _, _) | StorageError::MultipartCompletionMismatch(_) => {
-                StorageErrorCode::InvalidArgument
-            }
-            StorageError::BucketNotFound(_) => StorageErrorCode::BucketNotFound,
-            StorageError::BucketNotEmpty(_) | StorageError::BucketNotEmptyWithDetails { .. } => StorageErrorCode::BucketNotEmpty,
-            StorageError::BucketNameInvalid(_) => StorageErrorCode::BucketNameInvalid,
-            StorageError::ObjectNameInvalid(_, _) => StorageErrorCode::ObjectNameInvalid,
-            StorageError::BucketExists(_) => StorageErrorCode::BucketExists,
+            StorageError::MultipartCompletionMismatch(_) => StorageErrorCode::InvalidArgument,
+            StorageError::BucketNotEmptyWithDetails { .. } => StorageErrorCode::BucketNotEmpty,
             // Only the inspecting coordinator has the evidence to park a specific responsibility.
             StorageError::DeleteRecoveryGenerationConflict { .. } => StorageErrorCode::OutdatedXLMeta,
-            StorageError::PrefixAccessDenied(_, _) => StorageErrorCode::PrefixAccessDenied,
-            StorageError::InvalidUploadIDKeyCombination(_, _) => StorageErrorCode::InvalidUploadIDKeyCombination,
-            StorageError::MalformedUploadID(_) => StorageErrorCode::MalformedUploadID,
-            StorageError::ObjectNameTooLong(_, _) => StorageErrorCode::ObjectNameTooLong,
-            StorageError::ObjectNamePrefixAsSlash(_, _) => StorageErrorCode::ObjectNamePrefixAsSlash,
-            StorageError::ObjectNotFound(_, _) => StorageErrorCode::ObjectNotFound,
-            StorageError::VersionNotFound(_, _, _) => StorageErrorCode::VersionNotFound,
             StorageError::ObjectVersionPurged { explicit_version: true } => StorageErrorCode::VersionNotFound,
             StorageError::ObjectVersionPurged { explicit_version: false } => StorageErrorCode::ObjectNotFound,
-            StorageError::InvalidUploadID(_, _, _) => StorageErrorCode::InvalidUploadID,
-            StorageError::InvalidVersionID(_, _, _) => StorageErrorCode::InvalidVersionID,
-            StorageError::DataMovementOverwriteErr(_, _, _) => StorageErrorCode::DataMovementOverwriteErr,
-            StorageError::ObjectExistsAsDirectory(_, _) => StorageErrorCode::ObjectExistsAsDirectory,
-            StorageError::InvalidPart(_, _, _) => StorageErrorCode::InvalidPart,
             StorageError::DecommissionCapacity(_) => StorageErrorCode::InvalidArgument,
             StorageError::DecommissionCapacityBlocked { .. } => StorageErrorCode::StorageFull,
             StorageError::DecommissionCapacityGateBusy { .. } => StorageErrorCode::StorageFull,
@@ -893,15 +897,8 @@ impl StorageError {
                 StorageErrorCode::InvalidArgument
             }
             StorageError::Lock(_) => StorageErrorCode::Lock,
-            StorageError::InsufficientReadQuorum(_, _) => StorageErrorCode::InsufficientReadQuorum,
-            StorageError::InsufficientWriteQuorum(_, _) => StorageErrorCode::InsufficientWriteQuorum,
-            StorageError::EntityTooSmall(_, _, _) => StorageErrorCode::EntityTooSmall,
-            StorageError::EntityTooLarge(_, _) => StorageErrorCode::EntityTooLarge,
-            StorageError::InvalidRangeSpec(_) => StorageErrorCode::InvalidRangeSpec,
-            StorageError::InvalidPartNumber(_) => StorageErrorCode::InvalidPartNumber,
             StorageError::NamespaceLockQuorumUnavailable { .. } => StorageErrorCode::NamespaceLockQuorumUnavailable,
             StorageError::QuotaExceeded { .. } => StorageErrorCode::QuotaExceeded,
-            StorageError::RemoteClientUnavailable(_) => StorageErrorCode::RemoteClientUnavailable,
         })
     }
 
@@ -911,57 +908,9 @@ impl StorageError {
 
     pub fn from_u32(error: u32) -> Option<Self> {
         let code = StorageErrorCode::from_u32(error)?;
-        Some(map_unit_errors!(storage, code, StorageErrorCode => StorageError, {
+        Some(map_error_variants!(storage, code, StorageErrorCode => StorageError, {
             StorageErrorCode::Io => StorageError::Io(std::io::Error::other("Io error")),
-            StorageErrorCode::InvalidArgument => {
-                StorageError::InvalidArgument(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::BucketNotFound => StorageError::BucketNotFound(Default::default()),
-            StorageErrorCode::BucketNotEmpty => StorageError::BucketNotEmpty(Default::default()),
-            StorageErrorCode::BucketNameInvalid => StorageError::BucketNameInvalid(Default::default()),
-            StorageErrorCode::ObjectNameInvalid => StorageError::ObjectNameInvalid(Default::default(), Default::default()),
-            StorageErrorCode::BucketExists => StorageError::BucketExists(Default::default()),
-            StorageErrorCode::PrefixAccessDenied => StorageError::PrefixAccessDenied(Default::default(), Default::default()),
-            StorageErrorCode::InvalidUploadIDKeyCombination => {
-                StorageError::InvalidUploadIDKeyCombination(Default::default(), Default::default())
-            }
-            StorageErrorCode::MalformedUploadID => StorageError::MalformedUploadID(Default::default()),
-            StorageErrorCode::ObjectNameTooLong => StorageError::ObjectNameTooLong(Default::default(), Default::default()),
-            StorageErrorCode::ObjectNamePrefixAsSlash => {
-                StorageError::ObjectNamePrefixAsSlash(Default::default(), Default::default())
-            }
-            StorageErrorCode::ObjectNotFound => StorageError::ObjectNotFound(Default::default(), Default::default()),
-            StorageErrorCode::VersionNotFound => {
-                StorageError::VersionNotFound(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::InvalidUploadID => {
-                StorageError::InvalidUploadID(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::InvalidVersionID => {
-                StorageError::InvalidVersionID(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::DataMovementOverwriteErr => {
-                StorageError::DataMovementOverwriteErr(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::ObjectExistsAsDirectory => {
-                StorageError::ObjectExistsAsDirectory(Default::default(), Default::default())
-            }
-            StorageErrorCode::InvalidPart => {
-                StorageError::InvalidPart(Default::default(), Default::default(), Default::default())
-            }
             StorageErrorCode::Lock => StorageError::Lock(rustfs_lock::LockError::internal("Generic lock error".to_string())),
-            StorageErrorCode::InsufficientReadQuorum => {
-                StorageError::InsufficientReadQuorum(Default::default(), Default::default())
-            }
-            StorageErrorCode::InsufficientWriteQuorum => {
-                StorageError::InsufficientWriteQuorum(Default::default(), Default::default())
-            }
-            StorageErrorCode::EntityTooSmall => {
-                StorageError::EntityTooSmall(Default::default(), Default::default(), Default::default())
-            }
-            StorageErrorCode::EntityTooLarge => StorageError::EntityTooLarge(Default::default(), Default::default()),
-            StorageErrorCode::InvalidRangeSpec => StorageError::InvalidRangeSpec(Default::default()),
-            StorageErrorCode::InvalidPartNumber => StorageError::InvalidPartNumber(Default::default()),
             StorageErrorCode::NamespaceLockQuorumUnavailable => StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: Default::default(),
@@ -973,64 +922,43 @@ impl StorageError {
                 current: Default::default(),
                 limit: Default::default(),
             },
-            StorageErrorCode::RemoteClientUnavailable => StorageError::RemoteClientUnavailable(Default::default()),
         }))
     }
 }
 
-impl From<tokio::task::JoinError> for StorageError {
-    fn from(e: tokio::task::JoinError) -> Self {
-        StorageError::other(e)
-    }
+// Preserve the concrete source inside io::Error for callers that downcast it.
+// Conversions that need a specific kind or a wrapper stay explicit.
+macro_rules! impl_from_other {
+    ($($target:ident),+ => $sources:tt) => {
+        $(impl_from_other!(@target $target $sources);)+
+    };
+    (@target $target:ident [$($source:ty,)+]) => {
+        $(
+            impl From<$source> for $target {
+                fn from(e: $source) -> Self {
+                    Self::other(e)
+                }
+            }
+        )+
+    };
 }
 
-impl From<serde_json::Error> for StorageError {
-    fn from(e: serde_json::Error) -> Self {
-        StorageError::other(e)
-    }
-}
+impl_from_other!(DiskError, StorageError => [
+    serde_json::Error,
+    rmp_serde::encode::Error,
+    rmp_serde::decode::Error,
+    rmp::encode::ValueWriteError,
+    rmp::decode::ValueReadError,
+    std::string::FromUtf8Error,
+    rmp::decode::NumValueReadError,
+    tokio::task::JoinError,
+]);
 
-impl From<rmp_serde::encode::Error> for Error {
-    fn from(e: rmp_serde::encode::Error) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<rmp::encode::ValueWriteError> for Error {
-    fn from(e: rmp::encode::ValueWriteError) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<rmp::decode::ValueReadError> for Error {
-    fn from(e: rmp::decode::ValueReadError) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<std::string::FromUtf8Error> for Error {
-    fn from(e: std::string::FromUtf8Error) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<rmp::decode::NumValueReadError> for Error {
-    fn from(e: rmp::decode::NumValueReadError) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<rmp_serde::decode::Error> for Error {
-    fn from(e: rmp_serde::decode::Error) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<crate::bucket::utils::BucketConfigXmlError> for Error {
-    fn from(e: crate::bucket::utils::BucketConfigXmlError) -> Self {
-        Error::other(e)
-    }
-}
+impl_from_other!(StorageError => [
+    crate::bucket::utils::BucketConfigXmlError,
+    uuid::Error,
+    time::error::ComponentRange,
+]);
 
 impl From<tonic::Status> for Error {
     fn from(e: tonic::Status) -> Self {
@@ -1039,18 +967,6 @@ impl From<tonic::Status> for Error {
         // via downcast (see `PeerRestClient::is_network_like_error`).
         // `RpcStatusError` renders exactly as `e.to_string()` did.
         Error::other(crate::disk::error::RpcStatusError::from(e))
-    }
-}
-
-impl From<uuid::Error> for Error {
-    fn from(e: uuid::Error) -> Self {
-        Error::other(e)
-    }
-}
-
-impl From<time::error::ComponentRange> for Error {
-    fn from(e: time::error::ComponentRange) -> Self {
-        Error::other(e)
     }
 }
 

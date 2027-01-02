@@ -16,6 +16,7 @@ use super::operation_claims_v5::credential_digest;
 use super::pagination_v5::parse_query;
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{
     app_context_from_envelope, current_notification_system_for_context, object_store_from_envelope,
@@ -34,7 +35,7 @@ use crate::storage::storage_api::{
 use http::StatusCode;
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,10 +96,6 @@ struct Resource {
     mode: String,
     inherited: bool,
     etag: String,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 impl Section {

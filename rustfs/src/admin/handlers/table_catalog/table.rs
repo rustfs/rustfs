@@ -20,8 +20,7 @@ pub struct RestListTablesHandler {}
 #[async_trait::async_trait]
 impl Operation for RestListTablesHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -87,8 +86,7 @@ pub struct RestCreateTableHandler {}
 #[async_trait::async_trait]
 impl Operation for RestCreateTableHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CreateTableAction).await?;
         let idempotency_key = extract_rest_idempotency_key(req.headers())?;
@@ -127,8 +125,7 @@ pub struct RestRegisterTableHandler {}
 #[async_trait::async_trait]
 impl Operation for RestRegisterTableHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
+        let (warehouse, namespace) = namespace_path_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::RegisterTableAction).await?;
         let principal_scope = principal.idempotency_principal_scope();
@@ -165,9 +162,7 @@ pub struct RestLoadTableHandler {}
 #[async_trait::async_trait]
 impl Operation for RestLoadTableHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -227,9 +222,7 @@ pub struct RestTableExistsHandler {}
 #[async_trait::async_trait]
 impl Operation for RestTableExistsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -243,9 +236,7 @@ pub struct RestCommitTableHandler {}
 #[async_trait::async_trait]
 impl Operation for RestCommitTableHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
         install_table_catalog_s3_request_info(&mut req, &principal)?;
@@ -286,17 +277,19 @@ pub struct RestDropTableHandler {}
 
 #[async_trait::async_trait]
 impl Operation for RestDropTableHandler {
-    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableAction).await?;
         let principal_scope = principal.idempotency_principal_scope();
         let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         let purge_requested = rest_purge_requested_from_query(req.uri())?;
+        if purge_requested {
+            install_table_catalog_s3_request_info(&mut req, &principal)?;
+        }
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let store = table_catalog_store_from_envelope(req.envelope())?;
+        let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
+        let store = table_catalog_store_from_backend(metadata_backend.clone())?;
         let descriptor = RestMutationRequestDescriptor {
             operation_label: "table drop",
             idempotency_key,
@@ -306,20 +299,26 @@ impl Operation for RestDropTableHandler {
             canonical_operation_path: format!("/namespaces/{}/tables/{table}", namespace.public_name()),
             canonical_query: format!("purgeRequested={purge_requested}"),
             body_for_fingerprint: None,
-            supervise_without_idempotency: false,
+            supervise_without_idempotency: purge_requested,
         };
-        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
-            if purge_requested {
-                return Err(iceberg_rest_error(
-                    ICEBERG_ERROR_UNSUPPORTED_OPERATION,
-                    StatusCode::NOT_ACCEPTABLE,
-                    "purgeRequested=true is not supported",
-                ));
-            }
-            drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
-            Ok(RestMutationResponsePayload::EmptyNoContent)
-        })
-        .await
+        let purge_target = purge_requested.then(|| (namespace.public_name(), table.clone()));
+        let payload = crate::app::table_usecase::idempotency::execute_catalog_mutation_with_purge_target(
+            store,
+            descriptor,
+            purge_target,
+            move |store, target| async move {
+                if purge_requested {
+                    let caller = TableCommitObjectBackend::for_request(metadata_backend, req);
+                    let result = purge_table_in_store(&store, &caller, &warehouse, &namespace, &table, target.as_deref()).await;
+                    caller.finish(result).await?;
+                } else {
+                    drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
+                }
+                Ok(RestMutationResponsePayload::EmptyNoContent)
+            },
+        )
+        .await?;
+        payload_into_admin_response(payload)
     }
 }
 
@@ -328,9 +327,7 @@ pub struct GetTableMetadataLocationHandler {}
 #[async_trait::async_trait]
 impl Operation for GetTableMetadataLocationHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataLocationAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -345,9 +342,7 @@ pub struct UpdateTableMetadataLocationHandler {}
 #[async_trait::async_trait]
 impl Operation for UpdateTableMetadataLocationHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal =
             authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableMetadataLocationAction).await?;
@@ -387,9 +382,7 @@ pub struct ExportTableCatalogHandler {}
 #[async_trait::async_trait]
 impl Operation for ExportTableCatalogHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -410,9 +403,7 @@ pub struct ImportTableCatalogHandler {}
 #[async_trait::async_trait]
 impl Operation for ImportTableCatalogHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::RegisterTableAction).await?;
         install_table_catalog_s3_request_info(&mut req, &principal)?;
@@ -433,9 +424,7 @@ pub struct GetTableCatalogDiagnosticsHandler {}
 #[async_trait::async_trait]
 impl Operation for GetTableCatalogDiagnosticsHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableMetadataAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -467,9 +456,7 @@ pub struct RecoverTableCatalogHandler {}
 #[async_trait::async_trait]
 impl Operation for RecoverTableCatalogHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -490,9 +477,7 @@ pub struct RollbackTableCatalogHandler {}
 #[async_trait::async_trait]
 impl Operation for RollbackTableCatalogHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
         install_table_catalog_s3_request_info(&mut req, &principal)?;

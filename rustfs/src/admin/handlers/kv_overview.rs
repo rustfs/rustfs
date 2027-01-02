@@ -85,7 +85,7 @@ fn placement(_bound: &BoundBucket) -> S3Result<Value> {
     Err(s3_error!(ServiceUnavailable, "KV support unavailable"))
 }
 
-fn sample_entry(object: EngineObjectInfo) -> S3Result<Value> {
+pub(super) fn sample_entry(object: EngineObjectInfo) -> S3Result<Value> {
     let modified = jiff::Timestamp::from_second(object.last_modified_unix_secs)
         .map_err(|_| s3_error!(ServiceUnavailable, "KV sample time unavailable"))?;
     Ok(json!({

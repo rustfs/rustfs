@@ -399,6 +399,140 @@ fn gateway_get_and_head_preserve_stored_utf8_content_type() {
     });
 }
 
+async fn put_legacy_metadata_object(bucket: &str, key: &str, metadata: &[(&str, &str)]) {
+    use rustfs_storage_api::ObjectIO as _;
+
+    let opts = rustfs_ecstore::api::object::ObjectOptions {
+        user_defined: metadata
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut data = rustfs_ecstore::api::object::PutObjReader::from_vec(b"payload".to_vec());
+    super::get_global_app_context()
+        .expect("embedded server context")
+        .object_store()
+        .put_object(bucket, key, &mut data, &opts)
+        .await
+        .expect("put object with stored metadata");
+}
+
+#[test]
+#[serial_test::serial]
+fn gateway_reads_stored_encoded_word_metadata_once() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "legacy-encoded-metadata";
+        super::create_bucket_in_the_store(BUCKET).await;
+
+        let short_word = "=?UTF-8?B?w7xidW5nLnR4dA==?=";
+        let long_name = "Überprüfung der Qualitätsdokumentation für 2026.pdf";
+        let long_word = format!("=?UTF-8?B?{}?=", base64_simd::STANDARD.encode_to_string(long_name.as_bytes()));
+        put_legacy_metadata_object(
+            BUCKET,
+            "legacy",
+            &[
+                ("name", short_word),
+                ("long-name", long_word.as_str()),
+                ("malformed", "=?malformed"),
+            ],
+        )
+        .await;
+
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        for method in ["GET", "HEAD"] {
+            let response = wire.request(method, &format!("/{BUCKET}/legacy"), b"", &[], Some(0)).await;
+            assert_eq!(response.status, 200, "{method}: {}", response.body);
+            assert_eq!(response.headers["x-amz-meta-name"], short_word, "{method}");
+            let emitted = &response.headers["x-amz-meta-long-name"];
+            assert_ne!(emitted.as_str(), long_word.as_str(), "{method}: the response refolds the legacy word");
+            assert!(emitted.split(' ').all(|word| word.len() <= 75), "{method}: {emitted}");
+            assert_eq!(
+                rustfs_gateway_http::decode_metadata_value(emitted)
+                    .expect("bounded words decode")
+                    .as_ref(),
+                long_name,
+                "{method}"
+            );
+            let malformed = &response.headers["x-amz-meta-malformed"];
+            assert_eq!(
+                rustfs_gateway_http::decode_metadata_value(malformed)
+                    .expect("wrapped text decodes")
+                    .as_ref(),
+                "=?malformed",
+                "{method}"
+            );
+        }
+
+        let literal_wire = "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=";
+        let put = wire
+            .request(
+                "PUT",
+                &format!("/{BUCKET}/literal"),
+                b"payload",
+                &[("x-amz-meta-literal", literal_wire)],
+                Some(7),
+            )
+            .await;
+        assert_eq!(put.status, 200, "{}", put.body);
+        for method in ["GET", "HEAD"] {
+            let response = wire.request(method, &format!("/{BUCKET}/literal"), b"", &[], Some(0)).await;
+            assert_eq!(response.status, 200, "{method}");
+            let emitted = &response.headers["x-amz-meta-literal"];
+            assert_eq!(
+                rustfs_gateway_http::decode_metadata_value(emitted)
+                    .expect("literal decodes")
+                    .as_ref(),
+                "=?UTF-8?B?5Lit?=",
+                "{method}"
+            );
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn gateway_empty_object_ignores_only_positive_suffix_ranges() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "range-empty-object";
+        super::create_bucket_in_the_store(BUCKET).await;
+        let client = super::s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        client
+            .put_object()
+            .bucket(BUCKET)
+            .key("empty")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b""))
+            .send()
+            .await
+            .expect("put empty object");
+        let path = format!("/{BUCKET}/empty");
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        for method in ["GET", "HEAD"] {
+            for range in ["bytes=-1", "bytes=-5", "bytes=-64"] {
+                let result = wire.request(method, &path, b"", &[("range", range)], Some(0)).await;
+                assert_eq!(result.status, 200, "{method} {range}");
+                assert_eq!(result.headers.get("content-length").map(String::as_str), Some("0"));
+                assert!(!result.headers.contains_key("content-range"));
+                assert!(result.body.is_empty());
+            }
+            for range in ["bytes=-0", "bytes=0-", "bytes=0-1"] {
+                let result = wire.request(method, &path, b"", &[("range", range)], Some(0)).await;
+                assert_eq!(result.status, 416, "{method} {range}");
+            }
+        }
+    });
+}
+
 #[test]
 #[serial_test::serial]
 fn gateway_get_if_range_drops_the_range_for_a_stale_validator() {

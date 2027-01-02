@@ -899,7 +899,7 @@ fn stored_user_metadata_key(key: &str) -> String {
 pub(crate) fn namespace_reserved_user_metadata(metadata: &mut HashMap<String, String>) {
     *metadata = std::mem::take(metadata)
         .into_iter()
-        .map(|(key, value)| (stored_user_metadata_key(&key), value))
+        .map(|(key, value)| (stored_user_metadata_key(&key), store_metadata_text(value)))
         .collect();
 }
 
@@ -911,7 +911,47 @@ pub(crate) fn preserve_unclassified_user_metadata(metadata: &mut HashMap<String,
         return;
     }
 
-    metadata.insert(stored_user_metadata_key(key), value.to_owned());
+    metadata.insert(stored_user_metadata_key(key), store_metadata_text(value.to_owned()));
+}
+
+// The request codec also decodes words embedded in surrounding text. Old disk
+// values have no format flag, so only interpret a whole sequence of words.
+fn encoded_word_sequence(value: &str) -> bool {
+    value.starts_with("=?")
+        && value.ends_with("?=")
+        && value.split_ascii_whitespace().all(|word| {
+            word.strip_prefix("=?")
+                .and_then(|word| word.strip_suffix("?="))
+                .is_some_and(|body| body.split('?').count() == 3)
+        })
+}
+
+// Form fields, typed inputs and noncanonical aliases already carry text.
+// Escape only literals that legacy readback would otherwise decode.
+fn store_metadata_text(value: String) -> String {
+    if encoded_word_sequence(&value) && rustfs_gateway_http::decode_metadata_value(&value).is_ok() {
+        return rustfs_gateway_http::encode_metadata_value(&value)
+            .map(|encoded| encoded.into_owned())
+            .unwrap_or(value);
+    }
+    value
+}
+
+fn stored_user_metadata_value(canonical: bool, raw: &str) -> String {
+    if !canonical {
+        return store_metadata_text(raw.to_owned());
+    }
+    if !raw.contains("=?") {
+        return raw.to_owned();
+    }
+    let Ok(decoded) = rustfs_gateway_http::decode_metadata_value(raw) else {
+        return raw.to_owned();
+    };
+    // Preserve the original outer word when the client sent a nested literal.
+    if encoded_word_sequence(&decoded) && encoded_word_sequence(raw) {
+        return raw.to_owned();
+    }
+    store_metadata_text(decoded.into_owned())
 }
 
 /// Extracts metadata from headers and returns it as a HashMap with object name for MIME type detection.
@@ -935,15 +975,8 @@ pub fn extract_metadata_from_mime_with_object_name(
             }
 
             let raw = String::from_utf8_lossy(v.as_bytes());
-            // The gateway response codec encodes stored text. Store the decoded value for S3
-            // metadata even when a raw header overlays the typed request or an archive entry.
-            let value = if k.as_str().starts_with(CANONICAL_USER_METADATA_PREFIX) && raw.contains("=?") {
-                rustfs_gateway_http::decode_metadata_value(&raw)
-                    .map(|text| text.into_owned())
-                    .unwrap_or_else(|_| raw.into_owned())
-            } else {
-                raw.into_owned()
-            };
+            // Normalize the raw header even when it overlays the typed request or an archive entry.
+            let value = stored_user_metadata_value(k.as_str().starts_with(CANONICAL_USER_METADATA_PREFIX), &raw);
             metadata.insert(stored_user_metadata_key(key), value);
             continue;
         }
@@ -982,6 +1015,9 @@ pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Opti
     (!visible.is_empty()).then_some(visible)
 }
 
+/// Collect semantic user metadata for reads and transfers. Older writers
+/// persisted wire words; 1.1.0 literals with the same bytes cannot be
+/// distinguished from them. Never normalize the shared snapshot in place.
 pub(crate) fn collect_object_metadata_btree(
     metadata: std::sync::Arc<HashMap<String, String>>,
 ) -> std::collections::BTreeMap<String, String> {
@@ -995,19 +1031,30 @@ pub(crate) fn collect_object_metadata_btree(
                     if prefix != 0 {
                         key.drain(..prefix);
                     }
-                    visible.insert(key, value);
+                    visible.insert(key, response_user_metadata_value(value));
                 }
             }
         }
         Err(shared) => {
             for (key, value) in shared.iter() {
                 if let Some(name) = s3_user_metadata_key(key) {
-                    visible.insert(name.to_owned(), value.clone());
+                    visible.insert(name.to_owned(), response_user_metadata_value(value.clone()));
                 }
             }
         }
     }
     visible
+}
+
+/// The text a client decodes from one stored user-metadata value.
+pub(crate) fn response_user_metadata_value(value: String) -> String {
+    if !encoded_word_sequence(&value) {
+        return value;
+    }
+    match rustfs_gateway_http::decode_metadata_value(&value) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => value,
+    }
 }
 
 /// Detects content type from object name based on file extension.
@@ -2509,7 +2556,7 @@ mod tests {
     }
 
     #[test]
-    fn user_metadata_encoded_words_are_stored_as_text() {
+    fn user_metadata_encoded_words_are_decoded_once_for_storage() {
         let mut headers = HeaderMap::new();
         let words = HeaderValue::from_static("=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?=");
         headers.insert("x-amz-meta-caption", words.clone());
@@ -2523,8 +2570,16 @@ mod tests {
         extract_metadata_from_mime(&headers, &mut metadata);
 
         assert_eq!(user_metadata(&metadata, "caption").as_deref(), Some("中文"));
-        assert_eq!(user_metadata(&metadata, "literal").as_deref(), Some("=?UTF-8?B?5Lit?="));
-        assert_eq!(user_metadata(&metadata, "alias").as_deref(), Some("=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?="));
+        // Its decoded text is itself an encoded-word; keeping the wire form lets readback decode once.
+        assert_eq!(
+            user_metadata(&metadata, "literal").as_deref(),
+            Some("=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=")
+        );
+        let alias = user_metadata(&metadata, "alias").expect("stored literal");
+        assert_eq!(
+            rustfs_gateway_http::decode_metadata_value(&alias).expect("escaped literal"),
+            "=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?="
+        );
         assert_eq!(user_metadata(&metadata, "plain").as_deref(), Some("ordinary text"));
         assert_eq!(user_metadata(&metadata, "old").as_deref(), Some("=?malformed"));
         assert_eq!(
@@ -2532,6 +2587,121 @@ mod tests {
             6,
             "the raw header overlays the typed caption instead of adding a second key"
         );
+    }
+
+    #[test]
+    fn legacy_encoded_words_are_decoded_once_for_response_metadata() {
+        let short_word = "=?UTF-8?B?w7xidW5nLnR4dA==?=";
+        let long_name = "Überprüfung der Qualitätsdokumentation für 2026.pdf";
+        let long_word = format!("=?UTF-8?B?{}?=", base64_simd::STANDARD.encode_to_string(long_name.as_bytes()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-meta-short", HeaderValue::from_static(short_word));
+        headers.insert("x-amz-meta-long", HeaderValue::from_str(&long_word).expect("ASCII encoded word"));
+        headers.insert("x-amz-meta-literal", HeaderValue::from_static("=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?="));
+        headers.insert("x-amz-meta-caption", HeaderValue::from_static("=?UTF-8?B?5Lit5paH?="));
+        headers.insert("x-minio-meta-alias", HeaderValue::from_static("=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?="));
+        headers.insert("x-rustfs-meta-alias2", HeaderValue::from_static("=?UTF-8?B?5Lit?="));
+        let mut stored = HashMap::new();
+        extract_metadata_from_mime(&headers, &mut stored);
+        // RustFS 1.0.x stored the client's wire words without decoding them.
+        stored.insert("legacy-short".to_owned(), short_word.to_owned());
+        stored.insert("legacy-long".to_owned(), long_word);
+        stored.insert("legacy-malformed".to_owned(), "=?malformed".to_owned());
+
+        let visible = super::collect_object_metadata_btree(std::sync::Arc::new(stored));
+        for (key, expected) in [
+            ("short", "übung.txt"),
+            ("long", long_name),
+            ("caption", "中文"),
+            ("alias", "=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?="),
+            ("literal", "=?UTF-8?B?5Lit?="),
+            ("alias2", "=?UTF-8?B?5Lit?="),
+            ("legacy-short", "übung.txt"),
+            ("legacy-long", long_name),
+            ("legacy-malformed", "=?malformed"),
+        ] {
+            assert_eq!(visible.get(key).map(String::as_str), Some(expected), "{key}");
+            let header = rustfs_gateway_http::encode_metadata_value(expected).expect("response metadata encodes");
+            assert!(header.split(' ').all(|word| word.len() <= 75), "{key}: {header}");
+            assert_eq!(
+                rustfs_gateway_http::decode_metadata_value(&header)
+                    .expect("response metadata decodes")
+                    .as_ref(),
+                expected,
+                "{key}"
+            );
+        }
+        let short_header = rustfs_gateway_http::encode_metadata_value(&visible["legacy-short"]).expect("encoded");
+        assert_eq!(
+            short_header.as_ref(),
+            short_word,
+            "1.0.x metadata reads back as the same single encoded word"
+        );
+    }
+
+    #[test]
+    fn previous_release_metadata_words_decode_once_without_changing_the_snapshot() {
+        let stored = HashMap::from([
+            ("name".to_owned(), "=?UTF-8?B?w7xidW5nLnR4dA==?=".to_owned()),
+            ("x-amz-meta-split".to_owned(), "=?UTF-8?B?5Lit?=  =?UTF-8?B?5paH?=".to_owned()),
+            ("literal".to_owned(), "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=".to_owned()),
+            ("malformed".to_owned(), "=?UTF-8?B?!?=".to_owned()),
+            ("mixed".to_owned(), "=?UTF-8?B?5Lit?=+ordinary+ =?UTF-8?B?5paH?=".to_owned()),
+        ]);
+        let snapshot = std::sync::Arc::new(stored.clone());
+        let shared = super::collect_object_metadata_btree(snapshot.clone());
+        assert_eq!(*snapshot, stored);
+        let owned = super::collect_object_metadata_btree(snapshot);
+        assert_eq!(owned, shared);
+        assert_eq!(owned["name"], "übung.txt");
+        assert_eq!(owned["split"], "中文");
+        assert_eq!(owned["literal"], "=?UTF-8?B?5Lit?=");
+        assert_eq!(owned["malformed"], stored["malformed"]);
+        assert_eq!(owned["mixed"], stored["mixed"]);
+    }
+
+    #[test]
+    fn transferring_metadata_as_typed_fields_does_not_add_an_encoding_layer() {
+        let legacy = "=?UTF-8?B?5Lit?=";
+        let mut source = HashMap::from([
+            ("legacy".to_owned(), legacy.to_owned()),
+            ("nested".to_owned(), "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=".to_owned()),
+        ]);
+        for _ in 0..3 {
+            let visible = super::collect_object_metadata_btree(std::sync::Arc::new(source));
+            assert_eq!(visible["legacy"], "中");
+            assert_eq!(visible["nested"], legacy);
+            source = visible.into_iter().collect();
+            namespace_reserved_user_metadata(&mut source);
+        }
+    }
+
+    #[test]
+    fn readback_does_not_reinterpret_fragments_in_literal_metadata() {
+        for value in [
+            "before =?UTF-8?B?5Lit?= after",
+            "=?UTF-8?B?5Lit?= after",
+            "before =?UTF-8?B?5Lit?=",
+            "=?UTF-8?B?5Lit?= text =?UTF-8?B?5paH?=",
+            "=?UTF-8?B?5Lit?==?UTF-8?B?5paH?=",
+            "=?UTF-8?B?5Lit?=  =?UTF-8?B?invalid?=",
+            "=?UTF-8?B?Cg==?=",
+        ] {
+            assert_eq!(super::response_user_metadata_value(value.to_owned()), value);
+        }
+    }
+
+    #[test]
+    fn typed_and_archive_literal_words_survive_storage_and_readback() {
+        let literal = "=?UTF-8?B?5Lit?=";
+        let mut typed = HashMap::from([("name".to_owned(), literal.to_owned())]);
+        namespace_reserved_user_metadata(&mut typed);
+        let mut archive = HashMap::new();
+        super::preserve_unclassified_user_metadata(&mut archive, "name", literal);
+        for metadata in [typed, archive] {
+            let visible = super::collect_object_metadata_btree(std::sync::Arc::new(metadata));
+            assert_eq!(visible["name"], literal);
+        }
     }
 
     #[test]
@@ -3258,6 +3428,35 @@ mod tests {
                 Ok(Err(_)) => {}
                 Err(_) => prop_assert!(false, "parse_copy_source_range panicked for input {:?}", input),
             }
+        }
+
+        #[test]
+        fn stored_metadata_only_interprets_whole_valid_words(payload in any::<String>()) {
+            let word = format!("=?UTF-8?B?{payload}?=");
+            let mixed = format!("text {word}");
+            prop_assert_eq!(super::response_user_metadata_value(mixed.clone()), mixed);
+            let stored = super::store_metadata_text(word.clone());
+            prop_assert_eq!(super::response_user_metadata_value(stored), word);
+        }
+
+        #[test]
+        fn request_encoded_user_metadata_reads_back_once(raw in "[ -~]{0,128}") {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-amz-meta-caption", HeaderValue::from_str(&raw).expect("visible ASCII header value"));
+            let mut stored = HashMap::new();
+            extract_metadata_from_mime(&headers, &mut stored);
+            let visible = super::collect_object_metadata_btree(std::sync::Arc::new(stored));
+            let semantic = visible.get("caption").expect("caption is visible");
+            let expected = rustfs_gateway_http::decode_metadata_value(&raw)
+                .map(|text| text.into_owned())
+                .unwrap_or_else(|_| raw.clone());
+            prop_assert_eq!(semantic, &expected);
+            let header = rustfs_gateway_http::encode_metadata_value(semantic).expect("response metadata encodes");
+            if header.as_ref() != semantic.as_str() {
+                prop_assert!(header.split(' ').all(|word| word.len() <= 75), "{header}");
+            }
+            let round_trip = rustfs_gateway_http::decode_metadata_value(&header).expect("response metadata decodes");
+            prop_assert_eq!(round_trip.as_ref(), expected.as_str());
         }
     }
 

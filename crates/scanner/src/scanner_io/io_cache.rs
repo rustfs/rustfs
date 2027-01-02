@@ -420,6 +420,30 @@ pub(super) fn source_turn_bucket_observations(
         .collect()
 }
 
+struct BucketWorkQueue {
+    sender: mpsc::Sender<BucketInfo>,
+    queued: Arc<AtomicUsize>,
+    pool: String,
+    set: String,
+}
+
+impl BucketWorkQueue {
+    fn record_dequeue(&self) {
+        let queued = decrement_atomic_usize(&self.queued);
+        record_disk_bucket_scans_queued(queued, &self.pool, &self.set);
+    }
+
+    async fn requeue(&self, bucket: &BucketInfo, guard: &mut BucketWorkGuard) -> bool {
+        if !requeue_bucket_work(&self.sender, bucket, guard).await {
+            return false;
+        }
+
+        let queued = increment_atomic_usize(&self.queued);
+        record_disk_bucket_scans_queued(queued, &self.pool, &self.set);
+        true
+    }
+}
+
 #[async_trait::async_trait]
 impl ScannerIOCache for SetDisks {
     #[tracing::instrument(level = "trace", skip(self, budget, request, updates))]
@@ -1114,7 +1138,12 @@ impl ScannerIOCache for SetDisks {
             let usage_watch_completions_clone = bucket_failures.usage_watch_completions.clone();
             let service_round_clone = service_round.clone();
             let bucket_rx_mutex_clone = bucket_rx_mutex.clone();
-            let bucket_tx_clone = bucket_tx.clone();
+            let queue = BucketWorkQueue {
+                sender: bucket_tx.clone(),
+                queued: queued_disk_bucket_scans.clone(),
+                pool: pool_label.clone(),
+                set: set_label.clone(),
+            };
             let remaining_bucket_work_clone = remaining_bucket_work.clone();
             let bucket_work_complete_clone = bucket_work_complete.clone();
             let ctx_clone = ctx.clone();
@@ -1126,10 +1155,7 @@ impl ScannerIOCache for SetDisks {
             let local_recovery_attempts_clone = local_recovery_attempts.clone();
             let checkpoint_reload_attempts_clone = checkpoint_reload_attempts.clone();
             let disk_scan_semaphore_clone = disk_scan_semaphore.clone();
-            let queued_disk_bucket_scans_clone = queued_disk_bucket_scans.clone();
             let active_disk_bucket_scans_clone = active_disk_bucket_scans.clone();
-            let pool_label_clone = pool_label.clone();
-            let set_label_clone = set_label.clone();
             let registry_replan = bucket_failures.registry_replan.clone();
             let failed_dirty_buckets_clone = bucket_failures.hard.clone();
             let partial_dirty_buckets_clone = bucket_failures.partial.clone();
@@ -1206,15 +1232,15 @@ impl ScannerIOCache for SetDisks {
 
                     metrics::histogram!(
                         METRIC_SCANNER_DISK_SCAN_WAIT_SECONDS,
-                        "pool" => pool_label_clone.clone(),
-                        "set" => set_label_clone.clone()
+                        "pool" => queue.pool.clone(),
+                        "set" => queue.set.clone()
                     )
                     .record(permit_wait_elapsed.as_secs_f64());
-                    decrement_disk_bucket_scans_queued(&queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone);
+                    queue.record_dequeue();
                     let _active_guard = DiskBucketScanActiveGuard::new(
                         active_disk_bucket_scans_clone.clone(),
-                        pool_label_clone.clone(),
-                        set_label_clone.clone(),
+                        queue.pool.clone(),
+                        queue.set.clone(),
                     );
                     let assigned_disk = &disk;
                     let disk = if assigned_disk.is_local() {
@@ -1226,16 +1252,12 @@ impl ScannerIOCache for SetDisks {
                                 let retry_available = {
                                     local_recovery_attempts_clone.lock().await.insert(bucket.name.clone())
                                 };
-                                if retry_available
+                                let requeued = retry_available
                                     && wait_for_local_scanner_recovery(
                                         &store_clone_clone, assigned_disk, &ctx_clone, &budget_clone,
                                     ).await.is_some()
-                                    && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
-                                {
-                                    increment_disk_bucket_scans_queued(
-                                        &queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone,
-                                    );
-                                } else {
+                                    && queue.requeue(&bucket, &mut work_guard).await;
+                                if !requeued {
                                     record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                                 }
                                 continue;
@@ -1502,16 +1524,10 @@ impl ScannerIOCache for SetDisks {
                                 if advanced {
                                     bucket_budget.record_durable_turn_progress();
                                 }
-                                if advanced
+                                let requeued = advanced
                                     && bucket_budget.quantum_exhausted()
-                                    && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
-                                {
-                                    increment_disk_bucket_scans_queued(
-                                        &queued_disk_bucket_scans_clone,
-                                        &pool_label_clone,
-                                        &set_label_clone,
-                                    );
-                                } else {
+                                    && queue.requeue(&bucket, &mut work_guard).await;
+                                if !requeued {
                                     record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                                 }
                             }
@@ -1545,13 +1561,7 @@ impl ScannerIOCache for SetDisks {
                                     record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                                     continue;
                                 }
-                                if requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await {
-                                    increment_disk_bucket_scans_queued(
-                                        &queued_disk_bucket_scans_clone,
-                                        &pool_label_clone,
-                                        &set_label_clone,
-                                    );
-                                } else {
+                                if !queue.requeue(&bucket, &mut work_guard).await {
                                     record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
                                 }
                                 debug!(
@@ -1582,13 +1592,7 @@ impl ScannerIOCache for SetDisks {
                             }
                             Err(e) => {
                                 if e.retry_bucket_work() {
-                                    if requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await {
-                                        increment_disk_bucket_scans_queued(
-                                            &queued_disk_bucket_scans_clone,
-                                            &pool_label_clone,
-                                            &set_label_clone,
-                                        );
-                                    } else {
+                                    if !queue.requeue(&bucket, &mut work_guard).await {
                                         record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
                                     }
                                     debug!(
@@ -1639,13 +1643,7 @@ impl ScannerIOCache for SetDisks {
                         match share.acquire(&disk) {
                             Ok(admission) => Some(admission),
                             Err(e) => {
-                                if requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await {
-                                    increment_disk_bucket_scans_queued(
-                                        &queued_disk_bucket_scans_clone,
-                                        &pool_label_clone,
-                                        &set_label_clone,
-                                    );
-                                } else {
+                                if !queue.requeue(&bucket, &mut work_guard).await {
                                     record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
                                 }
                                 debug!(
@@ -1678,13 +1676,7 @@ impl ScannerIOCache for SetDisks {
                         Ok(guard) => guard,
                         Err(e) => {
                             if e.is_contention() {
-                                if requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await {
-                                    increment_disk_bucket_scans_queued(
-                                        &queued_disk_bucket_scans_clone,
-                                        &pool_label_clone,
-                                        &set_label_clone,
-                                    );
-                                } else {
+                                if !queue.requeue(&bucket, &mut work_guard).await {
                                     record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
                                 }
                                 debug!(
@@ -2056,16 +2048,12 @@ impl ScannerIOCache for SetDisks {
                             drop(_active_guard);
                             drop(_permit);
                             let retry_available = local_recovery_attempts_clone.lock().await.insert(bucket.name.clone());
-                            if retry_available
+                            let requeued = retry_available
                                 && wait_for_local_scanner_recovery(
                                     &store_clone_clone, &disk, &ctx_clone, &budget_clone,
                                 ).await.is_some()
-                                && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
-                            {
-                                increment_disk_bucket_scans_queued(
-                                    &queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone,
-                                );
-                            } else {
+                                && queue.requeue(&bucket, &mut work_guard).await;
+                            if !requeued {
                                 record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                             }
                             continue;
@@ -2096,11 +2084,8 @@ impl ScannerIOCache for SetDisks {
                             *attempt
                         };
                         if attempt <= MAX_CHECKPOINT_RELOAD_ATTEMPTS
-                            && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
+                            && queue.requeue(&bucket, &mut work_guard).await
                         {
-                            increment_disk_bucket_scans_queued(
-                                &queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone,
-                            );
                             debug!(
                                 target: "rustfs::scanner::io",
                                 event = EVENT_SCANNER_DISK_BUCKET_STATE,
@@ -2287,13 +2272,7 @@ impl ScannerIOCache for SetDisks {
                                 record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                                 continue;
                             }
-                            if requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await {
-                                increment_disk_bucket_scans_queued(
-                                    &queued_disk_bucket_scans_clone,
-                                    &pool_label_clone,
-                                    &set_label_clone,
-                                );
-                            } else {
+                            if !queue.requeue(&bucket, &mut work_guard).await {
                                 record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
                             }
                             debug!(
@@ -2430,17 +2409,13 @@ impl ScannerIOCache for SetDisks {
                             let retry_available = {
                                 local_recovery_attempts_clone.lock().await.insert(bucket.name.clone())
                             };
-                            if partial_progress_proven
+                            let requeued = partial_progress_proven
                                 && retry_available
                                 && wait_for_local_scanner_recovery(
                                     &store_clone_clone, &disk, &ctx_clone, &budget_clone,
                                 ).await.is_some()
-                                && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
-                            {
-                                increment_disk_bucket_scans_queued(
-                                    &queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone,
-                                );
-                            } else {
+                                && queue.requeue(&bucket, &mut work_guard).await;
+                            if !requeued {
                                 record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
                             }
                             continue;
@@ -2449,13 +2424,8 @@ impl ScannerIOCache for SetDisks {
                         // cycle; otherwise the bucket waits for the next one.
                         if advanced
                             && bucket_budget.quantum_exhausted()
-                            && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
+                            && queue.requeue(&bucket, &mut work_guard).await
                         {
-                            increment_disk_bucket_scans_queued(
-                                &queued_disk_bucket_scans_clone,
-                                &pool_label_clone,
-                                &set_label_clone,
-                            );
                             continue;
                         }
                         record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;

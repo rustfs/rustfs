@@ -58,13 +58,11 @@ pub(super) struct VectorManifestBindingV1 {
 impl VectorManifestBindingV1 {
     fn new(resource: &CatalogResourceIdentity, index: &VectorIndexManifestSpec) -> Result<Self, LanceManifestError> {
         index.validate()?;
-        let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
-            reason: "Lance requires a Vector bucket identity",
-        })?;
+        let bucket = resource
+            .vector_bucket()
+            .ok_or(LanceManifestError::resource_mismatch("Lance requires a Vector bucket identity"))?;
         if resource.format() != CatalogFormat::Lance {
-            return Err(LanceManifestError::ResourceMismatch {
-                reason: "resource format must be Lance",
-            });
+            return Err(LanceManifestError::resource_mismatch("resource format must be Lance"));
         }
         Ok(Self {
             encoding_version: 1,
@@ -91,9 +89,9 @@ impl VectorManifestBindingV1 {
 
     fn validate(&self, resource: &CatalogResourceIdentity, index: &VectorIndexManifestSpec) -> Result<(), LanceManifestError> {
         if self != &Self::new(resource, index)? {
-            return Err(LanceManifestError::ResourceMismatch {
-                reason: "manifest binding differs from resource identity or Index configuration",
-            });
+            return Err(LanceManifestError::resource_mismatch(
+                "manifest binding differs from resource identity or Index configuration",
+            ));
         }
         Ok(())
     }
@@ -186,9 +184,7 @@ impl LanceManifestDescriptorV1 {
             || descriptor.format() != CatalogFormat::Lance
             || !matches!(descriptor.format_version(), 1 | 2)
         {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "unsupported Catalog Lance descriptor envelope",
-            });
+            return Err(LanceManifestError::unsupported_format("unsupported Catalog Lance descriptor envelope"));
         }
         let decoded: Self = serde_json::from_slice(descriptor.payload())?;
         if decoded.descriptor_version != descriptor.format_version()
@@ -198,21 +194,17 @@ impl LanceManifestDescriptorV1 {
             || decoded.data_storage_format != "lance"
             || decoded.data_storage_version != "2.2"
         {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "unsupported Lance descriptor or file format version",
-            });
+            return Err(LanceManifestError::unsupported_format(
+                "unsupported Lance descriptor or file format version",
+            ));
         }
         if decoded.ann_partitions == Some(0) {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "descriptor ANN partition count must be positive",
-            });
+            return Err(LanceManifestError::corrupt_manifest("descriptor ANN partition count must be positive"));
         }
         if !lance_table::feature_flags::can_read_dataset(decoded.reader_feature_flags)
             || !lance_table::feature_flags::can_write_dataset(decoded.writer_feature_flags)
         {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "descriptor requires unsupported Lance features",
-            });
+            return Err(LanceManifestError::unsupported_format("descriptor requires unsupported Lance features"));
         }
         decoded.binding.search.validate()?;
         if let Some(inverted) = &decoded.inverted_index
@@ -226,9 +218,9 @@ impl LanceManifestDescriptorV1 {
                         || summary.covered_fragments > summary.total_fragments
                 }))
         {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "descriptor inverted index summary is inconsistent with search configuration",
-            });
+            return Err(LanceManifestError::corrupt_manifest(
+                "descriptor inverted index summary is inconsistent with search configuration",
+            ));
         }
         if decoded.binding.search.build.as_ref().is_some_and(|build| {
             decoded
@@ -236,14 +228,12 @@ impl LanceManifestDescriptorV1 {
                 .checked_sub(build.source_version)
                 .is_none_or(|distance| distance <= build.completed_batches)
         }) {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "text checkpoint is ahead of its manifest version",
-            });
+            return Err(LanceManifestError::corrupt_manifest("text checkpoint is ahead of its manifest version"));
         }
         if decoded.metadata != LanceMetadataReferenceV1::from(descriptor.metadata()) || decoded.metadata.body_revision.is_none() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "descriptor payload differs from its exact Catalog reference",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "descriptor payload differs from its exact Catalog reference",
+            ));
         }
         Ok(decoded)
     }
@@ -256,9 +246,8 @@ impl LanceManifestDescriptorV1 {
         let decoded = Self::decode_envelope(head.format_descriptor())?;
         let index = VectorIndexManifestSpec {
             schema_version: decoded.binding.index_schema_version,
-            dimension: NonZeroU32::new(decoded.binding.dimension).ok_or(LanceManifestError::SchemaMismatch {
-                reason: "descriptor dimension must be positive",
-            })?,
+            dimension: NonZeroU32::new(decoded.binding.dimension)
+                .ok_or(LanceManifestError::schema_mismatch("descriptor dimension must be positive"))?,
             distance_metric: decoded.binding.distance_metric,
             search: decoded.binding.search.clone(),
             non_filterable_metadata_keys: decoded.binding.non_filterable_metadata_keys.iter().cloned().collect(),
@@ -290,9 +279,9 @@ impl LanceManifestDescriptorV1 {
             || (self.ann_partitions.is_some() && !has_ann)
             || self.inverted_index != validated.inverted_descriptor_summary(&self.binding.search)?
         {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "descriptor flags or version differ from the stored manifest",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "descriptor flags or version differ from the stored manifest",
+            ));
         }
         Ok(())
     }
@@ -362,9 +351,8 @@ pub(super) fn validate_manifest_path(
     commit_id: Option<&str>,
 ) -> Result<(), LanceManifestError> {
     let prefix = format!("{}_versions/", resource.dataset_prefix());
-    let invalid = || LanceManifestError::ReferenceMismatch {
-        reason: "manifest path differs from resource, commit identity or positive version",
-    };
+    let invalid =
+        || LanceManifestError::reference_mismatch("manifest path differs from resource, commit identity or positive version");
     let suffix = reference.object_key().as_str().strip_prefix(&prefix).ok_or_else(invalid)?;
     let (actual_commit_id, basename) = suffix.split_once('/').ok_or_else(invalid)?;
     let id = Uuid::parse_str(actual_commit_id).map_err(|_| invalid())?;
@@ -425,9 +413,7 @@ impl ValidatedLanceManifest {
         Box::pin(async move {
             validate_manifest_path(resource, reference, version, None)?;
             if reference.body_revision().is_none() {
-                return Err(LanceManifestError::ReferenceMismatch {
-                    reason: "Vector manifest requires a non-nil body revision",
-                });
+                return Err(LanceManifestError::reference_mismatch("Vector manifest requires a non-nil body revision"));
             }
             let identity = ManifestContentIdentity {
                 content_length: reference.content_length(),
@@ -451,9 +437,7 @@ impl ValidatedLanceManifest {
                     .iter()
                     .any(|fragment| fragment.id > u64::from(max))
             {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "fragment identifier exceeds the allocated range",
-                });
+                return Err(LanceManifestError::corrupt_manifest("fragment identifier exceeds the allocated range"));
             }
             if let Some(build) = &index.search.build
                 && validated
@@ -461,9 +445,7 @@ impl ValidatedLanceManifest {
                     .max_fragment_id()
                     .is_none_or(|max| build.max_fragment_id > max)
             {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "text build exceeds the allocated fragment range",
-                });
+                return Err(LanceManifestError::corrupt_manifest("text build exceeds the allocated fragment range"));
             }
             let data_objs = super::files::manifest_objects(validated.manifest(), resource)?;
             super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
@@ -477,9 +459,9 @@ impl ValidatedLanceManifest {
             let mut seen_keys = std::collections::BTreeSet::new();
             for obj in data_objs.iter().chain(&index_objs).chain(&inverted_objs) {
                 if !seen_keys.insert(obj.key.as_str()) {
-                    return Err(LanceManifestError::ReferenceMismatch {
-                        reason: "manifest references duplicate object paths across data or index sections",
-                    });
+                    return Err(LanceManifestError::reference_mismatch(
+                        "manifest references duplicate object paths across data or index sections",
+                    ));
                 }
             }
             validated.inverted = inverted;
@@ -504,17 +486,15 @@ impl ValidatedLanceManifest {
             || &self.content_identity().content_sha256 != reference.content_sha256().as_bytes()
             || reference.body_revision().is_none()
         {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "descriptor reference does not identify the validated manifest bytes",
-            });
+            return Err(LanceManifestError::reference_mismatch(
+                "descriptor reference does not identify the validated manifest bytes",
+            ));
         }
         let binding = VectorManifestBindingV1::decode(
             self.manifest
                 .table_metadata
                 .get(VECTOR_BINDING_KEY)
-                .ok_or(LanceManifestError::ResourceMismatch {
-                    reason: "manifest resource binding is absent",
-                })?,
+                .ok_or(LanceManifestError::resource_mismatch("manifest resource binding is absent"))?,
             resource,
             index,
         )?;
@@ -615,14 +595,10 @@ impl ValidatedLanceManifest {
                 });
             }
             if manifest.version == 0 || is_detached_version(manifest.version) || manifest.branch.is_some() {
-                return Err(LanceManifestError::UnsupportedFormat {
-                    reason: "only positive main-branch versions are supported",
-                });
+                return Err(LanceManifestError::unsupported_format("only positive main-branch versions are supported"));
             }
             if manifest.data_storage_format != DataStorageFormat::new(ConcreteFileVersion::V2_2) {
-                return Err(LanceManifestError::UnsupportedFormat {
-                    reason: "data storage format must be lance 2.2",
-                });
+                return Err(LanceManifestError::unsupported_format("data storage format must be lance 2.2"));
             }
             schema::validate_schema(&manifest.schema, dimension, bound_search)?;
             let inverted_key = super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY;
@@ -634,9 +610,9 @@ impl ValidatedLanceManifest {
                     .keys()
                     .all(|key| expected_metadata.contains_key(key) || (bound_search.is_some() && key == inverted_key));
             if !metadata_matches {
-                return Err(LanceManifestError::ResourceMismatch {
-                    reason: "table metadata differs from the expected resource and index configuration",
-                });
+                return Err(LanceManifestError::resource_mismatch(
+                    "table metadata differs from the expected resource and index configuration",
+                ));
             }
             let inverted = if bound_search.is_some() || manifest.table_metadata.contains_key(inverted_key) {
                 super::inverted::InvertedIndexManifest::decode_from_manifest(&manifest, None, bound_search)?
@@ -647,17 +623,15 @@ impl ValidatedLanceManifest {
                 validate_section(&bytes, position, manifest_offset)?;
             }
             if !manifest.base_paths.is_empty() || manifest.version_aux_data != 0 {
-                return Err(LanceManifestError::UnsupportedFormat {
-                    reason: "Vector manifests cannot contain external bases or unsupported auxiliary sections",
-                });
+                return Err(LanceManifestError::unsupported_format(
+                    "Vector manifests cannot contain external bases or unsupported auxiliary sections",
+                ));
             }
             if let (Some(index_position), Some(transaction_position)) = (manifest.index_section, manifest.transaction_section) {
                 let index_end = validate_section(&bytes, index_position, manifest_offset)?;
                 let transaction_end = validate_section(&bytes, transaction_position, manifest_offset)?;
                 if index_position < transaction_end && transaction_position < index_end {
-                    return Err(LanceManifestError::CorruptManifest {
-                        reason: "manifest sections overlap",
-                    });
+                    return Err(LanceManifestError::corrupt_manifest("manifest sections overlap"));
                 }
             }
             let indices = manifest
@@ -679,9 +653,7 @@ impl ValidatedLanceManifest {
                 })
                 .transpose()?;
             if !manifest.fragments.is_empty() && transaction.is_none() && manifest.transaction_file.is_none() {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "nonempty Dataset manifest has no transaction",
-                });
+                return Err(LanceManifestError::corrupt_manifest("nonempty Dataset manifest has no transaction"));
             }
             let format_version =
                 if !indices.is_empty() || transaction.as_ref().is_some_and(super::files::is_maintenance_transaction) {
@@ -731,9 +703,7 @@ impl ValidatedLanceManifest {
             .manifest
             .table_metadata
             .get(super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY)
-            .ok_or(LanceManifestError::CorruptManifest {
-                reason: "validated inverted manifest metadata key is absent",
-            })?;
+            .ok_or(LanceManifestError::corrupt_manifest("validated inverted manifest metadata key is absent"))?;
         Ok(Some(inverted.descriptor_summary(raw, search, &self.manifest.fragments)?))
     }
 
@@ -746,9 +716,7 @@ impl ValidatedLanceManifest {
         transaction: lance_table::format::pb::Transaction,
     ) -> Result<(), LanceManifestError> {
         if self.transaction.as_ref().is_some_and(|inline| inline != &transaction) {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "inline and external transactions differ",
-            });
+            return Err(LanceManifestError::reference_mismatch("inline and external transactions differ"));
         }
         if super::files::is_maintenance_transaction(&transaction) {
             self.retain_format_version(2);
@@ -808,24 +776,28 @@ pub(super) fn encode_manifest<'a>(
 }
 
 fn validate_footer(bytes: &[u8]) -> Result<usize, LanceManifestError> {
-    let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
     if bytes.len() < 20 {
-        return Err(corrupt("file is shorter than the length prefix and footer"));
+        return Err(LanceManifestError::corrupt_manifest("file is shorter than the length prefix and footer"));
     }
     let footer = &bytes[bytes.len() - 16..];
     if &footer[12..] != b"LANC" {
-        return Err(corrupt("footer magic is invalid"));
+        return Err(LanceManifestError::corrupt_manifest("footer magic is invalid"));
     }
     if footer[8..12] != [0, 0, 2, 0] {
-        return Err(LanceManifestError::UnsupportedFormat {
-            reason: "manifest footer version must be 0.2",
-        });
+        return Err(LanceManifestError::unsupported_format("manifest footer version must be 0.2"));
     }
-    let raw_offset = i64::from_le_bytes(footer[..8].try_into().map_err(|_| corrupt("footer offset is incomplete"))?);
-    let offset = usize::try_from(raw_offset).map_err(|_| corrupt("manifest offset is negative or exceeds the address space"))?;
+    let raw_offset = i64::from_le_bytes(
+        footer[..8]
+            .try_into()
+            .map_err(|_| LanceManifestError::corrupt_manifest("footer offset is incomplete"))?,
+    );
+    let offset = usize::try_from(raw_offset)
+        .map_err(|_| LanceManifestError::corrupt_manifest("manifest offset is negative or exceeds the address space"))?;
     let end = validate_section(bytes, offset, bytes.len() - 16)?;
     if end != bytes.len() - 16 {
-        return Err(corrupt("manifest protobuf length does not end at the footer"));
+        return Err(LanceManifestError::corrupt_manifest(
+            "manifest protobuf length does not end at the footer",
+        ));
     }
     Ok(offset)
 }
@@ -850,9 +822,7 @@ fn validate_protobuf(bytes: &[u8], manifest_offset: usize) -> Result<(), LanceMa
             }
         };
         if !valid_type {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "serialized field logical type is invalid",
-            });
+            return Err(LanceManifestError::schema_mismatch("serialized field logical type is invalid"));
         }
     }
     if message
@@ -860,29 +830,24 @@ fn validate_protobuf(bytes: &[u8], manifest_offset: usize) -> Result<(), LanceMa
         .as_ref()
         .is_some_and(|timestamp| timestamp.seconds < 0 || !(0..1_000_000_000).contains(&timestamp.nanos))
     {
-        return Err(LanceManifestError::CorruptManifest {
-            reason: "manifest timestamp is invalid",
-        });
+        return Err(LanceManifestError::corrupt_manifest("manifest timestamp is invalid"));
     }
     for position in [message.index_section, message.transaction_section].into_iter().flatten() {
-        let position = usize::try_from(position).map_err(|_| LanceManifestError::CorruptManifest {
-            reason: "section offset exceeds the address space",
-        })?;
+        let position = usize::try_from(position)
+            .map_err(|_| LanceManifestError::corrupt_manifest("section offset exceeds the address space"))?;
         validate_section(bytes, position, manifest_offset)?;
     }
     super::files::validate_fragment_protobuf(&message.fragments)?;
     if !message.base_paths.is_empty() || message.version_aux_data != 0 {
-        return Err(LanceManifestError::UnsupportedFormat {
-            reason: "Vector manifests cannot contain external bases or unsupported auxiliary sections",
-        });
+        return Err(LanceManifestError::unsupported_format(
+            "Vector manifests cannot contain external bases or unsupported auxiliary sections",
+        ));
     }
     Ok(())
 }
 
 fn validate_section(bytes: &[u8], offset: usize, boundary: usize) -> Result<usize, LanceManifestError> {
-    let corrupt = || LanceManifestError::CorruptManifest {
-        reason: "section offset or length exceeds its enclosing boundary",
-    };
+    let corrupt = || LanceManifestError::corrupt_manifest("section offset or length exceeds its enclosing boundary");
     let prefix_end = offset.checked_add(4).filter(|end| *end <= boundary).ok_or_else(corrupt)?;
     let prefix = bytes.get(offset..prefix_end).ok_or_else(corrupt)?;
     let length = u32::from_le_bytes(prefix.try_into().map_err(|_| corrupt())?) as usize;

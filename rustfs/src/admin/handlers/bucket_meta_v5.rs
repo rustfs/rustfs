@@ -12,6 +12,7 @@ mod tests;
 
 use super::admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query};
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
+use super::mutation_v5::RequestIdQuery;
 use super::operation_claims_v5::{caller_digest, credential_digest};
 use super::pagination_v5::parse_query;
 use super::upload_v5::{
@@ -20,6 +21,7 @@ use super::upload_v5::{
     request_id, request_id_reused,
 };
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{
     metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
@@ -56,12 +58,6 @@ const MAX_BUCKETS: usize = 1000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Import {
     upload: String,
     validate_only: bool,
@@ -95,10 +91,6 @@ fn validate_upload_scope(bucket: Option<&str>, backups: &[Backup]) -> S3Result<(
         return Err(s3_error!(AccessDenied));
     }
     Ok(())
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest, bucket: &str, owner: [u8; 32]) -> S3Result<()> {
@@ -305,7 +297,7 @@ impl Changes {
 impl Operation for CreateBucketMetadataImportV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let store = authenticate_settings_request(&mut req).await?;
-        let query: Query = parse_query(req.uri().query())?;
+        let query: RequestIdQuery = parse_query(req.uri().query())?;
         let id = request_id(query.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
         let body: Import = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         let upload = body.upload_id()?;

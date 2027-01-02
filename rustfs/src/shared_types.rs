@@ -19,9 +19,11 @@
 //! edge that had to be baselined by the layer-dependency guard. `server`
 //! re-exports them for its own consumers; new code should import from here.
 
+use crate::storage_api::object_metadata::response_user_metadata_value;
 use crate::storage_api::server::event::StorageObjectInfo;
 use jiff::Timestamp;
 use rustfs_notify::NotifyObjectInfo;
+use rustfs_utils::obj::s3_user_metadata_key;
 
 /// Peer address of the current request, injected as a request extension.
 #[derive(Clone, Copy, Debug)]
@@ -128,7 +130,14 @@ pub(crate) fn convert_ecstore_object_info(object: StorageObjectInfo) -> NotifyOb
         user_defined: object
             .user_defined
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| {
+                let value = if s3_user_metadata_key(key).is_some() {
+                    response_user_metadata_value(value.clone())
+                } else {
+                    value.clone()
+                };
+                (key.clone(), value)
+            })
             .collect(),
         version_id: object.version_id.map(|version_id| {
             if version_id.is_nil() {

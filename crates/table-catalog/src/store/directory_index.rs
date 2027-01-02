@@ -146,9 +146,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .is_some_and(|cursor| !cursor.starts_with(&self.paths.table_directory_prefix(table_bucket)))
             || (state.phase == TableDirectoryPhase::Ready && state.cursor.is_some())
         {
-            return Err(TableCatalogStoreError::Invalid(
-                "table directory state identity or version is invalid".to_string(),
-            ));
+            return Err(error::invalid("table directory state identity or version is invalid"));
         }
         state.etag =
             Some(object.etag.clone().ok_or_else(|| {
@@ -201,9 +199,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
             {
                 if current.data.as_slice() != expected {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "table directory candidate has an invalid target".to_string(),
-                    ));
+                    return Err(error::invalid("table directory candidate has an invalid target"));
                 }
                 return Ok(());
             }
@@ -526,10 +522,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let prefix = self.paths.table_directory_prefix(table_bucket);
             let suffix = candidate
                 .strip_prefix(&prefix)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("table directory candidate is outside its prefix".to_string()))?;
+                .ok_or_else(|| error::invalid("table directory candidate is outside its prefix"))?;
             // Namespace segments may themselves be named `tables`; parse the final
             // table boundary and validate every identifier before trusting this key.
-            let invalid = || TableCatalogStoreError::Invalid("unexpected object in table-entry directory".to_string());
+            let invalid = || error::invalid("unexpected object in table-entry directory");
             let (namespace, name) = suffix
                 .strip_suffix(&format!("/{TABLE_ENTRY_FILE}"))
                 .and_then(|path| path.rsplit_once(&format!("/{TABLE_ROOT}/")))
@@ -545,9 +541,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     TableCatalogStoreError::Unavailable("table directory candidate disappeared during scan".to_string())
                 })?;
             if current.data.as_slice() != target.as_bytes() {
-                return Err(TableCatalogStoreError::Invalid(
-                    "table directory target does not match its key".to_string(),
-                ));
+                return Err(error::invalid("table directory target does not match its key"));
             }
             Ok((target, current.etag))
         })
@@ -627,9 +621,7 @@ fn catalog_page_names(page: TableCatalogCleanupPage) -> TableCatalogStoreResult<
         .iter()
         .any(|object| object.delete_marker || object.version_id.as_deref().is_some_and(|id| !id.is_empty() && id != "null"))
     {
-        return Err(TableCatalogStoreError::Invalid(
-            "table directory requires an unversioned authoritative catalog page".to_string(),
-        ));
+        return Err(error::invalid("table directory requires an unversioned authoritative catalog page"));
     }
     Ok(TableCatalogObjectListPage {
         objects: page.objects.into_iter().map(|object| object.key).collect(),
@@ -659,9 +651,7 @@ fn validate_directory_page(
     }
     for object in &page.objects {
         if !object.starts_with(prefix) || previous.is_some_and(|previous| object.as_str() <= previous) {
-            return Err(TableCatalogStoreError::Invalid(
-                "table directory listing did not advance within its prefix".to_string(),
-            ));
+            return Err(error::invalid("table directory listing did not advance within its prefix"));
         }
         previous = Some(object);
     }

@@ -11,6 +11,7 @@ use crate::admin::auth::{
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::bucket::metadata::BucketMetadata;
+use crate::admin::storage_api::bucket::metadata_sys::read_scoped_listing_snapshot;
 use crate::admin::storage_api::contract::bucket::{BucketKind, BucketOptions};
 use crate::admin::storage_api::data_usage::AdminUsageSnapshot;
 use crate::admin::storage_api::metadata_sys::{BucketMetadataSys, CachedBucketSummary};
@@ -401,6 +402,28 @@ async fn is_public(policy: &BucketPolicy, bucket: &str, conditions: &HashMap<Str
     bucket_policy_has_unconditional_public_grant(policy, bucket)
 }
 
+// A peer's discovery cache cannot certify a deletion. Read only the
+// authorized page, bound the number of concurrent quorum reads, and omit
+// the conditional action for each unverified or engine-backed bucket.
+async fn distributed_bucket_identities(store: &Arc<ECStore>, names: &[String]) -> HashMap<String, Uuid> {
+    let mut identities = HashMap::new();
+    for batch in names.chunks(16) {
+        let reads = batch.iter().map(|name| read_scoped_listing_snapshot(store, name, false));
+        for (name, snapshot) in batch.iter().zip(futures::future::join_all(reads).await) {
+            if let Ok(snapshot) = snapshot {
+                identities.insert(name.clone(), snapshot.bucket_incarnation);
+            }
+        }
+    }
+    identities
+}
+
+// A stale kind or creation time must not be paired with a replacement
+// bucket's deletion token, even though that token itself would be valid.
+fn distributed_etag(deployment: Uuid, bucket: &str, current: Uuid, discovered: Option<Uuid>) -> Option<String> {
+    (!current.is_nil() && discovered.is_none_or(|id| id == current)).then(|| bucket_etag(deployment, bucket, current))
+}
+
 pub(super) fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> String {
     let mut digest = Sha256::new();
     digest.update(deployment.as_bytes());
@@ -568,6 +591,19 @@ impl Operation for ListBucketSummariesV5Handler {
             };
             (names, index, next)
         };
+        let distributed_ids = if query.view == View::Full
+            && metadata_generation.is_none()
+            && !super::admin_v5::single_node_deployment(&store)
+            && super::admin_v5::supports_revisioned_writes(&store)
+            && !req
+                .disabled_v5_methods
+                .as_deref()
+                .is_some_and(|methods| methods.iter().any(|name| name == "DeleteBucket"))
+        {
+            distributed_bucket_identities(&store, &names).await
+        } else {
+            HashMap::new()
+        };
         let mut rows = Vec::with_capacity(names.len());
         let mut usage_ids = HashMap::new();
         let mut catalog_ready = None;
@@ -584,11 +620,14 @@ impl Operation for ListBucketSummariesV5Handler {
             {
                 row["createTime"] = json!(time);
             }
-            // Peer reloads suffice for discovery. Preserve the original stricter
-            // generation requirement for policy, usage and conditional writes.
+            // Peer discovery rows alone never certify policy, usage or an etag.
             let certified = metadata.filter(|row| metadata_generation.is_some() && !row.incarnation().is_nil());
             if let Some(metadata) = certified {
                 row["etag"] = json!(bucket_etag(store.id, bucket, metadata.incarnation()));
+            } else if let Some(current) = distributed_ids.get(bucket)
+                && let Some(etag) = distributed_etag(store.id, bucket, *current, metadata.map(CachedBucketSummary::incarnation))
+            {
+                row["etag"] = json!(etag);
             }
             let missing = if index.is_some() { "UNKNOWN" } else { "UNAVAILABLE" };
             match query.view {
@@ -749,6 +788,33 @@ mod tests {
         ] {
             assert!(Query::parse(Some(invalid)).is_err());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn distributed_etags_require_an_authoritative_listing_identity() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api::startup::bucket_metadata::init_bucket_metadata_sys;
+
+        crate::app::gating_test_env::run_isolated_root_test("bucket-summary-etags", || async {
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+            let bucket = "listed-identity";
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+            let listing = read_scoped_listing_snapshot(&store, bucket, false).await.unwrap();
+            let rows = distributed_bucket_identities(&store, &[bucket.to_owned(), "absent-identity".to_owned()]).await;
+            assert_eq!(rows.len(), 1);
+            let current = rows[bucket];
+            assert_eq!(current, listing.bucket_incarnation);
+            let expected = bucket_etag(store.id, bucket, current);
+            for discovered in [None, Some(current)] {
+                assert_eq!(distributed_etag(store.id, bucket, current, discovered).as_ref(), Some(&expected));
+            }
+            for stale in [Uuid::new_v4(), Uuid::nil()] {
+                assert_eq!(distributed_etag(store.id, bucket, current, Some(stale)), None);
+            }
+            assert_eq!(distributed_etag(store.id, bucket, Uuid::nil(), None), None);
+        });
     }
 
     #[test]

@@ -8,6 +8,7 @@ use super::confirm_iam_change;
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, deployment_methods, single_node_deployment, supports_revisioned_writes},
     mutation_receipt_v5::{IamReplay, Permit, Request},
+    request_error::unavailable,
     site_replication::SiteReplicationLifecycleGuard,
 };
 use crate::admin::operation::AdminRequest;
@@ -18,13 +19,9 @@ use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
 use crate::storage_api::cluster::EndpointServerPools;
 use crate::storage_api::site_replication::WriteCommitGuard;
 use rustfs_protos::IamCacheRevision;
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::S3Result;
 use serde_json::Value;
 use std::sync::Arc;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 struct Fleet {
     endpoints: Arc<EndpointServerPools>,

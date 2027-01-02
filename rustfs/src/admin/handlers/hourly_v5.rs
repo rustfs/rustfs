@@ -15,6 +15,7 @@ use super::hourly_lifecycle::require_hourly_lifecycle_support;
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
 use super::upload_v5::request_id;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::{
@@ -34,7 +35,7 @@ use http::StatusCode;
 use matchit::Params;
 use rules::Resource;
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -56,10 +57,6 @@ struct Change {
     bucket: String,
     etag: String,
     update: HourlyLifecycleUpdate,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn name(bucket: &str) -> String {

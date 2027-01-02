@@ -587,192 +587,107 @@ fn collect_config_info_json() -> ConfigInfoJson {
     }
 }
 
-/// Feature information for JSON output
 #[derive(Serialize)]
-struct FeatureInfoJson {
-    name: &'static str,
-    enabled: bool,
-    description: &'static str,
-}
-
 struct FeatureSpec {
     name: &'static str,
     enabled: bool,
     description: &'static str,
+    #[serde(skip)]
     dependencies: &'static str,
+    #[serde(skip)]
     default_enabled: bool,
 }
 
-fn feature_specs() -> &'static [FeatureSpec] {
+const FEATURE_SPECS: &[FeatureSpec] = {
+    macro_rules! feature {
+        ($name:literal, $description:literal, $dependencies:literal, default = $default:literal $(,)?) => {
+            FeatureSpec {
+                name: $name,
+                enabled: cfg!(feature = $name),
+                description: $description,
+                dependencies: $dependencies,
+                default_enabled: $default,
+            }
+        };
+    }
+
     &[
-        FeatureSpec {
-            name: "default",
-            enabled: cfg!(feature = "default"),
-            description: "Default feature set",
-            dependencies: "ftps + webdav + gcs + bucket-engines",
-            default_enabled: true,
-        },
-        FeatureSpec {
-            name: "bucket-engines",
-            enabled: cfg!(feature = "bucket-engines"),
-            description: "KV cache bucket engine",
-            dependencies: "rustfs-kvcache",
-            default_enabled: true,
-        },
-        FeatureSpec {
-            name: "metrics-gpu",
-            enabled: cfg!(feature = "metrics-gpu"),
-            description: "GPU metrics support",
-            dependencies: "rustfs-obs/gpu",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "ftps",
-            enabled: cfg!(feature = "ftps"),
-            description: "FTPS protocol support",
-            dependencies: "rustfs-protocols/ftps",
-            default_enabled: true,
-        },
-        FeatureSpec {
-            name: "swift",
-            enabled: cfg!(feature = "swift"),
-            description: "OpenStack Swift protocol support",
-            dependencies: "rustfs-protocols/swift",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "webdav",
-            enabled: cfg!(feature = "webdav"),
-            description: "WebDAV protocol support",
-            dependencies: "rustfs-protocols/webdav",
-            default_enabled: true,
-        },
-        FeatureSpec {
-            name: "sftp",
-            enabled: cfg!(feature = "sftp"),
-            description: "SFTP protocol support",
-            dependencies: "rustfs-protocols/sftp",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "license",
-            enabled: cfg!(feature = "license"),
-            description: "License validation",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "io-scheduler-debug",
-            enabled: cfg!(feature = "io-scheduler-debug"),
-            description: "Enable debug information in I/O scheduler",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "tracing-chunk-debug",
-            enabled: cfg!(feature = "tracing-chunk-debug"),
-            description: "Per-chunk data-plane tracing",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "full",
-            enabled: cfg!(feature = "full"),
-            description: "Full protocol and observability bundle",
-            dependencies: "metrics-gpu + ftps + swift + webdav + sftp + pyroscope + gcs + bucket-engines",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "e2e-test-hooks",
-            enabled: cfg!(feature = "e2e-test-hooks"),
-            description: "End-to-end test hooks",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "connect-e2e-short-credentials",
-            enabled: cfg!(feature = "connect-e2e-short-credentials"),
-            description: "Short-lived Connect credentials for debug E2E builds",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "offline-enrollment-e2e-root",
-            enabled: cfg!(feature = "offline-enrollment-e2e-root"),
-            description: "Dedicated offline enrollment E2E root",
-            dependencies: "(none)",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "m-compatible",
-            enabled: cfg!(feature = "m-compatible"),
-            description: "RIO v2 storage path support",
-            dependencies: "rustfs-ecstore/m-compatible",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "pyroscope",
-            enabled: cfg!(feature = "pyroscope"),
-            description: "Pyroscope profiling support",
-            dependencies: "rustfs-obs/pyroscope",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "dial9",
-            enabled: cfg!(feature = "dial9"),
-            description: "Tokio runtime telemetry",
-            dependencies: "rustfs-obs/dial9",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "hotpath",
-            enabled: cfg!(feature = "hotpath"),
-            description: "Hotpath instrumentation",
-            dependencies: "hotpath + RustFS crate hotpath features",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "hotpath-alloc",
-            enabled: cfg!(feature = "hotpath-alloc"),
-            description: "Hotpath allocation diagnostics",
-            dependencies: "hotpath + hotpath/hotpath-alloc + RustFS crate hotpath-alloc features",
-            default_enabled: false,
-        },
-        FeatureSpec {
-            name: "hotpath-cpu",
-            enabled: cfg!(feature = "hotpath-cpu"),
-            description: "Hotpath CPU attribution",
-            dependencies: "hotpath + hotpath/hotpath-cpu + RustFS crate hotpath-cpu features",
-            default_enabled: false,
-        },
+        feature!("default", "Default feature set", "ftps + webdav + gcs + bucket-engines", default = true),
+        feature!("bucket-engines", "KV cache bucket engine", "rustfs-kvcache", default = true),
+        feature!("metrics-gpu", "GPU metrics support", "rustfs-obs/gpu", default = false),
+        feature!("ftps", "FTPS protocol support", "rustfs-protocols/ftps", default = true),
+        feature!("swift", "OpenStack Swift protocol support", "rustfs-protocols/swift", default = false),
+        feature!("webdav", "WebDAV protocol support", "rustfs-protocols/webdav", default = true),
+        feature!("sftp", "SFTP protocol support", "rustfs-protocols/sftp", default = false),
+        feature!("license", "License validation", "(none)", default = false),
+        feature!(
+            "io-scheduler-debug",
+            "Enable debug information in I/O scheduler",
+            "(none)",
+            default = false
+        ),
+        feature!("tracing-chunk-debug", "Per-chunk data-plane tracing", "(none)", default = false),
+        feature!(
+            "full",
+            "Full protocol and observability bundle",
+            "metrics-gpu + ftps + swift + webdav + sftp + pyroscope + gcs + bucket-engines",
+            default = false
+        ),
+        feature!("e2e-test-hooks", "End-to-end test hooks", "(none)", default = false),
+        feature!(
+            "connect-e2e-short-credentials",
+            "Short-lived Connect credentials for debug E2E builds",
+            "(none)",
+            default = false
+        ),
+        feature!(
+            "offline-enrollment-e2e-root",
+            "Dedicated offline enrollment E2E root",
+            "(none)",
+            default = false
+        ),
+        feature!(
+            "m-compatible",
+            "RIO v2 storage path support",
+            "rustfs-ecstore/m-compatible",
+            default = false
+        ),
+        feature!("pyroscope", "Pyroscope profiling support", "rustfs-obs/pyroscope", default = false),
+        feature!("dial9", "Tokio runtime telemetry", "rustfs-obs/dial9", default = false),
+        feature!(
+            "hotpath",
+            "Hotpath instrumentation",
+            "hotpath + RustFS crate hotpath features",
+            default = false
+        ),
+        feature!(
+            "hotpath-alloc",
+            "Hotpath allocation diagnostics",
+            "hotpath + hotpath/hotpath-alloc + RustFS crate hotpath-alloc features",
+            default = false
+        ),
+        feature!(
+            "hotpath-cpu",
+            "Hotpath CPU attribution",
+            "hotpath + hotpath/hotpath-cpu + RustFS crate hotpath-cpu features",
+            default = false
+        ),
     ]
-}
+};
 
 /// Dependency information for JSON output
 #[derive(Serialize)]
 struct DepsInfoJson {
     enabled_count: usize,
     total_count: usize,
-    features: Vec<FeatureInfoJson>,
+    features: &'static [FeatureSpec],
 }
 
 fn collect_deps_info_json() -> DepsInfoJson {
-    let features: Vec<FeatureInfoJson> = feature_specs()
-        .iter()
-        .map(|feature| FeatureInfoJson {
-            name: feature.name,
-            enabled: feature.enabled,
-            description: feature.description,
-        })
-        .collect();
-
-    let enabled_count = features.iter().filter(|f| f.enabled).count();
-    let total_count = features.len();
-
     DepsInfoJson {
-        enabled_count,
-        total_count,
-        features,
+        enabled_count: FEATURE_SPECS.iter().filter(|feature| feature.enabled).count(),
+        total_count: FEATURE_SPECS.len(),
+        features: FEATURE_SPECS,
     }
 }
 
@@ -994,7 +909,7 @@ fn get_workload_profile_info() -> String {
 
 /// Dependency information
 fn format_deps_info() -> String {
-    let features = feature_specs();
+    let features = FEATURE_SPECS;
 
     let enabled_count = features.iter().filter(|feature| feature.enabled).count();
 

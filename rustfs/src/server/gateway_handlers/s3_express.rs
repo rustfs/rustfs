@@ -3889,12 +3889,8 @@ pub(super) async fn execute_copy_from_directory_to_general(
         if let Ok(ct) = HeaderValue::from_str(&entry.content_type) {
             copied_headers.insert(http::header::CONTENT_TYPE, ct);
         }
-        for (k, v) in &entry.user_metadata {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes()), HeaderValue::from_str(v))
-            {
-                copied_headers.insert(name, val);
-            }
-        }
+        // Directory metadata is already text. Replaying it as wire headers
+        // would decode literal words again and overwrite the typed values.
         (
             Some(entry.content_type),
             Some(entry.user_metadata.into_iter().collect()),

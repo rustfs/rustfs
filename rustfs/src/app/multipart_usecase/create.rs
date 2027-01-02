@@ -554,17 +554,7 @@ impl DefaultMultipartUsecase {
                 )
                 .await;
                 if dsc.replicate_any() {
-                    insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-                    insert_str(
-                        &mut opts.user_defined,
-                        SUFFIX_REPLICATION_TIMESTAMP,
-                        jiff::ZonedDateTime::now().to_string(),
-                    );
-                    insert_str(
-                        &mut opts.user_defined,
-                        SUFFIX_REPLICATION_STATUS,
-                        dsc.pending_status().unwrap_or_default(),
-                    );
+                    insert_pending_replication(&mut opts.user_defined, &dsc);
                 }
             }
             if !super::super::object::shared::put_like_write_creates_new_version(&opts)

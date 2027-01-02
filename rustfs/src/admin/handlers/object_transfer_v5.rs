@@ -16,6 +16,7 @@ use super::inspection_v5::Inspect;
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
 use super::upload_v5::{canonical_id, request_id_reused};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
@@ -130,10 +131,6 @@ impl Plan {
         }
         Ok(())
     }
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn precondition() -> S3Error {

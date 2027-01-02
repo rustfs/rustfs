@@ -190,38 +190,62 @@ pub enum ConnectInspectCommands {
     Object(ConnectInspectObjectOpts),
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectInspectObjectOpts {
+// Keep the public option structs flat and the shared scope in its original argument position.
+macro_rules! connect_export_options {
+    (
+        $(#[$doc:meta])*
+        $name:ident,
+        $($(#[$attr:meta])* pub $field:ident: $ty:ty,)*
+        consent_scope($revision_help:literal),
+        $($rest:tt)*
+    ) => {
+        $(#[$doc])*
+        #[derive(Args, Clone)]
+        pub struct $name {
+            $($(#[$attr])* pub $field: $ty,)*
+
+            /// Organization resource name bound to the export
+            #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+            pub organization: String,
+            /// Cluster resource name bound to the export
+            #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+            pub cluster: String,
+            /// Cluster-device resource name bound to the export
+            #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+            pub device: String,
+            /// UUIDv7 diagnostic run identifier issued by Connect
+            #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
+            pub run_uid: String,
+            /// UUIDv7 artifact identifier issued by Connect
+            #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
+            pub artifact_uid: String,
+            /// UUIDv7 consent identifier issued by Connect
+            #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
+            pub consent_uid: String,
+            #[doc = $revision_help]
+            #[arg(long = "policy-revision")]
+            pub policy_revision: u64,
+            /// Consent expiry as UTC Unix seconds
+            #[arg(long = "consent-expires-at")]
+            pub consent_expires_at_unix: i64,
+
+            $($rest)*
+        }
+    };
+}
+
+connect_export_options! {
+    ConnectInspectObjectOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
     /// New local archive path; an existing file is never replaced
     #[arg(long)]
     pub output: PathBuf,
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-    /// Consent policy revision bound to this inspection
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+
+    consent_scope("Consent policy revision bound to this inspection"),
+
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
     pub expires_at_unix: i64,
@@ -420,8 +444,9 @@ pub enum ConnectTopCommands {
     Rpc(ConnectTopCaptureOpts),
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectTopCaptureOpts {
+connect_export_options! {
+    ConnectTopCaptureOpts,
+
     /// Explicit existing offline identity pin, required for service API, disk, locks and RPC capture
     #[arg(long = "offline-key-id", value_parser = NonEmptyStringValueParser::new())]
     pub offline_key_id: Option<String>,
@@ -431,30 +456,9 @@ pub struct ConnectTopCaptureOpts {
     /// New local archive path; an existing file is never replaced
     #[arg(long)]
     pub output: PathBuf,
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-    /// Consent policy revision bound to this capture
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+
+    consent_scope("Consent policy revision bound to this capture"),
+
     /// Diagnostic run expiry as UTC Unix seconds
     #[arg(long = "run-expires-at")]
     pub run_expires_at_unix: i64,
@@ -642,8 +646,9 @@ pub enum ConnectClientPerformanceOperation {
     Put,
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectClientPerformanceOpts {
+connect_export_options! {
+    ConnectClientPerformanceOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -688,37 +693,7 @@ pub struct ConnectClientPerformanceOpts {
     #[arg(long, default_value = "performance.client@1", value_parser = NonEmptyStringValueParser::new())]
     pub capability: String,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this measurement
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this measurement"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
@@ -751,8 +726,9 @@ pub enum ConnectObjectPerformanceOperation {
     Put,
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectObjectPerformanceOpts {
+connect_export_options! {
+    ConnectObjectPerformanceOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -793,37 +769,7 @@ pub struct ConnectObjectPerformanceOpts {
     #[arg(long, default_value = "performance.object@1", value_parser = NonEmptyStringValueParser::new())]
     pub capability: String,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this measurement
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this measurement"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
@@ -850,8 +796,9 @@ pub struct ConnectObjectPerformanceOpts {
     pub acknowledge_l1: bool,
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectDrivePerformanceOpts {
+connect_export_options! {
+    ConnectDrivePerformanceOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -872,37 +819,7 @@ pub struct ConnectDrivePerformanceOpts {
     #[arg(long, default_value = "performance.drive@1", value_parser = NonEmptyStringValueParser::new())]
     pub capability: String,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this measurement
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this measurement"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
@@ -941,8 +858,9 @@ pub enum ConnectTelemetryCommands {
     Replay(ConnectTelemetryReplayOpts),
 }
 
-#[derive(Args, Clone)]
-pub struct ConnectTelemetryArtifactOpts {
+connect_export_options! {
+    ConnectTelemetryArtifactOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -951,37 +869,7 @@ pub struct ConnectTelemetryArtifactOpts {
     #[arg(long)]
     pub output: PathBuf,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this operation
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this operation"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
@@ -1030,9 +918,10 @@ pub struct ConnectTelemetryReplayOpts {
     pub artifact: ConnectTelemetryArtifactOpts,
 }
 
-/// `connect logs` options.
-#[derive(Args, Clone)]
-pub struct ConnectLogsOpts {
+connect_export_options! {
+    /// `connect logs` options.
+    ConnectLogsOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -1053,37 +942,7 @@ pub struct ConnectLogsOpts {
     #[arg(long, default_value = "logs.capture@1")]
     pub capability: String,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this capture
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this capture"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
@@ -1108,9 +967,10 @@ pub enum ConnectLogsMode {
     Live,
 }
 
-/// `connect health` options.
-#[derive(Args, Clone)]
-pub struct ConnectHealthOpts {
+connect_export_options! {
+    /// `connect health` options.
+    ConnectHealthOpts,
+
     /// Owner-only server state directory containing an enrolled offline identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -1120,30 +980,9 @@ pub struct ConnectHealthOpts {
     /// New local archive path; an existing file is never replaced
     #[arg(long)]
     pub output: PathBuf,
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-    /// Consent policy revision bound to this capture
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+
+    consent_scope("Consent policy revision bound to this capture"),
+
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]
     pub expires_at_unix: i64,
@@ -1152,9 +991,10 @@ pub struct ConnectHealthOpts {
     pub acknowledge_l0: bool,
 }
 
-/// `connect profile` options.
-#[derive(Args, Clone)]
-pub struct ConnectProfileOpts {
+connect_export_options! {
+    /// `connect profile` options.
+    ConnectProfileOpts,
+
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
@@ -1183,37 +1023,7 @@ pub struct ConnectProfileOpts {
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub capability: String,
 
-    /// Organization resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub organization: String,
-
-    /// Cluster resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub cluster: String,
-
-    /// Cluster-device resource name bound to the export
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub device: String,
-
-    /// UUIDv7 diagnostic run identifier issued by Connect
-    #[arg(long = "run-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub run_uid: String,
-
-    /// UUIDv7 artifact identifier issued by Connect
-    #[arg(long = "artifact-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub artifact_uid: String,
-
-    /// UUIDv7 consent identifier issued by Connect
-    #[arg(long = "consent-uid", value_parser = NonEmptyStringValueParser::new())]
-    pub consent_uid: String,
-
-    /// Consent policy revision bound to this capture
-    #[arg(long = "policy-revision")]
-    pub policy_revision: u64,
-
-    /// Consent expiry as UTC Unix seconds
-    #[arg(long = "consent-expires-at")]
-    pub consent_expires_at_unix: i64,
+    consent_scope("Consent policy revision bound to this capture"),
 
     /// Artifact expiry as UTC Unix seconds
     #[arg(long = "expires-at")]

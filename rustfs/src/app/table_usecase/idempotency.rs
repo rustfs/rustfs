@@ -183,11 +183,25 @@ where
     F: FnOnce(S) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<RestMutationResponsePayload>> + Send + 'static,
 {
+    execute_catalog_mutation_with_purge_target(store, descriptor, None, move |store, _| mutate(store)).await
+}
+
+pub(crate) async fn execute_catalog_mutation_with_purge_target<S, F, Fut>(
+    store: S,
+    descriptor: RestMutationRequestDescriptor,
+    purge: Option<(String, String)>,
+    mutate: F,
+) -> S3Result<RestMutationResponsePayload>
+where
+    S: crate::table_catalog::TableCatalogStore + Clone + Send + Sync + 'static,
+    F: FnOnce(S, Option<String>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = S3Result<RestMutationResponsePayload>> + Send + 'static,
+{
     let Some(idempotency_key) = descriptor.idempotency_key else {
         let payload = if descriptor.supervise_without_idempotency {
-            supervise_catalog_mutation(descriptor.operation_label, async move { mutate(store).await }).await?
+            supervise_catalog_mutation(descriptor.operation_label, async move { mutate(store, None).await }).await?
         } else {
-            mutate(store).await?
+            mutate(store, None).await?
         };
         return Ok(payload);
     };
@@ -202,40 +216,83 @@ where
     );
 
     let payload = supervise_catalog_mutation(descriptor.operation_label, async move {
-        let now = OffsetDateTime::now_utc();
-        let lease = store
-            .acquire_rest_idempotency_lease(
-                &descriptor.warehouse,
-                &descriptor.principal_scope,
-                &idempotency_key,
-                now.unix_timestamp(),
-            )
-            .await
-            .map_err(catalog_store_error)?;
-        if let Some(existing) = lease.active_receipt() {
-            if existing.request_fingerprint != request_fingerprint {
-                return Err(iceberg_rest_error(
-                    ICEBERG_ERROR_UNPROCESSABLE_ENTITY,
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Idempotency-Key has already been used for a different request",
-                ));
-            }
-            return match existing.outcome.clone() {
-                crate::table_catalog::RestMutationReceiptOutcome::Payload { body } => Ok(RestMutationResponsePayload::Json(body)),
-                crate::table_catalog::RestMutationReceiptOutcome::Completed => Ok(RestMutationResponsePayload::EmptyNoContent),
-                crate::table_catalog::RestMutationReceiptOutcome::Rejected { rejection, message } => {
-                    Err(rest_rejection_to_s3_error(rejection, message))
+        use crate::table_catalog::{RestMutationIdempotencyReceipt, RestMutationReceiptOutcome, RestMutationRejectionKind};
+        let mut prepared = false;
+        let (lease, target) = loop {
+            let now = OffsetDateTime::now_utc();
+            let lease = store
+                .acquire_rest_idempotency_lease(
+                    &descriptor.warehouse,
+                    &descriptor.principal_scope,
+                    &idempotency_key,
+                    now.unix_timestamp(),
+                )
+                .await
+                .map_err(catalog_store_error)?;
+            if let Some(existing) = lease.active_receipt() {
+                if existing.request_fingerprint != request_fingerprint {
+                    return Err(iceberg_rest_error(
+                        ICEBERG_ERROR_UNPROCESSABLE_ENTITY,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Idempotency-Key has already been used for a different request",
+                    ));
                 }
-            };
-        }
+                return match existing.outcome.clone() {
+                    RestMutationReceiptOutcome::Purging { table_id } if purge.is_some() => break (lease, Some(table_id)),
+                    RestMutationReceiptOutcome::Purging { .. } => Err(s3_error!(InternalError, "unexpected purge receipt")),
+                    RestMutationReceiptOutcome::Payload { body } => Ok(RestMutationResponsePayload::Json(body)),
+                    RestMutationReceiptOutcome::Completed => Ok(RestMutationResponsePayload::EmptyNoContent),
+                    RestMutationReceiptOutcome::Rejected { rejection, message } => {
+                        Err(rest_rejection_to_s3_error(rejection, message))
+                    }
+                };
+            }
 
-        let result = mutate(store.clone()).await;
+            let Some((namespace, table)) = purge.as_ref() else {
+                break (lease, None);
+            };
+            // Persist the table ID before touching data. Reacquire the lease after
+            // writing so another request that finished in between wins normally.
+            if prepared {
+                return Err(s3_error!(InternalError, "purge receipt disappeared"));
+            }
+            let outcome = match store
+                .purge_target_table_id(&descriptor.warehouse, namespace, table)
+                .await
+                .map_err(catalog_store_error)?
+            {
+                Some(table_id) => RestMutationReceiptOutcome::Purging { table_id },
+                None => RestMutationReceiptOutcome::Rejected {
+                    rejection: RestMutationRejectionKind::NoSuchTable,
+                    message: "table not found".to_string(),
+                },
+            };
+            let receipt = RestMutationIdempotencyReceipt::new_at(
+                descriptor.warehouse.clone(),
+                descriptor.principal_scope.clone(),
+                idempotency_key.clone(),
+                request_fingerprint.clone(),
+                now,
+                outcome,
+            )
+            .map_err(catalog_store_error)?;
+            store
+                .finalize_rest_idempotency_receipt(lease, receipt)
+                .await
+                .map_err(catalog_store_error)?;
+            prepared = true;
+        };
+        let bound_purge = target.is_some();
+        let result = mutate(store.clone(), target).await;
         let outcome = match &result {
             Ok(RestMutationResponsePayload::Json(body)) if payload_contains_sensitive_storage_credentials(body) => None,
             Ok(RestMutationResponsePayload::Json(body)) => {
                 Some(crate::table_catalog::RestMutationReceiptOutcome::Payload { body: body.clone() })
             }
             Ok(RestMutationResponsePayload::EmptyNoContent) => Some(crate::table_catalog::RestMutationReceiptOutcome::Completed),
+            // A replaced object can be moved aside before retrying. Preserve
+            // the original table binding until cleanup succeeds or expires.
+            Err(err) if bound_purge && err.status_code() == Some(StatusCode::CONFLICT) => None,
             Err(err) => classify_rest_idempotency_rejection(err)
                 .map(|(rejection, message)| crate::table_catalog::RestMutationReceiptOutcome::Rejected { rejection, message }),
         };

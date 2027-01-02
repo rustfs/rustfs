@@ -23,18 +23,18 @@ use std::fs::{self, OpenOptions};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rustfs_filemeta::{FileInfo, FileMeta};
 use rustfs_utils::HashAlgorithm;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
@@ -296,6 +296,7 @@ pub enum InspectError {
 }
 
 artifact::impl_export_errors!(InspectError);
+super::capture::impl_capture_error!(InspectError, timestamp_format: InvalidRequest);
 
 pub fn export_inspect_summary(
     request: &InspectRequest,
@@ -1154,28 +1155,6 @@ impl Architecture {
         } else {
             Self::Other
         }
-    }
-}
-
-fn timestamp(unix: i64) -> Result<String, InspectError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| InspectError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| InspectError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, InspectError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| InspectError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| InspectError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), InspectError> {
-    if cancel.is_cancelled() {
-        Err(InspectError::Cancelled)
-    } else {
-        Ok(())
     }
 }
 

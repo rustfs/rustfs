@@ -5,15 +5,16 @@
 //! tests return placeholders, so they are not accepted as measurements here.
 use super::{
     AdminAction, AdminRequest, AdminResponse, CancellationToken, Deserialize, Duration, Method, NETWORK_PROBE_ADMISSION,
-    NETWORK_PROBE_MAX_BYTES, NETWORK_PROBE_MAX_DURATION, Operation, Params, S3Error, S3Result, Serialize, StatusCode,
-    owned_json_response,
+    NETWORK_PROBE_MAX_BYTES, NETWORK_PROBE_MAX_DURATION, Operation, Params, S3Result, Serialize, StatusCode, owned_json_response,
 };
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body_with_validated_query},
     bucket_settings_v5::present_value,
     cluster_v5,
+    mutation_v5::RequestIdQuery as Query,
     operation_claims_v5::credential_digest,
     pagination_v5::parse_query,
+    request_error::{invalid, unavailable},
     upload_v5::{request_id, request_id_reused},
 };
 use crate::admin::runtime_sources::object_store_from_envelope;
@@ -38,12 +39,6 @@ pub(in crate::admin::handlers) use receipt::{get, list_ids, visible};
 
 pub(in crate::admin::handlers) struct CreateSpeedTestV5Handler;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
-}
-
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum Kind {
@@ -67,14 +62,6 @@ struct Plan {
     kind: Kind,
     nanos: u64,
     target: Option<String>,
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn duration_ns(raw: &str) -> Option<u64> {

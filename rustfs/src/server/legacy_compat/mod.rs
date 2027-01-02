@@ -43,6 +43,23 @@
 //! (`SerializedS3Error`, `xml_escape`, `is_xml_response`) and, under test, the
 //! fixed-response fixture shared by the response-rewriting layers' tests.
 
+macro_rules! compat_service {
+    ($layer:ident, $service:ident) => {
+        impl<S> Layer<S> for $layer {
+            type Service = $service<S>;
+
+            fn layer(&self, inner: S) -> Self::Service {
+                $service { inner }
+            }
+        }
+
+        #[derive(Clone)]
+        pub struct $service<S> {
+            inner: S,
+        }
+    };
+}
+
 mod bodyless_status_fix;
 mod empty_body_content_length_compat;
 mod head_request_body_fix;

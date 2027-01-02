@@ -25,8 +25,10 @@ use crate::admin::auth::{
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
     bucket_settings_v5::present_value,
+    mutation_v5::RequestIdQuery as CreateQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
+    request_error::unavailable,
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -57,10 +59,6 @@ const CREATE: &str = "CreateHealJob";
 const GET: &str = "GetHealJob";
 const CANCEL: &str = "CancelHealJob";
 
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
-
 fn digest(data: &impl Serialize) -> S3Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(data).map_err(|_| unavailable())?).into())
 }
@@ -70,12 +68,6 @@ fn job_id(params: Params<'_, '_>) -> S3Result<Uuid> {
         .get("job")
         .and_then(canonical_id)
         .ok_or_else(|| s3_error!(InvalidArgument))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateQuery {
-    request_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

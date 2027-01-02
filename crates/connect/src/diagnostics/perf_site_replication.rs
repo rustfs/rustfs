@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 use super::artifact;
 use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
+use crate::encoding::hex_lower;
 
 pub const SITE_REPLICATION_SCHEMA_VERSION: u16 = 1;
 pub const SITE_REPLICATION_TOOL_ID: &str = "performance.siteReplication";
@@ -234,7 +235,7 @@ impl SiteReplicationEndpoint {
         credentials: SiteReplicationCredentials,
         timeout: Duration,
     ) -> Result<Self, SiteReplicationPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(SiteReplicationPerformanceError::InvalidEndpoint)?;
         if credentials.access_key.is_empty() || credentials.secret_key.is_empty() {
             return Err(SiteReplicationPerformanceError::InvalidCredential);
         }
@@ -291,7 +292,7 @@ impl S3SiteReplicationProbe {
         root_ca_pem: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Self, SiteReplicationPerformanceError> {
-        let endpoint = deployment_endpoint(endpoint)?;
+        let endpoint = super::performance::deployment_root(endpoint).ok_or(SiteReplicationPerformanceError::InvalidEndpoint)?;
         self.source_admin = Some(SiteReplicationTransport::new(endpoint, root_ca_pem, timeout)?);
         Ok(self)
     }
@@ -1086,28 +1087,6 @@ fn list_versions_url(endpoint: &Url, bucket: &str, key: &str) -> Result<Url, Sit
     Ok(url)
 }
 
-fn deployment_endpoint(value: &str) -> Result<Url, SiteReplicationPerformanceError> {
-    let mut url = Url::parse(value).map_err(|_| SiteReplicationPerformanceError::InvalidEndpoint)?;
-    let local_http = url.scheme() == "http"
-        && url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    if (url.scheme() != "https" && !local_http)
-        || url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(SiteReplicationPerformanceError::InvalidEndpoint);
-    }
-    if !url.path().ends_with('/') {
-        url.set_path("/");
-    }
-    Ok(url)
-}
-
 fn status_error<T>(status: StatusCode) -> Result<T, SiteReplicationProbeError> {
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         Err(SiteReplicationProbeError::PermissionDenied)
@@ -1182,15 +1161,6 @@ fn millis_allow_zero(value: Duration) -> u64 {
     u64::try_from(value.as_millis())
         .unwrap_or(MAX_SAFE_INTEGER)
         .min(MAX_SAFE_INTEGER)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(value, "{byte:02x}");
-    }
-    value
 }
 
 fn unix_now() -> Result<i64, SiteReplicationPerformanceError> {

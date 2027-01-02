@@ -10,12 +10,14 @@ use crate::admin::{
     handlers::{
         admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body},
         artifact_v5,
-        bucket_settings_v5::{authenticate_settings_request, present_request_id, present_value},
+        bucket_settings_v5::{authenticate_settings_request, present_value},
         mutation_receipt_v5::{Admission, Request},
+        mutation_v5::RequestIdQuery as Query,
         operation_cancel_v5::managed_operation,
         operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, write_operation_record},
         pagination_v5::parse_query,
         recovery_identity,
+        request_error::{invalid, unavailable},
         upload_v5::{
             canonical_id,
             metadata::{ArchiveUploads, parse_kms_name},
@@ -56,12 +58,6 @@ pub(in crate::admin::handlers) enum KmsBackupV5Handler {
     LocalValidate,
     LocalRestore,
     LocalAbort,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    request_id: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -151,14 +147,6 @@ pub(in crate::admin::handlers) fn retain_methods(req: &AdminRequest, methods: &m
     methods.retain(|method| {
         !METHODS.contains(method) || (startup_failed && matches!(*method, "AbortKmsRestore" | "AbortKmsLocalRestore"))
     });
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn precondition() -> S3Error {

@@ -122,9 +122,8 @@ impl FieldAccumulator {
     ) -> Result<BuiltField, LanceManifestError> {
         let mut terms = Vec::with_capacity(self.postings_by_term.len());
         for (term, postings) in self.postings_by_term {
-            let doc_freq = u32::try_from(postings.len()).map_err(|_| LanceManifestError::CorruptManifest {
-                reason: "inverted posting document frequency overflow",
-            })?;
+            let doc_freq = u32::try_from(postings.len())
+                .map_err(|_| LanceManifestError::corrupt_manifest("inverted posting document frequency overflow"))?;
             terms.push(InvertedTermEntry {
                 term,
                 doc_freq,
@@ -194,9 +193,9 @@ fn process_fragment_batch(
             || row_offset >= physical_rows
             || prev_row_offset.is_some_and(|prev| row_offset <= prev)
         {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "fragment scan produced an out-of-range or non-monotonic row identifier",
-            }
+            return Err(LanceManifestError::corrupt_manifest(
+                "fragment scan produced an out-of-range or non-monotonic row identifier",
+            )
             .into());
         }
         prev_row_offset = Some(row_offset);
@@ -219,9 +218,7 @@ fn process_fragment_batch(
             acc.total_tokens = acc
                 .total_tokens
                 .checked_add(u64::from(len))
-                .ok_or(LanceManifestError::CorruptManifest {
-                    reason: "fragment inverted index token count overflowed",
-                })?;
+                .ok_or(LanceManifestError::corrupt_manifest("fragment inverted index token count overflowed"))?;
             for (term, tf) in counts {
                 acc.memory.charge(4 * size_of::<InvertedPosting>())?;
                 let postings = match acc.postings_by_term.entry(term) {
@@ -251,9 +248,9 @@ async fn build_in_memory_fragment_indices(
     pending: &PendingFragmentInvertedBuild,
     objects: Option<&ManagedObjectStore>,
 ) -> Result<Vec<BuiltField>, DatasetError> {
-    let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
-        reason: "inverted index requires a Vector bucket identity",
-    })?;
+    let bucket = resource
+        .vector_bucket()
+        .ok_or(LanceManifestError::resource_mismatch("inverted index requires a Vector bucket identity"))?;
     let bucket_incarnation = bucket.incarnation().as_uuid();
     let table_id = resource.table_id().as_str().to_owned();
 
@@ -330,9 +327,9 @@ async fn build_in_memory_fragment_indices(
             })??;
             accumulators = next_accumulators;
             prev_row_offset = next_offset;
-            live_rows = live_rows.checked_add(batch_rows).ok_or(LanceManifestError::CorruptManifest {
-                reason: "fragment live row count overflowed",
-            })?;
+            live_rows = live_rows
+                .checked_add(batch_rows)
+                .ok_or(LanceManifestError::corrupt_manifest("fragment live row count overflowed"))?;
         }
     }
 

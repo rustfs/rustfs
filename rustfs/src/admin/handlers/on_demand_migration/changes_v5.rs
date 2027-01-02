@@ -9,6 +9,7 @@ use super::*;
 use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body, read_json_body_with_validated_query, valid_etag};
 use crate::admin::handlers::operation_claims_v5::{caller_digest, credential_digest};
 use crate::admin::handlers::pagination_v5::parse_query;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::handlers::upload_v5::{canonical_id, request_id_reused};
 use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
 use crate::admin::utils::owned_json_response;
@@ -30,10 +31,6 @@ pub(in crate::admin::handlers) use receipt::{get, list_ids, visible};
 pub(in crate::admin::handlers) struct UpdateBucketMigrationV5Handler;
 pub(in crate::admin::handlers) struct ResetBucketMigrationV5Handler;
 pub(in crate::admin::handlers) struct StartBucketBackfillV5Handler;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn not_ready() -> S3Error {
     custom_error("OnDemandMigrationNotReady", StatusCode::CONFLICT, "Migration is not enabled".to_owned())

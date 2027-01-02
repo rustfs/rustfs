@@ -15,6 +15,18 @@
 // Keep one lazy static per descriptor. A subsystem is shared only by the
 // declarations in its block, and each row chooses its own metric constructor.
 macro_rules! metric_descriptors {
+    ($subsystem:expr, $labels:expr; $(
+        $(#[$attr:meta])*
+        $id:ident = $constructor:ident($name:expr, $help:expr $(,)?);
+    )+) => {
+        metric_descriptors! {
+            $subsystem;
+            $(
+                $(#[$attr])*
+                $id = $constructor($name, $help, $labels);
+            )+
+        }
+    };
     ($subsystem:expr; $(
         $(#[$attr:meta])*
         $id:ident = $constructor:ident($name:expr, $help:expr, $labels:expr $(,)?);

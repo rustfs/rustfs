@@ -6,11 +6,11 @@
 // it may start missing bucket work before checking the requested generation.
 
 use super::{
-    AdminAction, AdminRequest, AdminResponse, ApiError, BucketOperations, BucketOptions, Operation, Params, PeerInfo, S3Error,
-    S3Result, SITE_REPL_RESYNC_CANCEL, SITE_REPL_RESYNC_START, SRResyncOpStatus, SiteReplicationLifecycleGuard,
-    SiteReplicationState, app_context_from_envelope, cancel_site_bucket_resync, current_deployment_id,
-    current_replication_pool_handle, load_site_replication_state, observe_site_resync_bucket, owned_json_response,
-    persist_site_resync_status, read_site_resync_status, recorded_site_resync_status, reject_site_replicator_on_public_admin,
+    AdminAction, AdminRequest, AdminResponse, ApiError, BucketOperations, BucketOptions, Operation, Params, PeerInfo, S3Result,
+    SITE_REPL_RESYNC_CANCEL, SITE_REPL_RESYNC_START, SRResyncOpStatus, SiteReplicationLifecycleGuard, SiteReplicationState,
+    app_context_from_envelope, cancel_site_bucket_resync, current_deployment_id, current_replication_pool_handle,
+    load_site_replication_state, observe_site_resync_bucket, owned_json_response, persist_site_resync_status,
+    read_site_resync_status, recorded_site_resync_status, reject_site_replicator_on_public_admin,
     site_bucket_resync_manifest_entry, site_resync_is_active, start_site_bucket_resync, summarize_peer_error_detail,
     summarize_site_resync_progress, summarize_site_resync_status, update_site_replication_state,
     validate_site_replication_admin_request, with_config_object_write_lock,
@@ -18,8 +18,10 @@ use super::{
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, valid_etag},
     bucket_settings_v5::present_value,
+    mutation_v5::RequestIdQuery as CreateQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, parse_query},
+    request_error::unavailable,
     site_resync_v5::{check_context, first_page, resource_id},
     upload_v5::{request_id, request_id_reused},
 };
@@ -41,12 +43,6 @@ use receipt::{Key, Record};
 
 pub(crate) struct CreateSiteResyncV5Handler;
 pub(crate) struct CancelSiteResyncV5Handler;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreateQuery {
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,10 +98,6 @@ impl Command {
             Self::Cancel { .. } => "CancelSiteResync",
         }
     }
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn digest(value: &impl Serialize) -> S3Result<[u8; 32]> {

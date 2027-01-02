@@ -5,6 +5,7 @@
 
 use super::admin_v5::{UPLOAD_STATE_CHANGED, deployment_methods, read_json_body_with_validated_query};
 use super::bucket_settings_v5::{authenticate_settings_request, present_value, settings_etag_mismatch};
+use super::mutation_v5::RequestIdQuery;
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
@@ -204,12 +205,6 @@ impl Upload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateQuery {
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeleteQuery {
     etag: String,
     request_id: Option<String>,
@@ -234,7 +229,7 @@ pub(super) fn request_id(raw: Option<&str>) -> S3Result<Option<Uuid>> {
 }
 
 async fn read_create_request(req: &mut AdminRequest) -> S3Result<(Option<Uuid>, Binding)> {
-    let query: CreateQuery = parse_query(req.uri().query())?;
+    let query: RequestIdQuery = parse_query(req.uri().query())?;
     let id = request_id(query.request_id.as_deref())?;
     let binding: Binding = read_json_body_with_validated_query(req, MAX_CREATE_BODY).await?;
     binding.size()?;

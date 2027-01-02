@@ -15,11 +15,12 @@ use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_conte
 use crate::admin::handlers::admin_v5::deployment_methods;
 use crate::admin::handlers::operation_claims_v5::credential_digest;
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::handlers::site_resync_v5::check_context;
 use crate::admin::runtime_sources::AppContext;
 use http::{StatusCode, Uri};
 use rustfs_policy::policy::action::Action;
-use rustfs_s3_types::{S3Error, s3_error};
+use rustfs_s3_types::s3_error;
 use rustfs_site_replication::{SiteReplicationRepairOperation, SiteReplicationRepairState, build_sr_peer_state_info};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,10 +59,6 @@ fn filter(raw: Option<&str>) -> S3Result<Option<String>> {
             Ok(id.to_owned())
         })
         .transpose()
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<(Arc<AppContext>, [u8; 32])> {

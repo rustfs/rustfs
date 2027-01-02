@@ -15,35 +15,30 @@
 use crate::{MetricName, subsystems};
 
 metric_descriptors! {
-    subsystems::COMPRESSION;
+    subsystems::COMPRESSION, &[];
 
     COMPRESSION_BYTES_ORIGINAL_TOTAL = new_counter_md(
         MetricName::OriginedBytesTotal,
         "Total bytes before compression (original)",
-        &[],
     );
 
     COMPRESSION_BYTES_COMPRESSED_TOTAL = new_counter_md(
         MetricName::CompressedBytesTotal,
         "Total bytes after compression",
-        &[],
     );
 
     COMPRESSION_BYTES_SAVED_TOTAL = new_counter_md(
         MetricName::SavedBytesTotal,
         "Total bytes saved by compression",
-        &[],
     );
 
     COMPRESSION_RATIO = new_gauge_md(
         MetricName::CompressionRatio,
         "Compression ratio (0.0 - 1.0)",
-        &[],
     );
 
     COMPRESSION_OPERATIONS_TOTAL = new_counter_md(
         MetricName::CompressionOperationsTotal,
         "Total number of compression operations performed",
-        &[],
     );
 }

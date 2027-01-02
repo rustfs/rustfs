@@ -23,8 +23,8 @@ use super::storage_api::express_usecase::contract::object::{ObjectIO, ObjectOper
 use super::storage_api::express_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::express_usecase::{
     BucketVersioningSys, DirectoryPublication, ECStore, GetObjectReader, PoolMeta, RUSTFS_META_BUCKET, StorageError,
-    StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, get_opts,
-    is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
+    StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, collect_object_metadata_btree,
+    get_opts, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
 };
 use crate::app::RequestEnvelope;
 use crate::runtime_sources::{
@@ -2748,12 +2748,7 @@ impl ExpressUsecase {
         let etag = info.etag.unwrap_or_default();
         let content_type = info.content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
         let last_mod = info.mod_time.map(|t| t.unix_timestamp()).unwrap_or_else(now_unix_secs);
-        let mut meta = BTreeMap::new();
-        for (k, v) in info.user_defined.iter() {
-            if let Some(stripped) = k.to_ascii_lowercase().strip_prefix("x-amz-meta-") {
-                meta.insert(stripped.to_owned(), v.clone());
-            }
-        }
+        let meta = collect_object_metadata_btree(info.user_defined);
         let checksum_algorithm = info.checksum.as_ref().and_then(|stored| {
             let (checksums, _) = rustfs_rio::read_checksums(stored.as_ref(), 0);
             checksums
@@ -2818,6 +2813,31 @@ impl ExpressUsecase {
             _ => Err(ExpressError::InternalError("Unexpected CreateAccessPoint result".into())),
         }
     }
+
+    // Policy and scope commits both invalidate sessions issued under the old
+    // scope version. Publish the current version only after a successful commit.
+    pub(crate) async fn update_access_point(
+        store: &Arc<ECStore>,
+        engine: &ExpressEngine,
+        account_id: String,
+        name: String,
+        update: impl FnOnce(String, String) -> ZonalCommand,
+    ) -> Result<(), ExpressError> {
+        let command = update(account_id.clone(), name.clone());
+        distributed_commit(store, engine, command).await?;
+        let bump = engine
+            .state
+            .read()
+            .access_points
+            .get(&(account_id, name))
+            .map(|ap| (ap.alias.clone(), ap.scope_version));
+        if let Some((alias, scope_ver)) = bump {
+            engine.sessions.bump_access_point_scope(&alias, scope_ver);
+            publish_revocation_watermark(store, engine).await?;
+        }
+        Ok(())
+    }
+
     /// Record request metrics for configurations matching the bucket, key and access point.
     pub(crate) fn record_bucket_metric(
         bucket_name: &str,

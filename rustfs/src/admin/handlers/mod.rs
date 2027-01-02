@@ -43,6 +43,11 @@ mod bucket_usage_v5;
 pub mod cluster_snapshot;
 pub(crate) mod cluster_v5;
 pub mod config_admin;
+mod console_api;
+pub(crate) const CONSOLE_KV_BODY_LIMIT: usize = (1 << 20) + 1024;
+#[cfg(feature = "bucket-engines")]
+mod console_kv;
+mod console_sessions;
 mod decommission_v5;
 mod delete_residue_v5;
 pub mod diagnostics;
@@ -86,6 +91,7 @@ mod license_v5;
 pub mod mfa;
 pub mod module_switch;
 mod mutation_receipt_v5;
+mod mutation_v5;
 mod node_control_v5;
 mod notification_rules_v5;
 mod notify_runtime_access;
@@ -165,6 +171,18 @@ pub(crate) mod users_v5;
 mod vector_keys_v5;
 mod vector_query_v5;
 pub mod version_check;
+
+mod request_error {
+    use rustfs_s3_types::{S3Error, s3_error};
+
+    pub(super) fn invalid() -> S3Error {
+        s3_error!(InvalidArgument)
+    }
+
+    pub(super) fn unavailable() -> S3Error {
+        s3_error!(ServiceUnavailable)
+    }
+}
 
 /// Serialize `payload` as the body of an admin JSON response.
 ///

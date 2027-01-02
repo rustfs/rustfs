@@ -16,6 +16,7 @@ use super::inspection_v5::{Inspect, present_version};
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
 use super::upload_v5::{canonical_id, request_id_reused};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
 use crate::admin::utils::owned_json_response;
@@ -41,10 +42,6 @@ const PAGE: usize = 64;
 
 pub(super) fn operation_id(name: &str) -> Option<Uuid> {
     canonical_id(name.strip_prefix(PREFIX)?)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn invalid() -> S3Error {

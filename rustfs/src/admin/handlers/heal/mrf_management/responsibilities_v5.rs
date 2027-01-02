@@ -11,6 +11,7 @@ use crate::admin::handlers::{
     bucket_settings_v5::present_value,
     pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
     recovery_identity,
+    request_error::{invalid, unavailable},
     upload_v5::{request_id, request_id_reused},
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -41,14 +42,6 @@ const STATES: [&str; 9] = [
     "BUCKET_INCARNATION_CHANGED",
     "OPERATOR_ACCEPTED_UNVERIFIED",
 ];
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn missing() -> S3Error {
     s3_error!(NoSuchKey)

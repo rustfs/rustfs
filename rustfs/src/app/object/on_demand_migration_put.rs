@@ -181,7 +181,13 @@ pub(super) async fn write_back_context(request: &WriteBackRequest, single_part: 
         if_absent: true,
         preserve_delete_marker: request.respect_delete_marker,
         content_headers: content_headers(head),
-        user_metadata: head.user_metadata.clone(),
+        // The internal writer takes text, just like a typed PUT. Match the
+        // source GET/HEAD projection before passing metadata to either writer.
+        user_metadata: head
+            .user_metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), response_user_metadata_value(value.clone())))
+            .collect(),
         tags: request.tags.as_ref().and_then(encode_tags),
         internal_metadata: provenance_metadata(request),
         emit_events: request.emit_events,
@@ -1255,6 +1261,26 @@ mod tests {
         assert_eq!(encode_tags(&HashMap::new()), None);
         let tags = HashMap::from([("b key".to_string(), "v&2".to_string()), ("a".to_string(), "1".to_string())]);
         assert_eq!(encode_tags(&tags).as_deref(), Some("a=1&b+key=v%262"));
+    }
+
+    #[tokio::test]
+    async fn write_back_context_preserves_the_first_read_of_encoded_metadata() {
+        let mut source = source_head(b"context");
+        source
+            .user_metadata
+            .insert("caption".to_owned(), "=?UTF-8?B?5Lit?=".to_owned());
+        source
+            .user_metadata
+            .insert("literal".to_owned(), "=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?=".to_owned());
+        let first = head::odm_head_output(source.clone()).expect("source HEAD").dto.metadata;
+        let request = request("no-such-bucket", Uuid::nil(), "k", source);
+        assert_eq!(first["caption"], "中");
+        assert_eq!(first["literal"], "=?UTF-8?B?5Lit?=");
+        for single_part in [true, false] {
+            let mut metadata = write_back_context(&request, single_part).await.user_metadata;
+            namespace_reserved_user_metadata(&mut metadata);
+            assert_eq!(collect_object_metadata_btree(Arc::new(metadata)), first);
+        }
     }
 
     #[tokio::test]

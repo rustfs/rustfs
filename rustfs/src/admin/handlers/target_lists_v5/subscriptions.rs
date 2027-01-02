@@ -11,6 +11,7 @@ use crate::admin::handlers::{
     bucket_notifications_v5::revision,
     bucket_settings_v5::authenticate_settings_request,
     pagination_v5::{PageScope, invalid_page_token, page_size, valid_escapes},
+    request_error::{invalid, unavailable},
     target_directory_v5::subscription_target,
 };
 use crate::admin::storage_api::bucket::{
@@ -23,7 +24,7 @@ use http::Method;
 use percent_encoding::percent_decode_str;
 use rustfs_gateway_types::persistence::parse_notification;
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::{S3Error, s3_error};
+use rustfs_s3_types::s3_error;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -37,13 +38,6 @@ pub(in crate::admin::handlers) struct ListTargetSubscriptionsV5Handler;
 
 const MAX_BUCKETS_PER_PAGE: usize = 50;
 const GET_RULES: S3Action = S3Action::GetBucketNotificationAction;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

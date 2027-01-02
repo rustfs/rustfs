@@ -17,6 +17,7 @@ use super::mutation_receipt_v5::{Admission, ObjectReplay, Permit, Request};
 use super::object_transfer_v5::ObjectRef;
 use super::object_versions_v5::version_revision;
 use super::upload_v5::canonical_id;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::utils::check_valid_bucket_name_strict;
@@ -44,10 +45,6 @@ use uuid::Uuid;
 pub(crate) struct CreateEmptyObjectHandler;
 pub(crate) struct RestoreObjectVersionHandler;
 pub(crate) struct UpdateObjectProtectionHandler;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn precondition() -> S3Error {
     s3_error!(PreconditionFailed)

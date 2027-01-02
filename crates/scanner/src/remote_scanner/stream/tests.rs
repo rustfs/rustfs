@@ -1327,6 +1327,66 @@ async fn terminal_frame_without_eof_still_obeys_semantic_stall_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn worker_renews_only_for_new_discovery_and_expires_during_persistence() {
+    let lifetime = tokio::time::sleep(NS_SCANNER_MAX_RPC_LIFETIME);
+    tokio::pin!(lifetime);
+    let initial = lifetime.deadline();
+    let mut last = RemoteScannerProgress::default();
+    let mut progress = last;
+    tokio::time::advance(NS_SCANNER_MAX_RPC_LIFETIME - Duration::from_secs(1)).await;
+    progress.entries_visited += 1;
+    renew_worker_on_delivered_progress(lifetime.as_mut(), RemoteScannerPhase::Scanning, &mut last, progress);
+    let renewed = lifetime.deadline();
+    assert_eq!(renewed, Instant::now() + NS_SCANNER_MAX_RPC_LIFETIME);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(Instant::now() > initial);
+    assert!(!lifetime.is_elapsed());
+    renew_worker_on_delivered_progress(lifetime.as_mut(), RemoteScannerPhase::Scanning, &mut last, progress);
+    assert_eq!(lifetime.deadline(), renewed);
+    progress.objects_scanned += 1;
+    renew_worker_on_delivered_progress(lifetime.as_mut(), RemoteScannerPhase::Persisting, &mut last, progress);
+    assert_eq!(lifetime.deadline(), renewed);
+    lifetime.await;
+    assert!(Instant::now() >= renewed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_keeps_throttled_scans_alive_past_one_day() {
+    let request_id = Uuid::new_v4();
+    let writer_auth = FrameAuthenticator::for_test(request_id);
+    let reader_auth = FrameAuthenticator::for_test(request_id);
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let started = Instant::now();
+    let producer = tokio::spawn(async move {
+        let mut sequence = 0;
+        let mut progress = RemoteScannerProgress::default();
+        while started.elapsed() <= Duration::from_secs(24 * 60 * 60) {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            progress.entries_visited += 1;
+            write_frame(&mut writer, &writer_auth, &mut sequence, &RemoteScannerFrame::progress(progress))
+                .await
+                .expect("deliver discovery progress");
+        }
+        write_frame(
+            &mut writer,
+            &writer_auth,
+            &mut sequence,
+            &RemoteScannerFrame::terminal(progress, RemoteScannerFrameResult::Partial),
+        )
+        .await
+        .expect("deliver terminal frame");
+    });
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new(&parent, ScannerCycleBudgetConfig::default());
+    let outcome = consume_remote_scanner_stream(reader, parent, budget, "bucket", TEST_SOURCE, TEST_PLAN_DIGEST, reader_auth)
+        .await
+        .expect("continued discovery must outlive the original RPC deadline");
+    producer.await.expect("producer completed");
+    assert!(matches!(outcome, RemoteScannerOutcome::Partial));
+    assert!(started.elapsed() > Duration::from_secs(24 * 60 * 60));
+}
+
+#[tokio::test(start_paused = true)]
 async fn heartbeat_frames_without_discovery_do_not_extend_semantic_deadline() {
     let request_id = Uuid::new_v4();
     let writer_auth = FrameAuthenticator::for_test(request_id);

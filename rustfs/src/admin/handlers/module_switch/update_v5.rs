@@ -13,8 +13,8 @@ use super::{
 use crate::admin::handlers::admin_v5::{
     can_write_local_settings, etag_mismatch, read_json_body_with_validated_query, valid_etag,
 };
-use crate::admin::handlers::bucket_settings_v5::present_request_id;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
+use crate::admin::handlers::mutation_v5::UpdateQuery;
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::server::{is_audit_module_enabled, is_notify_module_enabled};
@@ -26,14 +26,6 @@ use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Query {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +97,7 @@ impl Delta {
 }
 
 async fn parse(req: &mut AdminRequest) -> S3Result<(Delta, String, Option<String>)> {
-    let query: Query = parse_query(req.uri().query())?;
+    let query: UpdateQuery = parse_query(req.uri().query())?;
     if req.method() != Method::PATCH || query.update_mask != "switches" {
         return Err(s3_error!(InvalidArgument));
     }

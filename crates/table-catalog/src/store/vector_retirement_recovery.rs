@@ -48,9 +48,7 @@ impl VectorRetirementJobRecoveryInspection {
         completions: &[VectorMaintenanceOwnedCompletion],
     ) -> TableCatalogStoreResult<VectorMaintenanceOwnedCompletion> {
         let Some(published) = &self.published else {
-            return Err(TableCatalogStoreError::Conflict(
-                "unpublished retirement job has no owned delete completions".into(),
-            ));
+            return Err(error::conflict("unpublished retirement job has no owned delete completions"));
         };
         let lease = VectorMaintenanceLeaseToken::from_job(&self.job.job)?;
         let mut required = BTreeSet::new();
@@ -77,16 +75,14 @@ impl VectorRetirementJobRecoveryInspection {
         }
         if required.is_empty() && terminal.is_empty() {
             let [receipt] = completions else {
-                return Err(TableCatalogStoreError::Conflict("original retirement owner completion is unknown".into()));
+                return Err(error::conflict("original retirement owner completion is unknown"));
             };
             if !receipt.matches(&lease)
                 || !receipt.no_delete_dispatch
                 || receipt.completed_operation_ids.is_empty()
                 || !receipt.unpublished_commit_refs.is_empty()
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "original retirement no-delete owner completion is unknown".into(),
-                ));
+                return Err(error::conflict("original retirement no-delete owner completion is unknown"));
             }
             return Ok(receipt.clone());
         }
@@ -103,7 +99,7 @@ impl VectorRetirementJobRecoveryInspection {
             }
         }
         if !required.is_subset(&completed) {
-            return Err(TableCatalogStoreError::Conflict("original retirement owner completion is unknown".into()));
+            return Err(error::conflict("original retirement owner completion is unknown"));
         }
         completed.extend(terminal);
         VectorMaintenanceOwnedCompletion::try_from_completed_operations(&lease, completed.into_iter().collect(), Vec::new())
@@ -147,7 +143,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 owners.extend(retained);
             }
             if self.maintenance_prior_dispatch_jobs(&snapshot.job).await? != prior {
-                return Err(TableCatalogStoreError::Conflict("recovery inspection dispatch set changed".into()));
+                return Err(error::conflict("recovery inspection dispatch set changed"));
             }
             let gc = self
                 .backend
@@ -223,17 +219,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 )
                 || !inspectable
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "retirement inspection job state or identity changed".into(),
-                ));
+                return Err(error::conflict("retirement inspection job state or identity changed"));
             }
             let auth = if job.job.kind == VectorMaintenanceKind::DeleteRecovery {
-                let source = job
-                    .job
-                    .input
-                    .source
-                    .as_ref()
-                    .ok_or_else(|| maintenance_error("retirement recovery source missing"))?;
+                let source = job.job.required_source("retirement recovery source missing")?;
                 if source.kind != VectorMaintenanceSourceKind::RetirementAuthorization {
                     return Err(maintenance_error("retirement inspection requires exact authorization source"));
                 }
@@ -412,7 +401,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     protection.fence.ensure_held()?;
                     return Ok(current);
                 }
-                return Err(TableCatalogStoreError::Conflict("retirement recovery job changed".into()));
+                return Err(error::conflict("retirement recovery job changed"));
             }
             let fresh = self
                 .retirement_job_inspection_under_protection(
@@ -427,7 +416,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || fresh.published != inspection.published
                 || fresh.requests != inspection.requests
             {
-                return Err(TableCatalogStoreError::Conflict("retirement recovery observation changed".into()));
+                return Err(error::conflict("retirement recovery observation changed"));
             }
             let mut next = original.job.clone();
             let now = OffsetDateTime::now_utc();
@@ -472,9 +461,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     next.failure = None;
                     next.next_retry_at = None;
                 } else {
-                    let completion = completion.ok_or_else(|| {
-                        TableCatalogStoreError::Conflict("original retirement owner completion is unknown".into())
-                    })?;
+                    let completion =
+                        completion.ok_or_else(|| error::conflict("original retirement owner completion is unknown"))?;
                     inspection.merge_owned_completions(&[completion])?;
                     if evidence.len() != inspection.requests.len() {
                         return Err(maintenance_error("retirement recovery evidence omits targets"));
@@ -497,10 +485,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                                     || VectorRetirementTargetV1::from_object_metadata(&resource, key, &observed)?
                                         != value.request.target
                                 {
-                                    return Err(TableCatalogStoreError::Conflict("retirement recovery target changed".into()));
+                                    return Err(error::conflict("retirement recovery target changed"));
                                 }
                             }
-                            _ => return Err(TableCatalogStoreError::Conflict("retirement recovery presence changed".into())),
+                            _ => return Err(error::conflict("retirement recovery presence changed")),
                         }
                     }
                     if next.attempt >= next.policy.max_attempts {
@@ -523,9 +511,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Err(maintenance_error("unpublished retirement job has unexpected recovery evidence"));
                 }
                 if original.job.state == VectorMaintenanceJobState::ManualReview {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "manual review retirement job requires operator resolution".into(),
-                    ));
+                    return Err(error::conflict("manual review retirement job requires operator resolution"));
                 }
                 if next.attempt >= next.policy.max_attempts {
                     protection.fence.ensure_held()?;
@@ -550,7 +536,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("retirement recovery job".into()))?;
             if observed != *original {
-                return Err(TableCatalogStoreError::Conflict("retirement recovery conditional update changed".into()));
+                return Err(error::conflict("retirement recovery conditional update changed"));
             }
             protection.fence.extend_signals([lock.lock_lost_signal()]);
             self.maintenance_write_job(original, &next, lock.write_commit_guards(), &protection.fence)
@@ -602,7 +588,7 @@ impl VectorMaintenanceRecoveryOwner {
     }
     pub(super) fn check_lease(&self, lease: &VectorMaintenanceLeaseToken) -> TableCatalogStoreResult<()> {
         if &self.lease != lease {
-            return Err(TableCatalogStoreError::Conflict("readmission tracker belongs to another attempt".into()));
+            return Err(error::conflict("readmission tracker belongs to another attempt"));
         }
         Ok(())
     }
@@ -624,9 +610,7 @@ impl VectorMaintenanceRecoveryOwner {
             || state.unresolved
             || state.delete_started
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "native recovery callback has no complete no-delete receipt".into(),
-            ));
+            return Err(error::conflict("native recovery callback has no complete no-delete receipt"));
         }
         receipt.no_delete_dispatch = true;
         Ok(receipt)

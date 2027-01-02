@@ -704,12 +704,9 @@ pub(crate) mod bucket {
             #[cfg(test)]
             pub(crate) const TRANSITION_PENDING: &str =
                 crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::TRANSITION_PENDING;
-            pub(crate) fn object_opts_from_object_info(obj_info: &crate::storage::storage_api::StorageObjectInfo) -> ObjectOpts {
-                crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::object_opts_from_object_info(obj_info)
-            }
-            pub(crate) fn expected_expiry_time(mod_time: time::OffsetDateTime, days: i32) -> time::OffsetDateTime {
-                crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::expected_expiry_time(mod_time, days)
-            }
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::{
+                expected_expiry_time, object_opts_from_object_info,
+            };
         }
         pub(crate) use lifecycle_contract as lifecycle;
     }
@@ -804,17 +801,9 @@ pub(crate) mod bucket {
         }
 
         pub(crate) mod objectlock {
-            pub(crate) fn get_object_legalhold_meta(
-                meta: &std::collections::HashMap<String, String>,
-            ) -> crate::storage::storage_api::ecstore_bucket::object_lock::types::ObjectLegalHold {
-                crate::storage::storage_api::ecstore_bucket::object_lock::objectlock::get_object_legalhold_meta(meta)
-            }
-
-            pub(crate) fn get_object_retention_meta(
-                meta: &std::collections::HashMap<String, String>,
-            ) -> crate::storage::storage_api::ecstore_bucket::object_lock::types::ObjectRetention {
-                crate::storage::storage_api::ecstore_bucket::object_lock::objectlock::get_object_retention_meta(meta)
-            }
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::object_lock::objectlock::{
+                get_object_legalhold_meta, get_object_retention_meta,
+            };
         }
 
         pub(crate) mod objectlock_sys {
@@ -833,25 +822,9 @@ pub(crate) mod bucket {
                 })
             }
 
-            pub(crate) fn is_retention_active(
-                mode: crate::storage::storage_api::ecstore_bucket::object_lock::types::RetentionMode,
-                retain_until_date: Option<time::OffsetDateTime>,
-            ) -> bool {
-                crate::storage::storage_api::ecstore_bucket::object_lock::objectlock_sys::is_retention_active(
-                    mode,
-                    retain_until_date,
-                )
-            }
-
-            pub(crate) fn replication_write_may_pass_worm_gate(
-                state: &crate::storage::storage_api::ecstore_bucket::metadata_sys::ObjectLockConfigState,
-                obj_info: &crate::storage::storage_api::ObjectInfo,
-                opts: &crate::storage::storage_api::StorageObjectOptions,
-            ) -> Result<bool, crate::storage::storage_api::StorageError> {
-                crate::storage::storage_api::ecstore_bucket::object_lock::objectlock_sys::replication_write_may_pass_worm_gate(
-                    state, obj_info, opts,
-                )
-            }
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::object_lock::objectlock_sys::{
+                is_retention_active, replication_write_may_pass_worm_gate,
+            };
         }
     }
 
@@ -879,7 +852,11 @@ pub(crate) mod bucket {
 
         use crate::storage::storage_api::ecstore_bucket::replication as replication_contracts;
 
-        pub(crate) use replication_contracts::{OperatorRuleContract, merge_user_replication_config};
+        pub(crate) use replication_contracts::{
+            OperatorRuleContract, invalid_replication_config_status_field, merge_user_replication_config,
+            replication_target_arns, should_remove_replication_target, unsupported_replication_config_field,
+            validate_replication_config_structure,
+        };
 
         type ReplicationObjectBridge = crate::storage::storage_api::ecstore_bucket::replication::ReplicationObjectBridge;
         pub(crate) type DeleteReplicationConfigSnapshot =
@@ -1242,20 +1219,6 @@ pub(crate) mod bucket {
                 .any(|rule| replication_contracts::site_replication_rule_deployment_id(rule).is_some())
         }
 
-        pub(crate) fn replication_target_arns(
-            config: &rustfs_gateway_types::persistence::PersistedReplicationConfiguration,
-        ) -> HashSet<String> {
-            replication_contracts::replication_target_arns(config)
-        }
-
-        pub(crate) fn should_remove_replication_target(
-            target_arn: &str,
-            is_replication_service: bool,
-            target_arns: &HashSet<String>,
-        ) -> bool {
-            replication_contracts::should_remove_replication_target(target_arn, is_replication_service, target_arns)
-        }
-
         pub(crate) fn should_schedule_delete_replication(
             opts: &crate::storage::storage_api::StorageObjectOptions,
             replication_source: &crate::storage::storage_api::StorageObjectInfo,
@@ -1284,26 +1247,6 @@ pub(crate) mod bucket {
             config: &rustfs_gateway_types::persistence::PersistedReplicationConfiguration,
         ) -> Result<(), ReplicationTargetValidationError> {
             replication_contracts::validate_replication_config_target_arns(configured_arns, config)
-        }
-
-        pub(crate) fn unsupported_replication_config_field(
-            config: &rustfs_gateway_types::persistence::PersistedReplicationConfiguration,
-        ) -> Option<&'static str> {
-            replication_contracts::unsupported_replication_config_field(config)
-        }
-
-        pub(crate) fn invalid_replication_config_status_field(
-            config: &rustfs_gateway_types::persistence::PersistedReplicationConfiguration,
-        ) -> Option<&'static str> {
-            replication_contracts::invalid_replication_config_status_field(config)
-        }
-
-        pub(crate) type ReplicationConfigStructureError = replication_contracts::ReplicationConfigStructureError;
-
-        pub(crate) fn validate_replication_config_structure(
-            config: &rustfs_gateway_types::persistence::PersistedReplicationConfiguration,
-        ) -> Result<(), ReplicationConfigStructureError> {
-            replication_contracts::validate_replication_config_structure(config)
         }
     }
 
@@ -1392,7 +1335,7 @@ pub(crate) mod options {
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
         preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-        validate_archive_content_encoding,
+        response_user_metadata_value, validate_archive_content_encoding,
     };
 }
 
@@ -1517,6 +1460,7 @@ pub(crate) mod bucket_usecase {
         }
     }
 
+    pub(crate) use super::options::response_user_metadata_value;
     pub(crate) use super::{access, bucket, error, helper, request_context, s3_api, sse};
     pub(crate) use crate::storage::storage_api::{
         ECStore, StorageObjectInfo, StorageObjectOptions, get_lock_acquire_timeout, get_validated_store,
@@ -1553,7 +1497,7 @@ pub(crate) mod express_usecase {
     #[cfg(test)]
     pub(crate) use super::capacity::{PoolDecommissionInfo, PoolStatus};
     pub(crate) use super::error::{StorageError, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found};
-    pub(crate) use super::options::get_opts;
+    pub(crate) use super::options::{collect_object_metadata_btree, get_opts};
     pub(crate) use super::runtime::NotificationSys;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;

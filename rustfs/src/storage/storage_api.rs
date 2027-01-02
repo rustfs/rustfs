@@ -116,10 +116,6 @@ pub(crate) mod contract {
     pub(crate) mod range {
         pub(crate) use super::super::storage_contracts::HTTPRangeSpec;
     }
-
-    pub(crate) mod topology {
-        pub(crate) use super::super::storage_contracts::{DiskCapabilities, TopologyCapabilities, TopologySnapshot};
-    }
 }
 
 pub(crate) use rustfs_ecstore::api::object::CurrentObjectSnapshot;
@@ -323,7 +319,7 @@ pub(crate) mod options_consumer {
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
         preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-        validate_archive_content_encoding,
+        response_user_metadata_value, validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
@@ -803,7 +799,7 @@ pub(crate) mod ecstore_rio {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rio::{DecryptReader, EncryptReader, HardLimitReader, Reader, boxed_reader};
     pub(crate) use rustfs_ecstore::api::rio::{
-        DynReader, EtagAlgorithm, HashReader, ReadStream, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
+        DynReader, EtagAlgorithm, HashReader, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
     };
 }
 
@@ -953,15 +949,20 @@ pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = ecstore_set_disk::DEFAULT_REA
 pub(crate) const RUSTFS_META_BUCKET: &str = ecstore_disk::RUSTFS_META_BUCKET;
 pub(crate) const SCANNER_PUBLICATION_LEASE_TTL_MS: u64 = ecstore_storage::SCANNER_PUBLICATION_LEASE_TTL_MS;
 
-pub(crate) fn try_current_local_node_name() -> Option<String> {
-    crate::storage::runtime_sources::try_current_local_node_name()
-}
-
-pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
+pub(crate) use crate::storage::runtime_sources::try_current_local_node_name;
+pub(crate) use ecstore_disk::{RemoteBackgroundIo, get_object_disk_read_timeout, with_remote_background_io};
+pub(crate) use ecstore_error::{is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found};
+pub(crate) use ecstore_event::register_event_dispatch_hook;
+pub(crate) use ecstore_rio::{compression_metadata_value, wrap_reader};
 #[cfg(test)]
 pub(crate) use ecstore_rpc::gen_signature_headers;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};
+pub(crate) use ecstore_set_disk::{get_lock_acquire_timeout, is_valid_storage_class};
+pub(crate) use rustfs_ecstore::{
+    mark_get_metadata_read_version_coalescing_service_ready, set_workload_admission_snapshot_provider,
+    shutdown_background_monitors,
+};
 
 pub(crate) const STORAGE_CLASS_SUB_SYS: &str = ecstore_config::com::STORAGE_CLASS_SUB_SYS;
 
@@ -1015,7 +1016,6 @@ pub(crate) type ObjectLockBlockReason = ecstore_bucket::object_lock::objectlock_
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
 pub(crate) type PolicySys = ecstore_bucket::policy_sys::PolicySys;
-pub(crate) type WorkloadAdmissionSnapshotProviderRef = rustfs_ecstore::WorkloadAdmissionSnapshotProviderRef;
 pub(crate) type QuotaError = ecstore_bucket::quota::QuotaError;
 pub(crate) type BatchReadVersionReq = ecstore_disk::BatchReadVersionReq;
 pub(crate) type BatchReadVersionResp = ecstore_disk::BatchReadVersionResp;
@@ -1630,8 +1630,13 @@ pub(crate) use ecstore_bucket::metadata_sys::{
     acquire_scanner_bucket_incarnation_read_fence, init_bucket_metadata_sys, reload_bucket_metadata,
     remove_bucket_metadata_if_absent, update_bucket_targets_under_transaction_lock,
 };
-pub(crate) use ecstore_global::set_object_store_resolver;
-pub(crate) use ecstore_notification::get_global_notification_sys;
+pub(crate) use ecstore_bucket::object_lock::objectlock_sys::add_years as add_object_lock_years;
+pub(crate) use ecstore_bucket::tagging::decode_tags_to_map;
+pub(crate) use ecstore_cluster::topology_snapshot_from_endpoint_pools_with_capabilities;
+pub(crate) use ecstore_global::{set_global_rustfs_port, set_object_store_resolver, shutdown_background_services};
+pub(crate) use ecstore_notification::{
+    get_global_notification_sys, ilm_recovery_export_local_process_epoch, mrf_lifecycle_reader_local_process_epoch,
+};
 pub(crate) use ecstore_runtime::{
     boot_time as get_global_boot_time, bucket_monitor as get_global_bucket_monitor, deployment_id as get_global_deployment_id,
     endpoint_pools as get_global_endpoints_opt, global_lock_client as get_global_lock_client,
@@ -1750,14 +1755,6 @@ pub(crate) fn start_remote_version_state_fleet_probe(topology_fingerprint: Strin
     ecstore_notification::start_remote_version_state_fleet_probe(topology_fingerprint);
 }
 
-pub(crate) fn ilm_recovery_export_local_process_epoch() -> uuid::Uuid {
-    ecstore_notification::ilm_recovery_export_local_process_epoch()
-}
-
-pub(crate) fn mrf_lifecycle_reader_local_process_epoch() -> uuid::Uuid {
-    ecstore_notification::mrf_lifecycle_reader_local_process_epoch()
-}
-
 pub(crate) fn read_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
     Box::pin(async move { ecstore_config::com::read_config(api, file).await })
 }
@@ -1846,10 +1843,6 @@ where
     Box::pin(async move { ecstore_config::com::with_server_config_read_lock(api, operation).await })
 }
 
-pub(crate) fn shutdown_background_services() {
-    ecstore_global::shutdown_background_services();
-}
-
 pub(crate) fn wait_for_detached_mutations(timeout: std::time::Duration) -> BoxFuture<'static, bool> {
     Box::pin(async move {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1859,18 +1852,6 @@ pub(crate) fn wait_for_detached_mutations(timeout: std::time::Duration) -> BoxFu
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ecstore_global::wait_for_detached_mutations(remaining).await
     })
-}
-
-pub(crate) fn shutdown_background_monitors() {
-    rustfs_ecstore::shutdown_background_monitors();
-}
-
-pub(crate) fn mark_get_metadata_read_version_coalescing_service_ready() {
-    rustfs_ecstore::mark_get_metadata_read_version_coalescing_service_ready();
-}
-
-pub(crate) fn set_global_rustfs_port(value: u16) {
-    ecstore_global::set_global_rustfs_port(value);
 }
 
 pub(crate) fn try_migrate_server_config(store: Arc<ECStore>) -> BoxFuture<'static, ()> {
@@ -2253,10 +2234,6 @@ fn scanner_maintenance_config_file(config_file: &str) -> bool {
     )
 }
 
-pub(crate) fn add_object_lock_years(dt: time::OffsetDateTime, years: i32) -> time::OffsetDateTime {
-    ecstore_bucket::object_lock::objectlock_sys::add_years(dt, years)
-}
-
 pub(crate) fn check_retention_for_modification(
     object_lock_config_state: &ecstore_bucket::metadata_sys::ObjectLockConfigState,
     obj_info: &ObjectInfo,
@@ -2285,28 +2262,6 @@ pub(crate) fn record_replication_proxy<'a>(bucket: &'a str, api: &'a str, is_err
     })
 }
 
-pub(crate) fn decode_tags_to_map(tags: &str) -> std::collections::HashMap<String, String> {
-    ecstore_bucket::tagging::decode_tags_to_map(tags)
-}
-
-pub(crate) fn is_err_bucket_not_found(err: &Error) -> bool {
-    ecstore_error::is_err_bucket_not_found(err)
-}
-
-pub(crate) fn is_err_object_not_found(err: &Error) -> bool {
-    ecstore_error::is_err_object_not_found(err)
-}
-
-pub(crate) fn is_err_version_not_found(err: &Error) -> bool {
-    ecstore_error::is_err_version_not_found(err)
-}
-
-pub(crate) fn set_workload_admission_snapshot_provider(
-    provider: WorkloadAdmissionSnapshotProviderRef,
-) -> std::result::Result<(), WorkloadAdmissionSnapshotProviderRef> {
-    rustfs_ecstore::set_workload_admission_snapshot_provider(provider)
-}
-
 pub(crate) fn is_dist_erasure() -> BoxFuture<'static, bool> {
     Box::pin(async move { ecstore_runtime::setup_is_dist_erasure().await })
 }
@@ -2319,15 +2274,7 @@ pub(crate) fn collect_local_metrics<'a>(
 }
 
 #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
-pub(crate) fn check_and_record_signed_rpc_nonce(
-    headers: &http::HeaderMap,
-    nonce: uuid::Uuid,
-    rpc_path: &str,
-    operation: &'static str,
-    backend: &'static str,
-) -> std::io::Result<()> {
-    ecstore_rpc::check_and_record_signed_rpc_nonce(headers, nonce, rpc_path, operation, backend)
-}
+pub(crate) use ecstore_rpc::check_and_record_signed_rpc_nonce;
 
 #[cfg(test)]
 pub(crate) fn tonic_boot_epoch_response_headers(audience: &str, challenge: uuid::Uuid) -> std::io::Result<http::HeaderMap> {
@@ -2364,50 +2311,12 @@ pub(crate) fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>
     ecstore_rpc::set_tonic_canonical_body_digest(request, canonical_body)
 }
 
-pub(crate) fn get_lock_acquire_timeout() -> std::time::Duration {
-    ecstore_set_disk::get_lock_acquire_timeout()
-}
-
-pub(crate) fn get_object_disk_read_timeout() -> std::time::Duration {
-    ecstore_disk::get_object_disk_read_timeout()
-}
-
 #[cfg(test)]
 pub(crate) fn boxed_reader<R>(reader: R) -> DynReader
 where
     R: ecstore_rio::Reader + 'static,
 {
     ecstore_rio::boxed_reader(reader)
-}
-
-pub(crate) fn compression_metadata_value(algorithm: rustfs_utils::CompressionAlgorithm) -> String {
-    ecstore_rio::compression_metadata_value(algorithm)
-}
-
-pub(crate) fn wrap_reader<R>(reader: R) -> DynReader
-where
-    R: ecstore_rio::ReadStream + 'static,
-{
-    ecstore_rio::wrap_reader(reader)
-}
-
-pub(crate) fn is_valid_storage_class(storage_class: &str) -> bool {
-    ecstore_set_disk::is_valid_storage_class(storage_class)
-}
-
-pub(crate) fn register_event_dispatch_hook<F>(hook: F) -> bool
-where
-    F: Fn(EventArgs) + Send + Sync + 'static,
-{
-    ecstore_event::register_event_dispatch_hook(hook)
-}
-
-pub(crate) fn topology_snapshot_from_endpoint_pools_with_capabilities(
-    endpoint_pools: &EndpointServerPools,
-    capabilities: contract::topology::TopologyCapabilities,
-    disk_capabilities: contract::topology::DiskCapabilities,
-) -> contract::topology::TopologySnapshot {
-    ecstore_cluster::topology_snapshot_from_endpoint_pools_with_capabilities(endpoint_pools, capabilities, disk_capabilities)
 }
 
 pub(crate) fn reload_transition_tier_config(api: Arc<ECStore>) -> BoxFuture<'static, std::io::Result<()>> {

@@ -7,6 +7,7 @@
 use super::*;
 use crate::admin::handlers::admin_v5::deployment_methods;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::handlers::upload_v5::request_id_reused;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
@@ -59,10 +60,6 @@ struct ResultView {
 struct Claim {
     binding: [u8; 32],
     result: Option<ResultView>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn timestamp() -> S3Result<i64> {

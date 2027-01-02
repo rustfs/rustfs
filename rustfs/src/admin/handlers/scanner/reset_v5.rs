@@ -9,6 +9,7 @@ use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_conte
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body, valid_etag},
     operation_claims_v5::{caller_digest, credential_digest},
+    request_error::unavailable,
     scanner_v5::current_scanner_status,
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
@@ -24,7 +25,7 @@ use matchit::Params;
 use receipt::{Key, Outcome, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, list_ids, usage_intent, visible};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use rustfs_scanner::scanner::{ScannerResetGuard, validate_scanner_usage_reset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,10 +38,6 @@ pub(in crate::admin::handlers) struct ResetScannerCycleV5Handler;
 pub(in crate::admin::handlers) struct ResetScannerUsageV5Handler;
 
 const MAX_BODY: usize = 16 * 1024;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Kind {

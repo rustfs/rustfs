@@ -18,6 +18,131 @@
 //! from various cloud providers.
 
 // Expand at the provider so tracing keeps its module filter and call site.
+macro_rules! read_metadata {
+    ($request:expr, path = $path:ident, provider = $provider:literal, label = $label:literal $(,)?) => {{
+        tracing::debug!(
+            event = "trusted_proxies.cloud_metadata",
+            component = "trusted_proxies",
+            subsystem = concat!($provider, "_metadata"),
+            provider = $provider,
+            operation = "metadata_request",
+            path = %$path,
+            "trusted proxy cloud metadata request started"
+        );
+
+        match $request.send().await {
+            Ok(response) => {
+                if response.status().is_success() {
+                    let text = response
+                        .text()
+                        .await
+                        .map_err(|e| crate::AppError::cloud(format!(concat!("Failed to read ", $label, " metadata response: {}"), e)))?;
+                    Ok(text)
+                } else {
+                    tracing::debug!(
+                        event = "trusted_proxies.cloud_metadata",
+                        component = "trusted_proxies",
+                        subsystem = concat!($provider, "_metadata"),
+                        provider = $provider,
+                        operation = "metadata_request",
+                        path = %$path,
+                        result = "http_error",
+                        status = %response.status(),
+                        "trusted proxy cloud metadata request failed"
+                    );
+                    Err(crate::AppError::cloud(format!(concat!($label, " metadata API returned status: {}"), response.status())))
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    event = "trusted_proxies.cloud_metadata",
+                    component = "trusted_proxies",
+                    subsystem = concat!($provider, "_metadata"),
+                    provider = $provider,
+                    operation = "metadata_request",
+                    path = %$path,
+                    result = "request_failed",
+                    error = %e,
+                    "trusted proxy cloud metadata request failed"
+                );
+                Err(crate::AppError::cloud(format!(concat!($label, " metadata request failed: {}"), e)))
+            }
+        }
+    }};
+}
+
+// The providers agree on the HTTP lifecycle but handle bad statuses and transport errors separately.
+macro_rules! download_public_ranges {
+    (
+        $client:expr, $url:ident, provider = $provider:literal, label = $label:literal,
+        http_error = $http_error:expr, request_error = $request_error:expr,
+        |$ranges:ident: $schema:ty| $decode:block $(,)?
+    ) => {{
+        tracing::debug!(
+            event = "trusted_proxies.cloud_metadata",
+            component = "trusted_proxies",
+            subsystem = concat!($provider, "_metadata"),
+            provider = $provider,
+            operation = "public_ip_ranges",
+            source = %$url,
+            "trusted proxy cloud metadata request started"
+        );
+
+        match $client.get($url).timeout(std::time::Duration::from_secs(10)).send().await {
+            Ok(response) => {
+                if response.status().is_success() {
+                    let $ranges: $schema = response
+                        .json()
+                        .await
+                        .map_err(|e| crate::AppError::cloud(format!(concat!("Failed to parse ", $label, " IP ranges JSON: {}"), e)))?;
+
+                    let networks = $decode;
+
+                    tracing::info!(
+                        event = "trusted_proxies.cloud_metadata",
+                        component = "trusted_proxies",
+                        subsystem = concat!($provider, "_metadata"),
+                        provider = $provider,
+                        operation = "public_ip_ranges",
+                        source = "api",
+                        result = "loaded",
+                        range_count = networks.len(),
+                        "trusted proxy cloud metadata loaded"
+                    );
+                    Ok(networks)
+                } else {
+                    tracing::debug!(
+                        event = "trusted_proxies.cloud_metadata",
+                        component = "trusted_proxies",
+                        subsystem = concat!($provider, "_metadata"),
+                        provider = $provider,
+                        operation = "public_ip_ranges",
+                        source = %$url,
+                        result = "http_error",
+                        status = %response.status(),
+                        "trusted proxy cloud metadata request failed"
+                    );
+                    $http_error
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    event = "trusted_proxies.cloud_metadata",
+                    component = "trusted_proxies",
+                    subsystem = concat!($provider, "_metadata"),
+                    provider = $provider,
+                    operation = "public_ip_ranges",
+                    source = %$url,
+                    result = "request_failed",
+                    error = %e,
+                    "trusted proxy cloud metadata request failed"
+                );
+                $request_error
+            }
+        }
+    }};
+}
+
 // Each provider owns the exact ranges, their order and its error label.
 macro_rules! parse_default_ranges {
     ($ranges:expr, provider = $provider:literal, operation = $operation:literal, label = $label:literal) => {{

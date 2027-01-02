@@ -15,16 +15,18 @@ use super::{
     session_bounded_caller_escapes_through_update, set_service_account_duration_condition,
     update_service_account_parent_within_scope,
 };
+use crate::admin::handlers::mutation_v5::{DeleteQuery, UpdateQuery, present_request_id};
 use crate::admin::handlers::{
     admin_v5::{
         can_write_local_settings, etag_mismatch, json_headers, read_json_body_with_validated_query, read_limited_json_body,
         valid_etag,
     },
-    bucket_settings_v5::{authenticate_settings_request, present_request_id},
+    bucket_settings_v5::authenticate_settings_request,
     groups_v5::{batch, standalone_write},
     iam_directory_v5::{DirectoryRequest, confirm_iam_change, service_action_id},
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::parse_query,
+    request_error::{invalid, unavailable},
     service_accounts_v5::{Summary, service_etag},
 };
 use crate::admin::runtime_sources::AppContext;
@@ -53,12 +55,6 @@ pub(in crate::admin::handlers) enum ServiceAccountWriteV5Handler {
     Delete,
 }
 
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 fn denied() -> S3Error {
     s3_error!(AccessDenied)
 }
@@ -86,22 +82,6 @@ const MAX_BYTES: usize = 64 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateQuery {
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateQuery {
-    update_mask: String,
-    #[serde(default, deserialize_with = "present_request_id")]
-    request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DeleteQuery {
-    etag: String,
     #[serde(default, deserialize_with = "present_request_id")]
     request_id: Option<String>,
 }

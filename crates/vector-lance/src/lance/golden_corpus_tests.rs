@@ -370,6 +370,7 @@ impl GoldenCorpusFixture {
         )
         .expect("create manifest adapter");
         let mut entry = TableEntry {
+            purge: None,
             vector_head_binding: None,
             vector_index_definition: Some(VectorIndexDefinitionV1 {
                 version: 1,
