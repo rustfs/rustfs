@@ -71,7 +71,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_object_limited(self.catalog_bucket(), key, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                 .await?
                 .ok_or_else(|| maintenance_error("missing Vector history receipt"))?;
-            let log: CommitLogEntry = serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+            let log: CommitLogEntry = decode_source(&object)?;
             object::validate_commit_log_entry_object(&self.paths, key, &entry.table_bucket, &entry.table_id, &log)?;
             Ok((log, object.mod_time))
         })

@@ -65,9 +65,6 @@ pub fn is_vector_bucket_delete_draining_conflict(error: &TableCatalogStoreError)
                 | "resource has no retirement publication"
         )
 }
-fn decode_source<T: serde::de::DeserializeOwned>(object: &TableCatalogObject) -> TableCatalogStoreResult<T> {
-    serde_json::from_slice(&object.data).map_err(|error| maintenance_error(&error.to_string()))
-}
 fn exact_source(key: &str, object: &TableCatalogObject) -> TableCatalogStoreResult<Ref> {
     let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(key.into())?, object)?;
     if reference.etag().is_none_or(str::is_empty) || reference.content_length() == 0 {

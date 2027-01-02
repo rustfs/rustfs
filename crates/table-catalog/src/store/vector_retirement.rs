@@ -250,10 +250,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let snapshot_object = self.maintenance_read_ref(&current.observed_object).await?;
             let entry = if current.state == VectorMaintenanceResourceState::Active {
-                serde_json::from_slice::<TableEntry>(&snapshot_object.data).map_err(|e| maintenance_error(&e.to_string()))?
+                decode_source::<TableEntry>(&snapshot_object)?
             } else if current.state == VectorMaintenanceResourceState::Deleted {
-                let intent: VectorIndexDeleteIntent =
-                    serde_json::from_slice(&snapshot_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                let intent: VectorIndexDeleteIntent = decode_source(&snapshot_object)?;
                 self.verify_vector_deleted_history(&intent, None).await?;
                 intent.deleted_entry.clone()
             } else {
@@ -392,11 +391,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             return Err(maintenance_error("retirement evidence requires an immutable deletion source"));
         }
         let copy = self.maintenance_read_ref(&CatalogMetadataRef::try_from(copy_ref)?).await?;
-        let previous: VectorIndexDeleteIntent =
-            serde_json::from_slice(&copy.data).map_err(|error| maintenance_error(&error.to_string()))?;
+        let previous: VectorIndexDeleteIntent = decode_source(&copy)?;
         let object = self.maintenance_read_ref(&current.observed_object).await?;
-        let present: VectorIndexDeleteIntent =
-            serde_json::from_slice(&object.data).map_err(|error| maintenance_error(&error.to_string()))?;
+        let present: VectorIndexDeleteIntent = decode_source(&object)?;
         previous.validate()?;
         present.validate()?;
         // Maintenance publication updates only the outer binding and timestamp of this deletion.
@@ -645,8 +642,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             match current.state {
                 VectorMaintenanceResourceState::Active => {
                     let object = self.maintenance_read_ref(&current.observed_object).await?;
-                    let entry: TableEntry =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let entry: TableEntry = decode_source(&object)?;
                     let expected = VectorCatalogEntry::from_entry(entry)?;
                     let native_lifecycle = lifecycle.lifecycle_guard.clone();
                     active_operation = VectorCatalogOperationGuard {
@@ -719,8 +715,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .await?
                         .ok_or_else(|| TableCatalogStoreError::NotFound("delete intent".into()))?;
                     current.observed_object.verify_read(&object)?;
-                    let intent: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let intent: VectorIndexDeleteIntent = decode_source(&object)?;
                     let VectorIndexDeleteIntent::V2(mut intent) = intent else {
                         return Err(TableCatalogStoreError::Unsupported("MaintenanceEnrollmentRequired".into()));
                     };
@@ -1262,10 +1257,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
             let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
             let entry = if snapshot.state == VectorMaintenanceResourceState::Active {
-                serde_json::from_slice::<TableEntry>(&object.data).map_err(|e| maintenance_error(&e.to_string()))?
+                decode_source::<TableEntry>(&object)?
             } else if snapshot.state == VectorMaintenanceResourceState::Deleted {
-                let intent: VectorIndexDeleteIntent =
-                    serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                let intent: VectorIndexDeleteIntent = decode_source(&object)?;
                 self.verify_vector_deleted_history(&intent, None).await?;
                 intent.deleted_entry.clone()
             } else {
@@ -1468,8 +1462,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .read_object_limited(self.catalog_bucket(), &item.key, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                         .await?
                     {
-                        let log: CommitLogEntry =
-                            serde_json::from_slice(&stored.data).map_err(|err| maintenance_error(&err.to_string()))?;
+                        let log: CommitLogEntry = decode_source(&stored)?;
                         if log.status != CommitLogStatus::Committed {
                             return Ok(true);
                         }
@@ -1600,8 +1593,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         let source_obj = self
                             .maintenance_read_ref(&CatalogMetadataRef::try_from(source.reference())?)
                             .await?;
-                        let source_log: CommitLogEntry =
-                            serde_json::from_slice(&source_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let source_log: CommitLogEntry = decode_source(&source_obj)?;
                         failed_logs.remove(&source_log.commit_id);
                     }
                     if let Some(result_ref) = &job.result_ref {
@@ -1644,8 +1636,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .read_object_unlocked_limited(self.catalog_bucket(), &idem_path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                         .await?
                     {
-                        let idem_log: CommitLogEntry =
-                            serde_json::from_slice(&idem_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let idem_log: CommitLogEntry = decode_source(&idem_obj)?;
                         if idem_log.commit_id == log.commit_id && idem_log.status == CommitLogStatus::Failed {
                             self.backend
                                 .delete_object_unlocked_fenced(
@@ -1666,8 +1657,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .read_object_unlocked_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                     .await?
                 {
-                    let current_log: CommitLogEntry =
-                        serde_json::from_slice(&current_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let current_log: CommitLogEntry = decode_source(&current_obj)?;
                     if current_log == log && current_log.status == CommitLogStatus::Failed {
                         self.backend
                             .delete_object_unlocked_fenced(self.catalog_bucket(), &path, lock.write_commit_guards(), &fence)
@@ -1915,12 +1905,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?;
             let object = self.maintenance_read_ref(&resource.observed_object).await?;
             let entry = match resource.state {
-                VectorMaintenanceResourceState::Active => {
-                    serde_json::from_slice::<TableEntry>(&object.data).map_err(|e| maintenance_error(&e.to_string()))?
-                }
+                VectorMaintenanceResourceState::Active => decode_source::<TableEntry>(&object)?,
                 VectorMaintenanceResourceState::Deleted => {
-                    let intent: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let intent: VectorIndexDeleteIntent = decode_source(&object)?;
                     self.verify_vector_deleted_history(&intent, None).await?;
                     intent.deleted_entry.clone()
                 }
@@ -2021,8 +2008,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             .as_ref()
                             .ok_or_else(|| maintenance_error("resolved recovery stage lacks log copy"))?;
                         let copied = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
-                        let copied_log: CommitLogEntry =
-                            serde_json::from_slice(&copied.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let copied_log: CommitLogEntry = decode_source(&copied)?;
                         if &copied_log != *log {
                             return Err(error::conflict("recovery log copy changed"));
                         }
@@ -2201,12 +2187,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
             let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
             let entry = match snapshot.state {
-                VectorMaintenanceResourceState::Active => {
-                    serde_json::from_slice::<TableEntry>(&object.data).map_err(|e| maintenance_error(&e.to_string()))?
-                }
+                VectorMaintenanceResourceState::Active => decode_source::<TableEntry>(&object)?,
                 VectorMaintenanceResourceState::Deleted => {
-                    let intent: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let intent: VectorIndexDeleteIntent = decode_source(&object)?;
                     self.verify_vector_deleted_history(&intent, None).await?;
                     intent.deleted_entry.clone()
                 }
@@ -2270,12 +2253,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut resolved = false;
             match source.kind {
                 VectorMaintenanceSourceKind::CreateIntent => {
-                    let original: VectorIndexCreateIntentV1 =
-                        serde_json::from_slice(&source_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let original: VectorIndexCreateIntentV1 = decode_source(&source_object)?;
                     for reference in &result.output_refs {
                         let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
-                        let current: VectorIndexCreateIntentV1 =
-                            serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let current: VectorIndexCreateIntentV1 = decode_source(&object)?;
                         current.validate()?;
                         if current.create_id == original.create_id
                             && current.request_sha256 == original.request_sha256
@@ -2294,12 +2275,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     }
                 }
                 VectorMaintenanceSourceKind::DeleteIntent => {
-                    let original: VectorIndexDeleteIntent =
-                        serde_json::from_slice(&source_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let original: VectorIndexDeleteIntent = decode_source(&source_object)?;
                     for reference in &result.output_refs {
                         let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
-                        let current: VectorIndexDeleteIntent =
-                            serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let current: VectorIndexDeleteIntent = decode_source(&object)?;
                         if current.delete_id == original.delete_id
                             && current.request_sha256 == original.request_sha256
                             && matches!(
@@ -2345,8 +2324,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     resolved = result.retirement_refs.iter().any(|reference| reference.object_key == path);
                 }
                 VectorMaintenanceSourceKind::CommitLog => {
-                    let original: CommitLogEntry =
-                        serde_json::from_slice(&source_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let original: CommitLogEntry = decode_source(&source_object)?;
                     let snapshot = self
                         .maintenance_resource_under_protection(
                             &guard.lease().resource,
@@ -2355,8 +2333,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         )
                         .await?;
                     let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
-                    let entry: TableEntry =
-                        serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let entry: TableEntry = decode_source(&object)?;
                     let logs = self
                         .read_table_commit_logs(&entry)
                         .await?
@@ -2366,8 +2343,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     let history = TableCommitHistoryIndex::new(&entry, logs.iter());
                     for reference in &result.commit_refs {
                         let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
-                        let log: CommitLogEntry =
-                            serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                        let log: CommitLogEntry = decode_source(&object)?;
                         self.paths.validate_commit_entry(
                             &log,
                             guard.lease().resource.storage_bucket_id(),
@@ -2546,8 +2522,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let resource = guard.lease().resource();
             let path = match source.kind {
                 VectorMaintenanceSourceKind::CreateIntent => {
-                    let intent: VectorIndexCreateIntentV1 =
-                        serde_json::from_slice(&source_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let intent: VectorIndexCreateIntentV1 = decode_source(&source_object)?;
                     self.paths.vector_create_intent_path(
                         resource.storage_bucket_id(),
                         &Namespace::parse(&intent.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
@@ -2566,8 +2541,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     retirement_progress_path(&self.paths, resource, auth.retirement_id)?
                 }
                 VectorMaintenanceSourceKind::CommitLog => {
-                    let log: CommitLogEntry =
-                        serde_json::from_slice(&source_object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    let log: CommitLogEntry = decode_source(&source_object)?;
                     self.paths
                         .commit_log_entry_path(resource.storage_bucket_id(), resource.table_id().as_str(), &log.commit_id)
                 }
@@ -3313,8 +3287,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let original = self
                 .maintenance_read_ref(&CatalogMetadataRef::try_from(&source.reference)?)
                 .await?;
-            let original: CommitLogEntry =
-                serde_json::from_slice(&original.data).map_err(|e| maintenance_error(&e.to_string()))?;
+            let original: CommitLogEntry = decode_source(&original)?;
             let resource = dispatch.lease().resource();
             self.paths
                 .validate_commit_entry(&original, resource.storage_bucket_id(), resource.table_id().as_str())?;
@@ -3326,7 +3299,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                 .await?
                 .ok_or_else(|| TableCatalogStoreError::NotFound("exact recovery commit log".into()))?;
-            let current: CommitLogEntry = serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+            let current: CommitLogEntry = decode_source(&object)?;
             self.paths
                 .validate_commit_entry(&current, resource.storage_bucket_id(), resource.table_id().as_str())?;
             if !commit_logs_share_recovery_payload(&current, &original) {
@@ -3443,8 +3416,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .read_object_limited(store.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound("finalized recovery log".into()))?;
-                let saved: CommitLogEntry =
-                    serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                let saved: CommitLogEntry = decode_source(&object)?;
                 if saved != log {
                     return Err(error::conflict("finalized recovery log changed"));
                 }
