@@ -18,16 +18,16 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -211,6 +211,7 @@ pub enum NetworkPerformanceError {
 }
 
 artifact::impl_export_errors!(NetworkPerformanceError);
+super::capture::impl_capture_error!(NetworkPerformanceError, timestamp_format: InvalidRequest);
 
 /// Return the current native capability state without generating test traffic.
 pub fn measure_network<'a>(
@@ -496,28 +497,6 @@ fn valid_peer_aliases(aliases: &[String]) -> bool {
         .iter()
         .enumerate()
         .all(|(index, alias)| alias == &format!("peer-{}", index + 1))
-}
-
-fn timestamp(unix: i64) -> Result<String, NetworkPerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, NetworkPerformanceError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| NetworkPerformanceError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| NetworkPerformanceError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), NetworkPerformanceError> {
-    if cancel.is_cancelled() {
-        Err(NetworkPerformanceError::Cancelled)
-    } else {
-        Ok(())
-    }
 }
 
 fn elapsed_millis(duration: Duration) -> u64 {

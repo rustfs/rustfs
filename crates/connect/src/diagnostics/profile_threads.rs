@@ -28,11 +28,12 @@ use std::io::{ErrorKind, Read as _};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::capture::{check_cancel, unix_now};
 #[cfg(target_os = "linux")]
 use super::profile_cpu::{CollectorLease, ProfileData, ThreadProfileData, ThreadState, ThreadStateCount};
 use super::profile_cpu::{
     ProfileCaptureRequest, ProfileError, ProfileReasonCode, ProfileResult, ProfileTool, SignedProfileExport, ThreadProfileScope,
-    check_cancel, encode_signed_profile_export, unix_now,
+    encode_signed_profile_export,
 };
 use crate::DeviceIdentity;
 

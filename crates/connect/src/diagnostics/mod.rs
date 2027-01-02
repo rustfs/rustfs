@@ -60,6 +60,7 @@ macro_rules! define_diagnostic_codes {
 }
 
 mod artifact;
+mod capture;
 mod credential;
 mod health;
 mod inspect;

@@ -25,16 +25,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -238,6 +238,7 @@ pub enum DrivePerformanceError {
 }
 
 artifact::impl_export_errors!(DrivePerformanceError);
+super::capture::impl_capture_error!(DrivePerformanceError, timestamp_format: InvalidRequest);
 
 pub fn measure_drive<'a>(
     request: &'a DrivePerformanceRequest,
@@ -729,28 +730,6 @@ pub fn classify_io(error: &std::io::Error) -> DriveTargetReasonCode {
         }
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => DriveTargetReasonCode::SourceUnavailable,
         _ => DriveTargetReasonCode::IoFailure,
-    }
-}
-
-fn timestamp(unix: i64) -> Result<String, DrivePerformanceError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, DrivePerformanceError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| DrivePerformanceError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| DrivePerformanceError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), DrivePerformanceError> {
-    if cancel.is_cancelled() {
-        Err(DrivePerformanceError::Cancelled)
-    } else {
-        Ok(())
     }
 }
 

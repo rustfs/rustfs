@@ -20,7 +20,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rustfs_common::trace_bus::{
     TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, subscribe_telemetry_trace_events,
@@ -28,11 +28,11 @@ use rustfs_common::trace_bus::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{self, hex_lower};
+use super::capture::{check_cancel, timestamp, unix_now};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -444,6 +444,7 @@ pub enum TelemetryArtifactError {
 }
 
 artifact::impl_export_errors!(TelemetryArtifactError);
+super::capture::impl_capture_error!(TelemetryArtifactError, timestamp_format: InvalidRequest);
 
 /// Capture classified spans until the bounded window ends.
 ///
@@ -755,28 +756,6 @@ impl TelemetryArtifactRequest {
         {
             return Err(TelemetryArtifactError::InvalidRequest);
         }
-        Ok(())
-    }
-}
-
-fn timestamp(unix: i64) -> Result<String, TelemetryArtifactError> {
-    OffsetDateTime::from_unix_timestamp(unix)
-        .map_err(|_| TelemetryArtifactError::InvalidRequest)?
-        .format(&Rfc3339)
-        .map_err(|_| TelemetryArtifactError::InvalidRequest)
-}
-
-fn unix_now() -> Result<i64, TelemetryArtifactError> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| TelemetryArtifactError::InvalidRequest)?;
-    i64::try_from(duration.as_secs()).map_err(|_| TelemetryArtifactError::InvalidRequest)
-}
-
-fn check_cancel(cancel: &CancellationToken) -> Result<(), TelemetryArtifactError> {
-    if cancel.is_cancelled() {
-        Err(TelemetryArtifactError::Cancelled)
-    } else {
         Ok(())
     }
 }
