@@ -1266,748 +1266,493 @@ pub(super) fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     compute_local_methods(disabled)
 }
 
-fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
-    let methods = [
-        "GetApiCapabilities",
-        "GetOperation",
-        "CancelOperation",
-        "ListOperations",
-        "ListOperationResults",
-        "CreateIamImport",
-        "CreateUpload",
-        "GetUpload",
-        "DeleteUpload",
-        "WriteUpload",
-        "CreateIamExport",
-        "GetArtifact",
-        "DownloadArtifact",
-        "GetBucketQuota",
-        "UpdateBucketQuota",
-        "ClearBucketQuota",
-        "GetAccount",
-        "GetAccountUsage",
-        "GetAccountAdminStatus",
-        "GetAccountMfa",
-        "ChangeAccountPassword",
-        "EnrollAccountMfa",
-        "ActivateAccountMfa",
-        "DisableAccountMfa",
-        "RegenerateMfaRecoveryCodes",
-        "BeginMfaChallenge",
-        "CheckAccountPermissions",
-        "ListUsers",
-        "GetUser",
-        "CreateUser",
-        "SetUserAccess",
-        "ResetUserSecret",
-        "ResetUserMfa",
-        "EnableUser",
-        "DisableUser",
-        "DeleteUser",
-        "GetUserMfa",
-        "ListServiceAccounts",
-        "GetServiceAccount",
-        "CreateServiceAccount",
-        "IssueServiceAccount",
-        "UpdateServiceAccount",
-        "RotateServiceAccountSecret",
-        "DeleteServiceAccount",
-        "ListAccessKeys",
-        "GetAccessKey",
-        "SearchAccessKeys",
-        "RevokeAccessKeySessions",
-        "GetTemporaryAccount",
-        "GetOidcRuntime",
-        "ListIdentityProviders",
-        "GetIdentityProvider",
-        "CreateIdentityProvider",
-        "UpdateIdentityProvider",
-        "DeleteIdentityProvider",
-        "ValidateIdentityProvider",
-        "RevokeIdentityProviderTokens",
-        "ListGroups",
-        "CreateGroup",
-        "DeleteGroup",
-        "BatchReplacePolicyBindings",
-        "BatchDeleteUsers",
-        "BatchDeleteServiceAccounts",
-        "BatchModifyGroupMembers",
-        "AddGroupMembers",
-        "RemoveGroupMembers",
-        "EnableGroup",
-        "DisableGroup",
-        "GetGroup",
-        "ListPolicies",
-        "GetPolicy",
-        "CreatePolicy",
-        "UpdatePolicy",
-        "DeletePolicy",
-        "SearchPolicyBindings",
-        "AttachPolicies",
-        "DetachPolicies",
-        "ReplacePolicyBindings",
-        "GetConfiguration",
-        "UpdateConfiguration",
-        "GetConfigurationDirectives",
-        "UpdateConfigurationDirectives",
-        "RestoreConfigRevision",
-        "PurgeConfigRevisions",
-        "GetConfigSection",
-        "UpdateConfigSection",
-        "ResetConfigSection",
-        "GetConfigSchema",
-        "ListConfigRevisions",
-        "GetStorageUnits",
-        "UpdateStorageUnits",
-        "GetServerLicense",
-        "ImportServerLicense",
-        "GetModuleSwitches",
-        "UpdateModuleSwitches",
-        "ListExtensions",
-        "ListExtensionInstances",
-        "ListPlugins",
-        "ListPluginInstances",
-        "GetPluginInstance",
-        "CreatePluginInstance",
-        "UpdatePluginInstance",
-        "DeletePluginInstance",
-        "ListAuditTargets",
-        "ListNotificationTargets",
-        "CreateAuditTarget",
-        "UpdateAuditTarget",
-        "DeleteAuditTarget",
-        "CreateNotificationTarget",
-        "UpdateNotificationTarget",
-        "DeleteNotificationTarget",
-        "ListTargetSubscriptions",
-        "GetKvOverview",
-        "VerifyKvEntryRead",
-        "GetBucketQuotaStats",
-        "GetRuntimeCapabilities",
-        "GetReleaseInfo",
-        "GetCluster",
-        "ListPools",
-        "GetPool",
-        "GetPoolMaintenance",
-        "ListDecommissions",
-        "CheckPoolConfig",
-        "EnterPoolMaintenance",
-        "ExitPoolMaintenance",
-        "PreflightPoolReload",
-        "ReloadPools",
-        "RestartNode",
-        "StopNode",
-        "FreezeNode",
-        "UnfreezeNode",
-        "FlushObjectDataCache",
-        "ResetScannerCycle",
-        "ResetScannerUsage",
-        "CreateDecommission",
-        "CancelDecommission",
-        "ClearDecommission",
-        "StartRebalance",
-        "CreateSpeedTest",
-        "CreateDiagnosticReport",
-        "CreateHealJob",
-        "GetHealJob",
-        "CancelHealJob",
-        "ListHealResponsibilities",
-        "ListNodeHealResponsibilities",
-        "GetNodeHealResponsibility",
-        "RefreshHealResponsibility",
-        "RecheckHealResponsibility",
-        "AcceptHealUnverifiedRisk",
-        "RefreshNodeHealResponsibility",
-        "RecheckNodeHealResponsibility",
-        "AcceptNodeHealUnverifiedRisk",
-        "GetTopLocks",
-        "ListLocks",
-        "ForceUnlock",
-        "ListDeleteResidues",
-        "GetDeleteResidue",
-        "DiscardDeleteResidue",
-        "InspectDeleteResidue",
-        "ListLogEntries",
-        "ListTraceEntries",
-        "ListMetricSamples",
-        "GetRebalance",
-        "GetKms",
-        "ConfigureKms",
-        "ReconfigureKms",
-        "StartKms",
-        "StopKms",
-        "ReloadKms",
-        "ClearKmsCache",
-        "GetKmsStatus",
-        "GetKmsConfig",
-        "UpdateKmsConfig",
-        "ListKmsKeys",
-        "GetKmsKey",
-        "CreateKmsKey",
-        "UpdateKmsKey",
-        "AddKmsKeyTags",
-        "RemoveKmsKeyTags",
-        "EnableKmsKey",
-        "DisableKmsKey",
-        "ScheduleKmsKeyDeletion",
-        "CancelKmsKeyDeletion",
-        "RotateKmsKey",
-        "DestroyKmsKey",
-        "GenerateDataKey",
-        "GetKmsLocalBackupStatus",
-        "CreateKmsLocalBackup",
-        "ValidateKmsLocalRestore",
-        "CreateKmsLocalRestore",
-        "AbortKmsLocalRestore",
-        "CreateKmsBackup",
-        "ValidateKmsRestore",
-        "CreateKmsRestore",
-        "AbortKmsRestore",
-        "GetKmsBackupStatus",
-        "CreatePluginDelegation",
-        "GetPluginDelegation",
-        "RevokePluginDelegation",
-        "IssuePluginAttempt",
-        "CreatePluginRun",
-        "GetPluginRun",
-        "ListPluginRuns",
-        "ListPluginRunEvents",
-        "CancelPluginRun",
-        "ReplayPluginRun",
-        "GetGatewayKeyInventory",
-        "CreateInspectionArchive",
-        "GetTlsCertificate",
-        "PublishTlsCertificate",
-        "GetKmsRekeyStatus",
-        "RekeyKms",
-        "GetStorage",
-        "GetClusterSnapshot",
-        "GetDataUsage",
-        "GetHealthReport",
-        "GetBackgroundHeal",
-        "GetHealSummary",
-        "GetReplacementRecovery",
-        "GetObjectDataCache",
-        "GetProfilingStatus",
-        "CreateProfile",
-        "StopProfile",
-        "GetTlsDiagnostics",
-        "GetScanner",
-        "GetScannerProgress",
-        "GetScannerConfig",
-        "UpdateScannerConfig",
-        "GetExpiryStatus",
-        "GetUsageRecoveryIntent",
-        "GetSiteReplication",
-        "GetSiteReplicationStatus",
-        "GetSiteResync",
-        "ListBucketEngines",
-        "GetBucketEngine",
-        "ListBucketSummaries",
-        "ProvisionBucket",
-        "ResumeBucketProvisioning",
-        "DeleteBucket",
-        "ListObjectEntries",
-        "GetBucketSettings",
-        "UpdateBucketSettings",
-        "ClearBucketSetting",
-        "GetBucketNotifications",
-        "GetBucketReplication",
-        "GetBucketMigration",
-        "GetBucketMigrationStatus",
-        "GetBucketBackfill",
-        "CancelBucketBackfill",
-        "ListReplicationTargets",
-        "DeleteReplicationTarget",
-        "RemoveBucketReplicationRule",
-        "SaveBucketReplicationRule",
-        "SaveBucketNotificationRule",
-        "RemoveBucketNotificationRule",
-        "GetBucketLifecycle",
-        "SaveBucketLifecycleRule",
-        "RemoveBucketLifecycleRule",
-        "ListTiers",
-        "GetTierDeletionCheck",
-        "SearchObjectVersions",
-        "InspectObject",
-        "ModifyObjectTags",
-        "CreateObjectZipDownload",
-        "CreateObjectDeletion",
-        "CreateObjectTransfer",
-        "UpdateBucketMigration",
-        "ResetBucketMigration",
-        "StartBucketBackfill",
-        "GetBucketDurability",
-        "UpdateBucketDurability",
-        "ResetBucketDurability",
-        "GetBucketEtagConfig",
-        "UpdateBucketEtagConfig",
-        "ResetBucketEtagConfig",
-        "GetHourlyLifecycle",
-        "UpdateHourlyLifecycle",
-        "GetBucketUsage",
-        "GetIntegrityReadiness",
-        "GetBucketIntegrityInventory",
-        "GetIntegrityJob",
-        "GetSiteAdminEndpoint",
-        "RegisterSiteAdminEndpoint",
-        "GetSiteReplicationMetadata",
-        "GetSiteRepairStatus",
-        "GetSiteRemovalCapabilities",
-        "CheckBucketQuota",
-        "MigrateQuotaProtocol",
-        "CreateIntegrityJob",
-        "CreateIntegrityJobFromManifest",
-        "PauseIntegrityJob",
-        "ResumeIntegrityJob",
-        "CancelIntegrityJob",
-        "GetTierStats",
-        "VerifyTier",
-        "GetLatestTierMutation",
-        "GetTierMutation",
-        "ListBatchJobs",
-        "GetBatchJob",
-        "GetBatchJobStatus",
-        "CreateBatchJob",
-        "CancelBatchJob",
-        "GetTransitionJob",
-        "GetTransitionTransaction",
-        "GetTransitionState",
-        "ListRecoveryRecords",
-        "GetRecoveryRecord",
-        "GetReplicationMetrics",
-        "ListReplicationFailures",
-        "GetLegacyReplicaMetadata",
-        "TestSiteNetwork",
-        "RecoverOrphanedBucket",
-        "CreateBucketMetadataExport",
-        "CreateBucketMetadataImport",
-        "CreateReplicationDiff",
-        "RepairReplicaMetadata",
-        "RepairReplicaTags",
-        "RepairLegacyReplicaMetadata",
-        "CreateSiteResync",
-        "CancelSiteResync",
-        "UpdateSiteReplication",
-        "EditSiteReplicationState",
-        "CreateReplicationTarget",
-        "UpdateReplicationTarget",
-        "RotateSiteServiceAccount",
-        "UpdateReplicationSite",
-        "CreateTier",
-        "UpdateTier",
-        "DeleteTier",
-        "ClearTiers",
-        "RetryTierCleanup",
-        "CancelTierMutation",
-        "ExportRecoveryRecord",
-        "CreateTransitionJob",
-        "CancelTransitionJob",
-        "ReconcileTransitionTransaction",
-        "ReconcileTransitionState",
-        "AbandonRemoteCleanup",
-        "RetryTransitionRecovery",
-        "AddReplicationSites",
-        "RemoveReplicationSites",
-        "RepairSiteReplication",
-        "CheckVectorKeys",
-        "QueryVectorsByKey",
+#[derive(Clone, Copy)]
+enum MethodScope {
+    LocalOnly,
+    Cluster,
+    ClusterRequires(&'static [&'static str]),
+}
+
+/// Local discovery considers every row. Peer negotiation also checks the cluster requirements.
+/// Check dependencies directly against the explicit disabled list in a single pass.
+fn enabled_methods(disabled: &[String], include: impl Fn(MethodScope) -> bool) -> Vec<&'static str> {
+    use MethodScope::{Cluster, ClusterRequires, LocalOnly};
+
+    const METHODS: &[(&str, MethodScope, &[&str])] = &[
+        ("GetApiCapabilities", Cluster, &[]),
+        ("GetOperation", Cluster, &[]),
+        ("CancelOperation", Cluster, &[]),
+        ("ListOperations", Cluster, &[]),
+        ("ListOperationResults", Cluster, &[]),
+        (
+            "CreateIamImport",
+            LocalOnly,
+            &[
+                "GetOperation",
+                "CreateUpload",
+                "WriteUpload",
+                "GetUpload",
+                "ListOperationResults",
+                "ListOperations",
+            ],
+        ),
+        ("CreateUpload", LocalOnly, &[]),
+        ("GetUpload", LocalOnly, &[]),
+        ("DeleteUpload", LocalOnly, &[]),
+        ("WriteUpload", LocalOnly, &[]),
+        ("CreateIamExport", LocalOnly, &["GetOperation"]),
+        ("GetArtifact", Cluster, &[]),
+        ("DownloadArtifact", Cluster, &[]),
+        ("GetBucketQuota", Cluster, &[]),
+        ("UpdateBucketQuota", Cluster, &[]),
+        ("ClearBucketQuota", Cluster, &[]),
+        ("GetAccount", Cluster, &[]),
+        ("GetAccountUsage", LocalOnly, &[]),
+        ("GetAccountAdminStatus", Cluster, &[]),
+        ("GetAccountMfa", LocalOnly, &[]),
+        ("ChangeAccountPassword", LocalOnly, &[]),
+        ("EnrollAccountMfa", LocalOnly, &[]),
+        ("ActivateAccountMfa", LocalOnly, &[]),
+        ("DisableAccountMfa", LocalOnly, &[]),
+        ("RegenerateMfaRecoveryCodes", LocalOnly, &[]),
+        ("BeginMfaChallenge", Cluster, &[]),
+        ("CheckAccountPermissions", Cluster, &[]),
+        ("ListUsers", Cluster, &[]),
+        ("GetUser", Cluster, &[]),
+        ("CreateUser", ClusterRequires(&["GetUser"]), &[]),
+        ("SetUserAccess", ClusterRequires(&["GetGroup", "GetPolicy"]), &["GetUser"]),
+        ("ResetUserSecret", ClusterRequires(&["GetUser"]), &[]),
+        ("ResetUserMfa", LocalOnly, &["GetUserMfa"]),
+        ("EnableUser", ClusterRequires(&["GetUser"]), &[]),
+        ("DisableUser", ClusterRequires(&["GetUser"]), &[]),
+        ("DeleteUser", ClusterRequires(&["GetUser"]), &[]),
+        ("GetUserMfa", LocalOnly, &[]),
+        ("ListServiceAccounts", Cluster, &[]),
+        ("GetServiceAccount", LocalOnly, &[]),
+        ("CreateServiceAccount", LocalOnly, &[]),
+        ("IssueServiceAccount", LocalOnly, &[]),
+        ("UpdateServiceAccount", LocalOnly, &["GetServiceAccount"]),
+        ("RotateServiceAccountSecret", LocalOnly, &["GetServiceAccount"]),
+        ("DeleteServiceAccount", LocalOnly, &["GetServiceAccount"]),
+        ("ListAccessKeys", Cluster, &[]),
+        ("GetAccessKey", Cluster, &[]),
+        ("SearchAccessKeys", Cluster, &[]),
+        ("RevokeAccessKeySessions", Cluster, &[]),
+        ("GetTemporaryAccount", LocalOnly, &[]),
+        ("GetOidcRuntime", LocalOnly, &[]),
+        ("ListIdentityProviders", LocalOnly, &[]),
+        ("GetIdentityProvider", LocalOnly, &[]),
+        ("CreateIdentityProvider", LocalOnly, &[]),
+        ("UpdateIdentityProvider", LocalOnly, &["GetIdentityProvider"]),
+        ("DeleteIdentityProvider", LocalOnly, &["GetIdentityProvider"]),
+        ("ValidateIdentityProvider", LocalOnly, &[]),
+        ("RevokeIdentityProviderTokens", LocalOnly, &["GetIdentityProvider"]),
+        ("ListGroups", LocalOnly, &[]),
+        ("CreateGroup", LocalOnly, &[]),
+        ("DeleteGroup", LocalOnly, &[]),
+        (
+            "BatchReplacePolicyBindings",
+            LocalOnly,
+            &[
+                "GetOperation",
+                "ListOperationResults",
+                "CancelOperation",
+                "SearchPolicyBindings",
+                "ListOperations",
+            ],
+        ),
+        (
+            "BatchDeleteUsers",
+            LocalOnly,
+            &[
+                "GetOperation",
+                "ListOperationResults",
+                "CancelOperation",
+                "ListUsers",
+                "ListOperations",
+            ],
+        ),
+        (
+            "BatchDeleteServiceAccounts",
+            LocalOnly,
+            &[
+                "GetOperation",
+                "ListOperationResults",
+                "CancelOperation",
+                "ListServiceAccounts",
+                "ListOperations",
+            ],
+        ),
+        ("BatchModifyGroupMembers", LocalOnly, &["GetOperation"]),
+        ("AddGroupMembers", LocalOnly, &[]),
+        ("RemoveGroupMembers", LocalOnly, &[]),
+        ("EnableGroup", LocalOnly, &[]),
+        ("DisableGroup", LocalOnly, &[]),
+        ("GetGroup", Cluster, &[]),
+        ("ListPolicies", Cluster, &[]),
+        ("GetPolicy", Cluster, &[]),
+        ("CreatePolicy", ClusterRequires(&["GetPolicy"]), &[]),
+        ("UpdatePolicy", ClusterRequires(&["GetPolicy"]), &[]),
+        ("DeletePolicy", ClusterRequires(&["GetPolicy"]), &[]),
+        ("SearchPolicyBindings", Cluster, &[]),
+        ("AttachPolicies", ClusterRequires(&["GetUser", "GetPolicy", "SearchPolicyBindings"]), &[]),
+        ("DetachPolicies", ClusterRequires(&["GetUser", "GetPolicy", "SearchPolicyBindings"]), &[]),
+        (
+            "ReplacePolicyBindings",
+            ClusterRequires(&["GetUser", "GetPolicy", "SearchPolicyBindings"]),
+            &[],
+        ),
+        ("GetConfiguration", LocalOnly, &[]),
+        ("UpdateConfiguration", LocalOnly, &[]),
+        ("GetConfigurationDirectives", Cluster, &[]),
+        ("UpdateConfigurationDirectives", LocalOnly, &["GetConfigurationDirectives"]),
+        ("RestoreConfigRevision", LocalOnly, &[]),
+        ("PurgeConfigRevisions", LocalOnly, &[]),
+        ("GetConfigSection", Cluster, &[]),
+        ("UpdateConfigSection", LocalOnly, &["GetConfigSection", "GetConfigSchema"]),
+        ("ResetConfigSection", LocalOnly, &["GetConfigSection", "GetConfigSchema"]),
+        ("GetConfigSchema", Cluster, &[]),
+        ("ListConfigRevisions", Cluster, &[]),
+        ("GetStorageUnits", LocalOnly, &[]),
+        ("UpdateStorageUnits", LocalOnly, &["GetStorageUnits"]),
+        ("GetServerLicense", Cluster, &[]),
+        ("ImportServerLicense", Cluster, &[]),
+        ("GetModuleSwitches", LocalOnly, &[]),
+        ("UpdateModuleSwitches", LocalOnly, &["GetModuleSwitches"]),
+        ("ListExtensions", LocalOnly, &[]),
+        ("ListExtensionInstances", LocalOnly, &[]),
+        ("ListPlugins", LocalOnly, &[]),
+        ("ListPluginInstances", LocalOnly, &[]),
+        ("GetPluginInstance", LocalOnly, &[]),
+        ("CreatePluginInstance", LocalOnly, &[]),
+        ("UpdatePluginInstance", LocalOnly, &["GetPluginInstance"]),
+        ("DeletePluginInstance", LocalOnly, &["GetPluginInstance"]),
+        ("ListAuditTargets", LocalOnly, &[]),
+        ("ListNotificationTargets", Cluster, &[]),
+        ("CreateAuditTarget", LocalOnly, &[]),
+        ("UpdateAuditTarget", LocalOnly, &["ListAuditTargets"]),
+        ("DeleteAuditTarget", LocalOnly, &["ListAuditTargets"]),
+        ("CreateNotificationTarget", LocalOnly, &[]),
+        ("UpdateNotificationTarget", LocalOnly, &["ListNotificationTargets"]),
+        ("DeleteNotificationTarget", LocalOnly, &["ListNotificationTargets"]),
+        ("ListTargetSubscriptions", LocalOnly, &[]),
+        ("GetKvOverview", Cluster, &[]),
+        ("VerifyKvEntryRead", Cluster, &[]),
+        ("GetBucketQuotaStats", LocalOnly, &[]),
+        ("GetRuntimeCapabilities", LocalOnly, &[]),
+        ("GetReleaseInfo", LocalOnly, &[]),
+        ("GetCluster", Cluster, &[]),
+        ("ListPools", Cluster, &[]),
+        ("GetPool", Cluster, &[]),
+        ("GetPoolMaintenance", Cluster, &[]),
+        ("ListDecommissions", Cluster, &[]),
+        ("CheckPoolConfig", Cluster, &[]),
+        (
+            "EnterPoolMaintenance",
+            Cluster,
+            &["ListPools", "GetPoolMaintenance", "ExitPoolMaintenance"],
+        ),
+        ("ExitPoolMaintenance", Cluster, &[]),
+        ("PreflightPoolReload", Cluster, &["ListPools"]),
+        (
+            "ReloadPools",
+            Cluster,
+            &["GetOperation", "PreflightPoolReload", "ListPools", "GetPoolMaintenance"],
+        ),
+        ("RestartNode", Cluster, &["GetCluster"]),
+        ("StopNode", Cluster, &["GetCluster"]),
+        ("FreezeNode", Cluster, &["GetCluster", "UnfreezeNode"]),
+        ("UnfreezeNode", Cluster, &["GetCluster"]),
+        ("FlushObjectDataCache", Cluster, &["GetOperation"]),
+        ("ResetScannerCycle", Cluster, &["GetOperation", "GetScanner"]),
+        ("ResetScannerUsage", Cluster, &["GetOperation", "GetScanner"]),
+        ("CreateDecommission", Cluster, &["ListPools", "ListDecommissions"]),
+        ("CancelDecommission", Cluster, &["ListPools", "ListDecommissions"]),
+        ("ClearDecommission", Cluster, &["ListPools", "ListDecommissions"]),
+        ("StartRebalance", Cluster, &["GetOperation", "GetRebalance", "CancelOperation"]),
+        ("CreateSpeedTest", Cluster, &["GetOperation"]),
+        ("CreateDiagnosticReport", Cluster, &["GetOperation", "GetArtifact", "DownloadArtifact"]),
+        ("CreateHealJob", Cluster, &["GetHealJob"]),
+        ("GetHealJob", Cluster, &[]),
+        ("CancelHealJob", Cluster, &[]),
+        ("ListHealResponsibilities", Cluster, &[]),
+        ("ListNodeHealResponsibilities", Cluster, &[]),
+        ("GetNodeHealResponsibility", Cluster, &[]),
+        ("RefreshHealResponsibility", Cluster, &["ListHealResponsibilities"]),
+        ("RecheckHealResponsibility", Cluster, &["ListHealResponsibilities"]),
+        ("AcceptHealUnverifiedRisk", Cluster, &["ListHealResponsibilities"]),
+        ("RefreshNodeHealResponsibility", Cluster, &["GetNodeHealResponsibility"]),
+        ("RecheckNodeHealResponsibility", Cluster, &["GetNodeHealResponsibility"]),
+        ("AcceptNodeHealUnverifiedRisk", Cluster, &["GetNodeHealResponsibility"]),
+        ("GetTopLocks", Cluster, &[]),
+        ("ListLocks", LocalOnly, &[]),
+        ("ForceUnlock", LocalOnly, &["ListLocks"]),
+        ("ListDeleteResidues", Cluster, &[]),
+        ("GetDeleteResidue", Cluster, &[]),
+        ("DiscardDeleteResidue", Cluster, &[]),
+        ("InspectDeleteResidue", Cluster, &[]),
+        ("ListLogEntries", Cluster, &[]),
+        ("ListTraceEntries", Cluster, &[]),
+        ("ListMetricSamples", Cluster, &[]),
+        ("GetRebalance", Cluster, &[]),
+        ("GetKms", Cluster, &[]),
+        ("ConfigureKms", LocalOnly, &["GetKmsConfig"]),
+        ("ReconfigureKms", LocalOnly, &["GetKmsConfig"]),
+        ("StartKms", LocalOnly, &[]),
+        ("StopKms", LocalOnly, &["GetKms"]),
+        ("ReloadKms", Cluster, &["GetOperation", "GetKms"]),
+        ("ClearKmsCache", LocalOnly, &[]),
+        ("GetKmsStatus", LocalOnly, &[]),
+        ("GetKmsConfig", LocalOnly, &[]),
+        ("UpdateKmsConfig", LocalOnly, &["GetKmsConfig"]),
+        ("ListKmsKeys", LocalOnly, &[]),
+        ("GetKmsKey", LocalOnly, &[]),
+        ("CreateKmsKey", LocalOnly, &[]),
+        ("UpdateKmsKey", LocalOnly, &[]),
+        ("AddKmsKeyTags", LocalOnly, &[]),
+        ("RemoveKmsKeyTags", LocalOnly, &[]),
+        ("EnableKmsKey", LocalOnly, &[]),
+        ("DisableKmsKey", LocalOnly, &[]),
+        ("ScheduleKmsKeyDeletion", LocalOnly, &[]),
+        ("CancelKmsKeyDeletion", LocalOnly, &[]),
+        ("RotateKmsKey", LocalOnly, &["GetOperation"]),
+        ("DestroyKmsKey", LocalOnly, &[]),
+        ("GenerateDataKey", LocalOnly, &[]),
+        ("GetKmsLocalBackupStatus", LocalOnly, &[]),
+        ("CreateKmsLocalBackup", LocalOnly, &[]),
+        ("ValidateKmsLocalRestore", LocalOnly, &[]),
+        ("CreateKmsLocalRestore", LocalOnly, &[]),
+        ("AbortKmsLocalRestore", LocalOnly, &[]),
+        ("CreateKmsBackup", LocalOnly, &[]),
+        ("ValidateKmsRestore", LocalOnly, &[]),
+        ("CreateKmsRestore", LocalOnly, &[]),
+        ("AbortKmsRestore", LocalOnly, &[]),
+        ("GetKmsBackupStatus", LocalOnly, &[]),
+        ("CreatePluginDelegation", LocalOnly, &[]),
+        ("GetPluginDelegation", LocalOnly, &[]),
+        ("RevokePluginDelegation", LocalOnly, &[]),
+        ("IssuePluginAttempt", LocalOnly, &[]),
+        ("CreatePluginRun", LocalOnly, &[]),
+        ("GetPluginRun", LocalOnly, &[]),
+        ("ListPluginRuns", LocalOnly, &[]),
+        ("ListPluginRunEvents", LocalOnly, &[]),
+        ("CancelPluginRun", LocalOnly, &[]),
+        ("ReplayPluginRun", LocalOnly, &[]),
+        ("GetGatewayKeyInventory", LocalOnly, &[]),
+        ("CreateInspectionArchive", LocalOnly, &[]),
+        ("GetTlsCertificate", LocalOnly, &[]),
+        ("PublishTlsCertificate", LocalOnly, &[]),
+        ("GetKmsRekeyStatus", LocalOnly, &[]),
+        ("RekeyKms", LocalOnly, &["GetOperation", "CancelOperation", "GetKmsRekeyStatus"]),
+        ("GetStorage", Cluster, &[]),
+        ("GetClusterSnapshot", LocalOnly, &[]),
+        ("GetDataUsage", LocalOnly, &[]),
+        ("GetHealthReport", LocalOnly, &[]),
+        ("GetBackgroundHeal", Cluster, &[]),
+        ("GetHealSummary", Cluster, &[]),
+        ("GetReplacementRecovery", Cluster, &[]),
+        ("GetObjectDataCache", Cluster, &[]),
+        ("GetProfilingStatus", Cluster, &[]),
+        (
+            "CreateProfile",
+            LocalOnly,
+            &[
+                "GetOperation",
+                "GetArtifact",
+                "DownloadArtifact",
+                "GetProfilingStatus",
+                "StopProfile",
+            ],
+        ),
+        ("StopProfile", LocalOnly, &["GetOperation", "GetArtifact", "DownloadArtifact"]),
+        ("GetTlsDiagnostics", Cluster, &[]),
+        ("GetScanner", Cluster, &[]),
+        ("GetScannerProgress", Cluster, &[]),
+        ("GetScannerConfig", Cluster, &[]),
+        ("UpdateScannerConfig", Cluster, &[]),
+        ("GetExpiryStatus", Cluster, &[]),
+        ("GetUsageRecoveryIntent", Cluster, &[]),
+        ("GetSiteReplication", Cluster, &[]),
+        ("GetSiteReplicationStatus", Cluster, &[]),
+        ("GetSiteResync", Cluster, &[]),
+        ("ListBucketEngines", Cluster, &[]),
+        ("GetBucketEngine", Cluster, &[]),
+        ("ListBucketSummaries", Cluster, &[]),
+        ("ProvisionBucket", Cluster, &["GetOperation", "ResumeBucketProvisioning"]),
+        ("ResumeBucketProvisioning", Cluster, &["GetOperation"]),
+        ("DeleteBucket", Cluster, &[]),
+        ("ListObjectEntries", LocalOnly, &[]),
+        ("GetBucketSettings", Cluster, &[]),
+        ("UpdateBucketSettings", Cluster, &[]),
+        ("ClearBucketSetting", Cluster, &[]),
+        ("GetBucketNotifications", Cluster, &[]),
+        ("GetBucketReplication", Cluster, &[]),
+        ("GetBucketMigration", LocalOnly, &[]),
+        ("GetBucketMigrationStatus", LocalOnly, &[]),
+        ("GetBucketBackfill", LocalOnly, &[]),
+        ("CancelBucketBackfill", LocalOnly, &[]),
+        ("ListReplicationTargets", Cluster, &[]),
+        ("DeleteReplicationTarget", Cluster, &[]),
+        ("RemoveBucketReplicationRule", Cluster, &[]),
+        ("SaveBucketReplicationRule", Cluster, &["GetOperation"]),
+        ("SaveBucketNotificationRule", Cluster, &[]),
+        ("RemoveBucketNotificationRule", Cluster, &[]),
+        ("GetBucketLifecycle", Cluster, &[]),
+        ("SaveBucketLifecycleRule", Cluster, &[]),
+        ("RemoveBucketLifecycleRule", Cluster, &[]),
+        ("ListTiers", Cluster, &[]),
+        ("GetTierDeletionCheck", LocalOnly, &[]),
+        ("SearchObjectVersions", LocalOnly, &[]),
+        ("InspectObject", LocalOnly, &[]),
+        ("ModifyObjectTags", LocalOnly, &[]),
+        ("CreateObjectZipDownload", LocalOnly, &[]),
+        (
+            "CreateObjectDeletion",
+            LocalOnly,
+            &["GetOperation", "ListOperationResults", "CancelOperation"],
+        ),
+        ("CreateObjectTransfer", LocalOnly, &["GetOperation"]),
+        ("UpdateBucketMigration", LocalOnly, &[]),
+        ("ResetBucketMigration", LocalOnly, &[]),
+        ("StartBucketBackfill", LocalOnly, &["GetOperation"]),
+        ("GetBucketDurability", LocalOnly, &[]),
+        ("UpdateBucketDurability", LocalOnly, &[]),
+        ("ResetBucketDurability", LocalOnly, &[]),
+        ("GetBucketEtagConfig", LocalOnly, &[]),
+        ("UpdateBucketEtagConfig", LocalOnly, &[]),
+        ("ResetBucketEtagConfig", LocalOnly, &[]),
+        ("GetHourlyLifecycle", LocalOnly, &[]),
+        ("UpdateHourlyLifecycle", LocalOnly, &[]),
+        ("GetBucketUsage", LocalOnly, &[]),
+        ("GetIntegrityReadiness", LocalOnly, &[]),
+        ("GetBucketIntegrityInventory", LocalOnly, &[]),
+        ("GetIntegrityJob", LocalOnly, &[]),
+        ("GetSiteAdminEndpoint", Cluster, &[]),
+        ("RegisterSiteAdminEndpoint", Cluster, &["GetSiteAdminEndpoint"]),
+        ("GetSiteReplicationMetadata", LocalOnly, &[]),
+        ("GetSiteRepairStatus", LocalOnly, &[]),
+        ("GetSiteRemovalCapabilities", Cluster, &[]),
+        ("CheckBucketQuota", LocalOnly, &[]),
+        ("MigrateQuotaProtocol", LocalOnly, &["GetOperation"]),
+        ("CreateIntegrityJob", LocalOnly, &[]),
+        ("CreateIntegrityJobFromManifest", LocalOnly, &["GetIntegrityJob"]),
+        ("PauseIntegrityJob", LocalOnly, &[]),
+        ("ResumeIntegrityJob", LocalOnly, &[]),
+        ("CancelIntegrityJob", LocalOnly, &[]),
+        ("GetTierStats", LocalOnly, &[]),
+        ("VerifyTier", LocalOnly, &[]),
+        ("GetLatestTierMutation", LocalOnly, &[]),
+        ("GetTierMutation", LocalOnly, &[]),
+        ("ListBatchJobs", LocalOnly, &[]),
+        ("GetBatchJob", LocalOnly, &[]),
+        ("GetBatchJobStatus", LocalOnly, &[]),
+        ("CreateBatchJob", LocalOnly, &["GetBatchJob", "GetBatchJobStatus", "CancelBatchJob"]),
+        ("CancelBatchJob", LocalOnly, &["GetBatchJob"]),
+        ("GetTransitionJob", Cluster, &[]),
+        ("GetTransitionTransaction", LocalOnly, &[]),
+        ("GetTransitionState", LocalOnly, &[]),
+        ("ListRecoveryRecords", LocalOnly, &[]),
+        ("GetRecoveryRecord", LocalOnly, &[]),
+        ("GetReplicationMetrics", LocalOnly, &[]),
+        ("ListReplicationFailures", LocalOnly, &[]),
+        ("GetLegacyReplicaMetadata", LocalOnly, &[]),
+        ("TestSiteNetwork", LocalOnly, &["GetOperation"]),
+        ("RecoverOrphanedBucket", LocalOnly, &[]),
+        ("CreateBucketMetadataExport", LocalOnly, &["GetOperation"]),
+        ("CreateBucketMetadataImport", LocalOnly, &["GetOperation"]),
+        ("CreateReplicationDiff", LocalOnly, &["GetOperation"]),
+        ("RepairReplicaMetadata", LocalOnly, &[]),
+        ("RepairReplicaTags", LocalOnly, &[]),
+        ("RepairLegacyReplicaMetadata", LocalOnly, &["GetOperation"]),
+        ("CreateSiteResync", ClusterRequires(&["GetSiteReplication", "GetSiteResync"]), &[]),
+        ("CancelSiteResync", ClusterRequires(&["GetSiteReplication", "GetSiteResync"]), &[]),
+        (
+            "UpdateSiteReplication",
+            ClusterRequires(&["GetSiteReplication", "GetSiteAdminEndpoint"]),
+            &[],
+        ),
+        ("EditSiteReplicationState", LocalOnly, &[]),
+        ("CreateReplicationTarget", Cluster, &[]),
+        ("UpdateReplicationTarget", Cluster, &[]),
+        (
+            "RotateSiteServiceAccount",
+            ClusterRequires(&["GetSiteReplication", "GetSiteAdminEndpoint"]),
+            &["GetOperation"],
+        ),
+        (
+            "UpdateReplicationSite",
+            ClusterRequires(&["GetSiteReplication", "GetSiteAdminEndpoint"]),
+            &[],
+        ),
+        ("CreateTier", Cluster, &["ListTiers"]),
+        ("UpdateTier", Cluster, &["ListTiers"]),
+        ("DeleteTier", LocalOnly, &["GetOperation"]),
+        ("ClearTiers", LocalOnly, &["GetOperation"]),
+        ("RetryTierCleanup", LocalOnly, &["GetOperation"]),
+        ("CancelTierMutation", LocalOnly, &[]),
+        ("ExportRecoveryRecord", LocalOnly, &["GetOperation"]),
+        ("CreateTransitionJob", Cluster, &["GetTransitionJob"]),
+        ("CancelTransitionJob", Cluster, &["GetTransitionJob"]),
+        ("ReconcileTransitionTransaction", LocalOnly, &["GetOperation"]),
+        ("ReconcileTransitionState", LocalOnly, &["GetOperation"]),
+        ("AbandonRemoteCleanup", LocalOnly, &[]),
+        ("RetryTransitionRecovery", LocalOnly, &["GetOperation"]),
+        (
+            "AddReplicationSites",
+            ClusterRequires(&["GetSiteReplication", "GetSiteAdminEndpoint"]),
+            &["GetOperation"],
+        ),
+        (
+            "RemoveReplicationSites",
+            ClusterRequires(&["GetSiteReplication", "GetSiteAdminEndpoint", "GetSiteRemovalCapabilities"]),
+            &["GetOperation"],
+        ),
+        ("RepairSiteReplication", LocalOnly, &["GetOperation"]),
+        ("CheckVectorKeys", LocalOnly, &[]),
+        ("QueryVectorsByKey", LocalOnly, &[]),
     ];
-    let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
+
+    let enabled = |name: &str| !disabled.iter().any(|method| method == name);
+    let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"].into_iter().any(enabled);
+    METHODS
         .iter()
-        .any(|name| !disabled.iter().any(|disabled| disabled == name));
-    methods
-        .into_iter()
-        .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
-        .filter(|name| *name != "GetClusterSnapshot" || supports_section)
-        .filter(|name| {
-            !matches!(
-                *name,
-                "SaveBucketReplicationRule"
-                    | "FlushObjectDataCache"
-                    | "ResetScannerCycle"
-                    | "ResetScannerUsage"
-                    | "ReloadPools"
-                    | "StartRebalance"
-                    | "CreateSpeedTest"
-                    | "CreateDiagnosticReport"
-                    | "CreateIamImport"
-                    | "CreateIamExport"
-                    | "BatchReplacePolicyBindings"
-                    | "BatchDeleteUsers"
-                    | "BatchDeleteServiceAccounts"
-                    | "BatchModifyGroupMembers"
-                    | "ProvisionBucket"
-                    | "CreateObjectDeletion"
-                    | "CreateObjectTransfer"
-                    | "StartBucketBackfill"
-                    | "MigrateQuotaProtocol"
-                    | "TestSiteNetwork"
-                    | "CreateBucketMetadataExport"
-                    | "CreateBucketMetadataImport"
-                    | "CreateReplicationDiff"
-                    | "RepairLegacyReplicaMetadata"
-                    | "RotateSiteServiceAccount"
-                    | "DeleteTier"
-                    | "ClearTiers"
-                    | "RetryTierCleanup"
-                    | "ExportRecoveryRecord"
-                    | "ReconcileTransitionTransaction"
-                    | "ReconcileTransitionState"
-                    | "RetryTransitionRecovery"
-                    | "AddReplicationSites"
-                    | "RemoveReplicationSites"
-                    | "RepairSiteReplication"
-                    | "ResumeBucketProvisioning"
-                    | "RotateKmsKey"
-                    | "ReloadKms"
-                    | "RekeyKms"
-            ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
-        })
-        .filter(|name| !super::kms_backup::v5::dependency_disabled(name, disabled))
-        .filter(|name| *name != "CreateInspectionArchive" || !super::inspect_archive::v5::dependency_disabled(disabled))
-        .filter(|name| *name != "PublishTlsCertificate" || !tls_publication::dependency_disabled(disabled))
-        .filter(|name| {
-            *name != "RekeyKms"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "CancelOperation" | "GetKmsRekeyStatus"))
-        })
-        .filter(|name| !matches!(*name, "StopKms" | "ReloadKms") || !disabled.iter().any(|method| method == "GetKms"))
-        .filter(|name| {
-            !matches!(
-                *name,
-                "CreateObjectDeletion" | "BatchReplacePolicyBindings" | "BatchDeleteUsers" | "BatchDeleteServiceAccounts"
-            ) || !disabled
-                .iter()
-                .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
-        })
-        .filter(|name| {
-            !matches!(*name, "RestartNode" | "StopNode") || (cfg!(unix) && !disabled.iter().any(|method| method == "GetCluster"))
-        })
-        .filter(|name| !matches!(*name, "FreezeNode" | "UnfreezeNode") || !disabled.iter().any(|method| method == "GetCluster"))
-        .filter(|name| *name != "FreezeNode" || !disabled.iter().any(|method| method == "UnfreezeNode"))
-        .filter(|name| {
-            !matches!(*name, "ResetScannerCycle" | "ResetScannerUsage") || !disabled.iter().any(|method| method == "GetScanner")
-        })
-        .filter(|name| {
-            *name != "ReloadPools"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "PreflightPoolReload" | "ListPools" | "GetPoolMaintenance"))
-        })
-        .filter(|name| {
-            !matches!(*name, "CreateDecommission" | "CancelDecommission" | "ClearDecommission")
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "ListPools" | "ListDecommissions"))
-        })
-        .filter(|name| {
-            *name != "StartRebalance"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetRebalance" | "CancelOperation"))
-        })
-        .filter(|name| {
-            *name != "CreateDiagnosticReport"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetArtifact" | "DownloadArtifact"))
-        })
-        .filter(|name| {
-            !matches!(*name, "CreateProfile" | "StopProfile")
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetOperation" | "GetArtifact" | "DownloadArtifact"))
-        })
-        .filter(|name| {
-            *name != "CreateProfile"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetProfilingStatus" | "StopProfile"))
-        })
-        .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
-        .filter(|name| {
-            *name != "UpdateConfigurationDirectives" || !disabled.iter().any(|method| method == "GetConfigurationDirectives")
-        })
-        .filter(|name| *name != "CreateIntegrityJobFromManifest" || !disabled.iter().any(|method| method == "GetIntegrityJob"))
-        .filter(|name| *name != "RegisterSiteAdminEndpoint" || !disabled.iter().any(|method| method == "GetSiteAdminEndpoint"))
-        .filter(|name| {
-            !matches!(*name, "ConfigureKms" | "ReconfigureKms" | "UpdateKmsConfig")
-                || !disabled.iter().any(|method| method == "GetKmsConfig")
-        })
-        .filter(|name| {
-            !(is_conditional_kms_key_write(name) || matches!(*name, "RotateKmsKey" | "DestroyKmsKey"))
-                || !disabled.iter().any(|method| method == "GetKmsKey")
-        })
-        .filter(|name| {
-            !matches!(*name, "UpdatePluginInstance" | "DeletePluginInstance")
-                || !disabled.iter().any(|method| method == "GetPluginInstance")
-        })
-        .filter(|name| {
-            !matches!(*name, "UpdateAuditTarget" | "DeleteAuditTarget")
-                || !disabled.iter().any(|method| method == "ListAuditTargets")
-        })
-        .filter(|name| {
-            !matches!(*name, "UpdateNotificationTarget" | "DeleteNotificationTarget")
-                || !disabled.iter().any(|method| method == "ListNotificationTargets")
-        })
-        .filter(|name| !matches!(*name, "CreateTier" | "UpdateTier") || !disabled.iter().any(|method| method == "ListTiers"))
-        .filter(|name| {
-            !matches!(*name, "CreateTransitionJob" | "CancelTransitionJob")
-                || !disabled.iter().any(|method| method == "GetTransitionJob")
-        })
-        .filter(|name| !configuration::dependency_disabled(name, disabled))
-        .filter(|name| {
-            !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetConfigSection" | "GetConfigSchema"))
-        })
-        .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
-        .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
-        .filter(|name| {
-            !matches!(*name, "UpdateServiceAccount" | "RotateServiceAccountSecret" | "DeleteServiceAccount")
-                || !disabled.iter().any(|method| method == "GetServiceAccount")
-        })
-        .filter(|name| {
-            !matches!(
-                *name,
-                "UpdateIdentityProvider" | "DeleteIdentityProvider" | "RevokeIdentityProviderTokens"
-            ) || !disabled.iter().any(|method| method == "GetIdentityProvider")
-        })
-        .filter(|name| match *name {
-            "CreateIamImport" => !disabled.iter().any(|method| {
-                matches!(
-                    method.as_str(),
-                    "CreateUpload" | "WriteUpload" | "GetUpload" | "ListOperationResults" | "ListOperations"
-                )
-            }),
-            "BatchDeleteUsers" => !disabled
-                .iter()
-                .any(|method| matches!(method.as_str(), "ListUsers" | "ListOperations")),
-            "BatchDeleteServiceAccounts" => !disabled
-                .iter()
-                .any(|method| matches!(method.as_str(), "ListServiceAccounts" | "ListOperations")),
-            "BatchReplacePolicyBindings" => !disabled
-                .iter()
-                .any(|method| matches!(method.as_str(), "SearchPolicyBindings" | "ListOperations")),
+        .copied()
+        .filter(|&(_, scope, _)| include(scope))
+        .filter(|&(name, _, required)| enabled(name) && required.iter().copied().all(enabled))
+        .filter(|&(name, _, _)| match name {
+            "GetKvOverview" | "VerifyKvEntryRead" => cfg!(feature = "bucket-engines"),
+            "RestartNode" | "StopNode" => cfg!(unix),
+            "GetClusterSnapshot" => supports_section,
+            "CreateInspectionArchive" => !super::inspect_archive::v5::dependency_disabled(disabled),
+            "PublishTlsCertificate" => !tls_publication::dependency_disabled(disabled),
+            _ if is_conditional_kms_key_write(name) || matches!(name, "RotateKmsKey" | "DestroyKmsKey") => enabled("GetKmsKey"),
             _ => true,
         })
-        .filter(|name| *name != "SetUserAccess" || !disabled.iter().any(|method| method == "GetUser"))
-        .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
-        .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
-        .filter(|name| {
-            let required = match *name {
-                "RefreshHealResponsibility" | "RecheckHealResponsibility" | "AcceptHealUnverifiedRisk" => {
-                    "ListHealResponsibilities"
-                }
-                "RefreshNodeHealResponsibility" | "RecheckNodeHealResponsibility" | "AcceptNodeHealUnverifiedRisk" => {
-                    "GetNodeHealResponsibility"
-                }
-                _ => return true,
-            };
-            !disabled.iter().any(|method| method == required)
-        })
-        .filter(|name| {
-            !matches!(*name, "EnterPoolMaintenance" | "PreflightPoolReload")
-                || !disabled.iter().any(|method| method == "ListPools")
-        })
-        .filter(|name| {
-            *name != "EnterPoolMaintenance"
-                || !disabled
-                    .iter()
-                    .any(|method| matches!(method.as_str(), "GetPoolMaintenance" | "ExitPoolMaintenance"))
-        })
-        .filter(|name| match *name {
-            "CreateBatchJob" => !disabled
-                .iter()
-                .any(|m| matches!(m.as_str(), "GetBatchJob" | "GetBatchJobStatus" | "CancelBatchJob")),
-            "CancelBatchJob" => !disabled.iter().any(|m| m == "GetBatchJob"),
-            _ => true,
-        })
-        .filter(|name| *name != "ProvisionBucket" || !disabled.iter().any(|disabled| disabled == "ResumeBucketProvisioning"))
-        .filter(|name| !disabled.iter().any(|disabled| disabled == name))
+        .filter(|&(name, _, _)| !super::kms_backup::v5::dependency_disabled(name, disabled))
+        .filter(|&(name, _, _)| !configuration::dependency_disabled(name, disabled))
+        .map(|(name, _, _)| name)
         .collect()
+}
+
+fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
+    enabled_methods(disabled, |_| true)
 }
 
 /// Methods enabled for use across management nodes of a single cluster.
 pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
-    local_methods(disabled)
-        .into_iter()
-        .filter(|method| {
-            matches!(
-                *method,
-                "GetApiCapabilities"
-                    | "GetBucketSettings"
-                    | "GetBucketLifecycle"
-                    | "ListNotificationTargets"
-                    | "ListReplicationTargets"
-                    | "GetBucketNotifications"
-                    | "GetBucketQuota"
-                    | "UpdateBucketSettings"
-                    | "ClearBucketSetting"
-                    | "RemoveBucketLifecycleRule"
-                    | "SaveBucketLifecycleRule"
-                    | "RemoveBucketNotificationRule"
-                    | "SaveBucketNotificationRule"
-                    | "DeleteBucket"
-                    | "UpdateBucketQuota"
-                    | "ClearBucketQuota"
-                    | "RemoveBucketReplicationRule"
-                    | "DeleteReplicationTarget"
-                    | "GetKvOverview"
-                    | "VerifyKvEntryRead"
-                    | "BeginMfaChallenge"
-                    | "GetKms"
-                    | "ReloadKms"
-                    | "GetAccount"
-                    | "GetAccountAdminStatus"
-                    | "CheckAccountPermissions"
-                    | "ListPools"
-                    | "GetPool"
-                    | "ListDecommissions"
-                    | "CreateDecommission"
-                    | "CancelDecommission"
-                    | "ClearDecommission"
-                    | "ListAccessKeys"
-                    | "GetAccessKey"
-                    | "SearchAccessKeys"
-                    | "RevokeAccessKeySessions"
-                    | "ListUsers"
-                    | "GetUser"
-                    | "ListPolicies"
-                    | "GetPolicy"
-                    | "GetGroup"
-                    | "ListServiceAccounts"
-                    | "CreatePolicy"
-                    | "UpdatePolicy"
-                    | "DeletePolicy"
-                    | "SearchPolicyBindings"
-                    | "AttachPolicies"
-                    | "DetachPolicies"
-                    | "ReplacePolicyBindings"
-                    | "CreateUser"
-                    | "ResetUserSecret"
-                    | "SetUserAccess"
-                    | "EnableUser"
-                    | "DisableUser"
-                    | "DeleteUser"
-                    | "GetPoolMaintenance"
-                    | "ListTiers"
-                    | "CreateTier"
-                    | "UpdateTier"
-                    | "GetTransitionJob"
-                    | "CreateTransitionJob"
-                    | "CancelTransitionJob"
-                    | "CheckPoolConfig"
-                    | "EnterPoolMaintenance"
-                    | "ExitPoolMaintenance"
-                    | "PreflightPoolReload"
-                    | "GetCluster"
-                    | "GetStorage"
-                    | "GetServerLicense"
-                    | "ImportServerLicense"
-                    | "ReloadPools"
-                    | "RestartNode"
-                    | "StopNode"
-                    | "FreezeNode"
-                    | "UnfreezeNode"
-                    | "FlushObjectDataCache"
-                    | "ResetScannerCycle"
-                    | "ResetScannerUsage"
-                    | "GetRebalance"
-                    | "StartRebalance"
-                    | "CancelOperation"
-                    | "CreateSpeedTest"
-                    | "CreateDiagnosticReport"
-                    | "GetArtifact"
-                    | "DownloadArtifact"
-                    | "CreateHealJob"
-                    | "GetHealJob"
-                    | "CancelHealJob"
-                    | "ListHealResponsibilities"
-                    | "ListNodeHealResponsibilities"
-                    | "GetNodeHealResponsibility"
-                    | "RefreshHealResponsibility"
-                    | "RecheckHealResponsibility"
-                    | "AcceptHealUnverifiedRisk"
-                    | "RefreshNodeHealResponsibility"
-                    | "RecheckNodeHealResponsibility"
-                    | "AcceptNodeHealUnverifiedRisk"
-                    | "ListDeleteResidues"
-                    | "InspectDeleteResidue"
-                    | "GetConfigurationDirectives"
-                    | "GetDeleteResidue"
-                    | "DiscardDeleteResidue"
-                    | "ListLogEntries"
-                    | "ListTraceEntries"
-                    | "ListMetricSamples"
-                    | "GetBackgroundHeal"
-                    | "GetTopLocks"
-                    | "GetHealSummary"
-                    | "GetReplacementRecovery"
-                    | "GetConfigSection"
-                    | "GetConfigSchema"
-                    | "ListConfigRevisions"
-                    | "GetObjectDataCache"
-                    | "GetProfilingStatus"
-                    | "GetTlsDiagnostics"
-                    | "GetScanner"
-                    | "GetScannerProgress"
-                    | "GetScannerConfig"
-                    | "UpdateScannerConfig"
-                    | "GetExpiryStatus"
-                    | "ListBucketEngines"
-                    | "GetBucketEngine"
-                    | "GetUsageRecoveryIntent"
-                    | "GetBucketReplication"
-                    | "CreateReplicationTarget"
-                    | "UpdateReplicationTarget"
-                    | "GetOperation"
-                    | "GetSiteReplication"
-                    | "GetSiteReplicationStatus"
-                    | "GetSiteAdminEndpoint"
-                    | "RegisterSiteAdminEndpoint"
-                    | "GetSiteRemovalCapabilities"
-                    | "GetSiteResync"
-                    | "ListBucketSummaries"
-                    | "AddReplicationSites"
-                    | "RemoveReplicationSites"
-                    | "UpdateSiteReplication"
-                    | "UpdateReplicationSite"
-                    | "RotateSiteServiceAccount"
-                    | "CreateSiteResync"
-                    | "CancelSiteResync"
-                    | "ListOperations"
-                    | "ListOperationResults"
-                    | "ProvisionBucket"
-                    | "ResumeBucketProvisioning"
-                    | "SaveBucketReplicationRule"
-            )
-        })
-        .filter(|method| match *method {
-            "UpdateSiteReplication" | "UpdateReplicationSite" | "RotateSiteServiceAccount" => !disabled
-                .iter()
-                .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteAdminEndpoint")),
-            "AddReplicationSites" | "RemoveReplicationSites" => !disabled.iter().any(|name| {
-                matches!(name.as_str(), "GetSiteReplication" | "GetSiteAdminEndpoint")
-                    || (*method == "RemoveReplicationSites" && name == "GetSiteRemovalCapabilities")
-            }),
-            "CreateSiteResync" | "CancelSiteResync" => !disabled
-                .iter()
-                .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteResync")),
-            "CreatePolicy" | "UpdatePolicy" | "DeletePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
-            "AttachPolicies" | "DetachPolicies" | "ReplacePolicyBindings" => !disabled
-                .iter()
-                .any(|name| matches!(name.as_str(), "GetUser" | "GetPolicy" | "SearchPolicyBindings")),
-            "CreateUser" | "ResetUserSecret" | "EnableUser" | "DisableUser" | "DeleteUser" => {
-                !disabled.iter().any(|name| name == "GetUser")
-            }
-            "SetUserAccess" => !disabled.iter().any(|name| matches!(name.as_str(), "GetGroup" | "GetPolicy")),
-            _ => true,
-        })
-        .collect()
+    static DEFAULT_METHODS: LazyLock<Vec<&'static str>> = LazyLock::new(|| compute_cluster_methods(&[]));
+    if disabled.is_empty() {
+        return DEFAULT_METHODS.to_vec();
+    }
+    compute_cluster_methods(disabled)
+}
+
+fn compute_cluster_methods(disabled: &[String]) -> Vec<&'static str> {
+    enabled_methods(disabled, |scope| match scope {
+        MethodScope::LocalOnly => false,
+        MethodScope::Cluster => true,
+        MethodScope::ClusterRequires(extra) => !disabled.iter().any(|method| extra.contains(&method.as_str())),
+    })
 }
 
 pub(crate) fn peer_capabilities(methods: &[&str]) -> AdminV5PeerCapabilities {
@@ -2323,62 +2068,38 @@ fn render_deployment_capabilities(
     local_bucket_auth: bool,
 ) -> Value {
     let mut views = Vec::new();
-    if enabled.contains(&"GetBucketQuota") {
-        views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
-    }
-    if enabled.contains(&"GetAccount") {
-        views.push(json!({"method": "GetAccount", "views": ["BASIC", "SESSION"]}));
-    }
-    if enabled.contains(&"GetUser") {
-        views.push(json!({"method": "GetUser", "views": ["BASIC", "DETAIL", "ACCESS"]}));
-    }
-    if enabled.contains(&"GetServiceAccount") {
-        views.push(json!({"method": "GetServiceAccount", "views": ["BASIC", "WITH_PARENT_POLICY"]}));
-    }
-    if enabled.contains(&"ListNotificationTargets") {
-        views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]}));
-    }
-    if enabled.contains(&"GetHealJob") {
-        views.push(json!({"method": "GetHealJob", "views": ["AUTOMATIC", "REPAIR", "EXECUTION"]}));
-    }
-    for method in ["GetReplacementRecovery", "GetObjectDataCache"] {
+    let mut add_view = |method: &str, supported: &[&str]| {
         if enabled.contains(&method) {
-            views.push(json!({"method": method, "views": ["BASIC", "DETAIL"]}));
+            views.push(json!({"method": method, "views": supported}));
         }
+    };
+    add_view("GetBucketQuota", &["FULL", "CONFIG"]);
+    add_view("GetAccount", &["BASIC", "SESSION"]);
+    add_view("GetUser", &["BASIC", "DETAIL", "ACCESS"]);
+    add_view("GetServiceAccount", &["BASIC", "WITH_PARENT_POLICY"]);
+    add_view("ListNotificationTargets", &["FULL", "ARN", "ONLINE"]);
+    add_view("GetHealJob", &["AUTOMATIC", "REPAIR", "EXECUTION"]);
+    add_view("GetReplacementRecovery", &["BASIC", "DETAIL"]);
+    add_view("GetObjectDataCache", &["BASIC", "DETAIL"]);
+    add_view("GetKmsRekeyStatus", &["BASIC", "FULL"]);
+    add_view("GetBucketMigrationStatus", &["BASIC", "MANAGEMENT"]);
+    add_view("ListTiers", &["BASIC", "WITH_STATS"]);
+
+    let has_rebalance = enabled.contains(&"GetRebalance");
+    let pool_views: &[&str] = if has_rebalance && enabled.contains(&"ListDecommissions") {
+        &["BASIC", "OPERATIONS", "DETAIL"]
+    } else {
+        &["BASIC", "OPERATIONS"]
+    };
+    add_view("ListPools", pool_views);
+    if has_rebalance {
+        add_view("ListDecommissions", &["BASIC", "DETAIL"]);
     }
-    if enabled.contains(&"GetKmsRekeyStatus") {
-        views.push(json!({"method": "GetKmsRekeyStatus", "views": ["BASIC", "FULL"]}));
-    }
-    if enabled.contains(&"GetBucketMigrationStatus") {
-        views.push(json!({"method": "GetBucketMigrationStatus", "views": ["BASIC", "MANAGEMENT"]}));
-    }
-    if enabled.contains(&"ListTiers") {
-        views.push(json!({"method": "ListTiers", "views": ["BASIC", "WITH_STATS"]}));
-    }
-    if enabled.contains(&"ListPools") {
-        let mut supported = vec!["BASIC", "OPERATIONS"];
-        if enabled.contains(&"ListDecommissions") && enabled.contains(&"GetRebalance") {
-            supported.push("DETAIL");
-        }
-        views.push(json!({"method": "ListPools", "views": supported}));
-    }
-    for method in ["ListDecommissions", "GetRebalance"] {
-        if enabled.contains(&method) && enabled.contains(&"GetRebalance") {
-            views.push(json!({"method": method, "views": ["BASIC", "DETAIL"]}));
-        }
-    }
-    if enabled.contains(&"GetBucketUsage") {
-        views.push(json!({"method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]}));
-    }
-    if enabled.contains(&"GetAccountUsage") {
-        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot", "DETAIL"]}));
-    }
-    if enabled.contains(&"GetSiteReplication") {
-        views.push(json!({"method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]}));
-    }
-    if enabled.contains(&"ListBucketSummaries") {
-        views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));
-    }
+    add_view("GetRebalance", &["BASIC", "DETAIL"]);
+    add_view("GetBucketUsage", &["BASIC", "DETAIL"]);
+    add_view("GetAccountUsage", &["SNAPSHOT", "snapshot", "DETAIL"]);
+    add_view("GetSiteReplication", &["BASIC", "HEALTH"]);
+    add_view("ListBucketSummaries", &["BASIC", "FULL", "CATALOG"]);
     for method in [
         "GetCluster",
         "GetStorage",
@@ -2398,9 +2119,7 @@ fn render_deployment_capabilities(
         "ListDeleteResidues",
         "DiscardDeleteResidue",
     ] {
-        if enabled.contains(&method) {
-            views.push(json!({"method":method,"views":["DETAIL"]}));
-        }
+        add_view(method, &["DETAIL"]);
     }
     for (method, dependencies) in [
         ("GetClusterSnapshot", &["GetCluster", "GetStorage", "GetDataUsage"][..]),
@@ -2417,19 +2136,13 @@ fn render_deployment_capabilities(
         ("GetHealSummary", &["GetBackgroundHeal"][..]),
         ("ListReplicationFailures", &["GetReplicationMetrics"][..]),
     ] {
-        if enabled.contains(&method) && dependencies.iter().all(|dep| enabled.contains(dep)) {
-            views.push(json!({"method":method,"views":["DETAIL"]}));
+        if dependencies.iter().all(|dep| enabled.contains(dep)) {
+            add_view(method, &["DETAIL"]);
         }
     }
-    if enabled.contains(&"GetKmsConfig") {
-        views.push(json!({"method":"GetKmsConfig","views":["REVISION_ONLY"]}));
-    }
-    if enabled.contains(&"ListHealResponsibilities") {
-        views.push(json!({"method":"ListHealResponsibilities","views":["SUMMARY","DETAIL"]}));
-    }
-    if enabled.contains(&"GetNodeHealResponsibility") {
-        views.push(json!({"method":"GetNodeHealResponsibility","views":["DETAIL","DIAGNOSTICS","RECEIPT"]}));
-    }
+    add_view("GetKmsConfig", &["REVISION_ONLY"]);
+    add_view("ListHealResponsibilities", &["SUMMARY", "DETAIL"]);
+    add_view("GetNodeHealResponsibility", &["DETAIL", "DIAGNOSTICS", "RECEIPT"]);
     let mut features = Vec::new();
     if strict_paths {
         features.push("STRICT_PATH_SEGMENTS");
