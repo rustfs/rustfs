@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::host::{ConfigLockError, ConfigObjectWriteTx, ConfigWriteLockOp, SiteReplicationHost};
+use crate::host::{BoxedAny, ConfigLockError, ConfigObjectReadTx, ConfigObjectWriteTx, SiteReplicationHost};
 use crate::identity::site_identity_key;
+use crate::state::{SiteReplicationState, parse_site_replication_state};
+use crate::state_lock::SITE_REPLICATION_STATE_PATH;
 use crate::transport::PeerConnection;
+use crate::{EVENT_ADMIN_SITE_REPLICATION_STATE, LOG_COMPONENT_ADMIN, LOG_SUBSYSTEM_SITE_REPLICATION};
 use rustfs_madmin::PeerInfo;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use tracing::info;
 use uuid::Uuid;
 
 /// Stored independently of PeerInfo so older nodes can save the topology
@@ -169,37 +173,84 @@ pub async fn migrate_site_admin_revisions(host: &'static dyn SiteReplicationHost
     if !merge_revisions(&mut preview, &bindings) {
         return Ok(());
     }
-    with_registration_write(
-        host,
-        REQUIRED_REVISIONS_PATH,
-        Box::new(move |tx| {
-            Box::pin(async move {
-                let mut current = stored_revisions(tx.as_ref()).await?;
-                if merge_revisions(&mut current, &bindings) {
-                    save_revisions(tx.as_ref(), &current).await?;
-                }
-                Ok(Box::new(()) as crate::host::BoxedAny)
-            })
-        }),
-    )
-    .await
-}
-
-// Registration writes and floor migration share the topology read lock with
-// in-flight deliveries, excluding a concurrent topology commit.
-// Never load the topology here: repairing a lost registry must remain possible.
-async fn with_registration_write(
-    host: &'static dyn SiteReplicationHost,
-    path: &'static str,
-    operation: ConfigWriteLockOp,
-) -> S3Result<()> {
-    crate::state_lock::with_site_replication_read_tx(host, move |_| async move {
-        host.with_config_write_lock(path.to_owned(), operation)
-            .await
-            .map_err(config_error)??;
+    // The preview ran without a lock. Merge what is registered now: a floor for
+    // a registration that has been replaced since would block every topology write.
+    with_registration_write(host, |tx| async move {
+        let bindings = stored_endpoints(tx.registry.as_ref()).await?;
+        let mut current = stored_revisions(tx.revisions.as_ref()).await?;
+        if merge_revisions(&mut current, &bindings) {
+            save_revisions(tx.revisions.as_ref(), &current).await?;
+        }
         Ok(())
     })
     .await
+}
+
+/// The objects a registration write works on, each under its own held lock.
+struct RegistrationTx {
+    topology: Box<dyn ConfigObjectReadTx>,
+    registry: Box<dyn ConfigObjectWriteTx>,
+    revisions: Box<dyn ConfigObjectWriteTx>,
+}
+
+// Registration writes and floor migration share the topology read lock with
+// in-flight deliveries, excluding a concurrent topology commit. The registry
+// is always locked before the revision object, and each write uses its own
+// namespace's commit guard.
+async fn with_registration_write<F, Fut>(host: &'static dyn SiteReplicationHost, operation: F) -> S3Result<()>
+where
+    F: FnOnce(RegistrationTx) -> Fut + Send + 'static,
+    Fut: Future<Output = S3Result<()>> + Send + 'static,
+{
+    crate::state_lock::with_site_replication_read_tx(host, move |topology| async move {
+        host.with_config_write_lock(
+            ENDPOINTS_PATH.to_owned(),
+            Box::new(move |registry| {
+                Box::pin(async move {
+                    host.with_config_write_lock(
+                        REQUIRED_REVISIONS_PATH.to_owned(),
+                        Box::new(move |revisions| {
+                            Box::pin(async move {
+                                operation(RegistrationTx {
+                                    topology,
+                                    registry,
+                                    revisions,
+                                })
+                                .await?;
+                                Ok(Box::new(()) as BoxedAny)
+                            })
+                        }),
+                    )
+                    .await
+                    .map_err(config_error)?
+                })
+            }),
+        )
+        .await
+        .map_err(config_error)??;
+        Ok(())
+    })
+    .await
+}
+
+// Never check the topology against the registry here: repairing a lost
+// registry must remain possible.
+async fn stored_topology(tx: &dyn ConfigObjectReadTx) -> S3Result<SiteReplicationState> {
+    let saved = tx
+        .read_no_lock(SITE_REPLICATION_STATE_PATH)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read site replication state"))?;
+    saved
+        .as_deref()
+        .map_or_else(|| Ok(Default::default()), parse_site_replication_state)
+}
+
+async fn stored_endpoints(tx: &dyn ConfigObjectWriteTx) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let saved = tx
+        .read_no_lock(ENDPOINTS_PATH)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read site replication management endpoint"))?;
+    decode_endpoints(saved.as_deref())
 }
 
 fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
@@ -328,9 +379,17 @@ fn checked_endpoint(
 /// # Errors
 /// Returns an error if the registry cannot be read or decoded.
 pub async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
-    let required = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
-    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
-    checked_endpoints(bytes.as_deref(), required.as_deref())
+    let read = || async {
+        let required = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
+        let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+        checked_endpoints(bytes.as_deref(), required.as_deref())
+    };
+    // No lock covers both reads. If a registration is replaced between them, the
+    // old floor no longer finds its registration, so look twice before failing.
+    match read().await {
+        Ok(bindings) => Ok(bindings),
+        Err(_) => read().await,
+    }
 }
 
 fn checked_endpoints(bytes: Option<&[u8]>, required: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
@@ -365,10 +424,16 @@ pub async fn find_site_admin_endpoint(
 /// authenticated and independently probed both origins. A revision of zero
 /// means the deployment must have no prior registration or reserved revision.
 ///
+/// A site that lost its data answers at its old address as a new deployment.
+/// The probes prove that, so the registration replaces the one of a deployment
+/// that is no longer in the group. A member keeps its address until it is
+/// removed, and this site keeps its own until it registers another one.
+///
 /// # Errors
 ///
 /// Returns an error if either origin fails policy, the probed identities
-/// disagree with the peer, the expected revision is stale, or storage fails.
+/// disagree with the peer, the expected revision is stale, the data address
+/// belongs to this site or another member, or storage fails.
 pub async fn save_verified_site_admin_endpoint(
     host: &'static dyn SiteReplicationHost,
     peer: &PeerInfo,
@@ -398,54 +463,80 @@ pub async fn save_verified_site_admin_endpoint(
         admin_origin: admin.endpoint().to_owned(),
         admin_ca_cert_pem: admin.ca_cert_pem,
     };
-    with_registration_write(
-        host,
-        ENDPOINTS_PATH,
-        Box::new(move |tx| {
-            Box::pin(async move {
-                // Always lock the registry before the revision object. Each
-                // write uses its own namespace's commit guard.
-                host.with_config_write_lock(
-                    REQUIRED_REVISIONS_PATH.to_owned(),
-                    Box::new(move |revisions| {
-                        Box::pin(async move {
-                            save_endpoint_under_lock(tx.as_ref(), revisions.as_ref(), expected_revision, endpoint).await?;
-                            Ok(Box::new(()) as crate::host::BoxedAny)
-                        })
-                    }),
-                )
-                .await
-                .map_err(config_error)?
-            })
-        }),
-    )
+    with_registration_write(host, move |tx| async move {
+        let topology = stored_topology(tx.topology.as_ref()).await?;
+        let local = host.current_deployment_id().and_then(|id| Uuid::parse_str(&id).ok());
+        save_endpoint_under_lock(tx.registry.as_ref(), tx.revisions.as_ref(), &topology, local, expected_revision, endpoint).await
+    })
     .await?;
     Ok(next.get())
+}
+
+/// The deployments whose registration the group still relies on: its members,
+/// and the peers that a durable removal started with and may have to reach. A
+/// legacy removal does not count, because a site that lost its data can never
+/// confirm it.
+fn peers_in_use(state: &SiteReplicationState) -> impl Iterator<Item = (Option<Uuid>, &PeerInfo)> {
+    let removal = state
+        .pending_remove_v2
+        .iter()
+        .flat_map(|pending| pending.plan.original_peers.values());
+    state
+        .peers
+        .values()
+        .chain(removal)
+        .map(|peer| (Uuid::parse_str(&peer.deployment_id).ok(), peer))
 }
 
 async fn save_endpoint_under_lock(
     tx: &dyn ConfigObjectWriteTx,
     revisions: &dyn ConfigObjectWriteTx,
+    topology: &SiteReplicationState,
+    local: Option<Uuid>,
     expected_revision: u64,
     endpoint: SiteAdminEndpoint,
 ) -> S3Result<()> {
-    let bytes = tx
-        .read_no_lock(ENDPOINTS_PATH)
-        .await
-        .map_err(|_| s3_error!(InternalError, "failed to read site replication management endpoint"))?;
-    let mut bindings = decode_endpoints(bytes.as_deref())?;
+    let deployment_id = endpoint.deployment_id;
+    let mut bindings = stored_endpoints(tx).await?;
     let mut required = stored_revisions(revisions).await?;
     // Retain previously registered peers even if an older writer rewrites the
     // registry. Never lower the floor when recovering a missing registration.
     merge_revisions(&mut required, &bindings);
-    let current = required.get(&endpoint.deployment_id).map_or(0, |rev| rev.get());
+    let current = required.get(&deployment_id).map_or(0, |rev| rev.get());
     if current != expected_revision {
         return Err(s3_error!(PreconditionFailed, "site replication management endpoint revision changed"));
     }
-    required.insert(endpoint.deployment_id, endpoint.revision);
-    bindings.insert(endpoint.deployment_id, endpoint);
-    RegisteredDataOrigins::index_bindings(&bindings)
-        .map_err(|_| s3_error!(PreconditionFailed, "site replication data origin is registered to another deployment"))?;
+    let address = site_identity_key(endpoint.data_origin());
+    let owner = bindings
+        .values()
+        .find(|binding| binding.deployment_id != deployment_id && site_identity_key(binding.data_origin()) == address)
+        .map(SiteAdminEndpoint::deployment_id);
+    // This site needs its own registration even outside a group, and a member
+    // needs its registration even if it is moving to another address.
+    let own_address = owner.is_some() && owner == local;
+    if own_address
+        || peers_in_use(topology).any(|(id, peer)| {
+            id != Some(deployment_id) && ((owner.is_some() && id == owner) || site_identity_key(&peer.endpoint) == address)
+        })
+    {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "site replication data origin is registered to this site or to another deployment that the group still uses; \
+             register this site at its new address or complete the removal of that deployment first"
+        ));
+    }
+    if let Some(retired) = owner {
+        bindings.remove(&retired);
+    }
+    required.insert(deployment_id, endpoint.revision);
+    bindings.insert(deployment_id, endpoint);
+    // A floor without its registration blocks every topology write until that
+    // deployment registers again, which a retired one never does. Keep it only
+    // for this site and for the deployments that the group relies on.
+    required.retain(|id, _| {
+        bindings.contains_key(id) || local == Some(*id) || peers_in_use(topology).any(|(peer, _)| peer == Some(*id))
+    });
+    RegisteredDataOrigins::index_bindings(&bindings)?;
     let bytes = serde_json::to_vec(&bindings)
         .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;
     // A crash after reserving the revision blocks fallback. A fresh, verified
@@ -453,19 +544,35 @@ async fn save_endpoint_under_lock(
     save_revisions(revisions, &required).await?;
     tx.save_no_lock(ENDPOINTS_PATH, bytes)
         .await
-        .map_err(|_| s3_error!(InternalError, "failed to save site replication management endpoint"))
+        .map_err(|_| s3_error!(InternalError, "failed to save site replication management endpoint"))?;
+    if let Some(retired) = owner {
+        info!(
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            result = "management_registration_replaced",
+            deployment_id = %deployment_id,
+            retired_deployment_id = %retired,
+            "admin site replication state"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::removal::{PendingRemoveV2, SiteRemovalPlan};
+    use crate::state::PendingRemove;
     use crate::tests::TEST_HOST;
     use async_trait::async_trait;
     use rustfs_s3_types::S3ErrorCode;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Mutex;
 
     #[derive(Default)]
-    struct ConfigTx(Mutex<Option<Vec<u8>>>);
+    struct ConfigTx(Mutex<Option<Vec<u8>>>, AtomicBool);
 
     #[async_trait]
     impl ConfigObjectWriteTx for ConfigTx {
@@ -474,6 +581,9 @@ mod tests {
         }
 
         async fn save_no_lock(&self, _path: &str, data: Vec<u8>) -> Result<(), String> {
+            if self.1.load(Ordering::Relaxed) {
+                return Err("injected write failure".to_owned());
+            }
             *self.0.lock().await = Some(data);
             Ok(())
         }
@@ -481,6 +591,51 @@ mod tests {
         async fn delete_no_lock(&self, _path: &str) -> Result<(), String> {
             *self.0.lock().await = None;
             Ok(())
+        }
+    }
+
+    fn group(members: &[(Uuid, &str)]) -> BTreeMap<String, PeerInfo> {
+        members
+            .iter()
+            .map(|(id, endpoint)| {
+                let peer = PeerInfo {
+                    deployment_id: id.to_string(),
+                    endpoint: (*endpoint).to_owned(),
+                    ..Default::default()
+                };
+                (peer.deployment_id.clone(), peer)
+            })
+            .collect()
+    }
+
+    fn topology(members: &[(Uuid, &str)]) -> SiteReplicationState {
+        SiteReplicationState {
+            peers: group(members),
+            ..Default::default()
+        }
+    }
+
+    fn decommissioning(original_peers: BTreeMap<String, PeerInfo>) -> SiteReplicationState {
+        SiteReplicationState {
+            pending_remove_v2: Some(PendingRemoveV2 {
+                plan: SiteRemovalPlan {
+                    id: Uuid::new_v4().to_string(),
+                    coordinator: String::new(),
+                    original_peers,
+                    removed: Default::default(),
+                    decommissioned: Default::default(),
+                    topology_at: time::OffsetDateTime::UNIX_EPOCH,
+                    base_fingerprint: String::new(),
+                },
+                coordinator: true,
+                access_key: String::new(),
+                secret_candidates: Vec::new(),
+                cleaned_peers: Default::default(),
+                committed_peers: Default::default(),
+                local_cleanup_complete: false,
+                commit_decided: false,
+            }),
+            ..Default::default()
         }
     }
 
@@ -631,6 +786,7 @@ mod tests {
     async fn lost_registration_never_restores_legacy_routing_or_resets_the_revision() {
         let tx = ConfigTx::default();
         let revisions = ConfigTx::default();
+        let topology = SiteReplicationState::default();
         let id = Uuid::new_v4();
         let legacy = Uuid::new_v4();
         let endpoint = |revision| SiteAdminEndpoint {
@@ -640,7 +796,7 @@ mod tests {
             admin_origin: "https://admin.example.com".into(),
             admin_ca_cert_pem: String::new(),
         };
-        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(1))
             .await
             .expect("register");
         let first = tx.read_no_lock(ENDPOINTS_PATH).await.expect("first registry");
@@ -649,7 +805,7 @@ mod tests {
         assert!(merge_revisions(&mut upgraded, &old_bindings));
         assert!(!merge_revisions(&mut upgraded, &old_bindings));
         assert_eq!(upgraded[&id].get(), 1);
-        save_endpoint_under_lock(&tx, &revisions, 1, endpoint(2))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 1, endpoint(2))
             .await
             .expect("rotate");
         let floor = revisions
@@ -671,9 +827,13 @@ mod tests {
             );
         }
         tx.delete_no_lock(ENDPOINTS_PATH).await.expect("lose registry");
-        assert!(save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1)).await.is_err());
+        assert!(
+            save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(1))
+                .await
+                .is_err()
+        );
         assert!(tx.read_no_lock(ENDPOINTS_PATH).await.expect("unchanged registry").is_none());
-        save_endpoint_under_lock(&tx, &revisions, 2, endpoint(3))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 2, endpoint(3))
             .await
             .expect("verified recovery");
         let restored = tx.read_no_lock(ENDPOINTS_PATH).await.expect("restored registry");
@@ -713,6 +873,7 @@ mod tests {
         let tx = ConfigTx::default();
         let revisions = ConfigTx::default();
         let owner = Uuid::new_v4();
+        let topology = topology(&[(owner, "http://data.example.com:9000")]);
         let endpoint = |deployment_id, revision, scheme: &str| SiteAdminEndpoint {
             deployment_id,
             revision: NonZeroU64::new(revision).expect("nonzero revision"),
@@ -720,19 +881,19 @@ mod tests {
             admin_origin: "https://admin.example.com:9001".into(),
             admin_ca_cert_pem: String::new(),
         };
-        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(owner, 1, "http"))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(owner, 1, "http"))
             .await
             .expect("initial registration");
         let original = tx.read_no_lock(ENDPOINTS_PATH).await.expect("registration");
         let floors = stored_revisions(&revisions).await.expect("revisions");
-        let conflict = save_endpoint_under_lock(&tx, &revisions, 0, endpoint(Uuid::new_v4(), 1, "https"))
+        let conflict = save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(Uuid::new_v4(), 1, "https"))
             .await
             .expect_err("a TLS alias does not prove a new owner");
         assert_eq!(conflict.code(), &S3ErrorCode::PreconditionFailed);
         assert_eq!(tx.read_no_lock(ENDPOINTS_PATH).await.expect("unchanged"), original);
         assert_eq!(stored_revisions(&revisions).await.expect("unchanged revisions"), floors);
 
-        save_endpoint_under_lock(&tx, &revisions, 1, endpoint(owner, 2, "https"))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 1, endpoint(owner, 2, "https"))
             .await
             .expect("the original owner can upgrade to TLS");
         let bytes = tx.read_no_lock(ENDPOINTS_PATH).await.expect("updated registration");
@@ -740,6 +901,123 @@ mod tests {
         let updated = decode_endpoints(bytes.as_deref()).expect("verified origins");
         assert_eq!(updated[&owner].revision(), 2);
         assert_eq!(updated[&owner].data_origin(), "https://data.example.com:9000");
+    }
+
+    #[tokio::test]
+    async fn a_new_deployment_takes_an_address_only_after_the_group_let_it_go() {
+        const ADDRESS: &str = "https://data.example.com:9000";
+        const PLAIN: &str = "http://data.example.com:9000";
+        const ELSEWHERE: &str = "https://moved.example.com:9000";
+        let (lost, rebuilt) = (Uuid::new_v4(), Uuid::new_v4());
+        let endpoint = |deployment_id, revision| SiteAdminEndpoint {
+            deployment_id,
+            revision: NonZeroU64::new(revision).expect("nonzero revision"),
+            data_origin: ADDRESS.into(),
+            admin_origin: "https://admin.example.com:9001".into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        let original_peers = group(&[(lost, ADDRESS)]);
+        let decommission = decommissioning(original_peers.clone());
+        // A lost site never confirms this removal, which stays recorded until the next add.
+        let unconfirmed_removal = SiteReplicationState {
+            pending_remove: Some(PendingRemove {
+                original_peers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (case, registered, topology, local, allowed) in [
+            ("member", true, topology(&[(lost, ADDRESS)]), None, false),
+            ("member without a registration", false, topology(&[(lost, ADDRESS)]), None, false),
+            ("unregistered member without TLS", false, topology(&[(lost, PLAIN)]), None, false),
+            ("member that is moving away", true, topology(&[(lost, ELSEWHERE)]), None, false),
+            ("pending decommission", true, decommission, None, false),
+            ("this site outside a group", true, SiteReplicationState::default(), Some(lost), false),
+            ("unconfirmed removal", true, unconfirmed_removal, None, true),
+            ("removed", true, SiteReplicationState::default(), None, true),
+        ] {
+            let (tx, revisions) = (ConfigTx::default(), ConfigTx::default());
+            if registered {
+                save_endpoint_under_lock(&tx, &revisions, &topology, local, 0, endpoint(lost, 1))
+                    .await
+                    .expect(case);
+            }
+            let before = (tx.0.lock().await.clone(), revisions.0.lock().await.clone());
+            let result = save_endpoint_under_lock(&tx, &revisions, &topology, local, 0, endpoint(rebuilt, 1)).await;
+            let after = (tx.0.lock().await.clone(), revisions.0.lock().await.clone());
+            if allowed {
+                result.expect(case);
+                let bindings = checked_endpoints(after.0.as_deref(), after.1.as_deref()).expect("no orphaned floor");
+                assert!(bindings.keys().eq([&rebuilt]), "{case}");
+            } else {
+                assert_eq!(result.expect_err(case).code(), &S3ErrorCode::PreconditionFailed, "{case}");
+                assert_eq!(after, before, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_replacement_can_be_repeated() {
+        let (lost, rebuilt, rebuilt_again) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let topology = SiteReplicationState::default();
+        let endpoint = |deployment_id, revision| SiteAdminEndpoint {
+            deployment_id,
+            revision: NonZeroU64::new(revision).expect("nonzero revision"),
+            data_origin: "https://data.example.com:9000".into(),
+            admin_origin: "https://admin.example.com:9001".into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        // The site may even be rebuilt once more before anybody repeats the request.
+        for (next, reserved) in [(rebuilt, 1), (rebuilt_again, 0)] {
+            let (tx, revisions) = (ConfigTx::default(), ConfigTx::default());
+            save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(lost, 1))
+                .await
+                .expect("register");
+            // The revision is reserved first, then the registry write fails.
+            tx.1.store(true, Ordering::Relaxed);
+            save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(rebuilt, 1))
+                .await
+                .expect_err("interrupted replacement");
+            tx.1.store(false, Ordering::Relaxed);
+            let floor = revisions.0.lock().await.clone();
+            assert!(checked_endpoints(tx.0.lock().await.as_deref(), floor.as_deref()).is_err());
+            save_endpoint_under_lock(&tx, &revisions, &topology, None, reserved, endpoint(next, reserved + 1))
+                .await
+                .expect("repeat from the reserved revision");
+            let registry = tx.0.lock().await.clone();
+            let floor = revisions.0.lock().await.clone();
+            let bindings = checked_endpoints(registry.as_deref(), floor.as_deref()).expect("complete registry");
+            assert!(bindings.keys().eq([&next]));
+            assert_eq!(bindings[&next].revision(), reserved + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_registry_still_fails_closed_for_the_group_and_this_site() {
+        let (local, member, leaving) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (stranger, joining) = (Uuid::new_v4(), Uuid::new_v4());
+        let topology = SiteReplicationState {
+            peers: group(&[(member, "https://member.example.com")]),
+            ..decommissioning(group(&[(leaving, "https://leaving.example.com")]))
+        };
+        let (tx, revisions) = (ConfigTx::default(), ConfigTx::default());
+        *revisions.0.lock().await =
+            Some(serde_json::to_vec(&BTreeMap::from([(local, 1), (member, 1), (leaving, 1), (stranger, 1)])).expect("floors"));
+        let endpoint = SiteAdminEndpoint {
+            deployment_id: joining,
+            revision: NonZeroU64::MIN,
+            data_origin: "https://joining.example.com".into(),
+            admin_origin: "https://admin-joining.example.com".into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        save_endpoint_under_lock(&tx, &revisions, &topology, Some(local), 0, endpoint)
+            .await
+            .expect("register");
+        let floors = stored_revisions(&revisions).await.expect("floors");
+        assert_eq!(
+            floors.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([local, member, leaving, joining])
+        );
     }
 
     #[tokio::test]
@@ -752,6 +1030,7 @@ mod tests {
             endpoint: "https://data.example.com:9000".into(),
             ..Default::default()
         };
+        let topology = topology(&[(deployment_id, &peer.endpoint)]);
         let endpoint = |revision, admin_origin: &str| SiteAdminEndpoint {
             deployment_id,
             revision: NonZeroU64::new(revision).expect("nonzero fixture revision"),
@@ -760,10 +1039,10 @@ mod tests {
             admin_ca_cert_pem: String::new(),
         };
         assert!(decode_endpoints(None).expect("legacy registration is absent").is_empty());
-        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1, "https://admin.example.com:9001"))
+        save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(1, "https://admin.example.com:9001"))
             .await
             .expect("save initial registration");
-        let stale = save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1, "https://other.example.com:9001"))
+        let stale = save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, endpoint(1, "https://other.example.com:9001"))
             .await
             .expect_err("stale registration must fail");
         assert_eq!(stale.code(), &S3ErrorCode::PreconditionFailed);
@@ -788,7 +1067,7 @@ mod tests {
             ..endpoint(1, "https://elsewhere.example.com:9001")
         };
         assert_eq!(
-            save_endpoint_under_lock(&tx, &revisions, 0, conflicting)
+            save_endpoint_under_lock(&tx, &revisions, &topology, None, 0, conflicting)
                 .await
                 .unwrap_err()
                 .code(),

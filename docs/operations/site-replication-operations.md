@@ -35,6 +35,12 @@ To read the current revision, send a signed `GET /rustfs/admin/v5/siteReplicatio
 
 For a management address change, register the replacement on each participating site with the same data origin and current revision. Verify both directions and confirm the original S3 origins in the topology. Only administration and guarded replica repair use the registered management transport.
 
+A site that lost all its data starts again with a new deployment ID. [Decommission](#remove) the old deployment, then register and add the site again at its original address. The new registration replaces the one of the retired deployment on each site, and the initial sync restores the data. Restore the KMS configuration and the [keys of the same name](#kms-keys-must-carry-the-same-name-on-every-site) first, or encrypted objects cannot be restored. Do not rotate the shared account between the loss and the decommission: the lost site can never confirm the rotation, and a pending rotation blocks the decommission.
+
+A registration returns HTTP 412 for the address of the receiving site itself, for an address that a member still uses, and for a site whose decommission has not finished. If a site was offline during the removal, wait until it has applied the removal. The lost site can never confirm a removal that asks for its acknowledgement. If a legacy removal is pending for that reason, an Admin V5 add is refused. Convert that removal into a decommission on the site that started it. A pending Admin V5 removal cannot be converted, so do not use one for a lost site.
+
+If a registration request fails halfway, reading the registration returns HTTP 412 although nothing was registered. Send the request again with an `expectedRevision` one higher than the one in the failed request.
+
 ## Routine checks
 
 Initial site-replication peer joins require the owner/root identity on each target site. After a site is joined, steady-state peer joins (such as service-account rotation) accept only the configured `site-replicator-0` service account; delegated accounts holding only `admin:SiteReplicationAdd` cannot provision or reset site-replicator credentials.

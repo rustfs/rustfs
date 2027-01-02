@@ -49,6 +49,8 @@ pub(crate) static TEST_HOST: StubSiteReplicationHost = StubSiteReplicationHost;
 pub(super) struct RetryConfig {
     objects: HashMap<&'static str, Vec<u8>>,
     registry_reads: Arc<AtomicU64>,
+    /// Served to the first reader of the revision floors, as if they changed right after.
+    replaced_floors: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     tls_builds: Arc<AtomicU64>,
     pub(super) edit_received: Option<Arc<AtomicBool>>,
 }
@@ -57,6 +59,11 @@ impl RetryConfig {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         if path == admin_endpoint::ENDPOINTS_PATH {
             self.registry_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        if path == admin_endpoint::REQUIRED_REVISIONS_PATH
+            && let Some(floors) = self.replaced_floors.lock().expect("replaced floors").take()
+        {
+            return Some(floors);
         }
         self.objects.get(path).cloned()
     }
@@ -5184,6 +5191,31 @@ async fn retry_transport_rejects_missing_or_stale_registration_after_a_new_revis
     })
     .await;
     server.abort();
+}
+
+#[tokio::test]
+async fn a_registration_replaced_between_two_reads_does_not_fail_the_group() {
+    let peer = retry_peer();
+    let config = retry_config(&peer, "https://admin.example.com", 1);
+    let retired = serde_json::json!({(Uuid::new_v4().to_string()): 1});
+    *config.replaced_floors.lock().expect("replaced floors") = Some(serde_json::to_vec(&retired).expect("floors"));
+    let registered = RETRY_CONFIG
+        .scope(config.clone(), admin_endpoint::load_site_admin_endpoints(&TEST_HOST))
+        .await
+        .expect("the second read sees both records after the change");
+    assert!(registered.keys().map(Uuid::to_string).eq([peer.deployment_id.clone()]));
+
+    // A floor that stays without its registration still fails closed.
+    let mut config = config;
+    config
+        .objects
+        .insert(admin_endpoint::REQUIRED_REVISIONS_PATH, serde_json::to_vec(&retired).expect("floors"));
+    let error = RETRY_CONFIG
+        .scope(config, admin_endpoint::load_site_admin_endpoints(&TEST_HOST))
+        .await
+        .err()
+        .expect("lost registration");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
 }
 
 /// The generic JSON broadcast (bucket make/delete, bucket-meta hook, bucket

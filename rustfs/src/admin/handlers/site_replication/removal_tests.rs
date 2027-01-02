@@ -440,3 +440,291 @@ async fn decommission_durable_cleanup_preserves_disk_shared_target_and_cancels_o
         replication::ResyncStatusType::ResyncPending
     );
 }
+
+/// A site that lost its data comes back at its address as a new deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn only_a_removed_site_gives_up_its_address_to_a_new_deployment() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::{load_site_admin_endpoint, save_verified_site_admin_endpoint};
+    use std::sync::Arc;
+
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_removal_address")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    let local = current_local_runtime_peer(&SiteReplicationState::default());
+    let (lost, rebuilt) = (Uuid::new_v4(), Uuid::new_v4());
+    let site = |id: Uuid| PeerInfo {
+        deployment_id: id.to_string(),
+        name: "wiped".to_owned(),
+        endpoint: "https://wiped.example.com".to_owned(),
+        ..Default::default()
+    };
+    let register = |id: Uuid| {
+        let peer = site(id);
+        async move { save_verified_site_admin_endpoint(&HOST, &peer, "https://admin-wiped.example.com", "", id, id, 0).await }
+    };
+    let group = |member: Uuid| {
+        BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (member.to_string(), site(member)),
+        ])
+    };
+    save_site_replication_state(&SiteReplicationState {
+        name: local.name.clone(),
+        peers: group(lost),
+        ..Default::default()
+    })
+    .await
+    .expect("topology");
+
+    let refused = |phase: &'static str| async move {
+        let error = register(rebuilt).await.expect_err(phase);
+        assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed, "{phase}");
+        load_site_replication_state().await.expect(phase)
+    };
+    refused("a member keeps its address before it is registered").await;
+    assert_eq!(register(lost).await.expect("register the member"), 1);
+    let state = refused("a member keeps its registered address").await;
+
+    let plan = plan_site_removal(
+        &state,
+        &local,
+        &SRRemoveV2Req {
+            mode: "dry-run".to_owned(),
+            sites: vec!["wiped".to_owned()],
+            ..Default::default()
+        },
+    )
+    .expect("plan");
+    let local_id = local.deployment_id.clone();
+    update_site_replication_topology(move |state| admit_site_removal(state, plan, &local_id, true))
+        .await
+        .expect("admit");
+    let pending = refused("a pending removal keeps the address")
+        .await
+        .pending_remove_v2
+        .expect("pending removal");
+    removal::resume_site_removal_v2(&pending).await.expect("finish the removal");
+
+    assert_eq!(register(rebuilt).await.expect("the removed site frees its address"), 1);
+    assert!(load_site_admin_endpoint(&HOST, lost).await.expect("read registry").is_none());
+    let peers = group(rebuilt);
+    update_site_replication_topology(move |state| {
+        state.peers = peers;
+        Ok(())
+    })
+    .await
+    .expect("the rebuilt site joins at the same address");
+    let state = load_site_replication_state().await.expect("new topology");
+    assert!(state.peers.contains_key(&rebuilt.to_string()));
+    assert!(!state.peers.contains_key(&lost.to_string()));
+    let error = register(lost).await.expect_err("the address belongs to the rebuilt site now");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+}
+
+/// A site registers itself before its first add, when no group protects it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_site_outside_a_group_keeps_its_own_address() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::{load_site_admin_endpoints, save_verified_site_admin_endpoint};
+    use std::sync::Arc;
+
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_own_address")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    let this_site = current_deployment_id()
+        .and_then(|id| Uuid::parse_str(&id).ok())
+        .expect("deployment ID of this site");
+    let register = |id: Uuid| async move {
+        let peer = PeerInfo {
+            deployment_id: id.to_string(),
+            endpoint: "https://this-site.example.com".to_owned(),
+            ..Default::default()
+        };
+        save_verified_site_admin_endpoint(&HOST, &peer, "https://admin-this-site.example.com", "", id, id, 0).await
+    };
+    assert_eq!(register(this_site).await.expect("register this site"), 1);
+    let error = register(Uuid::new_v4())
+        .await
+        .expect_err("another deployment cannot take the address of this site");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+    let registered = load_site_admin_endpoints(&HOST).await.expect("the registry stays complete");
+    assert!(registered.keys().eq([&this_site]));
+}
+
+/// The registration of a removed site can pass to the deployment that replaced
+/// it while the removal still has other peers to notify.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn a_pending_removal_reaches_the_peers_behind_an_unregistered_site() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
+    use std::sync::Arc;
+
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_removal_unregistered")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("management listener");
+    let management = format!("http://{}", listener.local_addr().expect("listener address"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().fallback(axum::routing::any(|| async { "" })))
+            .await
+            .expect("serve the remaining peer");
+    });
+
+    let local = current_local_runtime_peer(&SiteReplicationState::default());
+    // Peers are notified in the order of their deployment IDs.
+    let (replaced, remaining) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let site = |id: Uuid, name: &str| PeerInfo {
+        deployment_id: id.to_string(),
+        name: name.to_owned(),
+        endpoint: format!("https://{name}.example.com"),
+        ..Default::default()
+    };
+    let pending = PendingRemove {
+        id: Uuid::new_v4().to_string(),
+        req: SRRemoveReq {
+            requesting_dep_id: local.deployment_id.clone(),
+            site_names: vec!["replaced".to_owned()],
+            ..Default::default()
+        },
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_owned(),
+        secret_candidates: vec!["test-secret".to_owned()],
+        original_peers: [local.clone(), site(replaced, "replaced"), site(remaining, "remaining")]
+            .into_iter()
+            .map(|peer| (peer.deployment_id.clone(), peer))
+            .collect(),
+        ..Default::default()
+    };
+    let mut peers = pending.original_peers.clone();
+    peers.remove(&replaced.to_string());
+    save_site_replication_state(&SiteReplicationState {
+        name: local.name.clone(),
+        peers,
+        pending_remove: Some(pending.clone()),
+        ..Default::default()
+    })
+    .await
+    .expect("topology");
+
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let peer = site(remaining, "remaining");
+        save_verified_site_admin_endpoint(&HOST, &peer, &management, "", remaining, remaining, 0)
+            .await
+            .expect("register the remaining peer");
+        let (errors, complete) = drive_pending_remove(&pending, &local).await.expect("drive the removal");
+        assert_eq!(errors.len(), 1, "only the replaced site is unreachable: {errors:?}");
+        assert!(!complete, "the replaced site never confirmed its removal");
+    })
+    .await;
+    let acked = load_site_replication_state()
+        .await
+        .expect("state")
+        .pending_remove
+        .expect("the removal is still pending")
+        .acked_deployment_ids;
+    assert_eq!(acked, BTreeSet::from([remaining.to_string()]));
+    server.abort();
+}
+
+/// The migration looks at the registry before it takes any lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn floor_migration_skips_a_registration_that_was_replaced_while_it_waited() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::{
+        ENDPOINTS_PATH, REQUIRED_REVISIONS_PATH, load_site_admin_endpoints, migrate_site_admin_revisions,
+    };
+    use rustfs_site_replication::{BoxedAny, SiteReplicationHost, with_site_replication_state_lock};
+    use std::sync::Arc;
+
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_floor_migration")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    async fn store(path: &'static str, value: Value) {
+        let data = serde_json::to_vec(&value).expect("encode the record");
+        HOST.with_config_write_lock(
+            path.to_owned(),
+            Box::new(move |tx| {
+                Box::pin(async move {
+                    tx.save_no_lock(path, data).await.expect("store the record");
+                    Ok(Box::new(()) as BoxedAny)
+                })
+            }),
+        )
+        .await
+        .expect("lock the record")
+        .expect("store the record");
+    }
+    let registry = |id: Uuid| {
+        serde_json::json!({(id.to_string()): {
+            "deployment_id": id,
+            "revision": 1,
+            "data_origin": "https://wiped.example.com",
+            "admin_origin": "https://admin-wiped.example.com",
+        }})
+    };
+    let (lost, rebuilt) = (Uuid::new_v4(), Uuid::new_v4());
+    store(ENDPOINTS_PATH, registry(lost)).await;
+    let replaced = registry(rebuilt);
+    let migration = with_site_replication_state_lock(&HOST, move |_| async move {
+        let mut migration = tokio::spawn(migrate_site_admin_revisions(&HOST));
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut migration)
+            .await
+            .expect_err("the migration waits for the topology lock");
+        store(ENDPOINTS_PATH, replaced).await;
+        store(REQUIRED_REVISIONS_PATH, serde_json::json!({(rebuilt.to_string()): 1})).await;
+        Ok(migration)
+    })
+    .await
+    .expect("topology lock");
+    migration.await.expect("migration task").expect("migration");
+    let registered = load_site_admin_endpoints(&HOST)
+        .await
+        .expect("no floor without a registration");
+    assert!(registered.keys().eq([&rebuilt]));
+}

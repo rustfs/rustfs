@@ -19,6 +19,8 @@ use rustfs_madmin::{PeerInfo, PeerSite};
 use serde_json::{Value, json};
 use std::error::Error;
 
+const ADMIN_ENDPOINT_PATH: &str = "/rustfs/admin/v5/siteReplication/adminEndpoint";
+
 /// Every site must learn
 /// the verified management origin of every deployment, including its own.
 pub(crate) struct Site {
@@ -49,35 +51,63 @@ impl Site {
         Ok(serde_json::from_str(&response)?)
     }
 
-    async fn register(&self, owners: &[Self], deployment: &str, revision: u64) -> TestResult {
+    fn registration(&self, deployment: &str, revision: u64) -> String {
         assert_ne!(self.data.endpoint, self.management);
-        let body = json!({
+        json!({
             "dataEndpoint": self.data.endpoint,
             "adminEndpoint": self.management,
             "accessKey": self.data.access_key,
             "secretKey": self.data.secret_key,
             "expectedDeploymentId": deployment,
             "expectedRevision": revision,
-        });
+        })
+        .to_string()
+    }
+
+    async fn register(&self, owners: &[Self], deployment: &str, revision: u64) -> TestResult {
+        let body = self.registration(deployment, revision);
         for owner in owners {
-            let receipt = owner
-                .request(Method::PUT, "/rustfs/admin/v5/siteReplication/adminEndpoint", Some(body.to_string()))
-                .await?;
+            let receipt = owner.request(Method::PUT, ADMIN_ENDPOINT_PATH, Some(body.clone())).await?;
             assert_eq!(receipt, json!({"deploymentId": deployment, "revision": revision + 1}));
         }
         Ok(())
     }
+
+    /// The revision a site already holds for a deployment, zero before the first registration.
+    async fn registered_revision(&self, deployment: &str) -> Result<u64, Box<dyn Error + Send + Sync>> {
+        let path = format!("{ADMIN_ENDPOINT_PATH}?deploymentId={deployment}");
+        let (status, response) =
+            admin_request(&self.management, Method::GET, &path, None, &self.data.access_key, &self.data.secret_key).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(0);
+        }
+        if status != StatusCode::OK {
+            return Err(format!("{} {path} returned {status}", self.data.name).into());
+        }
+        let registration: Value = serde_json::from_str(&response)?;
+        registration["revision"]
+            .as_u64()
+            .ok_or_else(|| "registration did not report its revision".into())
+    }
 }
 
-pub(crate) async fn join(sites: &[Site]) -> TestResult {
+async fn register_all(sites: &[Site]) -> TestResult {
     let mut deployments = std::collections::BTreeSet::new();
     for target in sites {
         let info = target.request(Method::GET, "/rustfs/admin/v5/cluster", None).await?;
         let id = info["deploymentId"].as_str().ok_or("site did not report its deployment ID")?;
         let uuid = uuid::Uuid::parse_str(id)?;
         assert!(!uuid.is_nil() && deployments.insert(uuid));
-        target.register(sites, id, 0).await?;
+        for owner in sites {
+            let revision = owner.registered_revision(id).await?;
+            target.register(std::slice::from_ref(owner), id, revision).await?;
+        }
     }
+    Ok(())
+}
+
+pub(crate) async fn join(sites: &[Site]) -> TestResult {
+    register_all(sites).await?;
     let peers: Vec<_> = sites
         .iter()
         .map(|site| {
@@ -109,12 +139,40 @@ pub(crate) async fn join(sites: &[Site]) -> TestResult {
     Ok(())
 }
 
+fn single_nodes(named: &[(&str, &RustFSTestEnvironment)]) -> std::io::Result<Vec<Site>> {
+    named.iter().map(|(name, env)| Site::single(name, env)).collect()
+}
+
 pub(super) async fn join_single_nodes(named: &[(&str, &RustFSTestEnvironment)]) -> TestResult {
-    let sites = named
-        .iter()
-        .map(|(name, env)| Site::single(name, env))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    join(&sites).await
+    join(&single_nodes(named)?).await
+}
+
+/// Register the sites and return what a legacy add request lists for them.
+pub(super) async fn register_single_nodes(
+    named: &[(&str, &RustFSTestEnvironment)],
+) -> Result<Vec<PeerSite>, Box<dyn Error + Send + Sync>> {
+    let sites = single_nodes(named)?;
+    register_all(&sites).await?;
+    Ok(sites.into_iter().map(|site| site.data).collect())
+}
+
+/// Try to register `target`, as the deployment that answers there now, at `owner`.
+pub(super) async fn try_register(
+    owner: &RustFSTestEnvironment,
+    target: &RustFSTestEnvironment,
+) -> Result<(StatusCode, String), Box<dyn Error + Send + Sync>> {
+    let target = Site::single("target", target)?;
+    let info = target.request(Method::GET, "/rustfs/admin/v5/cluster", None).await?;
+    let deployment = info["deploymentId"].as_str().ok_or("site did not report its deployment ID")?;
+    admin_request(
+        &owner.management_url()?,
+        Method::PUT,
+        ADMIN_ENDPOINT_PATH,
+        Some(target.registration(deployment, 0)),
+        &owner.access_key,
+        &owner.secret_key,
+    )
+    .await
 }
 
 /// These tests move each freshly registered data origin once. Verify the
