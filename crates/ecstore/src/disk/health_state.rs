@@ -90,10 +90,13 @@ pub fn get_drive_returning_success_threshold() -> u32 {
 }
 
 pub fn get_drive_returning_probe_interval() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS,
-        rustfs_config::DEFAULT_DRIVE_RETURNING_PROBE_INTERVAL_SECS,
-    ))
+    Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS,
+            rustfs_config::DEFAULT_DRIVE_RETURNING_PROBE_INTERVAL_SECS,
+        )
+        .max(1),
+    )
 }
 
 pub fn get_drive_offline_grace_period() -> Duration {
@@ -249,5 +252,12 @@ mod tests {
         assert!(RuntimeDriveHealthState::Returning.should_probe_for_admin());
         assert!(!RuntimeDriveHealthState::Suspect.should_probe_for_admin());
         assert!(!RuntimeDriveHealthState::Offline.should_probe_for_admin());
+    }
+
+    #[test]
+    fn returning_probe_interval_clamps_zero_to_one_second() {
+        temp_env::with_var(rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS, Some("0"), || {
+            assert_eq!(get_drive_returning_probe_interval(), Duration::from_secs(1));
+        });
     }
 }

@@ -809,17 +809,23 @@ pub fn get_object_disk_write_absolute_cap() -> Duration {
 }
 
 pub fn get_drive_active_check_interval() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        rustfs_config::ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS,
-        rustfs_config::DEFAULT_DRIVE_ACTIVE_CHECK_INTERVAL_SECS,
-    ))
+    Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS,
+            rustfs_config::DEFAULT_DRIVE_ACTIVE_CHECK_INTERVAL_SECS,
+        )
+        .max(1),
+    )
 }
 
 pub fn get_drive_active_check_timeout() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        rustfs_config::ENV_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS,
-        rustfs_config::DEFAULT_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS,
-    ))
+    Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS,
+            rustfs_config::DEFAULT_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS,
+        )
+        .max(1),
+    )
 }
 
 fn resolve_drive_timeout_health_policy_from_env() -> TimeoutHealthPolicy {
@@ -7479,6 +7485,16 @@ mod tests {
     #[test]
     fn drive_active_check_timeout_reads_env_override() {
         temp_env::with_var(rustfs_config::ENV_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS, Some("1"), || {
+            assert_eq!(get_drive_active_check_timeout(), Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn drive_active_check_durations_clamp_zero_to_one_second() {
+        temp_env::with_var(rustfs_config::ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS, Some("0"), || {
+            assert_eq!(get_drive_active_check_interval(), Duration::from_secs(1));
+        });
+        temp_env::with_var(rustfs_config::ENV_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS, Some("0"), || {
             assert_eq!(get_drive_active_check_timeout(), Duration::from_secs(1));
         });
     }
