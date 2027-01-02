@@ -50,18 +50,7 @@ pub struct StsQueryApiCompatLayer;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StsQueryRequest;
 
-impl<S> Layer<S> for StsQueryApiCompatLayer {
-    type Service = StsQueryApiCompatService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        StsQueryApiCompatService { inner }
-    }
-}
-
-#[derive(Clone)]
-pub struct StsQueryApiCompatService<S> {
-    inner: S,
-}
+compat_service!(StsQueryApiCompatLayer, StsQueryApiCompatService);
 
 type StsBoxError = Box<dyn std::error::Error + Send + Sync>;
 

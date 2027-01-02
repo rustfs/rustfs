@@ -39,18 +39,7 @@ use tower::{Layer, Service};
 #[derive(Clone)]
 pub struct EmptyBodyContentLengthCompatLayer;
 
-impl<S> Layer<S> for EmptyBodyContentLengthCompatLayer {
-    type Service = EmptyBodyContentLengthCompatService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        EmptyBodyContentLengthCompatService { inner }
-    }
-}
-
-#[derive(Clone)]
-pub struct EmptyBodyContentLengthCompatService<S> {
-    inner: S,
-}
+compat_service!(EmptyBodyContentLengthCompatLayer, EmptyBodyContentLengthCompatService);
 
 impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for EmptyBodyContentLengthCompatService<S>
 where
