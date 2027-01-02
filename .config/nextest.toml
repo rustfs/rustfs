@@ -102,6 +102,20 @@ setup = 'ecstore-base-stack'
 filter = 'package(rustfs-ecstore) & binary(pinned_erasure_fixtures_test) & test(/^pinned_(legacy|minio)_shards_decode_and_reconstruct_plaintext$/)'
 threads-required = "num-test-threads"
 
+# These vector fixtures measure background progress on real disks. Keep sibling
+# disk traffic out of their GC, restart, retirement and quiet-period deadlines.
+[[profile.default.overrides]]
+filter = """
+package(rustfs) & (
+    test(=app::vector_usecase::tests::bucket_directory::vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_spins)
+    | test(=app::vector_usecase::tests::inverted_index_acceptance::pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_files_until_gc_reclaims)
+    | test(=app::vector_usecase::tests::inverted_index_acceptance::pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match)
+    | test(=app::vector_usecase::tests::sdk_acceptance::vector_aws_sdk_delete_bucket_after_last_index_delete_recreates_immediately_and_reclaims_in_background)
+    | test(=app::vector_usecase::tests::sdk_acceptance::vector_aws_sdk_multi_generation_same_name_recreate_reclaims_all_generations_and_isolates_tokens_and_requests)
+)
+"""
+threads-required = "num-test-threads"
+
 # These real-disk progress oracles exercise fsync, quorum IO, and crash/replay
 # boundaries. Reserve the run's capacity so unrelated fixtures cannot starve
 # their existing deadlines and typed-failure assertions (rustfs/backlog#2706).
@@ -488,6 +502,19 @@ setup = 'ecstore-base-stack'
 # Reserve the runner for each 12-drive fixture while keeping its deadline.
 [[profile.ci.overrides]]
 filter = 'package(rustfs-ecstore) & binary(pinned_erasure_fixtures_test) & test(/^pinned_(legacy|minio)_shards_decode_and_reconstruct_plaintext$/)'
+threads-required = "num-test-threads"
+
+# Match the local vector maintenance reservations without changing deadlines or retries.
+[[profile.ci.overrides]]
+filter = """
+package(rustfs) & (
+    test(=app::vector_usecase::tests::bucket_directory::vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_spins)
+    | test(=app::vector_usecase::tests::inverted_index_acceptance::pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_files_until_gc_reclaims)
+    | test(=app::vector_usecase::tests::inverted_index_acceptance::pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match)
+    | test(=app::vector_usecase::tests::sdk_acceptance::vector_aws_sdk_delete_bucket_after_last_index_delete_recreates_immediately_and_reclaims_in_background)
+    | test(=app::vector_usecase::tests::sdk_acceptance::vector_aws_sdk_multi_generation_same_name_recreate_reclaims_all_generations_and_isolates_tokens_and_requests)
+)
+"""
 threads-required = "num-test-threads"
 
 # Match the local durable-progress reservations. All members, deadlines,
