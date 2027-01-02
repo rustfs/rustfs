@@ -164,116 +164,22 @@ impl WorkloadProfile {
 
     /// Get the buffer configuration for this workload profile
     pub fn config(&self) -> BufferConfig {
-        match self {
-            WorkloadProfile::GeneralPurpose => Self::general_purpose_config(),
-            WorkloadProfile::AiTraining => Self::ai_training_config(),
-            WorkloadProfile::DataAnalytics => Self::data_analytics_config(),
-            WorkloadProfile::WebWorkload => Self::web_workload_config(),
-            WorkloadProfile::IndustrialIoT => Self::industrial_iot_config(),
-            WorkloadProfile::SecureStorage => Self::secure_storage_config(),
-            WorkloadProfile::Custom(config) => config.clone(),
-        }
-    }
-
-    /// General purpose configuration: balanced performance and memory usage
-    /// - Small files (< 1MB): 64KB buffer
-    /// - Medium files (1MB-100MB): 256KB buffer
-    /// - Large files (>= 100MB): 1MB buffer
-    fn general_purpose_config() -> BufferConfig {
+        // Built-in profiles use two file size boundaries and three buffer sizes.
+        // Streams with unknown length have their own default.
+        let ([medium_at, large_at], [min_size, medium_size, max_size], default_unknown) = match self {
+            Self::GeneralPurpose => ([MI_B as i64, 100 * MI_B as i64], [64 * KI_B, 256 * KI_B, MI_B], MI_B),
+            Self::AiTraining => ([10 * MI_B as i64, 500 * MI_B as i64], [512 * KI_B, 2 * MI_B, 4 * MI_B], 2 * MI_B),
+            Self::DataAnalytics => ([5 * MI_B as i64, 200 * MI_B as i64], [128 * KI_B, 512 * KI_B, 2 * MI_B], 512 * KI_B),
+            Self::WebWorkload => ([512 * KI_B as i64, 10 * MI_B as i64], [32 * KI_B, 128 * KI_B, 256 * KI_B], 128 * KI_B),
+            Self::IndustrialIoT => ([MI_B as i64, 50 * MI_B as i64], [64 * KI_B, 256 * KI_B, 512 * KI_B], 256 * KI_B),
+            Self::SecureStorage => ([MI_B as i64, 50 * MI_B as i64], [32 * KI_B, 128 * KI_B, 256 * KI_B], 128 * KI_B),
+            Self::Custom(config) => return config.clone(),
+        };
         BufferConfig {
-            min_size: 64 * KI_B,
-            max_size: MI_B,
-            default_unknown: MI_B,
-            thresholds: vec![
-                (MI_B as i64, 64 * KI_B),        // < 1MB: 64KB
-                (100 * MI_B as i64, 256 * KI_B), // 1MB-100MB: 256KB
-                (i64::MAX, MI_B),                // >= 100MB: 1MB
-            ],
-        }
-    }
-
-    /// AI/ML training configuration: optimized for large sequential reads
-    /// - Small files (< 10MB): 512KB buffer
-    /// - Medium files (10MB-500MB): 2MB buffer
-    /// - Large files (>= 500MB): 4MB buffer for maximum throughput
-    fn ai_training_config() -> BufferConfig {
-        BufferConfig {
-            min_size: 512 * KI_B,
-            max_size: 4 * MI_B,
-            default_unknown: 2 * MI_B,
-            thresholds: vec![
-                (10 * MI_B as i64, 512 * KI_B), // < 10MB: 512KB
-                (500 * MI_B as i64, 2 * MI_B),  // 10MB-500MB: 2MB
-                (i64::MAX, 4 * MI_B),           // >= 500MB: 4MB
-            ],
-        }
-    }
-
-    /// Data analytics configuration: mixed read-write patterns
-    /// - Small files (< 5MB): 128KB buffer
-    /// - Medium files (5MB-200MB): 512KB buffer
-    /// - Large files (>= 200MB): 2MB buffer
-    fn data_analytics_config() -> BufferConfig {
-        BufferConfig {
-            min_size: 128 * KI_B,
-            max_size: 2 * MI_B,
-            default_unknown: 512 * KI_B,
-            thresholds: vec![
-                (5 * MI_B as i64, 128 * KI_B),   // < 5MB: 128KB
-                (200 * MI_B as i64, 512 * KI_B), // 5MB-200MB: 512KB
-                (i64::MAX, 2 * MI_B),            // >= 200MB: 2MB
-            ],
-        }
-    }
-
-    /// Web workload configuration: small file intensive
-    /// - Small files (< 512KB): 32KB buffer to minimize memory
-    /// - Medium files (512KB-10MB): 128KB buffer
-    /// - Large files (>= 10MB): 256KB buffer (rare for web assets)
-    fn web_workload_config() -> BufferConfig {
-        BufferConfig {
-            min_size: 32 * KI_B,
-            max_size: 256 * KI_B,
-            default_unknown: 128 * KI_B,
-            thresholds: vec![
-                (512 * KI_B as i64, 32 * KI_B), // < 512KB: 32KB
-                (10 * MI_B as i64, 128 * KI_B), // 512KB-10MB: 128KB
-                (i64::MAX, 256 * KI_B),         // >= 10MB: 256KB
-            ],
-        }
-    }
-
-    /// Industrial IoT configuration: real-time streaming with low latency
-    /// - Small files (< 1MB): 64KB buffer for quick processing
-    /// - Medium files (1MB-50MB): 256KB buffer
-    /// - Large files (>= 50MB): 512KB buffer (cap for memory constraints)
-    fn industrial_iot_config() -> BufferConfig {
-        BufferConfig {
-            min_size: 64 * KI_B,
-            max_size: 512 * KI_B,
-            default_unknown: 256 * KI_B,
-            thresholds: vec![
-                (MI_B as i64, 64 * KI_B),       // < 1MB: 64KB
-                (50 * MI_B as i64, 256 * KI_B), // 1MB-50MB: 256KB
-                (i64::MAX, 512 * KI_B),         // >= 50MB: 512KB
-            ],
-        }
-    }
-
-    /// Secure storage configuration: security first, memory constrained
-    /// - Small files (< 1MB): 32KB buffer (minimal memory footprint)
-    /// - Medium files (1MB-50MB): 128KB buffer
-    /// - Large files (>= 50MB): 256KB buffer (strict memory limit for compliance)
-    fn secure_storage_config() -> BufferConfig {
-        BufferConfig {
-            min_size: 32 * KI_B,
-            max_size: 256 * KI_B,
-            default_unknown: 128 * KI_B,
-            thresholds: vec![
-                (MI_B as i64, 32 * KI_B),       // < 1MB: 32KB
-                (50 * MI_B as i64, 128 * KI_B), // 1MB-50MB: 128KB
-                (i64::MAX, 256 * KI_B),         // >= 50MB: 256KB
-            ],
+            min_size,
+            max_size,
+            default_unknown,
+            thresholds: vec![(medium_at, min_size), (large_at, medium_size), (i64::MAX, max_size)],
         }
     }
 
