@@ -50,8 +50,8 @@ pub(crate) struct GetObjectAttributesOutputFacts {
 }
 
 pub(crate) struct AttributesPartsFacts {
-    pub(crate) is_truncated: bool,
-    pub(crate) max_parts: i32,
+    pub(crate) is_truncated: Option<bool>,
+    pub(crate) max_parts: Option<i32>,
     pub(crate) next_part_number_marker: Option<i32>,
     pub(crate) part_number_marker: Option<i32>,
     pub(crate) parts: Vec<AttributesPartFacts>,
@@ -205,9 +205,7 @@ fn read_parts(
     let requested_marker = part_number_marker.unwrap_or(0);
     let params = parse_list_parts_params(part_number_marker, max_parts)?;
     if !include_parts {
-        let max_parts = i32::try_from(params.max_parts)
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "max-parts value is out of range"))?;
-        return parts_count_only(info, max_parts);
+        return parts_count_only(info);
     }
     let mut parts = Vec::new();
     // A marker is an exclusive lower bound, even between nonconsecutive parts.
@@ -236,8 +234,8 @@ fn read_parts(
     }
 
     Ok(AttributesPartsFacts {
-        is_truncated: end < info.parts.len(),
-        max_parts,
+        is_truncated: Some(end < info.parts.len()),
+        max_parts: Some(max_parts),
         next_part_number_marker: Some(parts.last().and_then(|part| part.part_number).unwrap_or(0)),
         part_number_marker: Some(requested_marker),
         parts,
@@ -246,10 +244,10 @@ fn read_parts(
     })
 }
 
-fn parts_count_only(info: &ObjectInfo, max_parts: i32) -> S3Result<AttributesPartsFacts> {
+fn parts_count_only(info: &ObjectInfo) -> S3Result<AttributesPartsFacts> {
     Ok(AttributesPartsFacts {
-        is_truncated: false,
-        max_parts,
+        is_truncated: None,
+        max_parts: None,
         next_part_number_marker: None,
         part_number_marker: None,
         parts: Vec::new(),

@@ -16866,6 +16866,10 @@ impl LocalDisk {
                     continue 'walk;
                 }
 
+                // A prefix walk has already probed the plain key. A PUT can publish
+                // its xl.meta between that probe and descent. It belongs at the
+                // parent sort position, never at the slash key (a separate marker).
+                let skip_current_dir_object = skip_current_dir_object || current.ends_with(SLASH_SEPARATOR);
                 let current = current.trim_matches('/').to_owned();
 
                 let bucket = opts.bucket.as_str();

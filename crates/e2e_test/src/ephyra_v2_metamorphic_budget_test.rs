@@ -50,7 +50,6 @@ mod tests {
     use crate::rpc_fault_proxy::RpcFaultProxy;
     use aws_sdk_s3::Client;
     use aws_sdk_s3::config::retry::RetryConfig;
-    use aws_sdk_s3::error::ProvideErrorMetadata;
     use aws_sdk_s3::primitives::ByteStream;
     use aws_sdk_s3::types::{
         BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier, Tag, Tagging,
@@ -758,7 +757,7 @@ mod tests {
         GetAbsent {
             key: String,
         },
-        GetZeroSuffixInvalidRange {
+        GetEmptySuffix {
             key: String,
         },
         GetRangeBytes {
@@ -822,16 +821,11 @@ mod tests {
                         transcript.push(ObservableStep::GetAbsent { key: key.clone() });
                     }
                     Some(v) if v.bytes.is_empty() => {
-                        let err = s3
-                            .get_object()
-                            .bucket(bucket)
-                            .key(key)
-                            .range("bytes=-4")
-                            .send()
-                            .await
-                            .expect_err("0-byte suffix range must fail with InvalidRange");
-                        assert_eq!(err.code(), Some("InvalidRange"), "step {step_idx}: expected InvalidRange");
-                        transcript.push(ObservableStep::GetZeroSuffixInvalidRange { key: key.clone() });
+                        let out = s3.get_object().bucket(bucket).key(key).range("bytes=-4").send().await?;
+                        assert_eq!(out.content_length(), Some(0));
+                        assert!(out.content_range().is_none());
+                        assert!(out.body.collect().await?.into_bytes().is_empty());
+                        transcript.push(ObservableStep::GetEmptySuffix { key: key.clone() });
                     }
                     Some(v) => {
                         let s = (*start).min(v.bytes.len() - 1);

@@ -17,7 +17,7 @@
 //!
 //! Combines:
 //! 1. Deterministic boundary regressions surfaced during Ephyra exploration:
-//!    - 0-byte object Suffix Range (`bytes=-1`, `bytes=-64`) -> `HTTP 416` (`PR #10056`);
+//!    - 0-byte object Suffix Range (`bytes=-1`, `bytes=-64`) -> `HTTP 200` with an empty body (#11265);
 //!    - SSE-C + additional Checksum (`CRC32`) Multipart Upload requiring customer
 //!      key headers on `CompleteMultipartUpload` (`HTTP 400 InvalidRequest` when
 //!      omitted, `200 OK` when supplied) + per-part `?partNumber=N` reads (`#10081`)
@@ -225,10 +225,10 @@ mod tests {
                         assert!(res.is_err(), "step {step_idx}: expected NoSuchKey for {key}");
                     }
                     Some([]) => {
-                        // Suffix range on 0-byte object must return 416 InvalidRange.
-                        let res = s3.get_object().bucket(bucket).key(key).range("bytes=-8").send().await;
-                        let err = res.expect_err("0-byte suffix range must fail with 416");
-                        assert_eq!(err.code(), Some("InvalidRange"), "step {step_idx}: expected InvalidRange");
+                        let out = s3.get_object().bucket(bucket).key(key).range("bytes=-8").send().await?;
+                        assert_eq!(out.content_length(), Some(0));
+                        assert!(out.content_range().is_none());
+                        assert!(out.body.collect().await?.into_bytes().is_empty());
                     }
                     Some(expected) => {
                         let s = (*start).min(expected.len() - 1);
@@ -329,7 +329,7 @@ mod tests {
         let bucket = "ephyra-boundary-suite";
         s3.create_bucket().bucket(bucket).send().await?;
 
-        // 1. 0-byte Suffix Range -> 416 InvalidRange (PR #10056), full GET -> 200 empty.
+        // 1. A positive suffix on an empty object returns the same empty 200 as a full GET.
         s3.put_object()
             .bucket(bucket)
             .key("zero.bin")
@@ -337,14 +337,20 @@ mod tests {
             .send()
             .await?;
         for suffix in ["bytes=-1", "bytes=-64"] {
+            let out = s3.get_object().bucket(bucket).key("zero.bin").range(suffix).send().await?;
+            assert_eq!(out.content_length(), Some(0));
+            assert!(out.content_range().is_none());
+            assert!(out.body.collect().await?.into_bytes().is_empty());
+        }
+        for range in ["bytes=-0", "bytes=0-1"] {
             let err = s3
                 .get_object()
                 .bucket(bucket)
                 .key("zero.bin")
-                .range(suffix)
+                .range(range)
                 .send()
                 .await
-                .expect_err("0-byte suffix range must return 416");
+                .expect_err("unsatisfiable range");
             assert_eq!(err.code(), Some("InvalidRange"));
         }
         let full_zero = s3.get_object().bucket(bucket).key("zero.bin").send().await?;

@@ -3009,6 +3009,8 @@ async fn odm_preserved_md5_multipart(env: &OdmTestEnv, bucket: &str, key: &str) 
         .object_parts()
         .ok_or("the ODM copy must expose its two local parts")?;
     assert_eq!(parts.total_parts_count(), Some(2));
+    assert_eq!(parts.max_parts(), None);
+    assert_eq!(parts.is_truncated(), None);
     assert!(
         parts.parts().is_empty(),
         "AWS S3 omits the part list for an unchecksummed multipart object (#10716): {:?}",
