@@ -17,7 +17,7 @@ use super::object_lock::ObjectLockApi;
 use super::versioning::VersioningApi;
 use super::{quota::BucketQuota, target::BucketTargets};
 use crate::bucket::replication::invalid_replication_config_status_field;
-use crate::bucket::utils::deserialize;
+use crate::bucket::utils::{deserialize, serialize};
 use crate::config::com::{read_config_preserve_empty, save_config, save_config_with_opts};
 use crate::disk::BUCKET_META_PREFIX;
 use crate::error::{Error, Result};
@@ -510,21 +510,84 @@ pub const XML_BUCKET_CONFIG_FILES: [&str; 13] = [
 /// at once releases the edits that wait for its lock on both of them, and with equal times each site would take the edit
 /// of the other. Where the clock counts no nanoseconds, these digits tell the processes apart.
 pub fn local_edit_stamp(replaced: Option<OffsetDateTime>) -> OffsetDateTime {
-    static WRITER: std::sync::LazyLock<time::Duration> = std::sync::LazyLock::new(|| {
-        use std::hash::{BuildHasher as _, RandomState};
-        let digits = RandomState::new().hash_one(std::process::id()) % 999 + 1;
-        time::Duration::nanoseconds(digits as i64)
-    });
-    edit_stamp(OffsetDateTime::now_utc(), replaced, *WRITER)
+    edit_stamp(OffsetDateTime::now_utc(), replaced, *EDIT_WRITER)
 }
+
+/// Random digits of this process, see [`local_edit_stamp`].
+static EDIT_WRITER: std::sync::LazyLock<time::Duration> = std::sync::LazyLock::new(|| {
+    use std::hash::{BuildHasher as _, RandomState};
+    let digits = RandomState::new().hash_one(std::process::id()) % 999 + 1;
+    time::Duration::nanoseconds(digits as i64)
+});
 
 fn edit_stamp(now: OffsetDateTime, replaced: Option<OffsetDateTime>, writer: time::Duration) -> OffsetDateTime {
     let whole_micros = |at: OffsetDateTime| at - time::Duration::nanoseconds(i64::from(at.nanosecond() % 1_000));
     match replaced {
-        Some(replaced) if replaced >= now => whole_micros(replaced).saturating_add(time::Duration::microseconds(1) + writer),
+        // Two sites can replace the same record, which is ahead of both clocks. The seconds keep the order of their edits,
+        // except for the few between which the count starts again.
+        Some(replaced) if replaced >= now => {
+            let seconds = time::Duration::microseconds(now.unix_timestamp().rem_euclid(1_000));
+            whole_micros(replaced).saturating_add(time::Duration::microseconds(1) + seconds + writer)
+        }
         _ if now.nanosecond().is_multiple_of(1_000) => now + writer,
         _ => now,
     }
+}
+
+/// The same for the expiry rules of a lifecycle configuration.
+///
+/// Their time is part of the document, which counts milliseconds. So it has to be exact to them as well: with more digits it
+/// would be another one here than at the sites that get it. That leaves no room for the digits of the process, and edits with
+/// the same time are settled by their content.
+fn expiry_edit_stamp(now: OffsetDateTime, replaced: Option<OffsetDateTime>) -> OffsetDateTime {
+    let now = now.truncate_to_millisecond();
+    match replaced {
+        Some(replaced) if replaced >= now => {
+            let seconds = time::Duration::milliseconds(now.unix_timestamp().rem_euclid(1_000));
+            replaced
+                .truncate_to_millisecond()
+                .saturating_add(time::Duration::milliseconds(1) + seconds)
+        }
+        _ => now,
+    }
+}
+
+/// The clocks of two sites differ by less than this, because they refuse the signed requests of each other beyond it.
+const MAX_CLOCK_DIFFERENCE: time::Duration = time::Duration::minutes(15);
+
+/// Whether a lifecycle configuration has rules that travel between sites. A disabled rule counts as well: changing it is an
+/// edit.
+fn has_expiry_rules(config: &PersistedLifecycleConfiguration) -> bool {
+    config
+        .rules
+        .iter()
+        .any(|rule| rule.expiration.is_some() || rule.noncurrent_version_expiration.is_some())
+}
+
+fn expiry_rules_edited_at(config: &PersistedLifecycleConfiguration) -> Option<OffsetDateTime> {
+    rustfs_lifecycle::parse_lifecycle_date(config.expiry_updated_at.as_deref()?).ok()
+}
+
+/// A document is written without the offsets of its dates, so a date that has one is converted before.
+fn lifecycle_dates_in_utc(config: &mut PersistedLifecycleConfiguration) -> Result<()> {
+    for rule in &mut config.rules {
+        let expiration = rule.expiration.iter_mut().filter_map(|expiration| expiration.date.as_mut());
+        let transitions = rule
+            .transitions
+            .iter_mut()
+            .flatten()
+            .filter_map(|transition| transition.date.as_mut());
+        for date in expiration.chain(transitions) {
+            let parsed = rustfs_lifecycle::parse_lifecycle_date(date).map_err(Error::other)?;
+            if !parsed.offset().is_utc() {
+                let utc = parsed
+                    .checked_to_offset(time::UtcOffset::UTC)
+                    .ok_or_else(|| Error::other("lifecycle date out of range"))?;
+                *date = rustfs_lifecycle::format_lifecycle_date(utc).map_err(Error::other)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl BucketMetadata {
@@ -1646,10 +1709,89 @@ impl BucketMetadata {
             BUCKET_ETAG_CONFIG => Some(self.etag_config_updated_at),
             BUCKET_ENGINE_CONFIG => Some(self.engine_config_updated_at),
             BUCKET_ON_DEMAND_MIGRATION_CONFIG => Some(self.on_demand_migration_config_updated_at),
+            BUCKET_REPLICATION_CONFIG => Some(self.replication_config_updated_at),
+            BUCKET_LIFECYCLE_CONFIG => {
+                let updated = expiry_edit_stamp(OffsetDateTime::now_utc(), self.lifecycle_edited_at());
+                return self.update_config_at(config_file, data, updated);
+            }
             _ => self.replicated_config(config_file).map(|(_, updated_at)| updated_at),
         };
         let updated = local_edit_stamp(replaced);
         self.update_config_at(config_file, data, updated)
+    }
+
+    /// The time of the last lifecycle edit, `None` if there was none.
+    ///
+    /// Sites order the expiry rules by the time in the document. That is later than the time of the write if the rules came
+    /// from a site whose clock is ahead.
+    fn lifecycle_edited_at(&self) -> Option<OffsetDateTime> {
+        if self.lifecycle_config_xml.is_empty() && self.lifecycle_config_updated_at == self.created {
+            return None;
+        }
+        let expiry = deserialize::<PersistedLifecycleConfiguration>(&self.lifecycle_config_xml)
+            .ok()
+            .and_then(|config| expiry_rules_edited_at(&config));
+        Some(expiry.map_or(self.lifecycle_config_updated_at, |expiry| expiry.max(self.lifecycle_config_updated_at)))
+    }
+
+    /// Store a lifecycle configuration that was edited here at `now`. Returns it as it is stored, with the time of the edit.
+    ///
+    /// Sites exchange only the expiry rules. With `replaces_expiry` these get the time of the edit, whatever time `config`
+    /// carries, and that is later than the time of the rules that it replaces. Any other edit keeps the time of the stored
+    /// rules, because it must not win over a newer expiry edit of another site.
+    pub fn update_lifecycle_config(
+        &mut self,
+        mut config: PersistedLifecycleConfiguration,
+        replaces_expiry: bool,
+        now: OffsetDateTime,
+    ) -> Result<(PersistedLifecycleConfiguration, OffsetDateTime)> {
+        let edited_at = self.lifecycle_edited_at();
+        let updated = expiry_edit_stamp(now, edited_at);
+        let stored = deserialize::<PersistedLifecycleConfiguration>(&self.lifecycle_config_xml).ok();
+        let had_expiry = stored.as_ref().is_some_and(has_expiry_rules);
+        let expiry_updated_at = if replaces_expiry && (has_expiry_rules(&config) || had_expiry) {
+            Some(updated)
+        } else if self.lifecycle_config_xml.is_empty() {
+            // The time of a removal still keeps out older expiry rules that arrive late.
+            edited_at
+        } else {
+            // Rules from before the document had that time are as old as the document.
+            stored
+                .as_ref()
+                .and_then(expiry_rules_edited_at)
+                .or_else(|| had_expiry.then_some(self.lifecycle_config_updated_at))
+        };
+        config.expiry_updated_at = expiry_updated_at
+            .map(|at| rustfs_lifecycle::format_lifecycle_date(at.truncate_to_millisecond()))
+            .transpose()
+            .map_err(Error::other)?;
+        lifecycle_dates_in_utc(&mut config)?;
+        let data = serialize(&config).map_err(Error::other)?;
+        self.update_config_at(BUCKET_LIFECYCLE_CONFIG, data, updated)?;
+        Ok((config, updated))
+    }
+
+    /// Whether the setting that is stored here was made later than one that another site made at `edited_at`.
+    ///
+    /// A setting that was never made has the time of the bucket. That is no edit, and the clock of the other site can be
+    /// behind it. But a setting that is older than the clocks can differ was made for an earlier bucket with this name, and
+    /// this bucket must not get it.
+    pub fn setting_is_newer(&self, config_file: &str, edited_at: OffsetDateTime) -> bool {
+        let (never_made, stored_at) = match config_file {
+            // The rules that a site derives from its peers are not made by anyone, and they leave the time as it is.
+            BUCKET_REPLICATION_CONFIG => (true, self.replication_config_updated_at),
+            BUCKET_LIFECYCLE_CONFIG => (self.lifecycle_config_xml.is_empty(), self.lifecycle_config_updated_at),
+            // What a bucket is created with has the time of the bucket as well.
+            _ => match self.replicated_config(config_file) {
+                Some((data, stored_at)) => (data.is_empty(), stored_at),
+                None => return false,
+            },
+        };
+        if never_made && stored_at == self.created {
+            edited_at < stored_at.saturating_sub(MAX_CLOCK_DIFFERENCE)
+        } else {
+            edited_at < stored_at
+        }
     }
 
     /// The bytes and the stamp of a config that sites exchange as a whole and
@@ -2493,15 +2635,66 @@ mod test {
         assert_eq!(edit_stamp(precise, None, first), precise, "a clock that counts nanoseconds needs no help");
     }
 
-    /// Nothing but the writer tells the edits of two sites apart while the record that both replace is ahead of their clocks,
+    /// While the record that two sites replace is ahead of their clocks, only the writer tells edits of the same second apart,
     /// and two processes can draw the same digits. The receiver has to decide by the content then.
     #[test]
     fn two_sites_with_the_same_digits_stamp_different_edits_alike() {
         let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
         let ahead = now + time::Duration::seconds(2);
-        let later = now + time::Duration::seconds(1);
+        let later = now + time::Duration::milliseconds(900);
         let writer = time::Duration::nanoseconds(7);
         assert_eq!(edit_stamp(now, Some(ahead), writer), edit_stamp(later, Some(ahead), writer));
+    }
+
+    /// Two sites replace a record that is ahead of both clocks, before either knows the edit of the other one.
+    #[test]
+    fn the_later_of_two_edits_wins_although_the_replaced_record_is_ahead() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_001).expect("time");
+        let ahead = now + time::Duration::seconds(30);
+        let [low, high] = [1, 999].map(time::Duration::nanoseconds);
+        for seconds in [1, 9, 900] {
+            let later = now + time::Duration::seconds(seconds);
+            let replaced = Some(ahead.max(later));
+            for (first, second) in [(low, low), (low, high), (high, low)] {
+                assert!(edit_stamp(now, replaced, first) < edit_stamp(later, replaced, second), "{seconds}");
+            }
+            assert!(expiry_edit_stamp(now, replaced) < expiry_edit_stamp(later, replaced), "{seconds}");
+        }
+    }
+
+    /// The bucket can be new here and its settings never made, and then the clock of the site that makes one can be behind.
+    #[test]
+    fn a_setting_that_was_never_made_is_not_newer_than_an_edit_of_a_site_whose_clock_is_behind() {
+        let mut metadata = BucketMetadata::new("never-made");
+        metadata.created = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        metadata.default_timestamps();
+        let before = |duration| metadata.created - duration;
+        let files = [
+            BUCKET_POLICY_CONFIG,
+            BUCKET_TAGGING_CONFIG,
+            BUCKET_VERSIONING_CONFIG,
+            BUCKET_REPLICATION_CONFIG,
+            BUCKET_LIFECYCLE_CONFIG,
+        ];
+        for file in files {
+            assert!(!metadata.setting_is_newer(file, before(time::Duration::minutes(15))), "{file}");
+            // That was made for an earlier bucket with the same name.
+            assert!(metadata.setting_is_newer(file, before(time::Duration::minutes(16))), "{file}");
+        }
+
+        // A bucket can be created with a setting. Then it was made, and at that time.
+        let mut with_versioning = metadata.clone();
+        with_versioning.versioning_config_xml = b"<VersioningConfiguration/>".to_vec();
+        assert!(with_versioning.setting_is_newer(BUCKET_VERSIONING_CONFIG, before(time::Duration::seconds(1))));
+
+        // A removal is an edit, also if it is older than the bucket.
+        let removed_at = before(time::Duration::minutes(5));
+        let mut removed = metadata.clone();
+        for file in files {
+            removed.update_config_at(file, Vec::new(), removed_at).expect("removal");
+            assert!(removed.setting_is_newer(file, removed_at - time::Duration::seconds(1)), "{file}");
+            assert!(!removed.setting_is_newer(file, removed_at), "{file}");
+        }
     }
 
     #[test]
@@ -2513,6 +2706,16 @@ mod test {
             .update_config_at(BUCKET_POLICY_CONFIG, policy.clone(), ahead)
             .expect("edit of a site whose clock is ahead");
         assert!(metadata.update_config(BUCKET_POLICY_CONFIG, policy).expect("local edit") > ahead);
+        let rules = br#"<ReplicationConfiguration><Role></Role><Rule><Status>Enabled</Status><Destination><Bucket>arn:aws:s3:::dest</Bucket></Destination></Rule></ReplicationConfiguration>"#.to_vec();
+        metadata
+            .update_config_at(BUCKET_REPLICATION_CONFIG, rules, ahead)
+            .expect("rules of a site whose clock is ahead");
+        assert!(
+            metadata
+                .update_config(BUCKET_REPLICATION_CONFIG, Vec::new())
+                .expect("local removal of the rules")
+                > ahead
+        );
         assert!(
             metadata
                 .update_config(BUCKET_POLICY_CONFIG, Vec::new())
@@ -2523,6 +2726,152 @@ mod test {
             .update_config(BUCKET_TAGGING_CONFIG, Vec::new())
             .expect("another config");
         assert!(tagging < ahead, "each config has its own time");
+    }
+
+    fn lifecycle(rules: &str, expiry_updated_at: Option<OffsetDateTime>) -> Vec<u8> {
+        let axis = expiry_updated_at.map_or_else(String::new, |at| {
+            format!(
+                "<ExpiryUpdatedAt>{}</ExpiryUpdatedAt>",
+                rustfs_lifecycle::format_lifecycle_date(at).expect("time")
+            )
+        });
+        format!("<LifecycleConfiguration>{axis}{rules}</LifecycleConfiguration>").into_bytes()
+    }
+
+    const EXPIRY_RULE: &str = "<Rule><ID>e</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>3</Days></Expiration></Rule>";
+    const TRANSITION_RULE: &str = "<Rule><ID>t</ID><Status>Enabled</Status><Filter><Prefix>cold/</Prefix></Filter>\
+<Transition><Days>1</Days><StorageClass>COLD</StorageClass></Transition></Rule>";
+
+    fn expiry_axis(metadata: &BucketMetadata) -> Option<OffsetDateTime> {
+        let stored = deserialize::<PersistedLifecycleConfiguration>(&metadata.lifecycle_config_xml).expect("stored rules");
+        stored
+            .expiry_updated_at
+            .map(|at| rustfs_lifecycle::parse_lifecycle_date(&at).expect("stored time"))
+    }
+
+    /// The rules of a site whose clock is ahead are stored with its time in the document, and with the time of this site beside
+    /// it. Sites order them by the former.
+    #[test]
+    fn a_local_lifecycle_edit_is_later_than_the_expiry_rules_that_it_replaces() {
+        let now = OffsetDateTime::now_utc();
+        let ahead = now + time::Duration::minutes(5);
+        let received = || {
+            let mut metadata = BucketMetadata::new("lifecycle-clock-ahead");
+            let stored_at = metadata
+                .update_config(BUCKET_LIFECYCLE_CONFIG, lifecycle(EXPIRY_RULE, Some(ahead)))
+                .expect("rules of a site whose clock is ahead");
+            assert!(stored_at < ahead);
+            metadata
+        };
+        let config = |rules: &str, at| deserialize::<PersistedLifecycleConfiguration>(&lifecycle(rules, at)).expect("rules");
+
+        let removed_at = received()
+            .update_config(BUCKET_LIFECYCLE_CONFIG, Vec::new())
+            .expect("local removal");
+        assert!(removed_at > ahead);
+
+        // Neither the time that the document carries nor rules without expiry change that.
+        for (rules, carried) in [
+            (EXPIRY_RULE, None),
+            (EXPIRY_RULE, Some(now - time::Duration::days(30))),
+            (EXPIRY_RULE, Some(ahead + time::Duration::days(30))),
+            (TRANSITION_RULE, None),
+        ] {
+            let mut metadata = received();
+            let (stored, updated) = metadata
+                .update_lifecycle_config(config(rules, carried), true, now)
+                .expect("local edit");
+            assert!(updated > ahead && updated <= ahead + time::Duration::seconds(1), "{rules} {carried:?}");
+            assert_eq!(expiry_axis(&metadata), Some(updated), "{rules} {carried:?}");
+            assert_eq!(metadata.lifecycle_config_updated_at, updated);
+            assert_eq!(metadata.lifecycle_config_xml, serialize(&stored).expect("stored rules"));
+        }
+    }
+
+    /// What is stored and what the other sites get must be the same time, and the document keeps milliseconds of it.
+    #[test]
+    fn the_time_of_an_expiry_edit_survives_the_document() {
+        let now = OffsetDateTime::from_unix_timestamp_nanos(1_800_000_000_123_456_789).expect("time");
+        let config = || deserialize::<PersistedLifecycleConfiguration>(&lifecycle(EXPIRY_RULE, None)).expect("rules");
+        for replaced in [None, Some(now), Some(now + time::Duration::seconds(30))] {
+            let mut metadata = BucketMetadata::new("lifecycle-precision");
+            if let Some(replaced) = replaced {
+                metadata
+                    .update_config_at(BUCKET_LIFECYCLE_CONFIG, Vec::new(), replaced)
+                    .expect("removal with the digits of an older version");
+            }
+            let (returned, updated) = metadata.update_lifecycle_config(config(), true, now).expect("edit");
+            assert!(replaced.is_none_or(|replaced| updated > replaced), "{replaced:?}");
+            assert_eq!(expiry_axis(&metadata), Some(updated), "{replaced:?}");
+            assert_eq!(expiry_rules_edited_at(&returned), Some(updated), "{replaced:?}");
+        }
+
+        // A removal has its time beside the document, and has to compare with the others all the same.
+        let mut metadata = BucketMetadata::new("lifecycle-removal-precision");
+        let removed_at = metadata.update_config(BUCKET_LIFECYCLE_CONFIG, Vec::new()).expect("removal");
+        assert_eq!(removed_at, removed_at.truncate_to_millisecond());
+    }
+
+    /// A rule expires objects at the same moment after an import, although the document is stored without offsets.
+    #[test]
+    fn a_lifecycle_date_with_an_offset_keeps_its_moment() {
+        let rule = "<Rule><ID>d</ID><Status>Enabled</Status><Filter><Prefix>d/</Prefix></Filter>\
+<Expiration><Date>2027-03-02T00:00:00+05:30</Date></Expiration>\
+<Transition><Date>2027-03-01T20:00:00-04:00</Date><StorageClass>COLD</StorageClass></Transition></Rule>";
+        let mut metadata = BucketMetadata::new("lifecycle-offset");
+        let config = deserialize::<PersistedLifecycleConfiguration>(&lifecycle(rule, None)).expect("rules");
+        metadata
+            .update_lifecycle_config(config, true, OffsetDateTime::now_utc())
+            .expect("edit");
+        let stored = String::from_utf8(metadata.lifecycle_config_xml).expect("XML");
+        assert!(stored.contains("<Date>2027-03-01T18:30:00.000Z</Date>"), "{stored}");
+        assert!(stored.contains("<Date>2027-03-02T00:00:00.000Z</Date>"), "{stored}");
+    }
+
+    #[test]
+    fn a_lifecycle_edit_moves_the_time_of_the_expiry_rules_only_if_it_replaces_them() {
+        let config = |rules: &str| deserialize::<PersistedLifecycleConfiguration>(&lifecycle(rules, None)).expect("rules");
+        let now = OffsetDateTime::now_utc().truncate_to_millisecond();
+        let both = [EXPIRY_RULE, TRANSITION_RULE].concat();
+
+        // The first edit gets the time of the clock as it is, also if the clock did not move since the bucket was created.
+        let mut metadata = BucketMetadata::new("lifecycle-times");
+        metadata.created = now;
+        metadata.default_timestamps();
+        metadata
+            .update_lifecycle_config(config(EXPIRY_RULE), true, now)
+            .expect("first edit");
+        assert_eq!(expiry_axis(&metadata), Some(now));
+
+        let later = now + time::Duration::seconds(1);
+        let (_, updated) = metadata
+            .update_lifecycle_config(config(&both), false, later)
+            .expect("edit of the transitions");
+        assert_eq!((updated, expiry_axis(&metadata)), (later, Some(now)));
+
+        // Rules from before the document had a time for them are as old as the document, and they stay that old.
+        let mut metadata = BucketMetadata::new("lifecycle-legacy");
+        metadata
+            .update_config_at(BUCKET_LIFECYCLE_CONFIG, lifecycle(EXPIRY_RULE, None), now)
+            .expect("rules of an older version");
+        metadata
+            .update_lifecycle_config(config(&both), false, later)
+            .expect("edit of the transitions");
+        assert_eq!(expiry_axis(&metadata), Some(now));
+
+        // Rules without expiry say nothing about the expiry rules of the other sites, but the time of a removal stays known.
+        let mut metadata = BucketMetadata::new("lifecycle-transitions");
+        metadata
+            .update_lifecycle_config(config(TRANSITION_RULE), true, now)
+            .expect("transitions only");
+        assert_eq!(expiry_axis(&metadata), None);
+        metadata
+            .update_config_at(BUCKET_LIFECYCLE_CONFIG, Vec::new(), later)
+            .expect("removal");
+        metadata
+            .update_lifecycle_config(config(TRANSITION_RULE), true, later + time::Duration::seconds(1))
+            .expect("transitions after the removal");
+        assert_eq!(expiry_axis(&metadata), Some(later));
     }
 
     #[test]

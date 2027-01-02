@@ -90,12 +90,30 @@ fn an_imported_setting_is_sent_with_the_time_at_which_it_was_stored() {
     let backup = Backup::decode(&zip(&[("alpha/tagging.xml", TAGS)])).unwrap();
     let hook = || backup[0].changes(None).unwrap().hooks.remove(0);
     let stored_at = OffsetDateTime::now_utc() + time::Duration::minutes(5);
-    let item = Changes::stamped(hook(), &[("policy.json", OffsetDateTime::UNIX_EPOCH), ("tagging.xml", stored_at)]).unwrap();
+    let imported = |written, lifecycle| ImportedMetadata { written, lifecycle };
+    let written = vec![("policy.json", OffsetDateTime::UNIX_EPOCH), ("tagging.xml", stored_at)];
+    let item = Changes::stamped(hook(), &imported(written, None)).unwrap();
     assert_eq!((item.r#type.as_str(), item.updated_at), ("tags", Some(stored_at)));
     assert!(
-        Changes::stamped(hook(), &[("policy.json", stored_at)]).is_none(),
+        Changes::stamped(hook(), &imported(vec![("policy.json", stored_at)], None)).is_none(),
         "the time of the archive does not count"
     );
+
+    // The expiry rules have a time of their own, and the archive has an old one.
+    let rules = |at: &str| {
+        format!(
+            "<LifecycleConfiguration><ExpiryUpdatedAt>{at}</ExpiryUpdatedAt><Rule><ID>e</ID><Status>Enabled</Status>\
+<Filter><Prefix></Prefix></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>"
+        )
+    };
+    let backup = Backup::decode(&zip(&[("alpha/lifecycle.xml", rules("2026-01-01T00:00:00Z").as_bytes())])).unwrap();
+    let hook = || backup[0].changes(None).unwrap().hooks.remove(0);
+    let stored = crate::admin::storage_api::bucket::utils::deserialize(rules("2027-01-01T00:00:00Z").as_bytes()).unwrap();
+    let item = Changes::stamped(hook(), &imported(vec![("lifecycle.xml", stored_at)], Some(stored))).unwrap();
+    assert_eq!(item.updated_at, Some(stored_at));
+    assert_eq!(item.expiry_updated_at, Some(time::macros::datetime!(2027-01-01 00:00 UTC)));
+    assert!(item.expiry_lc_config.unwrap().contains("2027-01-01T00:00:00"));
+    assert!(Changes::stamped(hook(), &imported(vec![("lifecycle.xml", stored_at)], None)).is_none());
 }
 
 #[test]

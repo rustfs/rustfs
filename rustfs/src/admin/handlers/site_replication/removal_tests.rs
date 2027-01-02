@@ -382,7 +382,7 @@ async fn decommission_durable_cleanup_preserves_disk_shared_target_and_cancels_o
             build_site_replication_rule(&shared_arn, 2, "operator-shared"),
         ],
     };
-    metadata_sys::update(bucket, BUCKET_REPLICATION_CONFIG, serialize(&config).expect("encode rules"))
+    let edited_at = metadata_sys::update(bucket, BUCKET_REPLICATION_CONFIG, serialize(&config).expect("encode rules"))
         .await
         .expect("seed rules");
     shared.endpoint = "current.example.test:9000".to_string();
@@ -420,6 +420,13 @@ async fn decommission_durable_cleanup_preserves_disk_shared_target_and_cancels_o
     let disk = metadata_sys::get_config_from_disk(bucket)
         .await
         .expect("read final disk metadata");
+    assert_eq!(
+        disk.replication_config_updated_at, edited_at,
+        "the operator did not edit the rules, and a new time would win over an edit of another site"
+    );
+    let rules = disk.replication_config.expect("remaining rules").rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id.as_deref(), Some("operator-shared"));
     let remaining = disk.bucket_target_config.expect("remaining targets");
     assert_eq!(remaining.targets.len(), 1);
     assert_eq!(remaining.targets[0].arn, shared_arn);

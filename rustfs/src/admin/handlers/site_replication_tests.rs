@@ -7670,18 +7670,24 @@ fn test_lifecycle_merge_holds_metadata_transaction_across_read_and_write() {
         .nth(1)
         .and_then(|rest| rest.split("fn group_info_requires_upsert").next())
         .expect("apply_bucket_meta_item source");
-    let acquire = apply
-        .find("acquire_bucket_metadata_transaction_lock_for_incarnation")
-        .expect("lifecycle merge transaction acquisition");
-    let read = apply.find("get_config_from_disk").expect("fresh lifecycle config read");
     let write = apply
         .find("update_under_transaction_lock")
-        .expect("lifecycle config write under transaction");
-
-    assert!(
-        acquire < read && read < write,
-        "the transaction must span the lifecycle read, merge, and write"
-    );
+        .expect("merged config write under transaction");
+    // Both merges, each in its own branch, and then the write that they share.
+    for branch in [
+        "merged_replication_config, replication_guard) = if",
+        "merged_lifecycle_config, lifecycle_guard) = if",
+    ] {
+        let start = apply.find(branch).expect("branch of the merge");
+        let find = |call: &str| start + apply[start..].find(call).expect(call);
+        let acquire = find("acquire_bucket_metadata_transaction_lock_for_incarnation");
+        let read = find("get_config_from_disk");
+        let merge = find("match merge_incoming_");
+        assert!(
+            acquire < read && read < merge && merge < write,
+            "the transaction must span the read, merge, and write of {branch}"
+        );
+    }
 }
 
 /// The staleness axis an incoming lc-config item must beat: the expiry
@@ -10485,6 +10491,412 @@ fn test_apply_bucket_meta_item_writes_through_the_source_stamped_entries() {
         !apply.contains("metadata_sys::update_if_incarnation(&item.bucket"),
         "no replicated config write may bypass the source stamp"
     );
+}
+
+/// Makes buckets that stand in for the same bucket on different sites. Expiry rules are only taken from other sites if the
+/// state says so, and the rules of the sites themselves are only derived if there is a state.
+async fn settings_sites(name: &str, replicate_ilm_expiry: bool) -> [String; 2] {
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let id = uuid::Uuid::new_v4().simple();
+    let sites = ["first", "second"].map(|site| format!("{name}-{site}-{id}"));
+    for site in &sites {
+        context
+            .object_store()
+            .make_bucket(site, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+    }
+    let mut state = SiteReplicationState::default();
+    if replicate_ilm_expiry {
+        state.peers = ["site-a", "site-b"]
+            .map(|site| {
+                let peer = PeerInfo {
+                    replicate_ilm_expiry,
+                    ..peer(site, &format!("https://{site}.example:9000"))
+                };
+                (site.to_string(), peer)
+            })
+            .into();
+    }
+    save_site_replication_state(&state).await.expect("save state");
+    sites
+}
+
+fn setting_item(bucket: &str, item_type: &str, at: OffsetDateTime) -> SRBucketMeta {
+    SRBucketMeta {
+        r#type: item_type.to_owned(),
+        bucket: bucket.to_owned(),
+        updated_at: Some(at),
+        derived_rule_contract: true,
+        ..Default::default()
+    }
+}
+
+fn expiry_item(
+    bucket: &str,
+    rules: Option<Vec<rustfs_gateway_types::persistence::PersistedLifecycleRule>>,
+    at: OffsetDateTime,
+) -> SRBucketMeta {
+    SRBucketMeta {
+        expiry_lc_config: rules.map(|rules| {
+            let data = serialize(&lc_config(rules)).expect("rules");
+            String::from_utf8(data).expect("XML")
+        }),
+        expiry_updated_at: Some(at),
+        ..setting_item(bucket, "lc-config", at)
+    }
+}
+
+/// One rule of the operator for each target.
+fn operator_rules(targets: &[&str]) -> PersistedReplicationConfiguration {
+    PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: targets
+            .iter()
+            .zip(1..)
+            .map(|(target, priority)| {
+                let arn = format!("arn:rustfs:replication:us-east-1:{target}:backup");
+                build_site_replication_rule(&arn, priority, &format!("to-{target}"))
+            })
+            .collect(),
+    }
+}
+
+fn replication_item(bucket: &str, rules: Option<&PersistedReplicationConfiguration>, at: OffsetDateTime) -> SRBucketMeta {
+    SRBucketMeta {
+        replication_config: rules.map(|rules| String::from_utf8(serialize(rules).expect("rules")).expect("XML")),
+        ..setting_item(bucket, "replication-config", at)
+    }
+}
+
+async fn stored_settings(bucket: &str) -> crate::admin::storage_api::bucket::metadata::BucketMetadata {
+    metadata_sys::get_config_from_disk(bucket).await.expect("stored settings")
+}
+
+fn stored_lifecycle(
+    metadata: &crate::admin::storage_api::bucket::metadata::BucketMetadata,
+) -> Option<rustfs_gateway_types::persistence::PersistedLifecycleConfiguration> {
+    (!metadata.lifecycle_config_xml.is_empty()).then(|| deserialize(&metadata.lifecycle_config_xml).expect("stored rules"))
+}
+
+/// Each site stores its own edit and then receives the one of the other site, which has the same time up to the milliseconds
+/// that the document keeps. They keep the same one of the two, and the transitions of each site stay.
+#[test]
+#[serial_test::serial]
+fn expiry_edits_with_the_same_time_leave_the_same_rules_on_both_sites() {
+    crate::app::gating_test_env::run_large_stack_test("same-time-expiry", || async {
+        let now = OffsetDateTime::now_utc();
+        let edits = [
+            [
+                Some(vec![lc_rule("e", Some(3), None)]),
+                Some(vec![lc_rule("e", Some(7), None)]),
+            ],
+            [Some(vec![lc_rule("e", Some(3), None)]), None],
+            [
+                Some(vec![lc_rule("a", Some(3), None), lc_rule("b", Some(3), None)]),
+                Some(vec![lc_rule("c", Some(3), None)]),
+            ],
+            // The same rules in another order are the same edit.
+            [
+                Some(vec![lc_rule("a", Some(3), None), lc_rule("b", Some(3), None)]),
+                Some(vec![lc_rule("b", Some(3), None), lc_rule("a", Some(3), None)]),
+            ],
+        ];
+        for (own, seconds) in edits.into_iter().zip(1..) {
+            let sites = settings_sites("same-time-expiry", true).await;
+            // The first site has a transition in a rule that also expires, and both have one of their own.
+            let local = [
+                vec![lc_rule("e", None, Some(1)), lc_rule("t", None, Some(1))],
+                vec![lc_rule("t", None, Some(2))],
+            ];
+            for (site, rules) in sites.iter().zip(&local) {
+                let data = serialize(&lc_config(rules.clone())).expect("rules");
+                metadata_sys::update(site, BUCKET_LIFECYCLE_CONFIG, data)
+                    .await
+                    .expect("local rules");
+            }
+            let at = now.truncate_to_millisecond() + time::Duration::seconds(seconds);
+            // A site of an older version sends more digits.
+            let at = [400, 800].map(|micros| at + time::Duration::microseconds(micros));
+            let mut kept = Vec::new();
+            for (index, site) in sites.iter().enumerate() {
+                for edit in [index, 1 - index] {
+                    apply_bucket_meta_item(expiry_item(site, own[edit].clone(), at[edit]))
+                        .await
+                        .expect("apply edit");
+                }
+                let stored = stored_lifecycle(&stored_settings(site).await).expect("transitions stay");
+                let transitions = stored.rules.iter().filter(|rule| lifecycle_rule_has_transition(rule)).count();
+                assert_eq!(transitions, local[index].len());
+                kept.push(expiry_rules_rank(Some(&stored)).expect("rules"));
+            }
+            assert_eq!(kept[0], kept[1], "{own:?}");
+            assert!(!kept[0].is_empty(), "a removal loses against rules");
+        }
+        clear_seeded_state().await;
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn replication_edits_with_the_same_time_leave_the_same_rules_on_both_sites() {
+    crate::app::gating_test_env::run_large_stack_test("same-time-rules", || async {
+        let at = OffsetDateTime::now_utc();
+        for own in [
+            [Some(operator_rules(&["x"])), Some(operator_rules(&["y"]))],
+            [Some(operator_rules(&["x", "y"])), None],
+        ] {
+            let sites = settings_sites("same-time-rules", false).await;
+            let mut kept = Vec::new();
+            for (index, site) in sites.iter().enumerate() {
+                for edit in [&own[index], &own[1 - index]] {
+                    apply_bucket_meta_item(replication_item(site, edit.as_ref(), at))
+                        .await
+                        .expect("apply edit");
+                }
+                let stored = stored_settings(site).await;
+                assert_eq!(stored.replication_config_updated_at, at);
+                kept.push(stored.replication_config);
+            }
+            assert_eq!(kept[0], kept[1]);
+            assert!(kept[0].is_some(), "a removal loses against rules");
+        }
+    });
+}
+
+/// The rules that a site derives from its peers differ between the sites and must not decide.
+#[test]
+fn the_rules_of_the_sites_themselves_do_not_decide_between_edits_with_the_same_time() {
+    let ids: HashSet<String> = ["site-a", "site-b"].map(str::to_owned).into();
+    let on_site = |peer: &str, operator: &[&str]| {
+        let mut config = operator_rules(operator);
+        let arn = format!("arn:rustfs:replication::{peer}:photos");
+        config
+            .rules
+            .push(build_site_replication_rule(&arn, 9, &format!("site-repl-{peer}")));
+        config
+    };
+    for contract in [OperatorRuleContract::Derived, OperatorRuleContract::Legacy] {
+        let rank =
+            |config: Option<&PersistedReplicationConfiguration>| operator_rules_rank(config, &ids, contract).expect("rank");
+        assert_eq!(rank(Some(&on_site("site-a", &["x"]))), rank(Some(&on_site("site-b", &["x"]))));
+        assert_ne!(rank(Some(&on_site("site-a", &["x"]))), rank(Some(&on_site("site-b", &["y"]))));
+        assert_eq!(rank(Some(&on_site("site-a", &[]))), rank(None));
+        assert!(rank(None) < rank(Some(&on_site("site-a", &["x"]))));
+    }
+}
+
+/// Another node has stored a newer edit, and the cache of this node does not know it yet.
+#[test]
+#[serial_test::serial]
+fn an_overtaken_replication_edit_does_not_replace_the_newer_rules() {
+    crate::app::gating_test_env::run_large_stack_test("overtaken-rules", || async {
+        let [site, _] = settings_sites("overtaken-rules", false).await;
+        let first = OffsetDateTime::now_utc();
+        let [overtaken, newer] = [1, 2].map(|seconds| first + time::Duration::seconds(seconds));
+        apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&["first"])), first))
+            .await
+            .expect("first edit");
+        let cached = metadata_sys::get(&site).await.expect("cached settings");
+        apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&["newer"])), newer))
+            .await
+            .expect("newer edit");
+
+        for rules in [Some(operator_rules(&["overtaken"])), None] {
+            crate::storage::storage_api::set_bucket_metadata(site.clone(), (*cached).clone())
+                .await
+                .expect("cache of a node that missed the newer edit");
+            apply_bucket_meta_item(replication_item(&site, rules.as_ref(), overtaken))
+                .await
+                .expect("overtaken edit");
+            let stored = stored_settings(&site).await;
+            assert_eq!(stored.replication_config, Some(operator_rules(&["newer"])));
+            assert_eq!(stored.replication_config_updated_at, newer);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn an_overtaken_expiry_edit_does_not_replace_the_newer_rules() {
+    crate::app::gating_test_env::run_large_stack_test("overtaken-expiry", || async {
+        let [site, _] = settings_sites("overtaken-expiry", true).await;
+        let first = OffsetDateTime::now_utc();
+        let [overtaken, newer] = [1, 2].map(|seconds| first + time::Duration::seconds(seconds));
+        let rules = |days| Some(vec![lc_rule("e", Some(days), None)]);
+        apply_bucket_meta_item(expiry_item(&site, rules(1), first))
+            .await
+            .expect("first edit");
+        let cached = metadata_sys::get(&site).await.expect("cached settings");
+        apply_bucket_meta_item(expiry_item(&site, rules(3), newer))
+            .await
+            .expect("newer edit");
+        let expected = stored_settings(&site).await.lifecycle_config_xml;
+        for edit in [rules(2), None] {
+            crate::storage::storage_api::set_bucket_metadata(site.clone(), (*cached).clone())
+                .await
+                .expect("cache of a node that missed the newer edit");
+            apply_bucket_meta_item(expiry_item(&site, edit, overtaken))
+                .await
+                .expect("overtaken edit");
+            assert_eq!(stored_settings(&site).await.lifecycle_config_xml, expected);
+        }
+        clear_seeded_state().await;
+    });
+}
+
+/// The removal arrives first. The edit before it must not bring the setting back.
+#[test]
+#[serial_test::serial]
+fn a_removal_keeps_out_an_older_edit_that_arrives_later() {
+    crate::app::gating_test_env::run_large_stack_test("early-removal", || async {
+        // Both are newer than the bucket, or older because the clock of the other site is behind.
+        for edited in [1, -6].map(time::Duration::seconds) {
+            let [site, _] = settings_sites("early-expiry-removal", true).await;
+            let edited_at = stored_settings(&site).await.created + edited;
+            let removed = edited_at + time::Duration::seconds(1);
+            for item in [
+                expiry_item(&site, None, removed),
+                expiry_item(&site, Some(vec![lc_rule("e", Some(1), None)]), edited_at),
+            ] {
+                apply_bucket_meta_item(item).await.expect("apply edit");
+            }
+            let stored = stored_settings(&site).await;
+            assert!(stored.lifecycle_config_xml.is_empty(), "{edited}");
+            assert_eq!(stored.lifecycle_config_updated_at, removed.truncate_to_millisecond());
+
+            let [site, _] = settings_sites("early-rules-removal", false).await;
+            let edited_at = stored_settings(&site).await.created + edited;
+            let removed = edited_at + time::Duration::seconds(1);
+            for item in [
+                replication_item(&site, None, removed),
+                replication_item(&site, Some(&operator_rules(&["x"])), edited_at),
+            ] {
+                apply_bucket_meta_item(item).await.expect("apply edit");
+            }
+            let stored = stored_settings(&site).await;
+            assert!(stored.replication_config_xml.is_empty(), "{edited}");
+            assert_eq!(stored.replication_config_updated_at, removed);
+        }
+
+        // A site without rules of an operator sends the time of its bucket. That is no removal, and nothing is written.
+        let [untouched, _] = settings_sites("no-rules", false).await;
+        let before = stored_settings(&untouched).await;
+        apply_bucket_meta_item(replication_item(&untouched, None, before.created))
+            .await
+            .expect("no rules");
+        let after = stored_settings(&untouched).await;
+        assert_eq!(after.replication_config_updated_at, before.replication_config_updated_at);
+    });
+}
+
+/// The clock of the other site is behind. What is older than that explains was made for an earlier bucket with the same name.
+#[test]
+#[serial_test::serial]
+fn a_setting_that_was_never_made_takes_an_edit_older_than_the_bucket() {
+    crate::app::gating_test_env::run_large_stack_test("older-than-bucket", || async {
+        let tags = |value: &str| format!("<Tagging><TagSet><Tag><Key>w</Key><Value>{value}</Value></Tag></TagSet></Tagging>");
+        let days = |metadata: &crate::admin::storage_api::bucket::metadata::BucketMetadata| {
+            stored_lifecycle(metadata).and_then(|config| config.rules[0].expiration.as_ref()?.days)
+        };
+
+        let [site, _] = settings_sites("older-than-bucket", false).await;
+        let created = stored_settings(&site).await.created;
+        // The first edit is of an earlier bucket. The third one is older than the second one and comes too late.
+        for (value, seconds) in [("earlier-bucket", 1_000), ("kept", 5), ("late", 6)] {
+            let at = created - time::Duration::seconds(seconds);
+            apply_bucket_meta_item(SRBucketMeta {
+                tags: Some(tags(value)),
+                ..setting_item(&site, "tags", at)
+            })
+            .await
+            .expect("apply tags");
+            apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&[value])), at))
+                .await
+                .expect("apply rules");
+        }
+        let stored = stored_settings(&site).await;
+        assert_eq!(stored.tagging_config_xml, tags("kept").into_bytes());
+        assert_eq!(stored.replication_config, Some(operator_rules(&["kept"])));
+
+        let [site, _] = settings_sites("older-expiry", true).await;
+        let created = stored_settings(&site).await.created;
+        for (value, seconds) in [(1, 1_000), (3, 5), (7, 6)] {
+            let at = created - time::Duration::seconds(seconds);
+            apply_bucket_meta_item(expiry_item(&site, Some(vec![lc_rule("e", Some(value), None)]), at))
+                .await
+                .expect("apply expiry rules");
+        }
+        assert_eq!(days(&stored_settings(&site).await), Some(3));
+        clear_seeded_state().await;
+    });
+}
+
+/// A pass over the rules of the sites themselves is no edit of the operator. With a new time for the whole configuration, an
+/// edit that another site made before the pass and that arrives after it would be lost.
+#[test]
+#[serial_test::serial]
+fn deriving_the_rules_of_the_sites_keeps_the_time_of_the_operator_rules() {
+    use rustfs_site_replication::host::SiteReplicationHost as _;
+
+    crate::app::gating_test_env::run_large_stack_test("derived-rules-time", || async {
+        let [site, _] = settings_sites("derived-rules-time", false).await;
+        let first = OffsetDateTime::now_utc() - time::Duration::minutes(5);
+        apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&["first"])), first))
+            .await
+            .expect("first edit");
+
+        // The cache of this node still has the first rules when another node has taken in the second ones.
+        let second = first + time::Duration::seconds(1);
+        let cached = metadata_sys::get(&site).await.expect("cached settings");
+        apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&["second"])), second))
+            .await
+            .expect("second edit");
+        let targets = BucketTargets {
+            targets: vec![replication_target("backup", "backup.example:9000", "secret")],
+        };
+        metadata_sys::update(&site, BUCKET_TARGETS_FILE, serde_json::to_vec(&targets).expect("targets"))
+            .await
+            .expect("target of the operator");
+        crate::storage::storage_api::set_bucket_metadata(site.clone(), (*cached).clone())
+            .await
+            .expect("cache of a node that missed the second edit");
+
+        let incarnation = metadata_sys::capture_bucket_metadata_incarnation(&site)
+            .await
+            .expect("incarnation");
+        let transaction = crate::site_replication::HOST
+            .acquire_bucket_metadata_tx(&site, incarnation)
+            .await
+            .expect("transaction");
+        let mut rules = transaction
+            .get_replication_config(&site)
+            .await
+            .expect("read rules")
+            .expect("rules of the operator");
+        assert_eq!(rules, operator_rules(&["second"]), "the rules have to fit the time that is kept");
+        let listed = transaction.list_bucket_targets(&site).await.expect("read targets");
+        assert_eq!(listed.targets.len(), 1, "the list is written back, so it has to be the whole one");
+        rules.rules.push(build_site_replication_rule(
+            &format!("arn:rustfs:replication::site-b:{site}"),
+            2,
+            "site-repl-site-b",
+        ));
+        transaction
+            .save_replication_config(&site, serialize(&rules).expect("rules"))
+            .await
+            .expect("save derived rules");
+        drop(transaction);
+        let stored = stored_settings(&site).await;
+        assert_eq!(stored.replication_config, Some(rules));
+        assert_eq!(stored.replication_config_updated_at, second);
+
+        let third = second + time::Duration::seconds(1);
+        apply_bucket_meta_item(replication_item(&site, Some(&operator_rules(&["third"])), third))
+            .await
+            .expect("edit from before the pass");
+        assert_eq!(stored_settings(&site).await.replication_config, Some(operator_rules(&["third"])));
+    });
 }
 
 /// backlog#2367 A-4: `remove --all` notified "the peer" at the site's own

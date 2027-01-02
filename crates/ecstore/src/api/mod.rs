@@ -234,7 +234,9 @@ pub mod bucket {
     }
 
     pub mod metadata_sys {
-        pub use crate::bucket::metadata_sys::{BucketSettingsSnapshot, ReplicationRuleCommit, ReplicationRuleRequest};
+        pub use crate::bucket::metadata_sys::{
+            BucketSettingsSnapshot, ImportedMetadata, ReplicationRuleCommit, ReplicationRuleRequest,
+        };
         pub use rustfs_lifecycle::{
             HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag,
             HourlyLifecycleUpdate,
@@ -257,9 +259,10 @@ pub mod bucket {
             read_hourly_lifecycle_config, read_scoped_engine_snapshot, read_scoped_listing_snapshot,
             register_bucket_config_subscriber, reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent,
             replace_hourly_lifecycle_config, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
-            update_config_with, update_if_incarnation, update_if_incarnation_at, update_quota_if_incarnation,
-            update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
-            update_under_transaction_lock_at, update_versioned_bucket_replication,
+            update_config_with, update_derived_replication_under_transaction_lock, update_if_incarnation,
+            update_if_incarnation_at, update_lifecycle_config, update_quota_if_incarnation, update_quota_if_incarnation_at,
+            update_s3_tagging_config, update_under_transaction_lock, update_under_transaction_lock_at,
+            update_versioned_bucket_replication,
         };
         #[cfg(feature = "test-util")]
         pub use crate::bucket::metadata_sys::{ConfigWriteLockProbe, test_support};

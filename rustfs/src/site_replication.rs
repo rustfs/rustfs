@@ -31,13 +31,12 @@ use crate::runtime_sources::{
 #[cfg(test)]
 use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
-    BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
-    BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
-    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, StorageObjectOptions,
-    VersioningApi as _, WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found,
-    lock_bucket_targets_metadata, metadata_sys, read_config as read_admin_config, read_config_no_lock,
-    read_config_preserve_empty_with_metadata_opts, save_config_no_lock, with_config_object_read_lock,
-    with_config_object_write_lock,
+    BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions, BucketTarget,
+    BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat, NamespaceLocking,
+    OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, StorageObjectOptions, VersioningApi as _,
+    WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata,
+    metadata_sys, read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
+    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -114,6 +113,7 @@ pub(crate) mod hooks {
         pub(crate) item_type: String,
         pub(crate) scanner_generation: Option<u64>,
         pub(crate) replication_config: Option<String>,
+        pub(crate) item: rustfs_madmin::SRBucketMeta,
         pub(crate) scanner_maintenance_generation: u64,
     }
 
@@ -241,12 +241,12 @@ struct RustfsBucketMetadataTx {
 #[async_trait]
 impl BucketMetadataTx for RustfsBucketMetadataTx {
     async fn list_bucket_targets(&self, bucket: &str) -> S3Result<SiteBucketTargets> {
-        let targets = match metadata_sys::list_bucket_targets(bucket).await {
-            Ok(targets) => targets,
-            Err(StorageError::ConfigNotFound) => BucketTargets::default(),
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-        Ok(bucket_targets_to_site(targets))
+        // Not the cache of this node: the whole list is written back, and a target that only the disk has would be lost.
+        let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+        if metadata.bucket_targets_unreadable() {
+            return Err(s3_error!(InternalError, "the replication targets of the bucket cannot be read"));
+        }
+        Ok(bucket_targets_to_site(metadata.bucket_target_config.unwrap_or_default()))
     }
 
     async fn save_bucket_targets_if_changed(
@@ -269,15 +269,17 @@ impl BucketMetadataTx for RustfsBucketMetadataTx {
     }
 
     async fn get_replication_config(&self, bucket: &str) -> S3Result<Option<PersistedReplicationConfiguration>> {
-        match metadata_sys::get_replication_config(bucket).await {
-            Ok((existing, _)) => Ok(Some(existing)),
-            Err(StorageError::ConfigNotFound) => Ok(None),
-            Err(err) => Err(ApiError::from(err).into()),
+        // From the disk as well: the rules of the operator are written back with the time that they have there, and that must
+        // not be given to older ones.
+        let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+        if !metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none() {
+            return Err(s3_error!(InternalError, "the replication configuration of the bucket cannot be read"));
         }
+        Ok(metadata.replication_config)
     }
 
     async fn save_replication_config(&self, bucket: &str, data: Vec<u8>) -> S3Result<()> {
-        metadata_sys::update_under_transaction_lock(&self.guard, bucket, BUCKET_REPLICATION_CONFIG, data)
+        metadata_sys::update_derived_replication_under_transaction_lock(&self.guard, bucket, data)
             .await
             .map_err(ApiError::from)?;
         Ok(())
@@ -1157,6 +1159,7 @@ pub fn site_replication_bucket_meta_hook(item: SRBucketMeta) -> BoxFuture<'stati
                 bucket: item.bucket.clone(),
                 item_type: item.r#type.clone(),
                 replication_config: item.replication_config.clone(),
+                item: item.clone(),
                 scanner_generation: rustfs_scanner::scanner_dirty_usage_bucket_generation(&item.bucket),
                 scanner_maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
             });

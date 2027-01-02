@@ -23,8 +23,8 @@ use super::upload_v5::{
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{
-    metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
-    metadata_sys::BucketSettingsSnapshot,
+    metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
+    metadata_sys::{BucketSettingsSnapshot, ImportedMetadata},
     utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
@@ -288,14 +288,14 @@ impl Changes {
         };
         let result = current.import_metadata(self.files, lock).await;
         drop(targets_guard);
-        let written = match result {
+        let imported = match result {
             Err(StorageError::PreconditionFailed | StorageError::BucketNotFound(_)) => return Outcome::Failed,
             Err(_) => return Outcome::Unconfirmed,
-            Ok(written) => written,
+            Ok(imported) => imported,
         };
         let mut outcome = Outcome::Applied;
         for hook in self.hooks {
-            let sent = match Self::stamped(hook, &written) {
+            let sent = match Self::stamped(hook, &imported) {
                 Some(item) => site_replication_bucket_meta_hook(item).await.is_ok(),
                 None => false,
             };
@@ -308,9 +308,13 @@ impl Changes {
 
     /// The item with the time at which its file was stored. Without that time it must not be sent: a site with a setting that
     /// is newer than the archive would accept the request and ignore the item.
-    fn stamped((file, item): (&'static str, SRBucketMeta), written: &[(&'static str, OffsetDateTime)]) -> Option<SRBucketMeta> {
-        let (_, written_at) = written.iter().find(|(name, _)| *name == file)?;
-        Some(stamp_imported_item(item, *written_at))
+    fn stamped((file, item): (&'static str, SRBucketMeta), imported: &ImportedMetadata) -> Option<SRBucketMeta> {
+        let (_, written_at) = imported.written.iter().find(|(name, _)| *name == file)?;
+        let lifecycle = match file {
+            BUCKET_LIFECYCLE_CONFIG => Some(imported.lifecycle.as_ref()?),
+            _ => None,
+        };
+        stamp_imported_item(item, *written_at, lifecycle).ok()
     }
 }
 

@@ -476,10 +476,7 @@ mod tests {
             .update_bucket_metadata_config(&bucket, BUCKET_LIFECYCLE_CONFIG, standard.to_vec())
             .await
             .expect("persist ordinary S3 metadata write");
-        assert!(matches!(
-            before.replace_standard_lifecycle(Vec::new()).await,
-            Err(Error::PreconditionFailed)
-        ));
+        assert!(matches!(before.clear_standard_lifecycle().await, Err(Error::PreconditionFailed)));
         assert_eq!(
             metadata
                 .read_hourly_lifecycle_config(&bucket, incarnation)
@@ -501,7 +498,7 @@ mod tests {
             .await
             .expect("read current standard configuration");
         current
-            .replace_standard_lifecycle(Vec::new())
+            .clear_standard_lifecycle()
             .await
             .expect("conditionally clear standard configuration");
         assert!(matches!(metadata.get_lifecycle_config(&bucket).await, Err(Error::ConfigNotFound)));
