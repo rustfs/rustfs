@@ -380,8 +380,76 @@ pub fn build_site_replication_bootstrap_plan<'a>(
 ) -> BoxFuture<'a, S3Result<SiteReplicationBootstrapPlan>> {
     Box::pin(async move {
         let credentials = build_sr_iam_credentials(host).await?;
-        site_replication_bootstrap_plan(info, &credentials)
+        let mut plan = site_replication_bootstrap_plan(info, &credentials)?;
+        date_group_items(&mut plan, info);
+        Ok(plan)
     })
+}
+
+/// Adds to the groups of a plan when their members were added and their status was set. Without that a peer takes them for
+/// those of an older version, which says nothing about the single member.
+pub(crate) fn date_group_items(plan: &mut SiteReplicationBootstrapPlan, info: &SRInfo) {
+    for group in plan.iam_items.iter_mut().filter_map(|item| item.group_info.as_mut()) {
+        let times = info.group_times.get(&group.update_req.group).cloned().unwrap_or_default();
+        group.member_added_at = Some(times.member_added_at);
+        group.status_changed_at = times.status_changed_at;
+    }
+}
+
+fn group_times(
+    marks: &SiteReplicationState,
+    groups: &BTreeMap<String, rustfs_madmin::GroupDesc>,
+) -> BTreeMap<String, rustfs_madmin::SRGroupTimes> {
+    let describe = |(key, desc): (&String, &rustfs_madmin::GroupDesc)| {
+        let group = if desc.name.is_empty() { key } else { &desc.name };
+        let mut item = SRGroupInfo {
+            update_req: GroupAddRemove {
+                group: group.clone(),
+                members: desc.members.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        describe_group_times(marks, &mut item);
+        let times = rustfs_madmin::SRGroupTimes {
+            member_added_at: item.member_added_at.unwrap_or_default(),
+            status_changed_at: item.status_changed_at,
+        };
+        (group.clone(), times)
+    };
+    groups.iter().map(describe).collect()
+}
+
+/// Adds when the members of a group were last added and its status was set, as far as marks are kept for it.
+pub(crate) fn describe_group_times(marks: &SiteReplicationState, item: &mut SRGroupInfo) {
+    let group = &item.update_req;
+    let nanos = |at: OffsetDateTime| i64::try_from(at.unix_timestamp_nanos()).ok();
+    let added = group
+        .members
+        .iter()
+        .filter_map(|member| {
+            let added = iam_deletion_mark(marks, &[iam_group_member_added_mark_entity(&group.group, member)]);
+            // A member that is listed has been added again after a removal on record, also if that left no mark of its own.
+            let again = iam_group_member_removed_at(marks, &group.group, member)
+                .and_then(|removed| removed.checked_add(time::Duration::nanoseconds(1)));
+            Some((member.clone(), nanos(added.max(again)?)?))
+        })
+        .collect();
+    let status_changed_at = iam_deletion_mark(marks, &[iam_group_status_mark_entity(&group.group)]).and_then(nanos);
+    item.member_added_at = Some(added);
+    item.status_changed_at = status_changed_at;
+}
+
+/// A change of members names the status that the group has on this site. A peer that has deleted the group, or set its
+/// status, can only tell from the time whether that still counts.
+pub(crate) fn date_group_status(marks: &SiteReplicationState, item: &mut SRIAMItem) {
+    let Some(group) = item.group_info.as_mut() else {
+        return;
+    };
+    if group.member_added_at.is_some() && group.status_changed_at.is_none() {
+        let set_at = iam_deletion_mark(marks, &[iam_group_status_mark_entity(&group.update_req.group)]);
+        group.status_changed_at = set_at.and_then(|at| i64::try_from(at.unix_timestamp_nanos()).ok());
+    }
 }
 
 pub fn site_replication_bootstrap_plan(
@@ -472,6 +540,7 @@ pub fn site_replication_bootstrap_plan(
                     is_remove: false,
                 },
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
             }),
             updated_at: desc.updated_at,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
@@ -1004,17 +1073,19 @@ pub fn site_replication_bucket_meta_hook(
 /// drain, or the peer keeps the deleted entity forever (backlog#2071).
 pub fn site_replication_iam_change_hook(
     host: &'static dyn SiteReplicationHost,
-    item: SRIAMItem,
+    mut item: SRIAMItem,
 ) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
         let Some(runtime) = runtime_site_replication_targets(host).await? else {
             return Ok(());
         };
+        stamp_group_change(&mut item);
+        date_group_status(&runtime.state, &mut item);
         // A local revoke must out-rank a stale grant a peer delivers later, so its
         // mark is committed before the broadcast (backlog#2291). The broadcast
         // still goes out when the mark cannot be persisted: the peers' own records
         // remain the primary gate, the mark only covers the deleted case.
-        if let Err(err) = record_iam_deletion_marks_for_item(host, &item).await {
+        if let Err(err) = host.record_own_iam_change(&item).await {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
@@ -1183,7 +1254,11 @@ pub fn build_sr_info<'a>(
             info.buckets.insert(bucket.name, entry);
         }
 
+        // Read before the groups. A member that is removed in between is still listed, and with a mark of that removal it
+        // would look as if it had been added again.
+        let marks = load_site_replication_state(host).await?;
         if let Some(iam) = host.load_iam_info_snapshot().await? {
+            info.group_times = group_times(&marks, &iam.group_desc_map);
             info.policies = iam.policies;
             info.user_info_map = iam.user_info_map;
             info.group_desc_map = iam.group_desc_map;

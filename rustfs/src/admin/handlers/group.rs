@@ -240,6 +240,7 @@ impl Operation for DeleteGroup {
                     is_remove: true,
                 },
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
             }),
             updated_at: Some(updated_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
@@ -383,6 +384,7 @@ impl Operation for SetGroupStatus {
                     is_remove: false,
                 },
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
             }),
             updated_at: Some(updated_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
@@ -591,11 +593,25 @@ impl Operation for UpdateGroupMembers {
         )
         .await;
 
+        // This request does not set the status of a group, whatever it says. A site that does not have the group yet makes
+        // it with the status that it has here.
+        let members_only = !args.is_remove;
+        let is_disabled = iam_store
+            .get_group_info(&args.group)
+            .await
+            .is_some_and(|group| group.status == "disabled");
+        let status = match (members_only, is_disabled) {
+            (true, true) => GroupStatus::Disabled,
+            (true, false) => GroupStatus::Enabled,
+            (false, _) => args.status,
+        };
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),
             group_info: Some(SRGroupInfo {
-                update_req: args,
+                member_added_at: members_only.then(Default::default),
+                update_req: GroupAddRemove { status, ..args },
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
             }),
             updated_at: Some(updated_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),

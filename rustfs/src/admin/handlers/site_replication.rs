@@ -64,7 +64,7 @@ use rustfs_gateway_types::persistence::{
 use rustfs_gateway_types::persistence::{PersistedReplicationConfiguration, PersistedReplicationRule};
 use rustfs_iam::error::is_err_no_such_service_account;
 use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
-use rustfs_iam::store::{UserType, object::ObjectStore, user_type_from_sr_wire};
+use rustfs_iam::store::{MappedPolicy, UserType, mapping_rank, object::ObjectStore, sr_wire_user_type, user_type_from_sr_wire};
 use rustfs_iam::sys::{
     IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts, get_claims_from_token_with_secret,
 };
@@ -544,6 +544,7 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     // router is built before startup reconciles, so the hook is always installed in time.
     crate::site_replication_reconcile::register_site_replication_reconciler(reconcile_site_replication_wiring);
     crate::site_replication_reconcile::register_site_replication_retry_drainer(reconcile_site_replication_retry_drain);
+    crate::site_replication::register_own_iam_change_handler(record_own_iam_change);
 
     for (method, path, operation) in [
         (
@@ -2467,6 +2468,13 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
 
         match load_site_replication_state().await {
             Ok(state) => {
+                if state.enabled() && state.iam_marks_since.is_none() {
+                    // Any write sets it. After an upgrade there may be none before the first change arrives late.
+                    let _ = update_site_replication_state(|_| Ok(())).await;
+                }
+                if !state.early_user_policies.is_empty() {
+                    attach_waiting_user_policies().await;
+                }
                 if let Some(pending_endpoint_refresh) = state.pending_endpoint_refresh.clone() {
                     resume_pending_endpoint_refresh(&state, &pending_endpoint_refresh).await;
                     // The bucket reconciler below rewrites targets from the
@@ -4073,6 +4081,7 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         state.retry_queue.clear();
         state.iam_deletion_replays.clear();
         state.iam_deletion_marks.clear();
+        state.early_user_policies.clear();
         state.pending_endpoint_refresh = None;
         state.updated_at = Some(OffsetDateTime::now_utc());
         return state;
@@ -4084,6 +4093,7 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         state.retry_queue.clear();
         state.iam_deletion_replays.clear();
         state.iam_deletion_marks.clear();
+        state.early_user_policies.clear();
         state.pending_endpoint_refresh = None;
         state.updated_at = Some(OffsetDateTime::now_utc());
         return state;
@@ -7112,7 +7122,74 @@ fn decode_service_account_replication_policy(
     }))
 }
 
+/// See `SiteReplicationHost::record_own_iam_change`. Changes without marks are ordered by the records that they leave, but a
+/// policy may wait here for a user who is made.
+fn record_own_iam_change(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
+    let makes_user = item.iam_user.as_ref().is_some_and(|user| !user.is_delete_req);
+    if !makes_user && iam_item_deletion_mark_entities(&item).is_empty() && iam_item_group_times(&item).is_empty() {
+        return Box::pin(std::future::ready(Ok(())));
+    }
+    apply_iam_item_from(item, true)
+}
+
+/// Whether `item`, a change made on this site, does not hold here any more. No change from a peer is under way while the
+/// site replication state is locked.
+fn own_iam_change_is_undone<'a>(iam_sys: &'a IamSys<ObjectStore>, item: &'a SRIAMItem) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        match item.r#type.as_str() {
+            "policy" => item.policy.is_none() && iam_sys.get_policy_doc(&item.name).await.is_ok(),
+            "iam-user" => item
+                .iam_user
+                .as_ref()
+                .is_some_and(|user| user.is_delete_req && iam_sys.has_traces_of_user(&user.access_key)),
+            "service-account" => match item.svc_acc_change.as_ref().and_then(|change| change.delete.as_ref()) {
+                Some(deleted) => iam_sys.get_user(&deleted.access_key).await.is_some(),
+                None => false,
+            },
+            "policy-mapping" => match item.policy_mapping.as_ref().filter(|mapping| mapping.policy.is_empty()) {
+                Some(mapping) => match user_type_from_sr_wire(mapping.user_type) {
+                    Some(user_type) => iam_sys
+                        .get_mapped_policy_record(&mapping.user_or_group, user_type, mapping.is_group)
+                        .await
+                        .is_some(),
+                    None => false,
+                },
+                None => false,
+            },
+            "group-info" => {
+                let Some(change) = item.group_info.as_ref() else {
+                    return false;
+                };
+                let update = &change.update_req;
+                let group = iam_sys.get_group_info(&update.group).await;
+                if update.is_remove && update.members.is_empty() {
+                    return group.is_some()
+                        || iam_sys
+                            .get_mapped_policy_record(&update.group, UserType::Reg, true)
+                            .await
+                            .is_some();
+                }
+                let Some(group) = group else {
+                    return !update.is_remove;
+                };
+                let enabled = matches!(update.status, GroupStatus::Enabled);
+                update
+                    .members
+                    .iter()
+                    .any(|member| group.members.contains(member) == update.is_remove)
+                    || (change.status_changed_at.is_some() && (group.status == "enabled") != enabled)
+            }
+            _ => false,
+        }
+    })
+}
+
 fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
+    apply_iam_item_from(item, false)
+}
+
+/// `made_here` tells a change of this site from one of a peer. It has been made already, and only its marks are missing.
+fn apply_iam_item_from(item: SRIAMItem, made_here: bool) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
         let Some(iam_sys) = current_iam_handle() else {
             return Err(s3_error!(InvalidRequest, "iam not init"));
@@ -7160,28 +7237,86 @@ fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
         // mark fails the item, and the sender retries the (idempotent) deletion
         // rather than leaving a revoke that a stale grant could still undo.
         with_site_replication_state_transaction(move |mut state| async move {
+            if made_here && !state.enabled() {
+                return Ok(((), None));
+            }
             // A peer may deliver an old snapshot before the recovery worker runs.
             // Resolve a committed local removal before judging that grant.
-            let recovered = crate::site_replication::resolve_inbound_iam_removal(&mut state).await?;
+            let recovered = !made_here && crate::site_replication::resolve_inbound_iam_removal(&mut state).await?;
             let incoming_updated_at = item.updated_at;
-            let deletion_mark_entities = iam_item_deletion_mark_entities(&item);
-            let verdict = match item.r#type.as_str() {
-                "policy" => apply_iam_policy_item(&iam_sys, &state, &item.name, item.policy, incoming_updated_at).await?,
+            let mut mark_entities = iam_item_deletion_mark_entities(&item);
+            mark_entities.extend(marks_for_older_sender(&iam_sys, &item).await);
+            let mut marks = iam_item_group_times(&item);
+            let early_policies = state.early_user_policies.clone();
+            let made_user = item
+                .iam_user
+                .as_ref()
+                .filter(|user| !user.is_delete_req)
+                .map(|user| user.access_key.clone());
+            let group_status = item
+                .group_info
+                .as_ref()
+                .map(|group| &group.update_req)
+                .map(|update| (update.group.clone(), matches!(update.status, GroupStatus::Enabled)));
+            let removes_members = item.r#type == "group-info"
+                && item.group_info.as_ref().is_some_and(|group| group.update_req.is_remove)
+                && incoming_updated_at.is_some_and(|removed_at| iam_marks_cover(&state, removed_at));
+            let deletes_user = item.iam_user.as_ref().is_some_and(|user| user.is_delete_req);
+            let applied = match item.r#type.as_str() {
+                _ if made_here && !own_iam_change_is_undone(&iam_sys, &item).await => Ok(IamItemVerdict::Apply),
+                "policy" => apply_iam_policy_item(&iam_sys, &state, &item.name, item.policy, incoming_updated_at).await,
                 "policy-mapping" => {
-                    apply_iam_policy_mapping_item(&iam_sys, &state, item.policy_mapping, incoming_updated_at).await?
+                    apply_iam_policy_mapping_item(&iam_sys, &mut state, item.policy_mapping, incoming_updated_at).await
                 }
-                "group-info" => apply_iam_group_info_item(&iam_sys, &state, item.group_info, incoming_updated_at).await?,
-                "iam-user" => apply_iam_user_item(&iam_sys, &state, item.iam_user, incoming_updated_at).await?,
+                "group-info" => apply_iam_group_info_item(&iam_sys, &state, item.group_info, incoming_updated_at).await,
+                "iam-user" => apply_iam_user_item(&iam_sys, &mut state, item.iam_user, incoming_updated_at).await,
                 "service-account" => {
-                    apply_iam_service_account_item(&iam_sys, &state, item.svc_acc_change, incoming_updated_at).await?
+                    apply_iam_service_account_item(&iam_sys, &state, item.svc_acc_change, incoming_updated_at).await
                 }
                 _ => unreachable!("unsupported IAM item types are rejected before the transaction"),
             };
-            let changed = verdict == IamItemVerdict::Apply
-                && incoming_updated_at
-                    .filter(|_| !deletion_mark_entities.is_empty())
-                    .is_some_and(|deleted_at| record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at));
-            Ok(((), (changed || recovered).then_some(state)))
+            let verdict = match applied {
+                Err(err) if made_here => {
+                    // The marks count all the same: what the peers send later is judged by them.
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        item_type = %item.r#type,
+                        result = "own_iam_change_not_repeated",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    IamItemVerdict::Apply
+                }
+                applied => applied?,
+            };
+            if let Some(user) = made_user {
+                match attach_early_user_policy(&iam_sys, &mut state, &user).await {
+                    // The user is there, and the policy keeps waiting. The next reconciliation attaches it.
+                    Err(err) if made_here => warn_waiting_policy_not_attached(&err),
+                    attached => attached?,
+                }
+            }
+            // With a mark for a status that was not taken over, the same change could never be applied later.
+            if let Some((group, enabled)) = group_status {
+                let present = iam_sys.get_group_info(&group).await;
+                if present.is_none_or(|group| (group.status == "enabled") != enabled) {
+                    let status = iam_group_status_mark_entity(&group);
+                    mark_entities.retain(|entity| *entity != status);
+                    marks.retain(|(entity, _)| *entity != status);
+                }
+            }
+            // The members of a group are judged one by one. A removal that was too old for the group is on record too: it
+            // may still be newer than an add that arrives later. The same goes for the deletion of a user who was made again
+            // since, and what the earlier one had.
+            if (verdict == IamItemVerdict::Apply || removes_members || deletes_user || made_here)
+                && let Some(updated_at) = incoming_updated_at
+            {
+                marks.extend(mark_entities.into_iter().map(|entity| (entity, updated_at)));
+            }
+            let marked = !marks.is_empty() && record_iam_marks(&mut state, marks);
+            Ok(((), (marked || recovered || state.early_user_policies != early_policies).then_some(state)))
         })
         .await
     })
@@ -7248,7 +7383,7 @@ fn apply_iam_policy_item<'a>(
 
 fn apply_iam_policy_mapping_item<'a>(
     iam_sys: &'a IamSys<ObjectStore>,
-    marks: &'a SiteReplicationState,
+    state: &'a mut SiteReplicationState,
     policy_mapping: Option<SRPolicyMapping>,
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
@@ -7274,25 +7409,385 @@ fn apply_iam_policy_mapping_item<'a>(
         {
             Some(record) => Some(record.update_at),
             None => {
-                let entity = iam_policy_mapping_deletion_mark_entity(&mapping.user_or_group, mapping.user_type, mapping.is_group);
-                deletion_to_beat(iam_deletion_mark(marks, &[entity]), mapping.policy.is_empty())
+                let own = iam_policy_mapping_deletion_mark_entity(&mapping.user_or_group, mapping.user_type, mapping.is_group);
+                let deleted_at = iam_deletion_mark(state, &[own, iam_policy_mapping_owner_mark_entity(&mapping)]);
+                deletion_to_beat(deleted_at, mapping.policy.is_empty())
             }
         };
-        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
+        let of_user = !mapping.is_group && user_type == UserType::Reg;
+        let early = state.early_user_policies.get(&mapping.user_or_group).filter(|_| of_user);
+        let local_updated_at = local_updated_at.max(early.map(|early| early.attached_at));
+        // Of two that wait with the same time, every site attaches the same one.
+        let loses_tie = early.is_some_and(|early| {
+            Some(early.attached_at) == incoming_updated_at && mapping_rank(&early.policy) > mapping_rank(&mapping.policy)
+        });
+        if loses_tie || judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
         }
+        let stamp = replicated_write_stamp(incoming_updated_at);
+        if of_user {
+            // A stored mapping without its user would keep the name in use, and the user could not be created here any more.
+            state.early_user_policies.remove(&mapping.user_or_group);
+            if iam_sys
+                .lacks_regular_user(&mapping.user_or_group)
+                .await
+                .map_err(ApiError::from)?
+            {
+                if !mapping.policy.is_empty() {
+                    if !policies_exist(iam_sys, &mapping.policy).await? {
+                        return Err(ApiError::from(rustfs_iam::error::Error::NoSuchPolicy).into());
+                    }
+                    let early = EarlyUserPolicy {
+                        policy: mapping.policy,
+                        attached_at: stamp,
+                    };
+                    state.early_user_policies.insert(mapping.user_or_group, early);
+                }
+                return Ok(IamItemVerdict::Apply);
+            }
+        }
         iam_sys
-            .policy_db_set_at(
-                &mapping.user_or_group,
-                user_type,
-                mapping.is_group,
-                &mapping.policy,
-                replicated_write_stamp(incoming_updated_at),
-            )
+            .policy_db_set_at(&mapping.user_or_group, user_type, mapping.is_group, &mapping.policy, stamp)
             .await
             .map_err(ApiError::from)?;
         Ok(IamItemVerdict::Apply)
     })
+}
+
+fn policies_exist<'a>(iam_sys: &'a IamSys<ObjectStore>, policies: &'a str) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        for policy in MappedPolicy::new(policies).to_slice() {
+            if !iam_sys.policy_exists(&policy).await.map_err(ApiError::from)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// Attaches the policy that was heard of before the user `name`. It is judged like one that arrives now.
+fn attach_early_user_policy<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    state: &'a mut SiteReplicationState,
+    name: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let expired_before = OffsetDateTime::now_utc() - SITE_REPLICATION_IAM_DELETION_MARK_RETENTION;
+        state
+            .early_user_policies
+            .retain(|_, early| early.attached_at >= expired_before);
+        let Some(early) = state.early_user_policies.get(name).cloned() else {
+            return Ok(());
+        };
+        // A policy that has been deleted since cannot be attached. The change that detached it is still to come, and must
+        // not wait for this.
+        if iam_sys.lacks_regular_user(name).await.map_err(ApiError::from)? || !policies_exist(iam_sys, &early.policy).await? {
+            return Ok(());
+        }
+        state.early_user_policies.remove(name);
+        let mapping = SRPolicyMapping {
+            user_or_group: name.to_string(),
+            user_type: sr_wire_user_type(UserType::Reg, false),
+            policy: early.policy.clone(),
+            ..Default::default()
+        };
+        let attached = apply_iam_policy_mapping_item(iam_sys, state, Some(mapping), Some(early.attached_at)).await;
+        if attached.is_err() {
+            state.early_user_policies.insert(name.to_string(), early);
+        }
+        attached.map(|_| ())
+    })
+}
+
+/// Attaches the policies that wait here for users who are on this site by now. [`record_own_iam_change`] does that for each
+/// user who is made here, but an import and the v5 API do not go through it, and it can fail.
+pub(super) fn attach_waiting_user_policies() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return;
+        };
+        let attached = with_site_replication_state_transaction(move |mut state| async move {
+            if !state.enabled() {
+                return Ok(((), None));
+            }
+            let waiting = state.early_user_policies.clone();
+            for name in waiting.keys() {
+                // One of them must not hold up the others.
+                if let Err(err) = attach_early_user_policy(&iam_sys, &mut state, name).await {
+                    warn_waiting_policy_not_attached(&err);
+                }
+            }
+            Ok(((), (state.early_user_policies != waiting).then_some(state)))
+        })
+        .await;
+        if let Err(err) = attached {
+            warn_waiting_policy_not_attached(&err);
+        }
+    })
+}
+
+fn warn_waiting_policy_not_attached(err: &S3Error) {
+    warn!(
+        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+        component = LOG_COMPONENT_ADMIN,
+        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+        result = "waiting_policy_not_attached",
+        error = ?err,
+        "admin site replication state"
+    );
+}
+
+/// Whether marks are kept for everything that happened at `at`: they are kept for a limited time, and only while the site
+/// is part of a group. Without that a missing mark says nothing.
+fn iam_marks_cover(marks: &SiteReplicationState, at: OffsetDateTime) -> bool {
+    at > OffsetDateTime::now_utc() - SITE_REPLICATION_IAM_DELETION_MARK_RETENTION
+        && marks.iam_marks_since.is_some_and(|since| at > since)
+}
+
+fn group_time(nanos: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).ok()
+}
+
+/// The marks for what `item` changes here if its sender, an older version, does not say when that happened. It may have
+/// sent the whole group, so its time says nothing about the members that are here already. Without members it sets the
+/// status, and that is on record also if the group has this status already: an older change of it may still arrive.
+fn marks_for_older_sender<'a>(iam_sys: &'a IamSys<ObjectStore>, item: &'a SRIAMItem) -> BoxFuture<'a, Vec<String>> {
+    Box::pin(async move {
+        let Some(update) = item
+            .group_info
+            .as_ref()
+            .filter(|group| item.r#type == "group-info" && group.member_added_at.is_none())
+            .map(|group| &group.update_req)
+            .filter(|update| !update.is_remove)
+        else {
+            return Vec::new();
+        };
+        let mut entities = Vec::new();
+        let group = iam_sys.get_group_info(&update.group).await;
+        if group_status_is_explicit(update)
+            && (update.members.is_empty() || group.as_ref().is_none_or(|group| group.status == "enabled"))
+        {
+            entities.push(iam_group_status_mark_entity(&update.group));
+        }
+        if let Some(group) = group {
+            let added = update.members.iter().filter(|member| !group.members.contains(member));
+            entities.extend(added.map(|member| iam_group_member_added_mark_entity(&update.group, member)));
+        }
+        entities
+    })
+}
+
+/// The policy mapping of a user or group that is about to be deleted, if it was made after `deleted_at`. The deletion takes
+/// it along here, while a site that hears of the deletion first keeps it.
+fn mapping_made_after<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    name: &'a str,
+    is_group: bool,
+    deleted_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, Option<MappedPolicy>> {
+    Box::pin(async move {
+        let mapping = iam_sys.get_mapped_policy_record(name, UserType::Reg, is_group).await?;
+        deleted_at
+            .is_some_and(|deleted_at| mapping.update_at > deleted_at)
+            .then_some(mapping)
+    })
+}
+
+fn restore_group_mapping<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    group: &'a str,
+    mapping: Option<MappedPolicy>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(mapping) = mapping {
+            iam_sys
+                .policy_db_set_at(group, UserType::Reg, true, &mapping.policies, mapping.update_at)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok(())
+    })
+}
+
+/// The deletion of a user or group takes its policy mapping along. `false` if there is none from before `deleted_at`.
+fn detach_deleted_owner<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    name: &'a str,
+    is_group: bool,
+    deleted_at: OffsetDateTime,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let mapping = iam_sys.get_mapped_policy_record(name, UserType::Reg, is_group).await;
+        if mapping.is_none_or(|mapping| mapping.update_at > deleted_at) {
+            return Ok(false);
+        }
+        iam_sys
+            .policy_db_set_at(name, UserType::Reg, is_group, "", deleted_at)
+            .await
+            .map_err(ApiError::from)?;
+        Ok(true)
+    })
+}
+
+/// The user `name` was made again after `deleted_at` and arrived here first, so it still has the groups of the deleted one. It
+/// keeps those that it was added to after that. The others must go: with the mark of the deletion this site describes every
+/// member that it lists as one that was added later, and the peers would take that over.
+fn leave_groups_of_deleted_user<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    name: &'a str,
+    deleted_at: OffsetDateTime,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        for group in iam_sys.user_group_memberships(name) {
+            let added_at = iam_deletion_mark(marks, &[iam_group_member_added_mark_entity(&group, name)]);
+            if added_at.is_some_and(|added_at| added_at > deleted_at) {
+                continue;
+            }
+            // Without all marks since the deletion, a later change of the group may have added the user.
+            let changed_at = iam_sys.get_group_info(&group).await.and_then(|group| group.update_at);
+            if changed_at > Some(deleted_at) && !iam_marks_cover(marks, deleted_at) {
+                continue;
+            }
+            iam_sys
+                .remove_users_from_group_at(&group, vec![name.to_string()], deleted_at)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok(())
+    })
+}
+
+/// A change of group members that is older than the last change of the group. That one may have been
+/// about other members: two sites changed the group at the same moment, or this item waited for this
+/// site to come back. So each member is judged by its own marks, and the group keeps its time.
+fn apply_older_group_member_change<'a>(
+    iam_sys: &'a IamSys<ObjectStore>,
+    marks: &'a SiteReplicationState,
+    item: SRGroupInfo,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
+    Box::pin(async move {
+        let update = &item.update_req;
+        let (Some(incoming), Some(group)) = (incoming_updated_at, iam_sys.get_group_info(&update.group).await) else {
+            return Ok(IamItemVerdict::SkipStale);
+        };
+        // Otherwise nothing shows whether the change still holds.
+        let Some(group_updated_at) = group.update_at.filter(|_| iam_marks_cover(marks, incoming)) else {
+            return Ok(IamItemVerdict::SkipStale);
+        };
+        let superseded = |entity: String| iam_deletion_mark(marks, &[entity]).is_some_and(|mark| mark > incoming);
+        let mut verdict = IamItemVerdict::SkipStale;
+        // The time of the item is that of the whole group and says nothing about the status. An older version names no other
+        // one. It counts for a group that was disabled there, or that would stay open here.
+        let disables = item.member_added_at.is_none() && !update.is_remove && matches!(update.status, GroupStatus::Disabled);
+        let status_changed_at = item.status_changed_at.and_then(group_time).or(disables.then_some(incoming));
+        if let Some(changed_at) = status_changed_at
+            && iam_marks_cover(marks, changed_at)
+            && iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]).is_none_or(|mark| changed_at > mark)
+            // Without a mark a node of an older version may have set the status here since. Then the group must not be opened.
+            && iam_deletion_mark(marks, &[iam_group_status_mark_entity(&update.group)])
+                .map_or(matches!(update.status, GroupStatus::Disabled), |mark| group_status_is_newer(update, changed_at, mark))
+        {
+            iam_sys
+                .set_group_status_at(&update.group, matches!(update.status, GroupStatus::Enabled), group_updated_at)
+                .await
+                .map_err(ApiError::from)?;
+            verdict = IamItemVerdict::Apply;
+        }
+        // The deletion of a group takes everything along that was there before it. What came later is a new group.
+        let named = if update.is_remove && update.members.is_empty() {
+            if detach_deleted_owner(iam_sys, &update.group, true, incoming).await? {
+                verdict = IamItemVerdict::Apply;
+            }
+            let disabled_at = iam_deletion_mark(marks, &[iam_group_status_mark_entity(&update.group)]);
+            if group.status != "enabled" && disabled_at.is_some_and(|disabled_at| disabled_at <= incoming) {
+                iam_sys
+                    .set_group_status_at(&update.group, true, group_updated_at)
+                    .await
+                    .map_err(ApiError::from)?;
+                verdict = IamItemVerdict::Apply;
+            }
+            &group.members
+        } else {
+            &update.members
+        };
+        let mut members = Vec::with_capacity(named.len());
+        for member in named {
+            let holds = if update.is_remove {
+                group.members.contains(member)
+                    && !superseded(iam_group_member_added_mark_entity(&update.group, member))
+                    && iam_sys.get_user(member).await.is_some()
+            } else {
+                !group.members.contains(member)
+                    && !superseded(iam_group_deletion_mark_entity(&update.group))
+                    && !member_was_removed_since(marks, &item, member, incoming)
+            };
+            if holds {
+                members.push(member.clone());
+            }
+        }
+        if members.is_empty() {
+            return Ok(verdict);
+        }
+        if update.is_remove {
+            iam_sys
+                .remove_users_from_group_at(&update.group, members, group_updated_at)
+                .await
+        } else {
+            iam_sys.add_users_to_group_at(&update.group, members, group_updated_at).await
+        }
+        .map_err(ApiError::from)?;
+        Ok(IamItemVerdict::Apply)
+    })
+}
+
+/// Whether `member` was removed from the group after `item` knew it as a member, or at the same time. The description of a
+/// whole group says for each member when it was added, if that is known; an older member may have been removed since.
+fn member_was_removed_since(marks: &SiteReplicationState, item: &SRGroupInfo, member: &str, changed_at: OffsetDateTime) -> bool {
+    let removed = iam_group_member_removed_at(marks, &item.update_req.group, member);
+    let added = match &item.member_added_at {
+        Some(times) => times.get(member).copied().and_then(group_time),
+        None => Some(changed_at),
+    };
+    removed.is_some_and(|removed| added.is_none_or(|added| removed >= added))
+}
+
+/// Whether the status that `update` has set at `changed_at` replaces the one that was set at `known`. If two sites have set it
+/// at the same time, the group ends up disabled on both.
+fn group_status_is_newer(update: &rustfs_madmin::GroupAddRemove, changed_at: OffsetDateTime, known: OffsetDateTime) -> bool {
+    changed_at > known || (changed_at == known && matches!(update.status, GroupStatus::Disabled))
+}
+
+/// The status that `item`, which is not older than the group here, sets. `exists` tells whether the group is here.
+fn incoming_group_status(marks: &SiteReplicationState, item: &SRGroupInfo, exists: bool) -> Option<bool> {
+    let update = &item.update_req;
+    let enabled = matches!(update.status, GroupStatus::Enabled);
+    if item.member_added_at.is_none() {
+        // An older version has no other time than that of the group.
+        return group_status_is_explicit(update).then_some(enabled);
+    }
+    let changed_at = item.status_changed_at.and_then(group_time);
+    let deleted_at = iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]);
+    if changed_at
+        .zip(deleted_at)
+        .is_some_and(|(changed_at, deleted_at)| changed_at <= deleted_at)
+        && !(exists && enabled)
+    {
+        // It was disabled before it was deleted. A group that is made again starts enabled.
+        return (!exists).then_some(true);
+    }
+    if !exists {
+        return Some(enabled);
+    }
+    let known = iam_deletion_mark(marks, &[iam_group_status_mark_entity(&update.group)]);
+    let is_newer = match (changed_at, known) {
+        (Some(changed_at), Some(known)) => group_status_is_newer(update, changed_at, known),
+        (Some(changed_at), None) => !enabled || iam_marks_cover(marks, changed_at),
+        // Nobody knows when the status was set. Without a mark here either, the group must not stay open.
+        (None, known) => !enabled && known.is_none(),
+    };
+    is_newer.then_some(enabled)
 }
 
 fn apply_iam_group_info_item<'a>(
@@ -7302,35 +7797,29 @@ fn apply_iam_group_info_item<'a>(
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
     Box::pin(async move {
-        let Some(group_info) = group_info else {
+        let Some(mut group_info) = group_info else {
             return Err(s3_error!(InvalidRequest, "groupInfo is required"));
         };
-        let update = group_info.update_req;
+        let update = &group_info.update_req;
         // The record is the group itself: its own timestamp moves on every
         // membership or status change, so a delayed older add cannot re-add a
         // member a newer removal took out, and a delayed older removal (or group
         // delete) cannot undo a newer add (backlog#2291). Once the group is gone
-        // the marks of its deletion and of its members' removals stand in for it,
-        // so a stale add cannot re-create it or re-add a removed member.
-        let local_updated_at = match iam_sys.get_group_info(&update.group).await {
+        // the mark of its deletion stands in for it, so a stale add cannot
+        // re-create it. The marks of its members' removals are for the members.
+        let local = iam_sys.get_group_info(&update.group).await;
+        let local_updated_at = match &local {
             Some(group) => Some(group.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
-            None => {
-                let entities: Vec<String> = std::iter::once(iam_group_deletion_mark_entity(&update.group))
-                    .chain(
-                        update
-                            .members
-                            .iter()
-                            .map(|member| iam_group_member_deletion_mark_entity(&update.group, member)),
-                    )
-                    .collect();
-                deletion_to_beat(iam_deletion_mark(marks, &entities), update.is_remove)
-            }
+            None => deletion_to_beat(
+                iam_deletion_mark(marks, &[iam_group_deletion_mark_entity(&update.group)]),
+                update.is_remove,
+            ),
         };
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-            return Ok(IamItemVerdict::SkipStale);
+            return apply_older_group_member_change(iam_sys, marks, group_info, incoming_updated_at).await;
         }
         let stamp = replicated_write_stamp(incoming_updated_at);
-        if !group_info_requires_upsert(&update) {
+        if !group_info_requires_upsert(update) {
             // Idempotent removal: a replayed deletion may find the group or a
             // member already gone (deleted here earlier, or the user tombstone
             // was replayed first) — that IS the converged outcome, and erroring
@@ -7346,9 +7835,31 @@ fn apply_iam_group_info_item<'a>(
             if members.is_empty() && !update.members.is_empty() {
                 return Ok(IamItemVerdict::Apply);
             }
+            // The group was empty where it was deleted. Every add moves its time, so a member that is still here was added
+            // before that, by a site that had not heard of the deletion, and goes with the group.
+            if update.members.is_empty() && incoming_updated_at.is_some() {
+                let mut unknown = Vec::new();
+                for member in local.iter().flat_map(|group| &group.members) {
+                    if iam_sys.get_user(member).await.is_some() {
+                        unknown.push(member.clone());
+                    }
+                }
+                if !unknown.is_empty() {
+                    iam_sys
+                        .remove_users_from_group_at(&update.group, unknown, stamp)
+                        .await
+                        .map_err(ApiError::from)?;
+                }
+            }
+            let later_mapping = mapping_made_after(iam_sys, &update.group, true, incoming_updated_at).await;
             match iam_sys.remove_users_from_group_at(&update.group, members, stamp).await {
+                Ok(_) if update.members.is_empty() => restore_group_mapping(iam_sys, &update.group, later_mapping).await?,
                 Ok(_) => {}
-                Err(err) if rustfs_iam::error::is_err_no_such_group(&err) => {}
+                Err(err) if rustfs_iam::error::is_err_no_such_group(&err) => {
+                    if update.members.is_empty() {
+                        detach_deleted_owner(iam_sys, &update.group, true, stamp).await?;
+                    }
+                }
                 Err(err) => return Err(ApiError::from(err).into()),
             }
             return Ok(IamItemVerdict::Apply);
@@ -7363,23 +7874,34 @@ fn apply_iam_group_info_item<'a>(
         // carries members and the real status, able to propagate a disabled group
         // to a peer that does not have it yet — `GroupInfo::new` would otherwise
         // create it enabled and hand its members live access.
-        let status_is_explicit = update.members.is_empty() || matches!(update.status, GroupStatus::Disabled);
-        let mut members = update.members;
-        if let Some(added_at) = incoming_updated_at {
-            // The group may have got its time from the removal of one of them at the same moment. The removal wins, as on the
-            // site that hears of it last.
-            members.retain(|member| {
-                iam_deletion_mark(marks, &[iam_group_member_deletion_mark_entity(&update.group, member)])
-                    .is_none_or(|removed_at| removed_at < added_at)
-            });
+        // That goes for an older version. This one says when the status was set.
+        let status = incoming_group_status(marks, &group_info, local.is_some());
+        if group_info.member_added_at.is_some() || local.is_none() || incoming_updated_at.is_some() {
+            // The sender may not have heard yet that a member was removed here. An older version does not say when it added
+            // the members. Its time still shows whether one of them was removed at the same moment.
+            let present = local.as_ref().map(|group| &group.members);
+            let members: Vec<String> = update
+                .members
+                .iter()
+                .filter(|member| {
+                    present.is_some_and(|present| present.contains(member))
+                        || !member_was_removed_since(marks, &group_info, member, stamp)
+                })
+                .cloned()
+                .collect();
+            if local.is_none() && members.is_empty() && !update.members.is_empty() {
+                return Ok(IamItemVerdict::SkipStale);
+            }
+            group_info.update_req.members = members;
         }
+        let update = group_info.update_req;
         iam_sys
-            .add_users_to_group_at(&update.group, members, stamp)
+            .add_users_to_group_at(&update.group, update.members, stamp)
             .await
             .map_err(ApiError::from)?;
-        if status_is_explicit {
+        if let Some(enabled) = status {
             iam_sys
-                .set_group_status_at(&update.group, matches!(update.status, GroupStatus::Enabled), stamp)
+                .set_group_status_at(&update.group, enabled, stamp)
                 .await
                 .map_err(ApiError::from)?;
         }
@@ -7441,7 +7963,7 @@ fn apply_iam_sts_account_item<'a>(
 
 fn apply_iam_user_item<'a>(
     iam_sys: &'a IamSys<ObjectStore>,
-    marks: &'a SiteReplicationState,
+    state: &'a mut SiteReplicationState,
     iam_user: Option<SRIAMUser>,
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
@@ -7454,19 +7976,44 @@ fn apply_iam_user_item<'a>(
         let local_updated_at = match iam_sys.get_user(&user.access_key).await {
             Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
             None => deletion_to_beat(
-                iam_deletion_mark(marks, &[iam_user_deletion_mark_entity(&user.access_key)]),
+                iam_deletion_mark(state, &[iam_user_deletion_mark_entity(&user.access_key)]),
                 user.is_delete_req,
             ),
         };
-        if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
-            return Ok(IamItemVerdict::SkipStale);
-        }
+        let stale = judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale;
         let stamp = replicated_write_stamp(incoming_updated_at);
         if user.is_delete_req {
-            let deleted = iam_sys.delete_user_at(&user.access_key, true, stamp).await;
-            if !deleted.map_err(ApiError::from)? {
+            // The deletion also holds for a policy that waits here for the deleted user.
+            let waiting = state.early_user_policies.get(&user.access_key);
+            if waiting.is_some_and(|early| incoming_updated_at.is_none_or(|deleted_at| early.attached_at <= deleted_at)) {
+                state.early_user_policies.remove(&user.access_key);
+            }
+            let later_mapping = mapping_made_after(iam_sys, &user.access_key, false, incoming_updated_at).await;
+            let deleted = !stale
+                && iam_sys
+                    .delete_user_at(&user.access_key, true, stamp)
+                    .await
+                    .map_err(ApiError::from)?;
+            if !deleted {
+                // A user of the same name who was made after the deletion does not get what the deleted one had.
+                if iam_sys.get_user(&user.access_key).await.is_some() {
+                    detach_deleted_owner(iam_sys, &user.access_key, false, stamp).await?;
+                    if let Some(deleted_at) = incoming_updated_at {
+                        leave_groups_of_deleted_user(iam_sys, state, &user.access_key, deleted_at).await?;
+                    }
+                }
                 return Ok(IamItemVerdict::SkipStale);
             }
+            // It was made for a user who is made again, and waits for that one.
+            if let Some(mapping) = later_mapping {
+                let early = EarlyUserPolicy {
+                    policy: mapping.policies,
+                    attached_at: mapping.update_at,
+                };
+                state.early_user_policies.insert(user.access_key, early);
+            }
+        } else if stale {
+            return Ok(IamItemVerdict::SkipStale);
         } else {
             let Some(mut user_req) = user.user_req else {
                 return Err(s3_error!(InvalidRequest, "userReq is required"));
@@ -7512,7 +8059,12 @@ fn apply_iam_service_account_item<'a>(
             let local_updated_at = match iam_sys.get_user(&create.access_key).await {
                 Some(local) => Some(local.update_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)),
                 None if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT => None,
-                None => deletion_to_beat(iam_deletion_mark(marks, &[format!("svc-acc:{}", create.access_key)]), false),
+                // Deleting the parent removed the account without a mark of its own.
+                None => {
+                    let own = format!("svc-acc:{}", create.access_key);
+                    let parent = iam_user_deletion_mark_entity(&create.parent);
+                    deletion_to_beat(iam_deletion_mark(marks, &[own, parent]), false)
+                }
             };
             let replicated_policy = if create.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
                 if local_updated_at.is_some_and(|local_updated_at| is_stale_update(local_updated_at, incoming_updated_at)) {
@@ -7714,6 +8266,8 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         edit_generation: _,
         applied_edit_generations: _,
         iam_deletion_marks: _,
+        early_user_policies: _,
+        iam_marks_since: _,
     } = next_state;
     state.name = name;
     state.service_account_access_key = service_account_access_key;

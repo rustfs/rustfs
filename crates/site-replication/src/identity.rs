@@ -225,7 +225,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         ConfigObjectWriteTx, SITE_REPLICATION_STATE_PATH, SiteReplicationRetryEvent, SiteReplicationState,
@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StateTx(Mutex<Option<Vec<u8>>>, Option<Vec<u8>>);
+    pub(crate) struct StateTx(Mutex<Option<Vec<u8>>>, Option<Vec<u8>>);
 
     #[async_trait]
     impl crate::ConfigObjectReadTx for StateTx {

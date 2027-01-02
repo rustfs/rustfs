@@ -252,7 +252,7 @@ impl IamSys<ObjectStore> {
             let count = self
                 .store
                 .api
-                .remove_children(name, UserType::Sts, &edit, Some(site))
+                .remove_children(name, UserType::Sts, &edit, Some(site), None)
                 .await
                 .ok();
             edit.ensure_live()?;

@@ -659,6 +659,15 @@ pub fn iam_policy_mapping_deletion_mark_entity(user_or_group: &str, user_type: i
     format!("policy-mapping:{user_or_group}:{user_type}:{is_group}")
 }
 
+/// The user or group of `mapping`. Its deletion takes the mapping along without a mark of its own.
+pub fn iam_policy_mapping_owner_mark_entity(mapping: &rustfs_madmin::SRPolicyMapping) -> String {
+    if mapping.is_group {
+        iam_group_deletion_mark_entity(&mapping.user_or_group)
+    } else {
+        iam_user_deletion_mark_entity(&mapping.user_or_group)
+    }
+}
+
 pub fn iam_group_deletion_mark_entity(group: &str) -> String {
     format!("group:{group}")
 }
@@ -667,9 +676,95 @@ pub fn iam_group_member_deletion_mark_entity(group: &str, member: &str) -> Strin
     format!("group-member:{group}:{member}")
 }
 
-/// Persist the deletion marks of `item` (its source `updated_at` per entity
-/// of [`iam_item_deletion_mark_entities`]) through the state transaction.
-/// No-op for creates/updates and for items without a source timestamp
+pub fn iam_group_member_added_mark_entity(group: &str, member: &str) -> String {
+    format!("group-member-added:{group}:{member}")
+}
+
+/// Whether `update` sets the status of the group. An unset status reads as enabled next to members.
+pub fn group_status_is_explicit(update: &GroupAddRemove) -> bool {
+    !update.is_remove && (update.members.is_empty() || matches!(update.status, GroupStatus::Disabled))
+}
+
+pub fn iam_group_status_mark_entity(group: &str) -> String {
+    format!("group-status:{group}")
+}
+
+/// Notes in `item`, a change made on this site, when its members were added and its status was set. That is what tells
+/// it apart from the description of a whole group, see [`SRGroupInfo::member_added_at`]. If the item has a map there
+/// already, the change was about members only, whatever status it names.
+pub fn stamp_group_change(item: &mut SRIAMItem) {
+    let Some(changed_at) = item.updated_at.and_then(|at| i64::try_from(at.unix_timestamp_nanos()).ok()) else {
+        return;
+    };
+    let Some(group) = item.group_info.as_mut().filter(|group| !group.update_req.is_remove) else {
+        return;
+    };
+    let members = &group.update_req.members;
+    let added = members.iter().map(|member| (member.clone(), changed_at)).collect();
+    let sets_status = group.member_added_at.replace(added).is_none() && group_status_is_explicit(&group.update_req);
+    group.status_changed_at = sets_status.then_some(changed_at);
+}
+
+/// The marks for the member and status times that `item` carries. They decide whether an older change of the same member
+/// still holds when it arrives after a newer change of the group.
+pub fn iam_item_group_times(item: &SRIAMItem) -> Vec<(String, OffsetDateTime)> {
+    let Some(group) = item.group_info.as_ref().filter(|_| item.r#type == "group-info") else {
+        return Vec::new();
+    };
+    let name = &group.update_req.group;
+    let members = group
+        .member_added_at
+        .iter()
+        .flatten()
+        .map(|(member, added_at)| (iam_group_member_added_mark_entity(name, member), *added_at));
+    let status = group
+        .status_changed_at
+        .map(|changed_at| (iam_group_status_mark_entity(name), changed_at));
+    members
+        .chain(status)
+        .filter_map(|(entity, at)| Some((entity, OffsetDateTime::from_unix_timestamp_nanos(i128::from(at)).ok()?)))
+        .collect()
+}
+
+/// When `member` was last removed from `group`, alone, with its user or with the group, as far as marks are kept for it.
+pub fn iam_group_member_removed_at(marks: &SiteReplicationState, group: &str, member: &str) -> Option<OffsetDateTime> {
+    let entities = [
+        iam_group_member_deletion_mark_entity(group, member),
+        iam_user_deletion_mark_entity(member),
+        iam_group_deletion_mark_entity(group),
+    ];
+    iam_deletion_mark(marks, &entities)
+}
+
+/// Records a group of a bulk import like a single change. It travels with the description of the whole group, and a peer
+/// that has a member removed needs to know that the import came later.
+pub fn record_imported_group(
+    host: &'static dyn SiteReplicationHost,
+    update_req: GroupAddRemove,
+    imported_at: OffsetDateTime,
+) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        // An import disables groups. It does not enable one that is disabled here.
+        let disables = matches!(update_req.status, GroupStatus::Disabled);
+        let mut item = SRIAMItem {
+            r#type: "group-info".to_string(),
+            group_info: Some(SRGroupInfo {
+                update_req,
+                member_added_at: (!disables).then(Default::default),
+                ..Default::default()
+            }),
+            updated_at: Some(imported_at),
+            ..Default::default()
+        };
+        stamp_group_change(&mut item);
+        host.record_own_iam_change(&item).await
+    })
+}
+
+/// Persist the marks of `item` (its source `updated_at` per entity of
+/// [`iam_item_deletion_mark_entities`], and [`iam_item_group_times`])
+/// through the state transaction.
+/// No-op for other creates/updates and for items without a source timestamp
 /// (older peers): a mark without a source clock could not be ordered against
 /// later items. Called before a local deletion is broadcast and after a
 /// replicated deletion is applied, so both sides out-rank a stale grant that
@@ -679,24 +774,20 @@ pub fn record_iam_deletion_marks_for_item<'a>(
     item: &'a SRIAMItem,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let entities = iam_item_deletion_mark_entities(item);
-        let Some(deleted_at) = item.updated_at.filter(|_| !entities.is_empty()) else {
+        let mut marks = iam_item_group_times(item);
+        if let Some(deleted_at) = item.updated_at {
+            marks.extend(
+                iam_item_deletion_mark_entities(item)
+                    .into_iter()
+                    .map(|entity| (entity, deleted_at)),
+            );
+        }
+        if marks.is_empty() {
             return Ok(());
-        };
-        commit_iam_deletion_marks(host, entities, deleted_at).await
-    })
-}
-
-/// [`record_iam_deletion_marks`] under the state transaction; the write is
-/// skipped when no mark moves.
-pub fn commit_iam_deletion_marks(
-    host: &'static dyn SiteReplicationHost,
-    entities: Vec<String>,
-    deleted_at: OffsetDateTime,
-) -> BoxFuture<'static, S3Result<()>> {
-    Box::pin(async move {
+        }
+        // The write is skipped when no mark moves.
         update_site_replication_state_when_changed(host, move |state| {
-            Ok(if record_iam_deletion_marks(state, &entities, deleted_at) {
+            Ok(if record_iam_marks(state, marks) {
                 StateCommit::Changed(())
             } else {
                 StateCommit::Unchanged(())
@@ -1107,6 +1198,39 @@ impl RetrySnapshot {
                 Self::BucketMetadata(replay)
             }
             _ => fresh.clone(),
+        }
+    }
+
+    /// Gives the deletions among the items the time at which they were made. With the time of their discovery they would
+    /// win over what a peer has made under the same name since. `previous` is the snapshot that still had the items.
+    pub(crate) fn date_iam_deletions(&mut self, previous: &Self, marks: &SiteReplicationState) {
+        let (Self::Iam(items), Self::Iam(previous)) = (self, previous) else {
+            return;
+        };
+        let parents: HashMap<&str, &str> = previous
+            .iter()
+            .filter_map(|item| item.svc_acc_change.as_ref()?.create.as_ref())
+            .map(|account| (account.access_key.as_str(), account.parent.as_str()))
+            .collect();
+        for item in items {
+            let mut entities = iam_item_deletion_mark_entities(item);
+            if entities.is_empty() {
+                continue;
+            }
+            // What went together with its group or user has no mark of its own.
+            if let Some(group) = &item.group_info {
+                entities.push(iam_group_deletion_mark_entity(&group.update_req.group));
+            }
+            if let Some(mapping) = &item.policy_mapping {
+                entities.push(iam_policy_mapping_owner_mark_entity(mapping));
+            }
+            let deleted_account = item.svc_acc_change.as_ref().and_then(|change| change.delete.as_ref());
+            if let Some(parent) = deleted_account.and_then(|account| parents.get(account.access_key.as_str())) {
+                entities.push(iam_user_deletion_mark_entity(parent));
+            }
+            if let Some(deleted_at) = iam_deletion_mark(marks, &entities) {
+                item.updated_at = Some(deleted_at);
+            }
         }
     }
 
@@ -2158,7 +2282,9 @@ pub(crate) fn retry_snapshot_plan(
     for key in credentials.users.keys() {
         info.user_info_map.entry(key.clone()).or_default();
     }
-    site_replication_bootstrap_plan(&info, credentials)
+    let mut plan = site_replication_bootstrap_plan(&info, credentials)?;
+    date_group_items(&mut plan, &info);
+    Ok(plan)
 }
 
 pub fn drain_site_replication_retry_queue_locked(
@@ -2374,6 +2500,9 @@ pub fn drain_one_site_replication_retry_event<'a>(
                         return Ok(true);
                     }
                     replay = RetrySnapshot::replay_after_change(&current_snapshot, &fresh_snapshot, OffsetDateTime::now_utc());
+                    if is_iam {
+                        replay.date_iam_deletions(&current_snapshot, &load_site_replication_state(host).await?);
+                    }
                     current_snapshot = fresh_snapshot;
                 }
                 Ok(false)

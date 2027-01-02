@@ -2035,11 +2035,30 @@ where
         Ok(deleted_at.unwrap_or_else(OffsetDateTime::now_utc))
     }
 
+    /// Whether anything is left of the regular user `name`: the user, its policies, memberships or accounts.
+    pub fn has_traces_of_user(&self, name: &str) -> bool {
+        let cache = self.cache.snapshot();
+        if let Some(user) = cache.users.get(name) {
+            return !user.credentials.is_temp() && !user.credentials.is_service_account();
+        }
+        let is_child = |user: &UserIdentity| {
+            user.credentials.parent_user == name && user.credentials.access_key != SITE_REPLICATOR_SERVICE_ACCOUNT
+        };
+        cache.user_policies.contains_key(name)
+            || cache
+                .user_group_memberships
+                .get(name)
+                .is_some_and(|groups| !groups.is_empty())
+            || cache.users.values().any(is_child)
+            || cache.sts_accounts.values().any(is_child)
+    }
+
     /// [`Self::delete_user`] stamping the groups that lose the user with `updated_at`, the source
     /// time of a replicated deletion. The local clock would make them newer than changes that the
     /// source made to the same groups after the deletion and that arrive next.
     ///
-    /// Returns whether the user was deleted: it stays if it was edited after `updated_at`.
+    /// Returns whether the user was deleted: it stays if it was edited after `updated_at`. Policies, memberships and
+    /// accounts that an older change left without the user go as well.
     pub async fn delete_user_at(&self, access_key: &str, utype: UserType, updated_at: OffsetDateTime) -> Result<bool> {
         self.delete_user_with_revision(access_key, utype, Some(updated_at))
             .await

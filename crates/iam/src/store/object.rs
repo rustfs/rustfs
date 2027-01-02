@@ -946,7 +946,7 @@ impl ObjectStore {
 
         self.maybe_schedule_lazy_rewrite(path_ref, &outcome, &obj);
 
-        Ok(serde_json::from_slice(&outcome.plain)?)
+        serde_json::from_slice(&outcome.plain).map_err(undecodable)
     }
 
     fn decode_iam_config_strict<Item: DeserializeOwned>(data: &[u8]) -> Result<Item> {
