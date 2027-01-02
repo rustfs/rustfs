@@ -2468,6 +2468,11 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
 
         match load_site_replication_state().await {
             Ok(state) => {
+                if !state.pending_bucket_cleanup.is_empty() {
+                    let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
+                    // Reports its own failure. The rest of the round does not depend on it.
+                    let _ = finish_bucket_cleanup(state.pending_bucket_cleanup.clone()).await;
+                }
                 if let Some(pending_endpoint_refresh) = state.pending_endpoint_refresh.clone() {
                     resume_pending_endpoint_refresh(&state, &pending_endpoint_refresh).await;
                     // The bucket reconciler below rewrites targets from the
@@ -3643,7 +3648,7 @@ fn sync_state_name_for_local_peer(
     incoming: &PeerInfo,
 ) -> SiteReplicationState {
     if same_identity_endpoint(&incoming.endpoint, &local_peer.endpoint) && !incoming.name.is_empty() {
-        state.name = incoming.name.clone();
+        state.rename_to(incoming.name.clone());
     }
     state
 }
@@ -4067,7 +4072,9 @@ fn align_peer_edit_deployment_id(state: &SiteReplicationState, incoming: &mut Pe
     }
 }
 
-fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplicationState {
+/// Applies `req`, which came from the operator or from a peer. `local_id` is the deployment of this
+/// site, if known.
+fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq, local_id: Option<&str>) -> SiteReplicationState {
     if req.remove_all {
         state.peers.clear();
         state.resync_status.clear();
@@ -4079,7 +4086,7 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    if req.site_names.contains(&state.name) {
+    if remove_req_selects_local(&state, &req, local_id) {
         state.peers.clear();
         state.resync_status.clear();
         state.retry_queue.clear();
@@ -4090,7 +4097,12 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    let removed_peers = removed_deployment_ids_for_remove_req(&state, &req);
+    let removed_peers: HashSet<String> = state
+        .peers
+        .iter()
+        .filter(|(_, peer)| remove_req_selects(&req, peer))
+        .map(|(deployment_id, _)| deployment_id.clone())
+        .collect();
     for deployment_id in &removed_peers {
         state.peers.remove(deployment_id);
         state.resync_status.remove(deployment_id);
@@ -4115,17 +4127,78 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
     state
 }
 
-fn removed_deployment_ids_for_remove_req(state: &SiteReplicationState, req: &SRRemoveReq) -> HashSet<String> {
-    if req.remove_all || req.site_names.contains(&state.name) {
+fn remove_req_selects(req: &SRRemoveReq, peer: &PeerInfo) -> bool {
+    if req.removed_deployment_ids.is_empty() {
+        req.site_names.contains(&peer.name)
+    } else {
+        req.removed_deployment_ids.contains(&peer.deployment_id)
+            || (has_derived_deployment_id(peer) && req.site_names.contains(&peer.name))
+    }
+}
+
+/// Whether `peer` is listed under an id that was made up from an endpoint before it had joined. A state file of an
+/// early version can hold one, and no other site knows it. Comparing the id with the endpoint is not enough: an edit of
+/// the endpoint keeps the id, and before [`deployment_id_for_endpoint`] made UUIDs the id was a plain hash. The id of a
+/// site itself is a random UUID.
+fn has_derived_deployment_id(peer: &PeerInfo) -> bool {
+    Uuid::parse_str(&peer.deployment_id).map_or(true, |id| id.get_version() == Some(uuid::Version::Sha1))
+}
+
+/// `local_id` is given for a request of a peer, which may know this site under a former name. The operator sees the
+/// current names.
+fn remove_req_selects_local(state: &SiteReplicationState, req: &SRRemoveReq, local_id: Option<&str>) -> bool {
+    match local_id {
+        Some(local_id) if !req.removed_deployment_ids.is_empty() => req.removed_deployment_ids.iter().any(|id| id == local_id),
+        Some(_) => state.is_named_in(req.site_names.iter().map(String::as_str)),
+        None => req.site_names.contains(&state.name),
+    }
+}
+
+/// Whether the sites that stay together after `req` would hold different secrets, because the pending rotation of this site
+/// has not reached all of them.
+fn removal_would_split_secrets(state: &SiteReplicationState, req: &SRRemoveReq, local_id: &str) -> bool {
+    state.pending_rotation.as_ref().is_some_and(|rotation| {
+        let staying: Vec<&String> = rotation
+            .peers
+            .iter()
+            .filter(|(id, peer)| *id != local_id && !remove_req_selects(req, peer))
+            .map(|(id, _)| id)
+            .collect();
+        staying.len() > 1 && !staying.iter().all(|id| rotation.acked_deployment_ids.contains(*id))
+    })
+}
+
+/// Why an operator's `req` has to wait for the pending rotation of this site, if it does. The rotation ends when this site
+/// leaves, provided that those that stay together have all taken the new secret. If this site stays, a lost site holds up an
+/// ordinary removal just as it holds up the rotation, because both need its answer.
+fn removal_refused_by_rotation(state: &SiteReplicationState, req: &SRRemoveReq, local_id: &str) -> Option<&'static str> {
+    if state.pending_rotation.is_none() || req.remove_all {
+        return None;
+    }
+    if !remove_req_selects_local(state, req, None) {
+        return Some("service account rotation is pending; let it finish, or decommission the sites that it cannot reach");
+    }
+    removal_would_split_secrets(state, req, local_id).then_some(
+        "service account rotation is pending; let it finish, or remove the sites that it cannot reach in the same request",
+    )
+}
+
+fn removed_deployment_ids_for_remove_req(
+    state: &SiteReplicationState,
+    req: &SRRemoveReq,
+    local_id: Option<&str>,
+) -> HashSet<String> {
+    if req.remove_all || remove_req_selects_local(state, req, local_id) {
         return state.peers.keys().cloned().collect();
     }
 
-    let names: HashSet<&str> = req.site_names.iter().map(String::as_str).collect();
+    // The buckets can refer to a site by its real id although this state lists it under a derived one.
     state
         .peers
         .values()
-        .filter(|peer| names.contains(peer.name.as_str()))
+        .filter(|peer| remove_req_selects(req, peer))
         .map(|peer| peer.deployment_id.clone())
+        .chain(req.removed_deployment_ids.iter().cloned())
         .collect()
 }
 
@@ -4452,7 +4525,7 @@ fn pending_endpoint_refresh_allows_remove(
     if remove_req.remove_all || remove_req.site_names.iter().any(|name| name == &local_peer.name) {
         return true;
     }
-    let removed = removed_deployment_ids_for_remove_req(state, remove_req);
+    let removed = removed_deployment_ids_for_remove_req(state, remove_req, None);
     pending_endpoint_refresh_required_peer_ids(state, pending, local_peer)
         .difference(&pending.acked_deployment_ids)
         .all(|deployment_id| removed.contains(deployment_id))
@@ -4980,14 +5053,16 @@ fn drive_pending_remove<'a>(
                         .map(|stamp| stamp.unix_timestamp_nanos())
                         .unwrap_or_default()
                 );
-                if let Err(err) = PeerAdminRequest::put(
-                    &runtime_peer_admin_connection(peer).await?,
-                    &remove_path,
-                    &pending_remove.service_account_access_key,
-                )
-                .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
-                .await
-                {
+                // A peer that has no management connection, such as one listed under an id that no site has, must not keep the
+                // peers after it from being told.
+                let sent = async {
+                    let connection = runtime_peer_admin_connection(peer).await?;
+                    PeerAdminRequest::put(&connection, &remove_path, &pending_remove.service_account_access_key)
+                        .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
+                        .await
+                }
+                .await;
+                if let Err(err) = sent {
                     let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -5080,7 +5155,13 @@ fn resume_pending_remove<'a>(state: &'a SiteReplicationState, pending_remove: &'
 }
 
 fn removed_deployment_ids_for_pending_remove(pending: &PendingRemove, local_peer: &PeerInfo) -> HashSet<String> {
-    if pending.req.remove_all || pending.req.site_names.iter().any(|name| name == &local_peer.name) {
+    let removed = &pending.req.removed_deployment_ids;
+    let leaves = if removed.is_empty() {
+        pending.req.site_names.contains(&local_peer.name)
+    } else {
+        removed.contains(&local_peer.deployment_id)
+    };
+    if pending.req.remove_all || leaves {
         return pending
             .original_peers
             .keys()
@@ -5089,11 +5170,10 @@ fn removed_deployment_ids_for_pending_remove(pending: &PendingRemove, local_peer
             .collect();
     }
 
-    let removed_names: HashSet<&str> = pending.req.site_names.iter().map(String::as_str).collect();
     pending
         .original_peers
         .iter()
-        .filter(|(_, peer)| removed_names.contains(peer.name.as_str()))
+        .filter(|(_, peer)| remove_req_selects(&pending.req, peer))
         .map(|(deployment_id, _)| deployment_id.clone())
         .collect()
 }
@@ -5647,6 +5727,14 @@ fn cleanup_removed_site_replication_bucket<'a>(
         let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
             .await
             .map_err(ApiError::from)?;
+        // With many buckets the site may have joined again meanwhile, through another node of this site.
+        let peers = load_site_replication_state().await?.peers;
+        let former: HashSet<String> = removed_deployment_ids
+            .iter()
+            .filter(|id| !peers.contains_key(*id))
+            .cloned()
+            .collect();
+        let removed_deployment_ids = &former;
         let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
         if metadata.bucket_targets_unreadable()
             || (!metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none())
@@ -5694,9 +5782,22 @@ fn cleanup_removed_site_replication_bucket<'a>(
         );
         if let Some(pool) = current_replication_pool_handle() {
             for arn in canceled_arns.iter().filter(|arn| !surviving_arns.contains(arn)) {
-                pool.cancel_bucket_resync_for_removed_target(bucket, arn)
-                    .await
-                    .map_err(ApiError::from)?;
+                match pool.cancel_bucket_resync_for_removed_target(bucket, arn).await {
+                    Ok(_) => {}
+                    // A damaged resync state must not keep the bucket attached to the removed site, so the
+                    // removal goes on. There is no run left to cancel: without its target none can go on,
+                    // and a state that nobody can read starts none.
+                    Err(err @ (StorageError::CorruptedFormat | StorageError::FileCorrupt)) => warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        bucket,
+                        result = "remove_cleanup_resync_state_unreadable",
+                        error = %err,
+                        "admin site replication state"
+                    ),
+                    Err(err) => return Err(ApiError::from(err).into()),
+                }
             }
         }
         if removed_targets > 0 {
@@ -5741,6 +5842,7 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
         let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
         let mut removed = 0usize;
 
+        let mut first_error = None;
         for bucket in buckets {
             if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
@@ -5766,12 +5868,13 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
                         error = ?err,
                         "admin site replication state"
                     );
-                    return Err(err);
+                    // One bucket must not keep all those after it attached to the removed site.
+                    first_error.get_or_insert(err);
                 }
             }
         }
 
-        Ok(removed)
+        first_error.map_or(Ok(removed), Err)
     })
 }
 
@@ -7647,6 +7750,9 @@ fn sts_replication_compatibility_policy<'a>(claims: &HashMap<String, Value>, par
 fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteReplicationState) {
     let SiteReplicationState {
         name,
+        former_names: _,
+        // Saving the state takes the sites that joined off this record.
+        pending_bucket_cleanup: _,
         service_account_access_key,
         service_account_secret_key: _,
         service_account_parent,
@@ -8046,6 +8152,13 @@ impl Operation for SiteReplicationRemoveHandler {
         // would starve every bucket-operation hook in the meantime).
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
+        // Ids would overrule the names, and only those are validated below. This site derives the ids for its peers itself.
+        if !remove_req.removed_deployment_ids.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "removedDeploymentIDs is reserved for requests between sites; give the names of the sites in `sites`"
+            ));
+        }
         let admission_store =
             current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
         let (pending_remove, local_peer) =
@@ -8058,8 +8171,8 @@ impl Operation for SiteReplicationRemoveHandler {
                     {
                         return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
                     }
-                    if state.pending_rotation.is_some() {
-                        return Err(s3_error!(InvalidRequest, "service account rotation is pending"));
+                    if let Some(reason) = removal_refused_by_rotation(state, &remove_req, &local_peer.deployment_id) {
+                        return Err(s3_error!(InvalidRequest, "{reason}"));
                     }
 
                     if state.pending_remove_v2.is_some() {
@@ -8074,11 +8187,28 @@ impl Operation for SiteReplicationRemoveHandler {
                     validate_remove_sites_req(state, &remove_req)?;
                     let removal_at = next_site_removal_timestamp(state, OffsetDateTime::now_utc())?;
                     let service_account_access_key = state.service_account_access_key.clone();
-                    let secret_candidates = legacy_site_replicator_state_secret(state).into_iter().collect();
+                    let mut secret_candidates: Vec<String> = legacy_site_replicator_state_secret(state).into_iter().collect();
+                    if let Some(rotation) = state.end_rotation_with_removal(false) {
+                        // This site leaves, so nobody waits for the rotation any more. Some peers may have the new
+                        // secret and some the old one.
+                        secret_candidates.push(rotation.new_secret_key);
+                        secret_candidates.extend(rotation.secret_candidates);
+                    }
                     let original_peers = state.peers.clone();
                     let mut peer_remove_req = remove_req.clone();
                     peer_remove_req.requesting_dep_id = local_peer.deployment_id.clone();
-                    *state = remove_sites(std::mem::take(state), remove_req);
+                    if !remove_req.remove_all {
+                        let selected = original_peers.values().filter(|peer| {
+                            remove_req_selects(&remove_req, peer)
+                                || (peer.deployment_id == local_peer.deployment_id
+                                    && remove_req_selects_local(state, &remove_req, None))
+                        });
+                        // An id that only this site knows would hide the names from the others.
+                        if !selected.clone().any(has_derived_deployment_id) {
+                            peer_remove_req.removed_deployment_ids = selected.map(|peer| peer.deployment_id.clone()).collect();
+                        }
+                    }
+                    *state = remove_sites(std::mem::take(state), remove_req, None);
                     state.updated_at = Some(removal_at);
                     // A permitted remove can include the endpoint being edited.
                     // Drop that obsolete journal before recording the removal;
@@ -8575,6 +8705,14 @@ impl Operation for SRPeerJoinHandler {
         validate_join_peer_snapshot(&join_req.peers)?;
         let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
         admin_endpoint::validate_registered_join_peers(&join_req.peers, require_registered).await?;
+        if !caller.is_owner() {
+            // A rotation sends the sender's topology along. A retired site that comes back still has
+            // the one it was part of.
+            let state = load_site_replication_state().await?;
+            if join_req.peers.keys().any(|id| is_retired_site(&state, id)) {
+                return Err(s3_error!(PreconditionFailed, "the join contains a site that was retired from this group"));
+            }
+        }
 
         let _initial_sync_guard = if initial_sync_only {
             Some(SiteReplicationLifecycleGuard::acquire().await?)
@@ -9343,6 +9481,47 @@ impl Operation for SRPeerEditHandler {
     }
 }
 
+/// Whether `deployment_id` belongs to a site that was retired from this group and is not back in it.
+fn is_retired_site(state: &SiteReplicationState, deployment_id: &str) -> bool {
+    !state.peers.contains_key(deployment_id)
+        && state
+            .remove_v2_receipts
+            .values()
+            .any(|receipt| receipt.plan.removed.contains(deployment_id))
+}
+
+/// Removes the rules and targets of `owed` from all buckets, then takes them off the record.
+fn finish_bucket_cleanup(owed: BTreeSet<String>) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let ids: HashSet<String> = owed.iter().cloned().collect();
+        if let Err(err) = cleanup_removed_site_replication_buckets(&ids).await {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "peer_remove_bucket_cleanup_failed",
+                error = ?err,
+                "admin site replication state"
+            );
+            return Err(err);
+        }
+        update_site_replication_state(move |state| {
+            state.pending_bucket_cleanup.retain(|id| !owed.contains(id));
+            Ok(())
+        })
+        .await?;
+        info!(
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            result = "remove_cleanup_completed",
+            removed_sites = ids.len(),
+            "admin site replication state"
+        );
+        Ok(())
+    })
+}
+
 pub struct SRPeerRemoveHandler {}
 
 #[async_trait::async_trait]
@@ -9356,9 +9535,15 @@ impl Operation for SRPeerRemoveHandler {
             .and_then(|stamp| stamp.parse::<i128>().ok())
             .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
-        let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-        let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-        let removed_deployment_ids = update_site_replication_topology(move |state| {
+        let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
+        let bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
+        let local_id = current_deployment_id();
+        let owed_cleanup = update_site_replication_topology(move |state| {
+            if is_retired_site(state, &remove_req.requesting_dep_id) {
+                // It was retired while it was away, and cleans up its own configuration now. That is
+                // no reason for the sites that stayed to give up theirs.
+                return Ok(BTreeSet::new());
+            }
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "legacy peer removal cannot cross a durable decommission"));
             }
@@ -9375,27 +9560,27 @@ impl Operation for SRPeerRemoveHandler {
                 return Err(s3_error!(InvalidRequest, "service account rotation is pending"));
             }
 
-            let removed_deployment_ids = removed_deployment_ids_for_remove_req(state, &remove_req);
-            *state = remove_sites(std::mem::take(state), remove_req);
+            let removed_deployment_ids = removed_deployment_ids_for_remove_req(state, &remove_req, local_id.as_deref());
+            *state = remove_sites(std::mem::take(state), remove_req, local_id.as_deref());
             if state.removal_v2_fence.is_some() {
                 state.updated_at = remove_at;
             }
-            Ok(removed_deployment_ids)
+            state.pending_bucket_cleanup.extend(removed_deployment_ids);
+            Ok(state.pending_bucket_cleanup.clone())
         })
         .await?;
 
-        // Clean up bucket targets and replication rules that referenced removed peers.
-        if !removed_deployment_ids.is_empty()
-            && let Err(err) = cleanup_removed_site_replication_buckets(&removed_deployment_ids).await
-        {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "peer_remove_bucket_cleanup_failed",
-                error = ?err,
-                "admin site replication state"
-            );
+        // Clean up bucket targets and replication rules that referenced removed peers. With many
+        // buckets that takes longer than the sender waits. Without an answer it asks again, and refuses
+        // every other change until then. What is left to do is on record here, a failure is logged,
+        // and the reconciler of this site tries again.
+        if !owed_cleanup.is_empty() {
+            let cleanup = async move {
+                // A join must not add rules for these sites meanwhile.
+                let _guards = (lifecycle_guard, bucket_op_guard);
+                finish_bucket_cleanup(owed_cleanup).await
+            };
+            tokio::spawn(cleanup);
         }
 
         Ok(owned_empty_response(StatusCode::OK))

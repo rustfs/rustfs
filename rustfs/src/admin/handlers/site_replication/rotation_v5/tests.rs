@@ -156,6 +156,26 @@ fn rotation_receipt_checks_arguments_owner_and_deployment_and_never_infers_compl
 }
 
 #[test]
+fn a_rotation_that_ends_with_a_removal_is_done_and_succeeds_only_for_the_sites_that_stay() {
+    for (stays, status) in [(true, "SUCCEEDED"), (false, "FAILED")] {
+        let (mut state, command, key, _) = pending();
+        assert!(state.end_rotation_with_removal(stays).is_some());
+        let loaded = parse_site_replication_state(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let operation = command.replay(&loaded).unwrap().unwrap();
+        assert_eq!(operation["metadata"]["state"], status);
+        assert_eq!(operation["done"], true);
+        assert_eq!((operation.get("response").is_some(), operation.get("error").is_some()), (stays, !stays));
+        assert!(expired(
+            &loaded.rotation_receipts[&key],
+            OffsetDateTime::now_utc() + TERMINAL_RETENTION + time::Duration::minutes(1)
+        ));
+    }
+    let (mut state, _, key, _) = pending();
+    state.rotation_receipts.get_mut(&key).unwrap().abandoned = true;
+    assert!(parse_site_replication_state(&serde_json::to_vec(&state).unwrap()).is_err());
+}
+
+#[test]
 fn older_site_state_has_no_rotation_receipts_and_preserves_the_legacy_pending_record() {
     let (mut state, _, key, here) = pending();
     state.rotation_receipts.clear();

@@ -86,6 +86,7 @@ impl Request {
                 digest: Sha256::digest(digest).into(),
                 admitted_at: OffsetDateTime::now_utc(),
                 completed_at: None,
+                abandoned: false,
             },
         })
     }
@@ -195,7 +196,9 @@ pub(super) fn confirmed(response: &SRPeerJoinResponse, peer: &PeerInfo) -> bool 
 }
 
 fn render(state: &SiteReplicationState, key: &str, receipt: &SiteRotationReceipt) -> S3Result<Value> {
-    let status = if receipt.completed_at.is_some() {
+    let status = if receipt.abandoned {
+        "FAILED"
+    } else if receipt.completed_at.is_some() {
         "SUCCEEDED"
     } else if state.pending_rotation.as_ref().is_some_and(|p| p.id == key) {
         "RUNNING"
@@ -213,7 +216,12 @@ fn render(state: &SiteReplicationState, key: &str, receipt: &SiteRotationReceipt
     if let Some(finished) = receipt.completed_at {
         let completed = finished.format(&Rfc3339).map_err(|_| unavailable())?;
         operation["metadata"]["updateTime"] = json!(completed);
-        operation["response"] = json!({"name":"siteReplication/status","state":"ROTATED","sampleTime":completed});
+        if receipt.abandoned {
+            operation["error"] =
+                json!({"code":13,"message":"The rotation ended because this site left its replication group.","details":[]});
+        } else {
+            operation["response"] = json!({"name":"siteReplication/status","state":"ROTATED","sampleTime":completed});
+        }
     }
     Ok(operation)
 }

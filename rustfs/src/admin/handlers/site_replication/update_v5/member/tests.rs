@@ -108,6 +108,7 @@ fn member_update_preserves_other_sites_and_uses_the_same_generation_for_the_sing
     assert_eq!(state.retry_queue.len(), 1);
     assert_eq!(state.retry_queue[0].edit_generation, Some(task.generation));
     assert_eq!(state.name, "alpha");
+    assert!(state.is_named_in(["east"]), "a site that missed the rename still knows the old name");
     assert_eq!(state.peers["east"].default_bandwidth.limit, 70000);
     assert_eq!(state.peers["west"].default_bandwidth.limit, 0);
     assert_eq!(state.peers["west"].sync_state, SyncStatus::Enable);

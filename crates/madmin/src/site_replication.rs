@@ -1295,6 +1295,16 @@ pub struct SRRemoveReq {
     pub site_names: Vec<String>,
     #[serde(rename = "all", default)]
     pub remove_all: bool,
+    /// The deployments that `sites` names, as the site that sends the request to its peers knows them.
+    /// A peer may know a site by another name. Older senders leave this out.
+    /// An operator removes sites by name only, and a request to do so is refused if it carries this.
+    #[serde(
+        rename = "removedDeploymentIDs",
+        default,
+        deserialize_with = "deserialize_vec_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub removed_deployment_ids: Vec<String>,
 }
 
 /// Explicit decommissioning request. The v2 route never falls back to legacy removal.
