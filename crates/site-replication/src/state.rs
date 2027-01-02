@@ -395,10 +395,11 @@ async fn load_registered_origins<E>(read: impl Future<Output = Result<Option<Vec
 }
 
 async fn load_validated_state<E>(
+    deployment_id: Option<&str>,
     data: &[u8],
     read: impl Future<Output = Result<Option<Vec<u8>>, E>>,
 ) -> S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)> {
-    let state = parse_site_replication_state(data)?;
+    let state = parse_local_site_replication_state(deployment_id, data)?;
     if state.peers.is_empty() {
         return Ok((state, None));
     }
@@ -407,10 +408,34 @@ async fn load_validated_state<E>(
     Ok((state, Some(origins)))
 }
 
+/// [`parse_site_replication_state`] for the state this deployment stores about itself.
+///
+/// The state names this site twice, in `name` and in its own peer record, and an edit made here changes only the record. The
+/// other sites know the record's name and ask for its removal by that name. A site that still compares it with an older `name`
+/// drops its own record, keeps its peers, and goes on writing and deleting on the group it was removed from. So the record
+/// decides, which also corrects a state that was stored with the two names apart.
+fn parse_local_site_replication_state(deployment_id: Option<&str>, data: &[u8]) -> S3Result<SiteReplicationState> {
+    let mut state = parse_site_replication_state(data)?;
+    if let Some(name) = deployment_id
+        .and_then(|id| state.peers.get(id))
+        .map(|peer| peer.name.clone())
+        .filter(|name| !name.is_empty())
+    {
+        state.name = name;
+    }
+    Ok(state)
+}
+
 pub fn load_site_replication_state(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<SiteReplicationState>> {
     Box::pin(async move {
         match host.read_config(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => Ok(load_validated_state(&data, host.read_config(ENDPOINTS_PATH)).await?.0),
+            Ok(Some(data)) => {
+                Ok(
+                    load_validated_state(host.current_deployment_id().as_deref(), &data, host.read_config(ENDPOINTS_PATH))
+                        .await?
+                        .0,
+                )
+            }
             Ok(None) => Ok(SiteReplicationState::default()),
             Err(ConfigLockError::NotInit) => Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string())),
             Err(ConfigLockError::Storage { detail, .. }) => Err(S3Error::with_message(
@@ -563,17 +588,21 @@ pub fn site_replication_remote_peer_deployment_ids(
 }
 
 pub(crate) fn load_site_replication_state_no_lock<'a>(
+    host: &'a dyn SiteReplicationHost,
     tx: &'a dyn ConfigObjectReadTx,
 ) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
-    Box::pin(async move { Ok(load_state_with_origins_no_lock(tx).await?.0) })
+    Box::pin(async move { Ok(load_state_with_origins_no_lock(host, tx).await?.0) })
 }
 
-pub(crate) fn load_state_with_origins_no_lock(
-    tx: &dyn ConfigObjectReadTx,
-) -> BoxFuture<'_, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
+pub(crate) fn load_state_with_origins_no_lock<'a>(
+    host: &'a dyn SiteReplicationHost,
+    tx: &'a dyn ConfigObjectReadTx,
+) -> BoxFuture<'a, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(Some(data)) => {
+                load_validated_state(host.current_deployment_id().as_deref(), &data, tx.read_no_lock(ENDPOINTS_PATH)).await
+            }
             Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
@@ -584,11 +613,14 @@ pub(crate) fn load_state_with_origins_no_lock(
 }
 
 pub(crate) fn load_site_replication_state_no_lock_write<'a>(
+    host: &'a dyn SiteReplicationHost,
     tx: &'a dyn ConfigObjectWriteTx,
 ) -> BoxFuture<'a, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(Some(data)) => {
+                load_validated_state(host.current_deployment_id().as_deref(), &data, tx.read_no_lock(ENDPOINTS_PATH)).await
+            }
             Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
@@ -673,7 +705,7 @@ fn update_site_replication_state_when_changed_erased(
     update: StateUpdate,
 ) -> BoxFuture<'static, S3Result<BoxedStateValue>> {
     with_site_replication_state_lock(host, move |tx| async move {
-        let (mut state, mut origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let (mut state, mut origins) = load_site_replication_state_no_lock_write(host, tx.as_ref()).await?;
         let update = match update {
             StateUpdate::Operational(update) => update,
             StateUpdate::Topology(update) => {
@@ -736,7 +768,7 @@ where
 {
     Box::pin(async move {
         with_site_replication_state_lock(host, move |tx| async move {
-            let (state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+            let (state, origins) = load_site_replication_state_no_lock_write(host, tx.as_ref()).await?;
             let (result, changed) = transaction(state).await?;
             if let Some(state) = changed {
                 persist_state_with_origins(tx.as_ref(), state, origins).await?;
@@ -1064,4 +1096,33 @@ pub fn peer_edit_path_with_fence(origin: Option<&str>, generation: u64) -> Strin
         .append_pair(SITE_REPLICATION_EDIT_GENERATION_QUERY, &generation.to_string())
         .finish();
     format!("{SITE_REPLICATION_PEER_EDIT_PATH}?{query}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A site renamed on itself used to keep the old name beside its renamed peer record.
+    #[test]
+    fn the_local_peer_record_names_the_site() {
+        let peer = |id: &str, name: &str| PeerInfo {
+            deployment_id: id.to_owned(),
+            name: name.to_owned(),
+            endpoint: format!("http://{id}.example.com:9000"),
+            ..PeerInfo::default()
+        };
+        let mut stored = SiteReplicationState {
+            name: "a".to_owned(),
+            ..SiteReplicationState::default()
+        };
+        for peer in [peer("site-a", "renamed"), peer("site-b", "b")] {
+            stored.peers.insert(peer.deployment_id.clone(), peer);
+        }
+        let data = serde_json::to_vec(&stored).expect("encode state");
+        let name = |deployment_id: Option<&str>| parse_local_site_replication_state(deployment_id, &data).expect("load").name;
+
+        assert_eq!(name(Some("site-a")), "renamed");
+        assert_eq!(name(Some("elsewhere")), "a", "a site without a record keeps its stored name");
+        assert_eq!(name(None), "a");
+    }
 }

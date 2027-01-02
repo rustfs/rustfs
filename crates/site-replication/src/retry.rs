@@ -1181,12 +1181,13 @@ pub fn send_retry_task_if_peer_current<'a>(
 // Read the registration once with the latest topology, checking the independent
 // revision floor without taking another config lock.
 async fn current_retry_connection(
+    host: &dyn SiteReplicationHost,
     tx: &dyn ConfigObjectReadTx,
     peer: &PeerInfo,
     expected: &PeerConnection,
 ) -> S3Result<Option<PeerConnection>> {
     let id = Uuid::parse_str(&peer.deployment_id).ok().filter(|id| !id.is_nil());
-    let ((state, origins), required) = tokio::try_join!(state::load_state_with_origins_no_lock(tx), async {
+    let ((state, origins), required) = tokio::try_join!(state::load_state_with_origins_no_lock(host, tx), async {
         if id.is_none() {
             return Ok(None);
         }
@@ -1225,7 +1226,7 @@ pub fn send_retry_request_if_peer_current<'a>(
         let peer_owned = peer.clone();
         let expected = transport.connection.clone();
         let current = state_lock::with_site_replication_read_tx(host, move |tx| async move {
-            current_retry_connection(tx.as_ref(), &peer_owned, &expected).await
+            current_retry_connection(host, tx.as_ref(), &peer_owned, &expected).await
         })
         .await?;
         let Some(connection) = current else {

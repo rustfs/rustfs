@@ -509,8 +509,16 @@ mod tests {
                 *tx.0.lock().await = Some(serde_json::to_vec(&legacy).expect("missing deployment ID"));
             }
             let bytes = tx.0.lock().await.clone();
-            assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
-            assert!(crate::state::load_site_replication_state_no_lock_write(&tx).await.is_err());
+            assert!(
+                crate::state::load_site_replication_state_no_lock(&crate::tests::TEST_HOST, &tx)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                crate::state::load_site_replication_state_no_lock_write(&crate::tests::TEST_HOST, &tx)
+                    .await
+                    .is_err()
+            );
             assert_eq!(*tx.0.lock().await, bytes);
         }
     }
@@ -520,11 +528,15 @@ mod tests {
         let (mut tx, state) = registered_state(BTreeMap::from([("legacy".into(), peer("", "http://data.example:9000"))]));
         let bytes = tx.0.lock().await.clone();
         tx.1 = Some(b"{".to_vec());
-        assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
+        assert!(
+            crate::state::load_site_replication_state_no_lock(&crate::tests::TEST_HOST, &tx)
+                .await
+                .is_err()
+        );
         assert!(persist_site_replication_state_no_lock(&tx, state).await.is_err());
         assert_eq!(*tx.0.lock().await, bytes);
         tx.1 = None;
-        let legacy = crate::state::load_site_replication_state_no_lock(&tx)
+        let legacy = crate::state::load_site_replication_state_no_lock(&crate::tests::TEST_HOST, &tx)
             .await
             .expect("legacy peer");
         assert!(
@@ -557,7 +569,7 @@ mod tests {
             ("tls".into(), peer(&deployment_id_for_endpoint(tls), tls)),
             ("legacy".into(), peer("", legacy)),
         ]));
-        let mut state = crate::state::load_site_replication_state_no_lock(&tx)
+        let mut state = crate::state::load_site_replication_state_no_lock(&crate::tests::TEST_HOST, &tx)
             .await
             .expect("compatible peers");
         assert_eq!(state.peers[OWNER].endpoint, tls);
@@ -566,7 +578,7 @@ mod tests {
         persist_site_replication_state_no_lock(&tx, state)
             .await
             .expect("same owner may move");
-        let after = crate::state::load_site_replication_state_no_lock(&tx)
+        let after = crate::state::load_site_replication_state_no_lock(&crate::tests::TEST_HOST, &tx)
             .await
             .expect("moved peer");
         assert_eq!(after.peers[OWNER].endpoint, "https://moved.example:9000");
