@@ -73,7 +73,7 @@ pub const ENV_DRIVE_RETURNING_SUCCESS_THRESHOLD: &str = "RUSTFS_DRIVE_RETURNING_
 pub const DEFAULT_DRIVE_RETURNING_SUCCESS_THRESHOLD: u64 = 3;
 
 /// Probe interval in seconds while a drive is in the recovery path.
-/// Values below 1 are raised to 1 second.
+/// `0` disables the read-reconnect cooldown; recovery monitor timers use at least 1 second.
 pub const ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS: &str = "RUSTFS_DRIVE_RETURNING_PROBE_INTERVAL_SECS";
 pub const DEFAULT_DRIVE_RETURNING_PROBE_INTERVAL_SECS: u64 = 2;
 

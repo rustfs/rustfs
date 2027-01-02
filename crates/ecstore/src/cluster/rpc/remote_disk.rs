@@ -44,7 +44,7 @@ use crate::disk::{
         get_object_disk_read_timeout,
     },
     endpoint::Endpoint,
-    health_state::{RuntimeDriveHealthState, get_drive_returning_probe_interval, record_drive_runtime_state},
+    health_state::{RuntimeDriveHealthState, drive_returning_probe_timer_interval, record_drive_runtime_state},
     validate_batch_read_version_item_count,
 };
 use crate::disk::{
@@ -3479,10 +3479,7 @@ impl RemoteDisk {
     // Format discovery and installed-drive recovery share the peer's offline
     // probe window. An online peer still requires independent drive validation.
     fn defer_background_recovery_probe(addr: &str) -> bool {
-        rustfs_io_metrics::internode_metrics::cluster_peer_should_bypass(
-            addr,
-            get_drive_returning_probe_interval().max(Duration::from_secs(1)),
-        )
+        rustfs_io_metrics::internode_metrics::cluster_peer_should_bypass(addr, drive_returning_probe_timer_interval())
     }
 
     /// Monitor remote disk recovery and mark as healthy when recovered
@@ -3493,7 +3490,7 @@ impl RemoteDisk {
         cancel_token: CancellationToken,
     ) {
         const MIN_PROBE_GAP: Duration = Duration::from_millis(50);
-        let mut interval = time::interval(get_drive_returning_probe_interval());
+        let mut interval = time::interval(drive_returning_probe_timer_interval());
         let peer_health = peer_health_for_addr(&addr);
         let mut probe_rx = peer_health.subscribe_recovery_probe();
         let initial_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);

@@ -22,7 +22,7 @@ use crate::disk::{
     Error, FileInfoVersions, GuardedFileInfoVersions, MmapCopyStageMetrics, ReadMultipleReq, ReadMultipleResp, ReadOptions,
     RenameDataResp, Result, SnapshotLeaseToken, UpdateMetadataOpts, VolumeInfo, WalkDirOptions,
     health_state::{
-        RuntimeDriveHealthState, classify_drive_recovery, get_drive_returning_probe_interval,
+        RuntimeDriveHealthState, classify_drive_recovery, drive_returning_probe_timer_interval,
         get_drive_returning_success_threshold, get_drive_suspect_failure_threshold, record_drive_offline_duration,
         record_drive_recovery_class, record_drive_runtime_state, record_drive_state_transition,
     },
@@ -2833,7 +2833,7 @@ impl LocalDiskWrapper {
         cancel_token: CancellationToken,
         _monitor_guard: LocalRecoveryMonitorGuard,
     ) {
-        let check_every = get_drive_returning_probe_interval();
+        let check_every = drive_returning_probe_timer_interval();
         let active_check_timeout = get_drive_active_check_timeout();
 
         let mut interval = time::interval(check_every);
