@@ -2818,6 +2818,31 @@ impl ExpressUsecase {
             _ => Err(ExpressError::InternalError("Unexpected CreateAccessPoint result".into())),
         }
     }
+
+    // Policy and scope commits both invalidate sessions issued under the old
+    // scope version. Publish the current version only after a successful commit.
+    pub(crate) async fn update_access_point(
+        store: &Arc<ECStore>,
+        engine: &ExpressEngine,
+        account_id: String,
+        name: String,
+        update: impl FnOnce(String, String) -> ZonalCommand,
+    ) -> Result<(), ExpressError> {
+        let command = update(account_id.clone(), name.clone());
+        distributed_commit(store, engine, command).await?;
+        let bump = engine
+            .state
+            .read()
+            .access_points
+            .get(&(account_id, name))
+            .map(|ap| (ap.alias.clone(), ap.scope_version));
+        if let Some((alias, scope_ver)) = bump {
+            engine.sessions.bump_access_point_scope(&alias, scope_ver);
+            publish_revocation_watermark(store, engine).await?;
+        }
+        Ok(())
+    }
+
     /// Record request metrics for configurations matching the bucket, key and access point.
     pub(crate) fn record_bucket_metric(
         bucket_name: &str,
