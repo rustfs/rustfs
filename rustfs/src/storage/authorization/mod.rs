@@ -85,7 +85,7 @@ pub(crate) use request::{
     AuthorizationRequest, has_bypass_governance_header, has_write_offset_bytes_header, invalid_force_delete_header,
     missing_req_info_error, object_store_not_initialized_error, recursive_force_delete_has_authenticated_caller,
     replication_request_authorized, req_info_mut, req_info_ref, request_context_from_req, request_iam_store,
-    request_object_store, set_requested_object_lock_retain_until,
+    request_object_store, set_requested_object_lock_retain_until, site_peer_replication_request,
 };
 #[cfg(test)]
 pub(crate) use table_data_plane::{

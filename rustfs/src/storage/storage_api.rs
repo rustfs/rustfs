@@ -167,6 +167,7 @@ pub(crate) mod access_consumer {
     pub(crate) use super::super::authorization::{
         AuthorizationRequest, has_bypass_governance_header, recursive_force_delete_has_authenticated_caller,
         replication_request_authorized, req_info_mut, req_info_ref, set_requested_object_lock_retain_until,
+        site_peer_replication_request,
     };
     pub(crate) use super::super::authorization::{
         BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, OdmReadGenerationGuard,

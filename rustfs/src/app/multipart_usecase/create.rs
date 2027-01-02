@@ -367,7 +367,9 @@ impl DefaultMultipartUsecase {
 
             let has_explicit_object_lock_retention = object_lock_mode.is_some()
                 || object_lock_retain_until_date.is_some()
-                || has_replication_retention_update(headers, replication_authorized);
+                || has_replication_retention_update(headers, replication_authorized)
+                // As on PutObject: the version is as locked as on the site that created it.
+                || (!origin.is_managed() && site_peer_replication_request(&envelope));
             let object_lock_config_state = if origin.is_managed() {
                 metadata_sys::ObjectLockConfigState::ConfirmedAbsent
             } else {

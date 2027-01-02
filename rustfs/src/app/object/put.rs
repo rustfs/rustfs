@@ -1078,6 +1078,10 @@ impl PutObjectOrigin<'_> {
         }
     }
 
+    fn is_from_site_peer(&self) -> bool {
+        matches!(self, Self::S3 { req, .. } if site_peer_replication_request(*req))
+    }
+
     fn apply_bucket_generation_guard(&self, bucket: &str, opts: &mut ObjectOptions) -> S3Result<()> {
         match self {
             Self::S3 { req, .. } => apply_bucket_generation_guard(*req, bucket, opts),
@@ -2021,7 +2025,11 @@ impl DefaultObjectUsecase {
         let mut metadata = user_metadata;
         let has_explicit_object_lock_retention = object_lock.mode.is_some()
             || object_lock.retain_until_date.is_some()
-            || has_replication_retention_update(headers, inbound_replication_put);
+            || has_replication_retention_update(headers, inbound_replication_put)
+            // The default of the bucket locks a version without a retention of its own on every site,
+            // counted from its modification time. Stored with the version it would count from the
+            // arrival here, and refuse a deletion that the other site already allows.
+            || origin.is_from_site_peer();
         let object_lock_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let object_lock_config_state = match &bucket_metadata {
             // Managed admission verified persisted configuration under its retained lifecycle guard.

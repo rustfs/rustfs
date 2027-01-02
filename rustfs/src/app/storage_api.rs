@@ -176,7 +176,7 @@ pub(crate) mod access {
         log_list_buckets_iam_explicit_deny, log_list_buckets_iam_implicit_deny, odm_read_generation,
         prepare_list_buckets_iam_authorization, prepare_odm_read_generation, recursive_force_delete_has_authenticated_caller,
         replication_request_authorized, req_info_mut, req_info_ref, retained_table_data_plane_publication_guards,
-        set_requested_object_lock_retain_until, versioned_read_action, versioned_tagging_action,
+        set_requested_object_lock_retain_until, site_peer_replication_request, versioned_read_action, versioned_tagging_action,
     };
 }
 

@@ -50,6 +50,16 @@ pub(crate) fn replication_request_authorized<R: AuthorizationRequest + ?Sized>(r
     req.req_info().is_some_and(|req_info| req_info.replication_request_authorized)
 }
 
+/// Whether an authorized replication request comes from another site of the group. Those sign with the
+/// account that is reserved for them.
+pub(crate) fn site_peer_replication_request<R: AuthorizationRequest + ?Sized>(req: &R) -> bool {
+    replication_request_authorized(req)
+        && req
+            .req_info()
+            .and_then(|req_info| req_info.cred.as_ref())
+            .is_some_and(|cred| cred.access_key == rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT)
+}
+
 pub(crate) fn recursive_force_delete_has_authenticated_caller(
     headers: &HeaderMap,
     authenticated: bool,

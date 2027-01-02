@@ -4010,6 +4010,129 @@ fn forged_replication_put_cannot_unlock_or_overwrite_locked_version() {
     });
 }
 
+/// Two sites of a group, and a version that arrives late. The default retention of the bucket locks it on both of them,
+/// counted from its modification time. Stored with the version, it would count from the arrival and outlast the lock on
+/// the other site, and a deletion that is allowed there would be refused here.
+#[test]
+#[serial_test::serial]
+fn a_version_from_another_site_does_not_take_the_default_retention_of_this_one() {
+    crate::app::gating_test_env::run_large_stack_test("peer-default-retention", || async {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::contract::multipart::MultipartOperations as _;
+
+        let (store, context) = real_store_test_context().await;
+        let bucket = format!("peer-default-retention-{}", Uuid::new_v4().simple());
+        let lock_bucket = MakeBucketOptions {
+            lock_enabled: true,
+            ..Default::default()
+        };
+        store
+            .make_bucket(&bucket, &lock_bucket)
+            .await
+            .expect("create Object Lock bucket");
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:*"],"Resource":["arn:aws:s3:::{bucket}/*"]}}]}}"#
+        );
+        let mut metadata = (*crate::storage::get_bucket_metadata(&bucket)
+            .await
+            .expect("load bucket metadata"))
+        .clone();
+        metadata.policy_config = Some(serde_json::from_str(&policy).expect("parse bucket policy"));
+        metadata.policy_config_json = policy.into_bytes();
+        metadata.object_lock_config_xml = b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+        metadata.object_lock_config = Some(rustfs_gateway_types::persistence::PersistedObjectLockConfiguration {
+            object_lock_enabled: Some("Enabled".to_owned()),
+            rule: Some(rustfs_gateway_types::persistence::PersistedObjectLockRule {
+                default_retention: Some(rustfs_gateway_types::persistence::PersistedDefaultRetention {
+                    mode: Some("COMPLIANCE".to_owned()),
+                    days: Some(1),
+                    years: None,
+                }),
+            }),
+        });
+        crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
+            .await
+            .expect("publish bucket configuration");
+        let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+        let multipart = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(Some(context));
+
+        for (access_key, retention) in [
+            (rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT, None),
+            // A replication that the operator set up follows the rules of this site.
+            ("replication-account", Some("COMPLIANCE")),
+        ] {
+            let version_id = Uuid::new_v4().to_string();
+            let envelope = || {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                let mut envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
+                envelope.install_req_info(crate::storage::req_info::ReqInfo {
+                    cred: Some(rustfs_credentials::Credentials {
+                        access_key: access_key.to_owned(),
+                        ..Default::default()
+                    }),
+                    bucket: Some(bucket.clone()),
+                    object: Some(access_key.to_owned()),
+                    version_id: Some(version_id.clone()),
+                    replication_request_authorized: true,
+                    ..Default::default()
+                });
+                envelope
+            };
+            let fields = crate::app::multipart_usecase::CreateMultipartUploadFields {
+                bucket: bucket.clone(),
+                key: access_key.to_owned(),
+                metadata: None,
+                tagging: None,
+                storage_class: None,
+                server_side_encryption: None,
+                sse_customer_algorithm: None,
+                sse_customer_key: None,
+                sse_customer_key_md5: None,
+                ssekms_key_id: None,
+                bucket_key_enabled: None,
+                object_lock_legal_hold_status: None,
+                object_lock_mode: None,
+                object_lock_retain_until_date: None,
+            };
+            let upload = multipart
+                .execute_create_multipart_upload(envelope(), fields, Some(version_id.clone()))
+                .await
+                .map(|result| result.upload_id)
+                .expect("start the upload of a replica");
+            let upload = store
+                .get_multipart_info(&bucket, access_key, &upload, &ObjectOptions::default())
+                .await
+                .expect("read the upload");
+            assert_eq!(
+                upload.user_defined.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str),
+                retention,
+                "{access_key}: multipart"
+            );
+
+            let mut input = put_bytes(bucket.clone(), access_key, Bytes::from_static(b"replica"));
+            input.version_id = Some(version_id.clone());
+            Box::pin(usecase.execute_put_object(envelope(), input))
+                .await
+                .expect("store the replica");
+            let opts = ObjectOptions {
+                versioned: true,
+                version_id: Some(version_id),
+                ..Default::default()
+            };
+            let info = store
+                .get_object_info(&bucket, access_key, &opts)
+                .await
+                .expect("read the replica");
+            assert_eq!(
+                info.user_defined.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str),
+                retention,
+                "{access_key}"
+            );
+        }
+    });
+}
+
 #[test]
 fn hoisted_bucket_key_enabled_header_reaches_put_input() {
     let mut headers = HeaderMap::new();
