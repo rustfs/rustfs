@@ -8,6 +8,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body},
     bucket_settings_v5::{authenticate_settings_request, named_fields, present_value},
     operation_claims_v5::{MAX_RECORD_BYTES, caller_digest, write_operation_record},
+    request_error::{invalid, unavailable},
     upload_v5::{request_id, request_id_reused},
 };
 use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
@@ -15,7 +16,7 @@ use crate::admin::storage_api::replication::ReplicationStatusType;
 use crate::storage::storage_api::{
     contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError, with_config_object_write_lock,
 };
-use rustfs_s3_types::{S3Error, S3ErrorCode, s3_error};
+use rustfs_s3_types::{S3ErrorCode, s3_error};
 use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_consistent_str};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -54,13 +55,6 @@ struct Metadata {
     reason: String,
     #[serde(default, deserialize_with = "present_value")]
     request_id: Option<String>,
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn bucket_name(params: &Params<'_, '_>) -> S3Result<String> {

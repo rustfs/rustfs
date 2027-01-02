@@ -28,6 +28,7 @@ use crate::admin::handlers::{
     mutation_v5::RequestIdQuery as CreateQuery,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
+    request_error::unavailable,
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -57,10 +58,6 @@ const MAX_BODY: usize = 16 * 1024;
 const CREATE: &str = "CreateHealJob";
 const GET: &str = "GetHealJob";
 const CANCEL: &str = "CancelHealJob";
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn digest(data: &impl Serialize) -> S3Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(data).map_err(|_| unavailable())?).into())

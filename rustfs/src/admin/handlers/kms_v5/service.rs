@@ -17,6 +17,7 @@ use crate::admin::handlers::{
     kms_dynamic::{kms_config_is_unchanged, load_kms_config_from_store, reload_v5::Coordinator},
     mutation_receipt_v5::{Admission, Request},
     recovery_identity,
+    request_error::{invalid, unavailable},
     upload_v5::canonical_id,
 };
 use crate::storage::helper::spawn_detached_mutation_owner;
@@ -24,7 +25,7 @@ use crate::storage::storage_api::ECStore;
 use matchit::Params;
 use rustfs_kms::{KmsError, KmsServiceManager, service_manager::KmsAdminWriteGuard};
 use rustfs_policy::policy::action::{Action, KmsAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -49,14 +50,6 @@ struct Input {
     key: Option<String>,
     #[serde(default, deserialize_with = "present_request_id")]
     request_id: Option<String>,
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 impl Input {

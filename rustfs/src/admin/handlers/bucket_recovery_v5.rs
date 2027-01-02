@@ -9,6 +9,7 @@ use super::bucket_settings_v5::present_value;
 use super::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::bucket::utils::check_valid_bucket_name_strict;
@@ -50,10 +51,6 @@ impl Recovery {
 struct RecoveredBucket {
     bucket: String,
     retired_incarnation_id: Uuid,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest, bucket: &str) -> S3Result<[u8; 32]> {

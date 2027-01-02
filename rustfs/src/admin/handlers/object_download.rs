@@ -14,6 +14,7 @@ use super::inspection_v5::{Inspect, bind_tag_conditions, read_snapshot, revision
 use super::operation_claims_v5::write_bounded_operation_record;
 use super::pagination_v5::{PageScope, parse_query};
 use super::upload_v5::{canonical_id, request_id_reused};
+use crate::admin::handlers::request_error::{invalid, unavailable};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::access::authorize_get_object;
 use crate::admin::storage_api::bucket::metadata_sys::read_scoped_listing_snapshot;
@@ -39,16 +40,9 @@ const MEDIA: &str = "/rustfs/admin/media/objectDownloads/";
 const MAX_RECORD: usize = 2 * 1024 * 1024;
 pub(in crate::admin::handlers) const MAX_AGE: i64 = 3600;
 
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 fn denied() -> S3Error {
     s3_error!(AccessDenied)
 }
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum Intent {

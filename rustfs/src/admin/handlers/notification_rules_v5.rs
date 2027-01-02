@@ -3,6 +3,7 @@
 
 //! Projection and lossless single-rule edits of persisted notification XML.
 
+use crate::admin::handlers::request_error::unavailable;
 use quick_xml::Writer;
 use quick_xml::events::{BytesText, Event};
 use rustfs_gateway_types::persistence::{NotificationRouteProjection, PersistenceCodecError, parse_notification};
@@ -78,10 +79,6 @@ pub(super) enum RuleEdit {
 pub(super) struct PreparedRuleEdit {
     pub(super) xml: Vec<u8>,
     pub(super) new_target: Option<ARN>,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn unsupported() -> S3Error {

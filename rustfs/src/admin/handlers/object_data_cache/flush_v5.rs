@@ -16,6 +16,7 @@ use crate::admin::handlers::{
     inspection_v5::Inspect,
     operation_claims_v5::credential_digest,
     pagination_v5::valid_escapes,
+    request_error::{invalid, unavailable},
     upload_v5::{request_id, request_id_reused},
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -32,7 +33,7 @@ use receipt::{Key, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, list_ids, visible};
 use rustfs_object_data_cache::ObjectDataCacheInvalidationReason;
 use rustfs_policy::policy::action::AdminAction;
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -40,14 +41,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(in crate::admin::handlers) struct FlushObjectDataCacheV5Handler;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

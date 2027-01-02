@@ -19,6 +19,7 @@ use super::pagination_v5::parse_query;
 use super::pool_inventory_v5::{Inventory, decommission_value, inventory};
 use super::pools_v5::pool_id;
 use super::recovery_identity;
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::runtime::ECStore;
@@ -70,10 +71,6 @@ enum Change {
     Start(Start),
     Cancel { name: String, etag: String },
     Clear { name: String, etag: String },
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn native_error(error: StorageError) -> S3Error {

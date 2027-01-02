@@ -15,6 +15,7 @@ use crate::admin::handlers::{
     mutation_v5::present_request_id,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, write_bounded_operation_record},
     recovery_identity,
+    request_error::unavailable,
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
 use crate::admin::utils::owned_json_response;
@@ -24,7 +25,7 @@ use http::StatusCode;
 use matchit::Params;
 use rustfs_kms::{KeyState, KmsAuditOperation, KmsBackend, KmsError, service_manager::KmsAdminSnapshot};
 use rustfs_policy::policy::action::{Action, KmsAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -42,10 +43,6 @@ fn supported(snapshot: &KmsAdminSnapshot) -> bool {
 
 pub(in crate::admin::handlers) fn rotation_available(req: &AdminRequest) -> bool {
     app_context_from_envelope(req.envelope()).is_some_and(|app| supported(&app.kms().handle().admin_snapshot(false)))
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 #[derive(Deserialize)]

@@ -11,6 +11,7 @@ use crate::admin::handlers::{
     operation_claims_v5::{TERMINAL_RETENTION, credential_digest, list_operation_ids},
     pool_inventory_v5::inventory,
     pool_operations_v5::{current_rebalance_view, rebalance_view},
+    request_error::unavailable,
     supervise_admin_mutation,
     upload_v5::{canonical_id, request_id},
 };
@@ -59,9 +60,6 @@ impl Request {
     }
 }
 
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 fn not_found() -> S3Error {
     s3_error!(NoSuchKey, "operation not found")
 }

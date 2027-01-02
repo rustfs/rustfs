@@ -5,7 +5,7 @@
 //! exact protocol, caller and topology before any site starts cleanup.
 
 use super::{
-    AdminAction, AdminRequest, AdminResponse, Operation, Params, S3Error, S3ErrorCode, S3Result, SITE_REPLICATION_BUCKET_OP_LOCK,
+    AdminAction, AdminRequest, AdminResponse, Operation, Params, S3ErrorCode, S3Result, SITE_REPLICATION_BUCKET_OP_LOCK,
     SITE_REPLICATOR_SERVICE_ACCOUNT, SiteRemovalPlan, SiteReplicationLifecycleGuard, SiteReplicationState, admin_endpoint,
     admit_site_removal, app_context_from_envelope, current_deployment_id, current_token_signing_key, health_v5,
     load_site_replication_state, owned_json_response, pending_endpoint_refresh,
@@ -18,6 +18,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body, valid_etag},
     bucket_settings_v5::present_value,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
+    request_error::unavailable,
     site_resync_v5::{check_context, resource_id},
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
@@ -41,10 +42,6 @@ pub(crate) struct RemoveReplicationSitesV5Handler;
 const PREFIX: &str = "remove-replication-sites-";
 const PROTOCOL: &str = "DURABLE_ALL_PEERS_V2";
 const MAX_RECEIPTS: usize = 32;
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 pub(super) async fn participant_ready(store: &Arc<ECStore>, state: &SiteReplicationState) -> bool {
     !store.id.is_nil()

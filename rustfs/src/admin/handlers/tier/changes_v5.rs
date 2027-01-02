@@ -10,6 +10,7 @@ use crate::admin::handlers::{
     bucket_settings_v5::present_value,
     operation_claims_v5::{caller_digest, credential_digest},
     pagination_v5::parse_query,
+    request_error::{invalid, unavailable},
     tier_lists_v5::{public_endpoint, tier_etag},
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
@@ -33,14 +34,6 @@ pub(in crate::admin::handlers) struct CancelTierMutationV5Handler;
 pub(in crate::admin::handlers) struct RetryTierCleanupV5Handler;
 
 const BODY_LIMIT: usize = 128 * 1024;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn proof_stalled() -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom("TierProofStalled".into()));

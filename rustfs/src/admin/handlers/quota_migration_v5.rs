@@ -15,6 +15,7 @@ use super::operation_claims_v5::{caller_digest, credential_digest};
 use super::quota::{BucketQuotaV5, validate_quota_bucket_name};
 use super::upload_v5::{canonical_id, request_id, request_id_reused};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata,
@@ -31,7 +32,7 @@ use matchit::Params;
 use receipt::{Key, Receipt};
 pub(super) use receipt::{list_ids, visible};
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -77,10 +78,6 @@ impl Plan {
         }
         Ok(request_id(self.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4))
     }
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest, bucket: &str, owner: [u8; 32]) -> S3Result<()> {

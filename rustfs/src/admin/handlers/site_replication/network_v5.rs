@@ -14,6 +14,7 @@ use crate::admin::handlers::{
     admin_v5::read_json_body,
     bucket_settings_v5::present_value,
     operation_claims_v5::credential_digest,
+    request_error::unavailable,
     site_resync_v5::check_context,
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
@@ -23,7 +24,7 @@ use crate::storage::storage_api::{
 use futures::future::try_join_all;
 use http::{StatusCode, Uri};
 use rustfs_policy::policy::action::Action;
-use rustfs_s3_types::{S3Error, s3_error};
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -58,10 +59,6 @@ struct Request {
 struct Measurement {
     sites: Vec<Uuid>,
     nanos: u64,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn duration_ns(raw: &str) -> Option<u64> {

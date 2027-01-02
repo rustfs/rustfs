@@ -21,6 +21,7 @@ use super::upload_v5::{
     request_id, request_id_reused,
 };
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::request_error::unavailable;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::bucket::{
     metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BucketMetadata},
@@ -90,10 +91,6 @@ fn validate_upload_scope(bucket: Option<&str>, backups: &[Backup]) -> S3Result<(
         return Err(s3_error!(AccessDenied));
     }
     Ok(())
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 async fn authorize(req: &AdminRequest, bucket: &str, owner: [u8; 32]) -> S3Result<()> {

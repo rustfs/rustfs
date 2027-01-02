@@ -5,7 +5,7 @@
 //! caller's receipt and the existing resumable rotation in one state write.
 
 use super::{
-    AdminAction, AdminRequest, AdminResponse, Operation, Params, PeerInfo, PendingRotation, S3Error, S3Result,
+    AdminAction, AdminRequest, AdminResponse, Operation, Params, PeerInfo, PendingRotation, S3Result,
     SITE_REPLICATOR_SERVICE_ACCOUNT, SRPeerJoinResponse, SiteReplicationLifecycleGuard, SiteReplicationState, admin_endpoint,
     app_context_from_envelope, current_deployment_id, drive_pending_rotation, health_v5, legacy_site_replicator_state_secret,
     load_site_replication_state, next_peer_edit_generation, owned_json_response, pending_endpoint_refresh,
@@ -16,6 +16,7 @@ use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body, valid_etag},
     bucket_settings_v5::present_value,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
+    request_error::unavailable,
     site_resync_v5::{check_context, resource_id},
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
@@ -53,10 +54,6 @@ struct Rotation {
     etag: String,
     remote: BTreeSet<String>,
     receipt: SiteRotationReceipt,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 impl Request {

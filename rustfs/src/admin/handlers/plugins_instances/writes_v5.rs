@@ -18,6 +18,7 @@ use crate::admin::handlers::{
     mutation_receipt_v5::Request,
     operation_claims_v5::caller_digest,
     pagination_v5::parse_query,
+    request_error::{invalid, unavailable},
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
@@ -36,14 +37,6 @@ use std::sync::Arc;
 pub(in crate::admin::handlers) struct CreatePluginInstanceV5Handler;
 pub(in crate::admin::handlers) struct UpdatePluginInstanceV5Handler;
 pub(in crate::admin::handlers) struct DeletePluginInstanceV5Handler;
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 
 fn blocked() -> S3Error {
     s3_error!(PreconditionFailed)

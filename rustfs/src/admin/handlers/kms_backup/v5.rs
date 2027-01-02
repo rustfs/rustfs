@@ -17,6 +17,7 @@ use crate::admin::{
         operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, write_operation_record},
         pagination_v5::parse_query,
         recovery_identity,
+        request_error::{invalid, unavailable},
         upload_v5::{
             canonical_id,
             metadata::{ArchiveUploads, parse_kms_name},
@@ -146,14 +147,6 @@ pub(in crate::admin::handlers) fn retain_methods(req: &AdminRequest, methods: &m
     methods.retain(|method| {
         !METHODS.contains(method) || (startup_failed && matches!(*method, "AbortKmsRestore" | "AbortKmsLocalRestore"))
     });
-}
-
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 fn precondition() -> S3Error {

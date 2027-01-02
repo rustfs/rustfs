@@ -16,13 +16,14 @@ use crate::admin::handlers::{
     kms_dynamic::{default_key::ConfigurationWrite, prepare_configuration},
     mutation_receipt_v5::{Admission, Request},
     recovery_identity,
+    request_error::unavailable,
     upload_v5::canonical_id,
 };
 use crate::storage::{helper::spawn_detached_mutation_owner, storage_api::ECStore};
 use matchit::Params;
 use rustfs_kms::{ConfigureKmsRequest, KmsError};
 use rustfs_policy::policy::action::{Action, KmsAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -39,10 +40,6 @@ struct Input {
     configuration: ConfigureKmsRequest,
     etag: String,
     request_id: String,
-}
-
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
 }
 
 impl Input {

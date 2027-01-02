@@ -26,6 +26,7 @@ use crate::admin::handlers::{
     iam_directory_v5::{DirectoryRequest, confirm_iam_change, service_action_id},
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::parse_query,
+    request_error::{invalid, unavailable},
     service_accounts_v5::{Summary, service_etag},
 };
 use crate::admin::runtime_sources::AppContext;
@@ -54,12 +55,6 @@ pub(in crate::admin::handlers) enum ServiceAccountWriteV5Handler {
     Delete,
 }
 
-fn invalid() -> S3Error {
-    s3_error!(InvalidArgument)
-}
-fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable)
-}
 fn denied() -> S3Error {
     s3_error!(AccessDenied)
 }
