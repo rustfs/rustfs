@@ -30,27 +30,24 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &'a str,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(
-                envelope,
-                S3Operation::DeleteBucketLogging,
-                StatusCode::NO_CONTENT,
-                |envelope| {
-                    async move {
-                        let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                        let request_context = envelope.request_context().cloned();
-                        self.ensure_config_bucket(bucket).await?;
-                        delete_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, incarnation)
-                            .await
-                            .map_err(ApiError::from)?;
-                        notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket logging", request_context, false).await;
-                        Ok(())
-                    }
-                    .boxed()
-                },
-            )
-            .await
-        }
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::DeleteBucketLogging,
+            StatusCode::NO_CONTENT,
+            move |envelope| {
+                async move {
+                    let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
+                    self.checked_bucket_store(bucket).await?;
+                    delete_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, incarnation)
+                        .await
+                        .map_err(ApiError::from)?;
+                    notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket logging", request_context, false).await;
+                    Ok(())
+                }
+                .boxed()
+            },
+        )
         .boxed()
     }
 
@@ -60,22 +57,19 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
         serialize_configuration: impl FnOnce() -> S3Result<Vec<u8>> + Send + 'a,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketLogging, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    self.ensure_config_bucket(bucket).await?;
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketLogging, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                self.checked_bucket_store(bucket).await?;
 
-                    let data = serialize_configuration()?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                let data = serialize_configuration()?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
     }
 
@@ -84,7 +78,7 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
     ) -> BoxFuture<'a, S3Result<PersistedBucketLoggingStatus>> {
         async move {
-            self.ensure_config_bucket(bucket).await?;
+            self.checked_bucket_store(bucket).await?;
             match metadata_sys::get_logging_config(bucket).await {
                 Ok((config, _)) => Ok(config),
                 Err(StorageError::ConfigNotFound) => Ok(PersistedBucketLoggingStatus::default()),

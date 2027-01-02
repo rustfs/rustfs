@@ -64,19 +64,17 @@ pub(crate) fn requested_location_constraint(input: &gateway_dto::CreateBucketInp
 }
 
 impl DefaultBucketUsecase {
-    /// Checks that the bucket exists before reading or writing a stored configuration.
-    pub(super) fn ensure_config_bucket<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, rustfs_s3_types::S3Result<()>> {
-        async move {
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
-            Ok(())
-        }
-        .boxed()
+    /// Checks bucket existence. Keep the handle in scope when the operation
+    /// needs to retain the store beyond this lookup.
+    pub(super) async fn checked_bucket_store(&self, bucket: &str) -> rustfs_s3_types::S3Result<Arc<ECStore>> {
+        let Some(store) = self.object_store() else {
+            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+        };
+        store
+            .get_bucket_info(bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?;
+        Ok(store)
     }
 
     fn create_bucket_exists_result(&self) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
@@ -503,14 +501,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::HeadBucketOutput>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(input.bucket.as_str()).await?;
 
                 Ok(gateway_dto::HeadBucketOutput {
                     access_point_alias: None,
@@ -538,14 +529,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketLocationOutput>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(input.bucket.as_str()).await?;
 
                 let location_constraint = self
                     .global_region()

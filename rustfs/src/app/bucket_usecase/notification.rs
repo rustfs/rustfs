@@ -139,14 +139,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketNotificationConfigurationOutput>> {
         async move {
             let bucket = input.bucket.as_str();
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
 
             let stored = match metadata_sys::get_notification_config(bucket).await {
                 Ok(config) => config,
@@ -198,7 +191,7 @@ impl DefaultBucketUsecase {
             |envelope| async move {
                 let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
                 let request_context = envelope.request_context().cloned();
-                self.ensure_config_bucket(bucket).await?;
+                self.checked_bucket_store(bucket).await?;
                 delete_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, incarnation)
                     .await
                     .map_err(ApiError::from)?;
@@ -217,56 +210,45 @@ impl DefaultBucketUsecase {
         destinations: Vec<NotificationDestination>,
         prepared: S3Result<PersistedNotificationConfiguration>,
     ) -> S3Result<gateway_dto::PutBucketNotificationConfigurationOutput> {
-        async move {
-            RequestEnvelope::audit_only_operation(
-                envelope,
-                S3Operation::PutBucketNotificationConfiguration,
-                StatusCode::OK,
-                |envelope| {
-                    async move {
-                        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                        let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::PutBucketNotificationConfiguration,
+            StatusCode::OK,
+            move |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
-                        for destination in &destinations {
-                            validate_notification_filter_rules(destination)?;
-                        }
-                        let persisted_notification_configuration = prepared?;
-
-                        let Some(store) = self.object_store() else {
-                            return Err(s3_error!(InternalError, "Not init"));
-                        };
-                        store
-                            .get_bucket_info(bucket, &BucketOptions::default())
-                            .await
-                            .map_err(ApiError::from)?;
-
-                        let event_rules = build_notification_event_rules(destinations)?;
-                        if !event_rules.is_empty() {
-                            let region = resolve_notification_region(
-                                self.global_region().map(|region| region.to_string()),
-                                envelope.region(),
-                            );
-                            // The metadata publisher applies rules only after the durable update.
-                            current_notify_interface_for_context(self.context.as_deref())
-                                .validate_event_specific_rules(bucket, &region, &event_rules)
-                                .await
-                                .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
-                        }
-
-                        let data = serialize_config(&persisted_notification_configuration)?;
-                        update_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)
-                            .await
-                            .map_err(ApiError::from)?;
-
-                        notify_bucket_metadata_reload(bucket.to_owned(), "put bucket notification", request_context, false).await;
-
-                        Ok(gateway_dto::PutBucketNotificationConfigurationOutput::default())
+                    for destination in &destinations {
+                        validate_notification_filter_rules(destination)?;
                     }
-                    .boxed()
-                },
-            )
-            .await
-        }
+                    let persisted_notification_configuration = prepared?;
+
+                    let _store = self.checked_bucket_store(bucket).await?;
+
+                    let event_rules = build_notification_event_rules(destinations)?;
+                    if !event_rules.is_empty() {
+                        let region =
+                            resolve_notification_region(self.global_region().map(|region| region.to_string()), envelope.region());
+                        // The metadata publisher applies rules only after the durable update.
+                        current_notify_interface_for_context(self.context.as_deref())
+                            .validate_event_specific_rules(bucket, &region, &event_rules)
+                            .await
+                            .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
+                    }
+
+                    let data = serialize_config(&persisted_notification_configuration)?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+
+                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket notification", request_context, false).await;
+
+                    Ok(gateway_dto::PutBucketNotificationConfigurationOutput::default())
+                }
+                .boxed()
+            },
+        )
         .boxed()
         .await
     }

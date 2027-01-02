@@ -245,20 +245,17 @@ impl DefaultBucketUsecase {
         prepare: impl Future<Output = S3Result<(HashSet<String>, OperatorRuleContract)>> + Send,
     ) -> S3Result<()> {
         // Preserve the success status recorded by the legacy audit for an empty response.
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketReplication, StatusCode::OK, |envelope| {
-                async move {
-                    let _admission = match self.object_store() {
-                        Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
-                        None => None,
-                    };
-                    let (site_peers, contract) = prepare.await?;
-                    self.delete_bucket_replication(envelope, bucket, site_peers, contract).await
-                }
-                .boxed()
-            })
-            .await
-        }
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketReplication, StatusCode::OK, move |envelope| {
+            async move {
+                let _admission = match self.object_store() {
+                    Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
+                    None => None,
+                };
+                let (site_peers, contract) = prepare.await?;
+                self.delete_bucket_replication(envelope, bucket, site_peers, contract).await
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -274,14 +271,7 @@ impl DefaultBucketUsecase {
             let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
             let request_context = envelope.request_context().cloned();
 
-            let Some(store) = self.object_store() else {
-                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
             let targets_guard = lock_bucket_targets_metadata(bucket).await;
             let replication_config = match metadata_sys::get_replication_config(bucket).await {
                 Ok((config, _)) => Some(config),
@@ -356,14 +346,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketReplicationOutput>> {
         async move {
             let bucket = input.bucket.as_str();
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
 
             let replication_configuration = match metadata_sys::get_replication_config(bucket).await {
                 Ok((cfg, _created)) => cfg,
@@ -397,21 +380,18 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepare: impl Future<Output = S3Result<(PersistedReplicationConfiguration, HashSet<String>, OperatorRuleContract)>> + Send,
     ) -> S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketReplication, StatusCode::OK, |envelope| {
-                async move {
-                    let _admission = match self.object_store() {
-                        Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
-                        None => None,
-                    };
-                    let (replication_configuration, site_peers, contract) = prepare.await?;
-                    self.put_bucket_replication(envelope, bucket, replication_configuration, site_peers, contract)
-                        .await
-                }
-                .boxed()
-            })
-            .await
-        }
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketReplication, StatusCode::OK, move |envelope| {
+            async move {
+                let _admission = match self.object_store() {
+                    Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
+                    None => None,
+                };
+                let (replication_configuration, site_peers, contract) = prepare.await?;
+                self.put_bucket_replication(envelope, bucket, replication_configuration, site_peers, contract)
+                    .await
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -431,14 +411,7 @@ impl DefaultBucketUsecase {
 
             validate_replication_config_capabilities(&replication_configuration)?;
 
-            let Some(store) = self.object_store() else {
-                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
 
             let targets_guard = lock_bucket_targets_metadata(bucket).await;
             validate_bucket_replication_update(bucket, &replication_configuration).await?;

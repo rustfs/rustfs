@@ -23,22 +23,19 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
         has_xml_policy: bool,
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketAcl, StatusCode::OK, |_| {
-                async move {
-                    self.ensure_config_bucket(bucket).await?;
-                    if has_xml_policy {
-                        return Err(rustfs_s3_types::s3_error!(
-                            NotImplemented,
-                            "ACL XML grants are not supported; use canned ACL headers or omit ACL"
-                        ));
-                    }
-                    Ok(())
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketAcl, StatusCode::OK, move |_| {
+            async move {
+                self.checked_bucket_store(bucket).await?;
+                if has_xml_policy {
+                    return Err(rustfs_s3_types::s3_error!(
+                        NotImplemented,
+                        "ACL XML grants are not supported; use canned ACL headers or omit ACL"
+                    ));
                 }
-                .boxed()
-            })
-            .await
-        }
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
     }
 
@@ -48,14 +45,7 @@ impl DefaultBucketUsecase {
         input: gateway_dto::GetBucketAclInput,
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketAclOutput>> {
         async move {
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(input.bucket.as_str()).await?;
 
             let owner = dto_values::owner();
             Ok(gateway_dto::GetBucketAclOutput {

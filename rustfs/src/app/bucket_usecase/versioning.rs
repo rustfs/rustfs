@@ -157,14 +157,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<Answered<gateway_dto::GetBucketVersioningOutput>>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(input.bucket.as_str()).await?;
 
                 let config = BucketVersioningSys::get(input.bucket.as_str())
                     .await
@@ -195,32 +188,29 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared: S3Result<PersistedVersioningConfiguration>,
     ) -> S3Result<gateway_dto::PutBucketVersioningOutput> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketVersioning, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketVersioning, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let versioning_configuration = prepared?;
-                    validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
+                let versioning_configuration = prepared?;
+                validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
 
-                    let data = serialize_config(&versioning_configuration)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                let data = serialize_config(&versioning_configuration)?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
 
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
-                    item.versioning = Some(
-                        serialize_config(&versioning_configuration)
-                            .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-                    );
-                    publish_versioning_configuration(bucket, item, request_context, None).await;
-                    Ok(gateway_dto::PutBucketVersioningOutput::default())
-                }
-                .boxed()
-            })
-            .await
-        }
+                let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
+                item.versioning = Some(
+                    serialize_config(&versioning_configuration)
+                        .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
+                );
+                publish_versioning_configuration(bucket, item, request_context, None).await;
+                Ok(gateway_dto::PutBucketVersioningOutput::default())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }

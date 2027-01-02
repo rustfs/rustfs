@@ -29,13 +29,7 @@ impl DefaultBucketUsecase {
                     let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
                     let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-                    };
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                    let _store = self.checked_bucket_store(bucket).await?;
 
                     delete_bucket_config_for_incarnation(bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, expected_incarnation_id)
                         .await
@@ -55,13 +49,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, S3Result<PersistedPublicAccessBlockConfiguration>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-                };
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 match metadata_sys::get_public_access_block_config(bucket).await {
                     Ok((config, _)) => Ok(config),
@@ -90,36 +78,22 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared: S3Result<PersistedPublicAccessBlockConfiguration>,
     ) -> S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutPublicAccessBlock, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutPublicAccessBlock, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-                    };
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    let data = serialize_config(&prepared?)?;
-                    update_bucket_config_for_incarnation(
-                        bucket,
-                        BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
-                        data,
-                        expected_incarnation_id,
-                    )
+                let data = serialize_config(&prepared?)?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, data, expected_incarnation_id)
                     .await
                     .map_err(ApiError::from)?;
-                    notify_bucket_metadata_reload(bucket.to_owned(), "put public access block", request_context, false).await;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                notify_bucket_metadata_reload(bucket.to_owned(), "put public access block", request_context, false).await;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }

@@ -31,7 +31,7 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
     ) -> BoxFuture<'a, S3Result<PersistedWebsiteConfiguration>> {
         async move {
-            self.ensure_config_bucket(bucket).await?;
+            self.checked_bucket_store(bucket).await?;
             match metadata_sys::get_website_config(bucket).await {
                 Ok((config, _)) => Ok(config),
                 Err(StorageError::ConfigNotFound) => Err(rustfs_s3_types::s3_error!(
@@ -50,24 +50,21 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
         configuration: impl FnOnce() -> S3Result<PersistedWebsiteConfiguration> + Send + 'a,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketWebsite, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    self.ensure_config_bucket(bucket).await?;
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketWebsite, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                self.checked_bucket_store(bucket).await?;
 
-                    let config = configuration()?;
-                    validate_website_configuration(&config)?;
-                    let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                let config = configuration()?;
+                validate_website_configuration(&config)?;
+                let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
     }
 
@@ -76,26 +73,23 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &'a str,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(
-                envelope,
-                S3Operation::DeleteBucketWebsite,
-                StatusCode::NO_CONTENT,
-                |envelope| {
-                    async move {
-                        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                        self.ensure_config_bucket(bucket).await?;
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::DeleteBucketWebsite,
+            StatusCode::NO_CONTENT,
+            move |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    self.checked_bucket_store(bucket).await?;
 
-                        delete_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, expected_incarnation_id)
-                            .await
-                            .map_err(ApiError::from)?;
-                        Ok(())
-                    }
-                    .boxed()
-                },
-            )
-            .await
-        }
+                    delete_bucket_config_for_incarnation(bucket, BUCKET_WEBSITE_CONFIG, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                    Ok(())
+                }
+                .boxed()
+            },
+        )
         .boxed()
     }
 }

@@ -25,22 +25,19 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &str,
     ) -> rustfs_s3_types::S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketTagging, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketTagging, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let updated = metadata_sys::update_s3_tagging_config(bucket, None, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    publish_bucket_tagging(bucket, None, updated, request_context).await;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                let updated = metadata_sys::update_s3_tagging_config(bucket, None, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                publish_bucket_tagging(bucket, None, updated, request_context).await;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -57,14 +54,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<PersistedTagging>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 let tagging = match metadata_sys::get_tagging_config(bucket).await {
                     Ok((tags, _)) => tags,
@@ -98,37 +88,27 @@ impl DefaultBucketUsecase {
         bucket: &str,
         tagging: PersistedTagging,
     ) -> rustfs_s3_types::S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketTagging, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketTagging, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    if tagging.tag_set.len() > MAX_BUCKET_TAGS {
-                        return Err(s3_error!(InvalidTag, "Cannot have more than 50 tags per bucket"));
-                    }
-                    validate_tag_set_entries(&tagging.tag_set).map_err(|err| s3_error!(InvalidTag, "{err}"))?;
-
-                    let Some(store) = self.object_store() else {
-                        return Err(s3_error!(InternalError, "Not init"));
-                    };
-
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
-
-                    let tags = serialize_tagging(&tagging)?;
-                    let updated = metadata_sys::update_s3_tagging_config(bucket, Some(tagging), expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    publish_bucket_tagging(bucket, Some(tags), updated, request_context).await;
-                    Ok(())
+                if tagging.tag_set.len() > MAX_BUCKET_TAGS {
+                    return Err(s3_error!(InvalidTag, "Cannot have more than 50 tags per bucket"));
                 }
-                .boxed()
-            })
-            .await
-        }
+                validate_tag_set_entries(&tagging.tag_set).map_err(|err| s3_error!(InvalidTag, "{err}"))?;
+
+                let _store = self.checked_bucket_store(bucket).await?;
+
+                let tags = serialize_tagging(&tagging)?;
+                let updated = metadata_sys::update_s3_tagging_config(bucket, Some(tagging), expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                publish_bucket_tagging(bucket, Some(tags), updated, request_context).await;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }

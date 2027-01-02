@@ -331,33 +331,23 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &str,
     ) -> rustfs_s3_types::S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketPolicy, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketPolicy, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                delete_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                publish_bucket_policy(bucket, None, None, request_context).await;
 
-                    publish_bucket_policy(bucket, None, None, request_context).await;
-
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -368,14 +358,7 @@ impl DefaultBucketUsecase {
         input: gateway_dto::GetBucketPolicyInput,
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketPolicyOutput>> {
         async move {
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(input.bucket.as_str()).await?;
 
             let (policy, _) = match metadata_sys::get_bucket_policy_raw(input.bucket.as_str()).await {
                 Ok(stored) => stored,
@@ -401,14 +384,7 @@ impl DefaultBucketUsecase {
         async move {
             let bucket = input.bucket.as_str();
 
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
 
             let conditions = get_condition_values_with_client_info(
                 envelope.headers(),
@@ -476,57 +452,47 @@ impl DefaultBucketUsecase {
         bucket: &str,
         policy: &str,
     ) -> rustfs_s3_types::S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketPolicy, StatusCode::NO_CONTENT, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketPolicy, StatusCode::NO_CONTENT, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
-
-                    let policy = prepare_bucket_policy(policy)?;
-                    if policy.is_public {
-                        match metadata_sys::get_public_access_block_config(bucket).await {
-                            Ok((config, _)) => {
-                                if config.block_public_policy.unwrap_or(false) {
-                                    return Err(s3_error!(AccessDenied, "Access Denied"));
-                                }
+                let policy = prepare_bucket_policy(policy)?;
+                if policy.is_public {
+                    match metadata_sys::get_public_access_block_config(bucket).await {
+                        Ok((config, _)) => {
+                            if config.block_public_policy.unwrap_or(false) {
+                                return Err(s3_error!(AccessDenied, "Access Denied"));
                             }
-                            Err(err) => {
-                                if err != StorageError::ConfigNotFound {
-                                    warn!(
-                                        component = LOG_COMPONENT_APP,
-                                        subsystem = LOG_SUBSYSTEM_BUCKET,
-                                        event = "bucket_public_access_block_load_failed",
-                                        bucket = %bucket,
-                                        error = ?err,
-                                        "Failed to load bucket public access block configuration"
-                                    );
-                                    return Err(ApiError::from(err).into());
-                                }
+                        }
+                        Err(err) => {
+                            if err != StorageError::ConfigNotFound {
+                                warn!(
+                                    component = LOG_COMPONENT_APP,
+                                    subsystem = LOG_SUBSYSTEM_BUCKET,
+                                    event = "bucket_public_access_block_load_failed",
+                                    bucket = %bucket,
+                                    error = ?err,
+                                    "Failed to load bucket public access block configuration"
+                                );
+                                return Err(ApiError::from(err).into());
                             }
                         }
                     }
-
-                    update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, policy.data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-
-                    publish_bucket_policy(bucket, Some(policy.document), None, request_context).await;
-
-                    Ok(())
                 }
-                .boxed()
-            })
-            .await
-        }
+
+                update_bucket_config_for_incarnation(bucket, BUCKET_POLICY_CONFIG, policy.data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+
+                publish_bucket_policy(bucket, Some(policy.document), None, request_context).await;
+
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
