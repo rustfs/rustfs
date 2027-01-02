@@ -19,101 +19,50 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The authoritative-candidate or non-authoritative view builder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScannerUsageCandidateKind {
-    Completed,
-    Observational,
+counter_dimension! {
+    /// The authoritative-candidate or non-authoritative view builder.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ScannerUsageCandidateKind {
+        Completed => "completed",
+        Observational => "observational",
+    }
 }
 
 impl ScannerUsageCandidateKind {
-    pub const ALL: [Self; 2] = [Self::Completed, Self::Observational];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Observational => "observational",
-        }
-    }
-
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
 
-/// A constructed candidate, or the first check that returned no candidate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScannerUsageCandidateOutcome {
-    Accepted,
-    InventoryIncomplete,
-    PublishGate,
-    IncompleteSets,
-    GenerationMismatch,
-    InvalidInventory,
-    InvalidRoot,
-    Flatten,
-    Merge,
-    TierProof,
-    UsageCounters,
-    SetState,
-    CountOverflow,
-    MissingSource,
-    SourceMembership,
-    NoUsableSnapshots,
-    TierGeneration,
-    MissingLastUpdate,
-    EmptyNamespaceGuard,
+counter_dimension! {
+    /// A constructed candidate, or the first check that returned no candidate.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ScannerUsageCandidateOutcome {
+        Accepted => "accepted",
+        InventoryIncomplete => "inventory_incomplete",
+        PublishGate => "publish_gate",
+        IncompleteSets => "incomplete_sets",
+        GenerationMismatch => "generation_mismatch",
+        InvalidInventory => "invalid_inventory",
+        InvalidRoot => "invalid_root",
+        Flatten => "flatten",
+        Merge => "merge",
+        TierProof => "tier_proof",
+        UsageCounters => "usage_counters",
+        SetState => "set_state",
+        CountOverflow => "count_overflow",
+        MissingSource => "missing_source",
+        SourceMembership => "source_membership",
+        NoUsableSnapshots => "no_usable_snapshots",
+        TierGeneration => "tier_generation",
+        MissingLastUpdate => "missing_last_update",
+        EmptyNamespaceGuard => "empty_namespace_guard",
+    }
 }
 
 impl ScannerUsageCandidateOutcome {
-    pub const ALL: [Self; 19] = [
-        Self::Accepted,
-        Self::InventoryIncomplete,
-        Self::PublishGate,
-        Self::IncompleteSets,
-        Self::GenerationMismatch,
-        Self::InvalidInventory,
-        Self::InvalidRoot,
-        Self::Flatten,
-        Self::Merge,
-        Self::TierProof,
-        Self::UsageCounters,
-        Self::SetState,
-        Self::CountOverflow,
-        Self::MissingSource,
-        Self::SourceMembership,
-        Self::NoUsableSnapshots,
-        Self::TierGeneration,
-        Self::MissingLastUpdate,
-        Self::EmptyNamespaceGuard,
-    ];
-
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::InventoryIncomplete => "inventory_incomplete",
-            Self::PublishGate => "publish_gate",
-            Self::IncompleteSets => "incomplete_sets",
-            Self::GenerationMismatch => "generation_mismatch",
-            Self::InvalidInventory => "invalid_inventory",
-            Self::InvalidRoot => "invalid_root",
-            Self::Flatten => "flatten",
-            Self::Merge => "merge",
-            Self::TierProof => "tier_proof",
-            Self::UsageCounters => "usage_counters",
-            Self::SetState => "set_state",
-            Self::CountOverflow => "count_overflow",
-            Self::MissingSource => "missing_source",
-            Self::SourceMembership => "source_membership",
-            Self::NoUsableSnapshots => "no_usable_snapshots",
-            Self::TierGeneration => "tier_generation",
-            Self::MissingLastUpdate => "missing_last_update",
-            Self::EmptyNamespaceGuard => "empty_namespace_guard",
-        }
-    }
-
     pub(crate) const fn index(self) -> usize {
         self as usize
     }

@@ -12,6 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Counter slots and exported labels must follow the same declaration order.
+macro_rules! counter_dimension {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $label:literal,)+ }) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl $name {
+            pub const ALL: [Self; [$($label,)+].len()] = [$(Self::$variant,)+];
+
+            pub const fn as_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
+
 pub mod init_time;
 pub mod last_minute;
 pub mod metrics;
