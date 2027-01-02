@@ -123,6 +123,26 @@ impl Route {
         Ok(request)
     }
 
+    /// Decode a management tag action with all fields in the signed JSON
+    /// body. The native tags route keeps its URI and query bindings.
+    pub fn parse_tag_action(action: &str, body: &[u8], region: &str) -> Result<Request, ProtocolError> {
+        validate_body_length(body.len())?;
+        let request = match action {
+            "TagResource" => Request::TagResource(deserialize_body(body)?),
+            "ListTagsForResource" => Request::ListTagsForResource(deserialize_body(body)?),
+            "UntagResource" => {
+                let input: UntagResourceInput = deserialize_body(body)?;
+                if input.tag_keys.is_empty() {
+                    return Err(ProtocolError::validation("tagKeys", "At least one tag key is required"));
+                }
+                Request::UntagResource(input)
+            }
+            _ => return Err(ProtocolError::validation("operation", "Expected a tag operation")),
+        };
+        request.validate(region)?;
+        Ok(request)
+    }
+
     fn resource_arn(&self) -> Result<String, ProtocolError> {
         let label = self
             .resource_label
