@@ -24,7 +24,7 @@ use super::storage_api::express_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::express_usecase::{
     BucketVersioningSys, DirectoryPublication, ECStore, GetObjectReader, PoolMeta, RUSTFS_META_BUCKET, StorageError,
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, WriteCompletion, get_opts,
-    is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
+    is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found, response_user_metadata_value,
 };
 use crate::app::RequestEnvelope;
 use crate::runtime_sources::{
@@ -2751,7 +2751,7 @@ impl ExpressUsecase {
         let mut meta = BTreeMap::new();
         for (k, v) in info.user_defined.iter() {
             if let Some(stripped) = k.to_ascii_lowercase().strip_prefix("x-amz-meta-") {
-                meta.insert(stripped.to_owned(), v.clone());
+                meta.insert(stripped.to_owned(), response_user_metadata_value(v.clone()));
             }
         }
         let checksum_algorithm = info.checksum.as_ref().and_then(|stored| {

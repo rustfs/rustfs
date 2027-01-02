@@ -678,6 +678,8 @@ mod tests {
         let restore_expires = OffsetDateTime::UNIX_EPOCH + Duration::seconds(1_700_000_000);
         let mut metadata = HashMap::new();
         metadata.insert("x-amz-meta-key".to_string(), "value".to_string());
+        metadata.insert("x-amz-meta-name".to_string(), "=?UTF-8?B?w7xidW5nLnR4dA==?=".to_string());
+        metadata.insert("content-disposition".to_string(), "attachment; filename=\"=?UTF-8?B?5Lit?=\"".to_string());
 
         let converted = convert_ecstore_object_info(StorageObjectInfo {
             bucket: "bucket".to_string(),
@@ -702,6 +704,11 @@ mod tests {
         assert_eq!(converted.etag.as_deref(), Some("etag"));
         assert_eq!(converted.content_type.as_deref(), Some("text/plain"));
         assert_eq!(converted.user_defined.get("x-amz-meta-key").map(String::as_str), Some("value"));
+        assert_eq!(converted.user_defined.get("x-amz-meta-name").map(String::as_str), Some("übung.txt"));
+        assert_eq!(
+            converted.user_defined.get("content-disposition").map(String::as_str),
+            Some("attachment; filename=\"=?UTF-8?B?5Lit?=\"")
+        );
         assert_eq!(converted.mod_time, Timestamp::new(42, 0).ok());
         assert_eq!(converted.restore_expires, Timestamp::new(1_700_000_000, 0).ok());
         assert_eq!(converted.storage_class.as_deref(), Some("GLACIER"));
