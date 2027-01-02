@@ -440,6 +440,23 @@ pub fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStat
     })
 }
 
+/// The current record of `peer`, which a delivery took from an older snapshot.
+/// Its derived ID can have been replaced by the real one while the delivery was
+/// failing. `None` for a peer that left: it can never drain its entries again
+/// (`remove_sites` already pruned them), and recording a late failure for it
+/// would only pollute `retry_stats` until the queue cap evicts it.
+fn listed_delivery_peer(state: &SiteReplicationState, peer: &PeerInfo) -> Option<PeerInfo> {
+    state
+        .peers
+        .get(&peer.deployment_id)
+        .or_else(|| {
+            state.peers.values().find(|listed| {
+                is_derived_deployment_id(&peer.deployment_id) && same_identity_endpoint(&listed.endpoint, &peer.endpoint)
+            })
+        })
+        .cloned()
+}
+
 pub fn enqueue_site_replication_retry_event<'a>(
     host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
@@ -461,11 +478,8 @@ pub fn enqueue_site_replication_retry_event_for_generation<'a>(
         let path_owned = path.to_string();
         let error_text = error.to_string();
         let result = update_site_replication_state(host, move |state| {
-            // A peer that left the state can never drain its entries again
-            // (remove_sites already pruned them); recording a late failure for it
-            // would only pollute retry_stats until the queue cap evicts it.
-            if state.peers.contains_key(&peer_owned.deployment_id) {
-                upsert_site_replication_retry_event(&mut state.retry_queue, &peer_owned, &path_owned, &error_text, generation)?;
+            if let Some(peer) = listed_delivery_peer(state, &peer_owned) {
+                upsert_site_replication_retry_event(&mut state.retry_queue, &peer, &path_owned, &error_text, generation)?;
             }
             Ok(())
         })
@@ -821,10 +835,8 @@ pub fn record_failed_site_replication_iam_delivery<'a>(
         let error_text = error.to_string();
         let deletion_entity = iam_item_deletion_entity(item);
         let result = update_site_replication_state(host, move |state| {
-            // A departed peer can never drain its entries again (remove_sites
-            // already pruned them) — mirror enqueue_site_replication_retry_event.
-            if state.peers.contains_key(&peer_owned.deployment_id) {
-                record_failed_iam_delivery(state, &peer_owned, &item_owned, &error_text)?;
+            if let Some(peer) = listed_delivery_peer(state, &peer_owned) {
+                record_failed_iam_delivery(state, &peer, &item_owned, &error_text)?;
             }
             Ok(())
         })

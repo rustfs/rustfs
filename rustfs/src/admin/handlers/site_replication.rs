@@ -45,8 +45,8 @@ use crate::admin::utils::{owned_empty_response, owned_json_response, read_compat
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::site_replication::identity::{
-    canonical_endpoint, deployment_id_for_endpoint, is_https_endpoint, mark_unknown_peer_sync_enabled, same_identity_endpoint,
-    site_identity_key,
+    canonical_endpoint, deployment_id_for_endpoint, is_derived_deployment_id, is_https_endpoint, keep_known_deployment_ids,
+    mark_unknown_peer_sync_enabled, same_identity_endpoint, site_identity_key,
 };
 use crate::storage::storage_api::{lock_bucket_targets_metadata, with_config_object_write_lock};
 use crate::storage_api::site_replication::{format_lifecycle_date, parse_lifecycle_date};
@@ -399,6 +399,8 @@ struct SiteReplicationAddPreflightInfo {
     enabled: bool,
     buckets: BTreeMap<String, AddPreflightBucketCompat>,
     peer_deployment_ids: BTreeSet<String>,
+    /// Endpoints of the group members that the site lists under a derived ID.
+    derived_member_endpoints: BTreeMap<String, String>,
     idp_settings: serde_json::Value,
 }
 
@@ -1195,7 +1197,7 @@ fn fill_omitted_peer_edit_name(state: &SiteReplicationState, incoming: &mut Peer
     if !incoming.name.is_empty() || incoming.deployment_id.is_empty() {
         return;
     }
-    if let Some(existing) = state.peers.get(&incoming.deployment_id) {
+    if let Some(existing) = existing_peer_for_edit(state, incoming) {
         incoming.name = existing.name.clone();
     }
 }
@@ -1466,6 +1468,13 @@ fn add_preflight_info_from_sr_info(
         enabled: info.enabled,
         buckets,
         peer_deployment_ids: info.state.peers.keys().cloned().collect(),
+        derived_member_endpoints: info
+            .state
+            .peers
+            .iter()
+            .filter(|(id, _)| is_derived_deployment_id(id))
+            .map(|(id, peer)| (id.clone(), peer.endpoint.clone()))
+            .collect(),
         idp_settings: idp_settings_value(&idp_settings)?,
     })
 }
@@ -1549,9 +1558,30 @@ fn add_preflight_infos<'a>(
         }))
         .await
         .into_iter()
-        .collect()
+        .collect::<S3Result<Vec<_>>>()
+        .map(name_derived_group_members)
     }
     .boxed()
+}
+
+/// A site that joined with an early version can list a member of its group
+/// under an ID derived from the member's endpoint. Name such a member by the ID
+/// that the site at this address reported itself, or its group looks like
+/// another one. A member that is not part of the request keeps the derived ID.
+fn name_derived_group_members(mut infos: Vec<SiteReplicationAddPreflightInfo>) -> Vec<SiteReplicationAddPreflightInfo> {
+    let reported: Vec<(String, String)> = infos
+        .iter()
+        .map(|info| (info.endpoint.clone(), info.deployment_id.clone()))
+        .collect();
+    for info in &mut infos {
+        for (derived, endpoint) in &info.derived_member_endpoints {
+            if let Some((_, id)) = reported.iter().find(|(site, _)| same_identity_endpoint(site, endpoint)) {
+                info.peer_deployment_ids.remove(derived);
+                info.peer_deployment_ids.insert(id.clone());
+            }
+        }
+    }
+    infos
 }
 
 /// The first field at which a peer's reported IDP settings diverge from the
@@ -1916,7 +1946,9 @@ fn apply_peer_join(
         state.service_account_parent = join_req.svc_acct_parent;
     }
     state.updated_at = join_req.updated_at.or_else(|| Some(OffsetDateTime::now_utc()));
-    state.peers = normalize_join_peers_for_local(local_peer, join_req.peers);
+    let mut peers = join_req.peers;
+    keep_known_deployment_ids(&state.peers, &mut peers);
+    state.peers = normalize_join_peers_for_local(local_peer, peers);
     initialize_join_peer_sync_state(&mut state.peers, defer_sync_state_enable);
     state.sync_state_initialized = true;
     // An accepted join supersedes a half-finished removal this site started:
@@ -3604,30 +3636,42 @@ fn merge_add_sites(
 fn update_peer(mut state: SiteReplicationState, incoming: PeerInfo, ilm_expiry_override: Option<bool>) -> SiteReplicationState {
     let name_omitted = incoming.name.is_empty();
     let mut peer = normalize_peer_info(incoming);
-    // An older sender may still hold a placeholder after this site has
-    // learned the real ID. Do not let that delivery downgrade the identity.
-    if peer.deployment_id == deployment_id_for_endpoint(&peer.endpoint)
-        && let Some(existing) = state.peers.values().find(|existing| {
-            same_identity_endpoint(&existing.endpoint, &peer.endpoint)
-                && existing.deployment_id != deployment_id_for_endpoint(&existing.endpoint)
-        })
+    // An older sender may still hold a derived ID after this site has
+    // learned the real one. Do not let that delivery downgrade the identity,
+    // or replace one derived ID by another.
+    if is_derived_deployment_id(&peer.deployment_id)
+        && !state.peers.contains_key(&peer.deployment_id)
+        && let Some(existing) = state
+            .peers
+            .values()
+            .filter(|existing| same_identity_endpoint(&existing.endpoint, &peer.endpoint))
+            .min_by_key(|existing| is_derived_deployment_id(&existing.deployment_id))
     {
         peer.deployment_id = existing.deployment_id.clone();
     }
     // An edit that omits the name (e.g. `mc admin replicate update --endpoint`)
     // changes the endpoint only. Keep the stored name instead of the one
     // inferred from the new endpoint, or the site is renamed after its host.
+    // The same goes for an edit that gives a listed peer its real ID.
     if name_omitted
-        && let Some(existing) = state.peers.get(&peer.deployment_id)
+        && let Some(existing) = existing_peer_for_edit(&state, &peer)
         && !existing.name.is_empty()
     {
         peer.name = existing.name.clone();
     }
-    // Remove the placeholder before persistence normalizes duplicate
-    // endpoints; otherwise map ordering can discard the real identity.
+    // Replace a derived ID here. Persistence merges two entries for one
+    // address only if the ID was derived from the current endpoint, and then
+    // map ordering can discard the real one. It rejects any other pair, and
+    // has to when a peer known at another address arrives here: the entry may
+    // be a different site, which must not vanish from the list.
+    let known_elsewhere = state
+        .peers
+        .get(&peer.deployment_id)
+        .is_some_and(|known| !same_identity_endpoint(&known.endpoint, &peer.endpoint));
     state.peers.retain(|_, existing| {
         !same_identity_endpoint(&existing.endpoint, &peer.endpoint)
-            || existing.deployment_id != deployment_id_for_endpoint(&existing.endpoint)
+            || (existing.deployment_id != deployment_id_for_endpoint(&existing.endpoint)
+                && (known_elsewhere || !is_derived_deployment_id(&existing.deployment_id)))
     });
     if let Some(enabled) = ilm_expiry_override {
         peer.replicate_ilm_expiry = enabled;
@@ -4057,9 +4101,9 @@ fn align_peer_edit_deployment_id(state: &SiteReplicationState, incoming: &mut Pe
     };
     if matches.next().is_none() {
         if same_identity_endpoint(&peer.endpoint, &incoming.endpoint)
-            && peer.deployment_id == deployment_id_for_endpoint(&peer.endpoint)
+            && is_derived_deployment_id(&peer.deployment_id)
             && !incoming.deployment_id.is_empty()
-            && incoming.deployment_id != deployment_id_for_endpoint(&incoming.endpoint)
+            && !is_derived_deployment_id(&incoming.deployment_id)
         {
             return;
         }
@@ -5635,6 +5679,47 @@ fn ensure_site_replication_bucket_setup_for_incarnation<'a>(
     .boxed()
 }
 
+/// The derived IDs in the rules and targets of a bucket that belong to no
+/// remaining peer. Nothing else cleans them up once the peer is listed under its
+/// real ID: a removal names only that one. An ID whose target still leads to a
+/// remaining peer is kept, because version deletions can wait for it. So is one
+/// that a rule without an ID names: the operator can have written that rule.
+fn orphaned_derived_deployment_ids(
+    config: Option<&PersistedReplicationConfiguration>,
+    targets: &BucketTargets,
+    peers: &BTreeMap<String, PeerInfo>,
+    removed_deployment_ids: &HashSet<String>,
+) -> HashSet<String> {
+    let remaining: Vec<&PeerInfo> = peers
+        .values()
+        .filter(|peer| !removed_deployment_ids.contains(&peer.deployment_id))
+        .collect();
+    let leads_to_remaining_peer = |id: &str| {
+        targets.targets.iter().any(|target| {
+            bucket_target_deployment_id(target).as_deref() == Some(id)
+                && remaining
+                    .iter()
+                    .any(|peer| same_identity_endpoint(&bucket_target_endpoint(target), &peer.endpoint))
+        })
+    };
+    let rules = || config.into_iter().flat_map(|config| &config.rules);
+    let named_by_operator = |id: &str| {
+        rules().any(|rule| {
+            rule.id.is_none() && replication_target_arn_deployment_id(&rule.destination.bucket).as_deref() == Some(id)
+        })
+    };
+    rules()
+        .filter_map(replication_rule_deployment_id)
+        .chain(targets.targets.iter().filter_map(bucket_target_deployment_id))
+        .filter(|id| {
+            is_derived_deployment_id(id)
+                && !remaining.iter().any(|peer| peer.deployment_id == *id)
+                && !leads_to_remaining_peer(id)
+                && !named_by_operator(id)
+        })
+        .collect()
+}
+
 fn cleanup_removed_site_replication_bucket<'a>(
     bucket: &'a str,
     removed_deployment_ids: &'a HashSet<String>,
@@ -5658,15 +5743,15 @@ fn cleanup_removed_site_replication_bucket<'a>(
         }
         let config = metadata.replication_config;
         let original_targets = metadata.bucket_target_config.unwrap_or_default();
-        let removed_arns = removed_site_replication_rule_arns(config.as_ref(), removed_deployment_ids);
-        let (mut targets, removed_targets) = prune_removed_site_replication_bucket_targets(
-            original_targets.clone(),
-            bucket,
-            removed_deployment_ids,
-            &removed_arns,
-        );
+        let state = load_site_replication_state().await?;
+        let mut removed_ids =
+            orphaned_derived_deployment_ids(config.as_ref(), &original_targets, &state.peers, removed_deployment_ids);
+        removed_ids.extend(removed_deployment_ids.iter().cloned());
+        let removed_arns = removed_site_replication_rule_arns(config.as_ref(), &removed_ids);
+        let (mut targets, removed_targets) =
+            prune_removed_site_replication_bucket_targets(original_targets.clone(), bucket, &removed_ids, &removed_arns);
         let (updated_config, removed_rules) = match config {
-            Some(config) => prune_removed_site_replication_rules(config, removed_deployment_ids),
+            Some(config) => prune_removed_site_replication_rules(config, &removed_ids),
             None => (None, 0),
         };
         // A target shared with an operator rule remains operator-owned.
@@ -6434,7 +6519,9 @@ fn recorded_site_resync_status(
         // A v3 manifest can contain unstarted or failed buckets before a
         // generation has been assigned to their individual target.
         if (bucket.generation != 0 && bucket.generation != status.generation)
-            || replication_target_arn_deployment_id(&bucket.target_arn).is_some_and(|id| id != peer_id)
+            // A run that started before the real ID was known keeps its target.
+            || replication_target_arn_deployment_id(&bucket.target_arn)
+                .is_some_and(|id| id != peer_id && !is_derived_deployment_id(&id))
         {
             return Err(s3_error!(ServiceUnavailable, "site resync target is inconsistent"));
         }
@@ -9044,73 +9131,17 @@ impl Operation for SiteReplicationEditHandler {
                 })
                 .await?;
             } else {
-                // Commit before the peer fan-out (mirrors the add/join
-                // handlers): a failed notification is recorded as a retry
-                // event and converges from the committed local state —
-                // fanning out first meant the retry event pointed at a state
-                // the local site had not saved. The edit itself is applied to
-                // the state the transaction loads, under the CAS, so a
-                // topology change that slipped past the planning snapshot
-                // fails the edit instead of being overwritten by it. The
-                // generation is allocated in that same commit, i.e. under the
-                // state-object lock, so it orders this edit against one
-                // another node of this site accepts concurrently.
-                let incoming = incoming.clone();
-                let (edit_generation, peers_to_send) = update_site_replication_topology(move |state| {
-                    ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "the edit")?;
-                    *state = edit_state(std::mem::take(state), incoming.clone(), ilm_expiry_override);
-                    let peers_to_send: Vec<PeerInfo> = if ilm_expiry_override.is_some() {
-                        state.peers.values().cloned().collect()
-                    } else {
-                        vec![normalize_peer_info(incoming)]
-                    };
-                    Ok((next_peer_edit_generation(state), peers_to_send))
-                })
+                commit_and_deliver_peer_edit(
+                    incoming,
+                    ilm_expiry_override,
+                    remote_targets.into_iter().cloned().collect(),
+                    EditPrecondition {
+                        updated_at: expected_updated_at,
+                        pending_id: expected_pending_id,
+                    },
+                    &service_account_secret_key,
+                )
                 .await?;
-                let edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
-                let delivery_fence = local_deployment_id.is_some().then_some(edit_generation);
-
-                // The fan-out runs outside the transaction — peer traffic
-                // under the state-object lock would stall every writer of this
-                // site, and the retry bookkeeping below re-enters it (P1-15).
-                // Ordering is the generation fence's job: a delivery this
-                // fan-out is still retrying is rejected by the receiver once a
-                // newer generation from this site has landed there.
-                let mut delivered: Vec<PeerInfo> = Vec::new();
-                let mut failure: Option<(PeerInfo, S3Error)> = None;
-                'fanout: for target in remote_targets {
-                    let transport = PeerTransport::for_runtime_peer(target).await?;
-                    for peer in &peers_to_send {
-                        if let Err(err) =
-                            PeerAdminRequest::put(&transport.connection, &edit_path, &current_state.service_account_access_key)
-                                .with_client(&transport.client)
-                                .send(&service_account_secret_key, peer)
-                                .await
-                        {
-                            failure = Some((target.clone(), err));
-                            break 'fanout;
-                        }
-                    }
-                    delivered.push(target.clone());
-                }
-
-                // Settle only what this generation is entitled to: a newer
-                // edit that committed and failed its own delivery while this
-                // fan-out was in flight left a retry event that must survive.
-                for target in &delivered {
-                    dequeue_site_replication_retry_event_for_generation(target, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence)
-                        .await;
-                }
-                if let Some((target, err)) = failure {
-                    enqueue_site_replication_retry_event_for_generation(
-                        &target,
-                        SITE_REPLICATION_PEER_EDIT_PATH,
-                        &err,
-                        delivery_fence,
-                    )
-                    .await;
-                    return Err(err);
-                }
             }
         }
 
@@ -9124,6 +9155,98 @@ impl Operation for SiteReplicationEditHandler {
             },
         )
     }
+}
+
+/// What an edit was planned against; see [`ensure_edit_precondition`].
+struct EditPrecondition {
+    updated_at: Option<OffsetDateTime>,
+    pending_id: Option<String>,
+}
+
+/// Commit an edit that leaves every endpoint in place, then deliver it to
+/// `planned_targets`, the remote peers it was planned for.
+///
+/// Commit before the peer fan-out (mirrors the add/join handlers): a failed
+/// notification is recorded as a retry event and converges from the committed
+/// local state — fanning out first meant the retry event pointed at a state the
+/// local site had not saved. The edit itself is applied to the state the
+/// transaction loads, under the CAS, so a topology change that slipped past the
+/// planning snapshot fails the edit instead of being overwritten by it. The
+/// generation is allocated in that same commit, i.e. under the state-object
+/// lock, so it orders this edit against one another node of this site accepts
+/// concurrently.
+///
+/// Every peer is tried, and every failure is recorded, before the first one is
+/// returned.
+async fn commit_and_deliver_peer_edit(
+    incoming: PeerInfo,
+    ilm_expiry_override: Option<bool>,
+    planned_targets: Vec<PeerInfo>,
+    precondition: EditPrecondition,
+    service_account_secret_key: &str,
+) -> S3Result<()> {
+    let (edit_generation, peers_to_send, targets, service_account_access_key) = update_site_replication_topology(move |state| {
+        ensure_edit_precondition(state, precondition.updated_at, precondition.pending_id.as_ref(), "the edit")?;
+        *state = edit_state(std::mem::take(state), incoming.clone(), ilm_expiry_override);
+        let peers_to_send: Vec<PeerInfo> = if ilm_expiry_override.is_some() {
+            state.peers.values().cloned().collect()
+        } else {
+            vec![normalize_peer_info(incoming)]
+        };
+        // The edit can have replaced the derived ID of a target. The peer
+        // is reached, and its retries are kept, only under the real one.
+        let targets: Vec<PeerInfo> = planned_targets
+            .iter()
+            .filter_map(|planned| existing_peer_for_edit(state, planned).cloned())
+            .collect();
+        let access_key = state.service_account_access_key.clone();
+        Ok((next_peer_edit_generation(state), peers_to_send, targets, access_key))
+    })
+    .await?;
+    let local_deployment_id = current_deployment_id();
+    let edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
+    let delivery_fence = local_deployment_id.is_some().then_some(edit_generation);
+
+    // The fan-out runs outside the transaction — peer traffic under the
+    // state-object lock would stall every writer of this site, and the retry
+    // bookkeeping below re-enters it (P1-15). Ordering is the generation
+    // fence's job: a delivery this fan-out is still retrying is rejected by the
+    // receiver once a newer generation from this site has landed there.
+    let deliveries = futures::future::join_all(targets.iter().map(|target| async {
+        let transport = PeerTransport::for_runtime_peer(target).await?;
+        for peer in &peers_to_send {
+            PeerAdminRequest::put(&transport.connection, &edit_path, &service_account_access_key)
+                .with_client(&transport.client)
+                .send(service_account_secret_key, peer)
+                .await?;
+        }
+        Ok::<(), S3Error>(())
+    }))
+    .await;
+
+    // Settle only what this generation is entitled to: a newer edit that
+    // committed and failed its own delivery while this fan-out was in flight
+    // left a retry event that must survive.
+    let mut failure = None;
+    for (target, delivery) in targets.iter().zip(deliveries) {
+        match delivery {
+            Ok(()) => {
+                dequeue_site_replication_retry_event_for_generation(target, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence)
+                    .await;
+            }
+            Err(err) => {
+                enqueue_site_replication_retry_event_for_generation(
+                    target,
+                    SITE_REPLICATION_PEER_EDIT_PATH,
+                    &err,
+                    delivery_fence,
+                )
+                .await;
+                failure.get_or_insert(err);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 pub struct SRPeerEditCapabilitiesHandler {}

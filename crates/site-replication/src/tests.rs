@@ -5420,3 +5420,347 @@ fn test_encode_service_account_replication_policy_preserves_stored_null_if_exist
         .expect_err("malformed OIDC service account policy must fail closed");
     assert_eq!(*malformed_err.code(), S3ErrorCode::InvalidArgument);
 }
+
+const ADOPTED_ID: &str = "9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b";
+const ADOPTED_ENDPOINT: &str = "https://site-b.example.com:9000";
+
+/// The IDs an early version may have listed a peer under.
+fn derived_ids() -> [String; 3] {
+    [
+        deployment_id_for_endpoint(ADOPTED_ENDPOINT),
+        // An edit of the endpoint keeps the ID that was derived from the old one.
+        deployment_id_for_endpoint("http://before-the-move.example.com:9000"),
+        // Before 1.0.0-rc.4 the ID was a plain hash of the endpoint.
+        "0f3c9a5be1d27486".to_string(),
+    ]
+}
+
+fn site(deployment_id: &str, name: &str, endpoint: &str) -> PeerInfo {
+    PeerInfo {
+        deployment_id: deployment_id.to_string(),
+        ..peer(name, endpoint)
+    }
+}
+
+/// The two functions that commit a topology. An add through Admin V5 uses the
+/// second one.
+#[derive(Clone, Copy, Debug)]
+enum Commit {
+    Topology,
+    Transaction,
+}
+
+/// Commit `update` on a stored state and return what is stored then.
+async fn commit_topology(
+    commit: Commit,
+    state: &SiteReplicationState,
+    update: impl FnOnce(&mut SiteReplicationState) + Send + 'static,
+) -> SiteReplicationState {
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: std::sync::Mutex::new(serde_json::to_vec(state).expect("serialize test state")),
+        writes: AtomicU64::new(0),
+    });
+    let _guard = StubStateLockProbeGuard::install(probe.clone(), None);
+    match commit {
+        Commit::Topology => {
+            update_site_replication_topology_when_changed(&TEST_HOST, move |state| {
+                update(state);
+                Ok(StateCommit::Changed(()))
+            })
+            .await
+        }
+        Commit::Transaction => {
+            with_site_replication_state_transaction(&TEST_HOST, move |mut state| async move {
+                update(&mut state);
+                Ok(((), Some(state)))
+            })
+            .await
+        }
+    }
+    .expect("commit the topology");
+    let stored = probe.state_json.lock().expect("state lock").clone();
+    parse_site_replication_state(&stored).expect("stored state")
+}
+
+// Everything that is kept under the ID of a peer has to follow when its real
+// ID replaces a derived one. Otherwise nothing ever delivers or settles it.
+#[tokio::test]
+#[serial]
+async fn records_of_a_peer_follow_its_real_deployment_id() {
+    for (derived, commit) in derived_ids()
+        .into_iter()
+        .flat_map(|id| [Commit::Topology, Commit::Transaction].map(|commit| (id.clone(), commit)))
+    {
+        let local = site("local", "local", "https://local.example.com:9000");
+        let listed = site(&derived, "site-b", ADOPTED_ENDPOINT);
+        let other = site("a19d8262-7a0d-48df-858d-5606221fb8a3", "site-c", "https://site-c.example.com:9000");
+        let peers = BTreeMap::from([&local, &listed, &other].map(|peer| (peer.deployment_id.clone(), peer.clone())));
+        let event = |peer: &PeerInfo, path: &str| SiteReplicationRetryEvent {
+            id: format!("{}-{path}", peer.name),
+            peer_deployment_id: peer.deployment_id.clone(),
+            peer_endpoint: peer.endpoint.clone(),
+            path: path.to_string(),
+            retry_count: 2,
+            last_error: "peer offline".to_string(),
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        let replay = |peer: &PeerInfo| SiteReplicationIamDeletionReplay {
+            id: format!("replay-{}", peer.name),
+            peer_deployment_id: peer.deployment_id.clone(),
+            peer_endpoint: peer.endpoint.clone(),
+            entity: "user:alice".to_string(),
+            ..Default::default()
+        };
+        let acked = BTreeSet::from([derived.clone()]);
+        let state = SiteReplicationState {
+            name: "local".to_string(),
+            peers: peers.clone(),
+            retry_queue: vec![
+                event(&listed, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH),
+                event(&other, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH),
+                event(&listed, SITE_REPLICATION_PEER_EDIT_PATH),
+            ],
+            iam_deletion_replays: vec![replay(&listed), replay(&other)],
+            applied_edit_generations: BTreeMap::from([(derived.clone(), 50), (other.deployment_id.clone(), 60)]),
+            resync_status: BTreeMap::from([(derived.clone(), Default::default())]),
+            pending_rotation: Some(PendingRotation {
+                id: "rotation".to_string(),
+                peers: peers.clone(),
+                acked_deployment_ids: acked.clone(),
+                ..Default::default()
+            }),
+            pending_remove: Some(PendingRemove {
+                id: "remove".to_string(),
+                original_peers: peers.clone(),
+                acked_deployment_ids: acked.clone(),
+                ..Default::default()
+            }),
+            pending_endpoint_refresh: Some(PendingEndpointRefresh {
+                id: "refresh".to_string(),
+                peer: listed.clone(),
+                remote_peers: peers.clone(),
+                acked_deployment_ids: acked,
+                ..Default::default()
+            }),
+            sync_state_initialized: true,
+            ..Default::default()
+        };
+
+        let removed = derived.clone();
+        let stored = commit_topology(commit, &state, move |state| {
+            state.peers.remove(&removed);
+            let adopted = site(ADOPTED_ID, "site-b", ADOPTED_ENDPOINT);
+            state.peers.insert(adopted.deployment_id.clone(), adopted);
+        })
+        .await;
+
+        let ids = |peers: &BTreeMap<String, PeerInfo>| peers.keys().cloned().collect::<BTreeSet<_>>();
+        let expected = BTreeSet::from(["local".to_string(), ADOPTED_ID.to_string(), other.deployment_id.clone()]);
+        let acked = BTreeSet::from([ADOPTED_ID.to_string()]);
+        assert_eq!(ids(&stored.peers), expected);
+        assert_eq!(
+            stored
+                .retry_queue
+                .iter()
+                .map(|event| (event.peer_deployment_id.as_str(), event.path.as_str(), event.retry_count))
+                .collect::<Vec<_>>(),
+            [
+                (ADOPTED_ID, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, 2),
+                (other.deployment_id.as_str(), SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, 2),
+                (ADOPTED_ID, SITE_REPLICATION_PEER_EDIT_PATH, 2),
+            ],
+            "{derived} {commit:?}: queued deliveries"
+        );
+        assert_eq!(
+            stored
+                .iam_deletion_replays
+                .iter()
+                .map(|record| record.peer_deployment_id.as_str())
+                .collect::<Vec<_>>(),
+            [ADOPTED_ID, other.deployment_id.as_str()],
+            "{derived}: deletion bodies"
+        );
+        assert_eq!(
+            stored.applied_edit_generations,
+            BTreeMap::from([(ADOPTED_ID.to_string(), 50), (other.deployment_id.clone(), 60)]),
+            "{derived}: edit fences"
+        );
+        assert_eq!(stored.resync_status.keys().collect::<Vec<_>>(), [ADOPTED_ID], "{derived}: resync status");
+        let rotation = stored.pending_rotation.expect("pending rotation");
+        assert_eq!((ids(&rotation.peers), rotation.acked_deployment_ids), (expected.clone(), acked.clone()));
+        assert_eq!(rotation.peers[ADOPTED_ID].deployment_id, ADOPTED_ID);
+        let removal = stored.pending_remove.expect("pending removal");
+        assert_eq!(
+            (ids(&removal.original_peers), removal.acked_deployment_ids),
+            (expected.clone(), acked.clone())
+        );
+        let refresh = stored.pending_endpoint_refresh.expect("pending endpoint refresh");
+        assert_eq!(refresh.peer.deployment_id, ADOPTED_ID);
+        assert_eq!((ids(&refresh.remote_peers), refresh.acked_deployment_ids), (expected, acked));
+    }
+}
+
+// A delivery can fail while the derived ID of its peer is being replaced. Its
+// failure is recorded for the peer as it is listed by then, or not at all.
+#[tokio::test]
+#[serial]
+async fn a_late_delivery_failure_follows_the_real_deployment_id() {
+    let error = S3Error::with_message(S3ErrorCode::InternalError, "peer offline".to_string());
+    let deletion = SRIAMItem {
+        r#type: "policy".to_string(),
+        name: "retired".to_string(),
+        ..Default::default()
+    };
+    let other = "a19d8262-7a0d-48df-858d-5606221fb8a3";
+    let sent_to = derived_ids()
+        .into_iter()
+        .map(|id| (id, Some(ADOPTED_ID)))
+        .chain([(other.to_string(), None)]);
+    for (id, expected) in sent_to {
+        let state = SiteReplicationState {
+            peers: BTreeMap::from([
+                ("local".to_string(), site("local", "local", "https://local.example.com:9000")),
+                (ADOPTED_ID.to_string(), site(ADOPTED_ID, "site-b", ADOPTED_ENDPOINT)),
+            ]),
+            sync_state_initialized: true,
+            ..Default::default()
+        };
+        let probe = Arc::new(StubStateLockProbe {
+            lock: tokio::sync::RwLock::new(()),
+            state_json: std::sync::Mutex::new(serde_json::to_vec(&state).expect("serialize test state")),
+            writes: AtomicU64::new(0),
+        });
+        let _guard = StubStateLockProbeGuard::install(probe.clone(), None);
+        let peer = site(&id, "site-b", ADOPTED_ENDPOINT);
+        enqueue_site_replication_retry_event(&TEST_HOST, &peer, SITE_REPLICATION_PEER_EDIT_PATH, &error).await;
+        record_failed_site_replication_iam_delivery(&TEST_HOST, &peer, &deletion, &error).await;
+
+        let bytes = probe.state_json.lock().expect("state lock").clone();
+        let stored = parse_site_replication_state(&bytes).expect("stored state");
+        let recorded = |ids: Vec<&str>| ids.into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            recorded(
+                stored
+                    .retry_queue
+                    .iter()
+                    .map(|event| event.peer_deployment_id.as_str())
+                    .collect()
+            ),
+            expected.map_or(Vec::new(), |id| recorded(vec![id, id])),
+            "{id}"
+        );
+        assert_eq!(
+            recorded(
+                stored
+                    .iam_deletion_replays
+                    .iter()
+                    .map(|record| record.peer_deployment_id.as_str())
+                    .collect()
+            ),
+            expected.map_or(Vec::new(), |id| recorded(vec![id])),
+            "{id}"
+        );
+    }
+}
+
+// Only an ID that was derived is replaced. A peer that leaves, moves, or is
+// replaced by another deployment does not hand its records to anyone.
+#[tokio::test]
+#[serial]
+async fn records_do_not_follow_to_another_deployment() {
+    let derived = deployment_id_for_endpoint(ADOPTED_ENDPOINT);
+    let mover = "a19d8262-7a0d-48df-858d-5606221fb8a3";
+    let elsewhere = "https://elsewhere.example.com:9000";
+    for (name, listed_id, replacement) in [
+        ("another real deployment", mover, Some((ADOPTED_ID, ADOPTED_ENDPOINT))),
+        ("a deployment at another address", derived.as_str(), Some((ADOPTED_ID, elsewhere))),
+        ("a known deployment that moves here", derived.as_str(), Some(("moving", ADOPTED_ENDPOINT))),
+        ("a removal", derived.as_str(), None),
+    ] {
+        let listed = site(listed_id, "site-b", ADOPTED_ENDPOINT);
+        let state = SiteReplicationState {
+            peers: BTreeMap::from([
+                ("local".to_string(), site("local", "local", "https://local.example.com:9000")),
+                ("moving".to_string(), site("moving", "moving", "https://moving.example.com:9000")),
+                (listed.deployment_id.clone(), listed.clone()),
+            ]),
+            retry_queue: vec![SiteReplicationRetryEvent {
+                peer_deployment_id: listed.deployment_id.clone(),
+                peer_endpoint: listed.endpoint.clone(),
+                path: SITE_REPLICATION_PEER_EDIT_PATH.to_string(),
+                ..Default::default()
+            }],
+            sync_state_initialized: true,
+            ..Default::default()
+        };
+        let removed = listed.deployment_id.clone();
+        let stored = commit_topology(Commit::Topology, &state, move |state| {
+            state.peers.remove(&removed);
+            if let Some((id, endpoint)) = replacement {
+                state.peers.insert(id.to_string(), site(id, "site-b", endpoint));
+            }
+        })
+        .await;
+        assert_eq!(stored.retry_queue[0].peer_deployment_id, listed.deployment_id, "{name}");
+    }
+}
+
+// A version deletion stays bound to the target it was admitted for. The target
+// under the derived ID has to stay usable next to the one under the real ID.
+#[test]
+fn a_target_under_a_derived_id_follows_its_peer() {
+    for derived in derived_ids() {
+        let local = site("local", "local", "https://local.example.com:9000");
+        let state = |remote: &PeerInfo| SiteReplicationState {
+            service_account_access_key: "svc".to_string(),
+            peers: BTreeMap::from([&local, remote].map(|peer| (peer.deployment_id.clone(), peer.clone()))),
+            ..Default::default()
+        };
+        let reconcile = |targets, remote: &PeerInfo, secret: &str| {
+            reconcile_site_replication_bucket_targets(&TEST_HOST, targets, "photos", &state(remote), &local, None, secret)
+                .expect("reconcile targets")
+        };
+        let arn = |id: &str| format!("arn:minio:replication::{id}:photos");
+        let connections = |targets: &SiteBucketTargets| {
+            targets
+                .targets
+                .iter()
+                .map(|target| {
+                    let secret = target.credentials.as_ref().map(|credentials| credentials.secret_key.clone());
+                    (target.arn.clone(), target.deployment_id.clone(), bucket_target_endpoint(target), secret)
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = |endpoint: &str, secret: &str| {
+            [derived.as_str(), ADOPTED_ID]
+                .map(|id| (arn(id), id.to_string(), endpoint.to_string(), Some(secret.to_string())))
+                .to_vec()
+        };
+
+        let before = reconcile(
+            SiteBucketTargets::default(),
+            &site(&derived, "site-b", "http://site-b.example.com:9000"),
+            "secret",
+        );
+        // An operator target to the same site is never one of ours.
+        let mut operator = before.targets[0].clone();
+        operator.arn = format!("arn:minio:replication:us-east-1:{derived}:photos");
+        operator.credentials.as_mut().expect("credentials").access_key = "operator".to_string();
+
+        let adopted = reconcile(before, &site(ADOPTED_ID, "site-b", ADOPTED_ENDPOINT), "secret");
+        assert_eq!(connections(&adopted), expected(ADOPTED_ENDPOINT, "secret"), "{derived}: adopted");
+
+        let moved = "https://moved.example.com:9443";
+        let mut targets = adopted;
+        targets.targets.push(operator.clone());
+        let after = reconcile(targets, &site(ADOPTED_ID, "site-b", moved), "rotated");
+        assert_eq!(connections(&after)[..2], expected(moved, "rotated"), "{derived}: moved and rotated");
+        assert_eq!(after.targets.len(), 3);
+        assert_eq!(
+            after.targets[2].endpoint, operator.endpoint,
+            "{derived}: the operator target is untouched"
+        );
+    }
+}

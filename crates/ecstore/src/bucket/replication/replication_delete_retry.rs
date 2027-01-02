@@ -305,18 +305,18 @@ fn lost_status(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
 }
 
 /// The targets a pending delete is still owed to under this metadata; see
-/// [`ReplicationTargetConfigBridge::owed_target_arns`].
-fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
-    let defined: HashSet<String> = metadata
-        .bucket_target_config
-        .as_ref()
-        .map(|targets| targets.targets.iter().map(|target| target.arn.clone()).collect())
-        .unwrap_or_default();
-    metadata
-        .replication_config
-        .as_ref()
-        .map(|config| ReplicationTargetConfigBridge::owed_target_arns(config, &defined))
-        .unwrap_or_default()
+/// [`ReplicationTargetConfigBridge::owed_target_arns`], and for a version purge
+/// [`ReplicationTargetConfigBridge::purge_owed_target_arns`].
+fn configured_target_arns(metadata: &BucketMetadata, delete: &DeletedObjectReplicationInfo) -> HashSet<String> {
+    let Some(config) = metadata.replication_config.as_ref() else {
+        return HashSet::new();
+    };
+    let targets = metadata.bucket_target_config.clone().unwrap_or_default();
+    if is_version_delete_replication(&delete.delete_object) {
+        return ReplicationTargetConfigBridge::purge_owed_target_arns(config, &targets);
+    }
+    let defined = targets.targets.into_iter().map(|target| target.arn).collect();
+    ReplicationTargetConfigBridge::owed_target_arns(config, &defined)
 }
 
 fn stored_target(metadata: &BucketMetadata, arn: &str) -> Option<DeleteRetryTarget> {
@@ -379,7 +379,7 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     };
     let (metadata, present) = load_bucket_metadata_parse_with_presence(store, &delete.bucket, true).await?;
     validate_metadata(&metadata, present, incarnation)?;
-    let configured = configured_target_arns(&metadata);
+    let configured = configured_target_arns(&metadata, delete);
     let mut marker_purge = delete_replication_creates_marker(&delete.delete_object).then(|| ObjectOpts {
         name: delete.delete_object.object_name.clone(),
         version_id: Some(version),
@@ -518,7 +518,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
         return Ok(true);
     };
     let mut delete = reconstruct(record, source);
-    let configured = configured_target_arns(&metadata);
+    let configured = configured_target_arns(&metadata, &delete);
     let (targets, conflicted) = replay_targets(record, &delete, &configured, |arn| stored_target(&metadata, arn));
     if targets.is_empty() {
         return if conflicted {
@@ -908,6 +908,62 @@ mod tests {
         let mut live = live_delete(Uuid::from_u128(9), true, true);
         live.heal_target_arns = vec!["arn:later".to_owned()];
         assert!(heal_targets_outside_journal(&live, &held).is_empty());
+    }
+
+    /// The journal of a version purge keeps the former target of a site that
+    /// got its real deployment ID, with the destination it was recorded for. A
+    /// delete marker goes to the current target instead.
+    #[test]
+    fn a_purge_replay_keeps_the_former_target_of_a_site() {
+        use super::super::replication_target_boundary::{BucketTargetType, BucketTargets, Credentials};
+        use rustfs_gateway_types::persistence::{
+            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
+        };
+
+        let target = |id: &str| BucketTarget {
+            arn: format!("arn:minio:replication::{id}:photos"),
+            deployment_id: id.to_owned(),
+            endpoint: "site-b.example.com:9000".to_owned(),
+            target_bucket: "photos".to_owned(),
+            target_type: BucketTargetType::ReplicationService,
+            credentials: Some(Credentials {
+                access_key: "site-replicator-0".to_owned(),
+                secret_key: "secret".to_owned(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let (former, current) = (target("0f3c9a5be1d27486"), target("9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b"));
+        let mut metadata = BucketMetadata::new("source");
+        metadata.bucket_target_config = Some(BucketTargets {
+            targets: vec![former.clone(), current.clone()],
+        });
+        metadata.replication_config = Some(PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![PersistedReplicationRule {
+                delete_marker_replication: None,
+                delete_replication: None,
+                destination: PersistedReplicationDestination {
+                    bucket: current.arn.clone(),
+                    ..Default::default()
+                },
+                existing_object_replication: None,
+                filter: None,
+                id: Some("site".to_owned()),
+                prefix: Some(String::new()),
+                priority: Some(1),
+                source_selection_criteria: None,
+                status: "Enabled".to_owned(),
+            }],
+        });
+        let version = Uuid::from_u128(9);
+        let purge = configured_target_arns(&metadata, &live_delete(version, false, false));
+        assert_eq!(purge, HashSet::from([former.arn.clone(), current.arn.clone()]));
+        let marker = configured_target_arns(&metadata, &live_delete(version, true, true));
+        assert_eq!(marker, HashSet::from([current.arn]));
+        let stored = stored_target(&metadata, &former.arn).expect("the former target stays defined");
+        assert_eq!(stored.fingerprint, configured_delete_retry_target(&former).fingerprint);
     }
 
     /// What a replay does for a recorded target, by the status the source holds

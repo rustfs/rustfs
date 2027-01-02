@@ -1369,6 +1369,7 @@ pub fn reconcile_site_replication_bucket_targets(
                 && (existing.arn == target.arn || is_site_replication_owned_target(existing, &target, peer, state))
         }) {
             let existing = targets[index].clone();
+            update_former_targets(&mut targets, &existing, &target);
             target.path = existing.path;
             target.region = existing.region;
             target.bandwidth_limit = existing.bandwidth_limit;
@@ -1387,11 +1388,42 @@ pub fn reconcile_site_replication_bucket_targets(
             target.offline_count = existing.offline_count;
             targets[index] = target;
         } else {
+            update_former_targets(&mut targets, &target, &target);
             targets.push(target);
         }
     }
 
     Ok(SiteBucketTargets { targets })
+}
+
+/// Keep the connection of a target that this site derived for a peer before it
+/// knew the peer's real deployment ID. `stored` is the target of that peer
+/// under the real ID, and `updated` is what it becomes.
+///
+/// The target keeps its ARN and its derived ID. A version deletion stays bound
+/// to the target it was admitted for, and a journaled one also checks the ID.
+/// As long as both targets name the same destination, the engine still delivers
+/// it (`ReplicationTargetConfigBridge::purge_owed_target_arns`). No rule names
+/// the former target, so it gets no new work.
+fn update_former_targets(targets: &mut [SiteBucketTarget], stored: &SiteBucketTarget, updated: &SiteBucketTarget) {
+    if is_derived_deployment_id(&stored.deployment_id) {
+        return;
+    }
+    let access_key = |target: &SiteBucketTarget| target.credentials.as_ref().map(|credentials| credentials.access_key.clone());
+    let address = bucket_target_endpoint(stored);
+    for former in targets.iter_mut().filter(|target| {
+        target.target_type == SiteBucketTargetType::ReplicationService
+            && is_derived_deployment_id(&target.deployment_id)
+            && target.target_bucket == stored.target_bucket
+            && access_key(target) == access_key(stored)
+            && same_identity_endpoint(&bucket_target_endpoint(target), &address)
+    }) {
+        former.endpoint.clone_from(&updated.endpoint);
+        former.secure = updated.secure;
+        former.credentials.clone_from(&updated.credentials);
+        former.skip_tls_verify = updated.skip_tls_verify;
+        former.ca_cert_pem.clone_from(&updated.ca_cert_pem);
+    }
 }
 
 /// A stored target that site replication derived for `peer` under an older

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::site_replication::identity::deployment_id_for_endpoint;
 use rustfs_madmin::SRSessionPolicy;
 
 #[test]
@@ -2890,7 +2891,7 @@ fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
         .and_then(|rest| rest.split("pub struct SRPeerEditCapabilitiesHandler").next())
         .expect("SiteReplicationEditHandler block should exist");
     assert!(
-        sender_block.contains("Ok((next_peer_edit_generation(state), peers_to_send))"),
+        sender_block.contains("Ok((next_peer_edit_generation(state), peers_to_send, targets, access_key))"),
         "the edit handler must allocate the generation inside the committed state, not outside the lock"
     );
 }
@@ -5004,6 +5005,7 @@ fn preflight_site(name: &str, endpoint: &str, deployment_id: &str, bucket_count:
         enabled: false,
         buckets,
         peer_deployment_ids: BTreeSet::new(),
+        derived_member_endpoints: BTreeMap::new(),
         idp_settings: serde_json::json!({"provider": "same"}),
     }
 }
@@ -10794,4 +10796,413 @@ async fn durable_iam_state_apply_iam_item_replicates_stored_null_if_exists_polic
     );
 
     clear_seeded_state().await;
+}
+
+const REAL_ID: &str = "9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b";
+
+/// The IDs an early version may have listed the peer at `endpoint` under.
+fn derived_ids_for(endpoint: &str) -> [String; 3] {
+    [
+        deployment_id_for_endpoint(endpoint),
+        // An edit of the endpoint keeps the ID that was derived from the old one.
+        deployment_id_for_endpoint("http://before-the-move.example.com:9000"),
+        // Before 1.0.0-rc.4 the ID was a plain hash of the endpoint.
+        "0f3c9a5be1d27486".to_string(),
+    ]
+}
+
+fn identified(deployment_id: &str, name: &str, endpoint: &str) -> PeerInfo {
+    PeerInfo {
+        deployment_id: deployment_id.to_string(),
+        ..peer(name, endpoint)
+    }
+}
+
+fn peer_map<const N: usize>(peers: [&PeerInfo; N]) -> BTreeMap<String, PeerInfo> {
+    BTreeMap::from(peers.map(|peer| (peer.deployment_id.clone(), peer.clone())))
+}
+
+#[test]
+fn test_peer_identity_edit_replaces_every_derived_id() {
+    let endpoint = "https://remote.example.com:9000";
+    let local = identified("local-deployment", "local", "https://local.example.com:9000");
+    for derived in derived_ids_for(endpoint) {
+        let listed = identified(&derived, "remote", endpoint);
+        for name in ["remote", ""] {
+            let state = SiteReplicationState {
+                peers: peer_map([&local, &listed]),
+                ..Default::default()
+            };
+            let mut incoming = identified(REAL_ID, name, endpoint);
+            align_peer_edit_deployment_id(&state, &mut incoming);
+            let state = apply_internal_peer_edit(state, &local, incoming, None).expect("repair the identity");
+            let stored = rustfs_site_replication::identity::normalize_persisted_peers(state.peers)
+                .expect("the repaired identity can be stored");
+            assert_eq!(
+                stored.keys().map(String::as_str).collect::<Vec<_>>(),
+                [REAL_ID, "local-deployment"],
+                "{derived}"
+            );
+            assert_eq!(stored[REAL_ID].name, "remote");
+        }
+    }
+}
+
+// A known site that arrives at the address of another one says nothing about the
+// ID listed there: the two can swap their addresses. The save rejects the pair.
+#[test]
+fn test_peer_identity_edit_does_not_drop_the_site_at_the_new_address() {
+    let (former, current) = ("https://former.example.com:9000", "https://remote.example.com:9000");
+    let local = identified("local-deployment", "local", "https://local.example.com:9000");
+    let [_, other_address, early_hash] = derived_ids_for(current);
+    for derived in [other_address, early_hash] {
+        let state = SiteReplicationState {
+            peers: peer_map([
+                &local,
+                &identified(REAL_ID, "moving", former),
+                &identified(&derived, "remote", current),
+            ]),
+            ..Default::default()
+        };
+        let state =
+            apply_internal_peer_edit(state, &local, identified(REAL_ID, "moving", current), None).expect("apply the move");
+        assert!(state.peers.contains_key(&derived), "{derived} is still listed");
+        rustfs_site_replication::identity::normalize_persisted_peers(state.peers)
+            .expect_err("two sites at one address are not stored");
+    }
+}
+
+#[test]
+fn test_peer_identity_edit_keeps_the_listed_id_for_another_derived_one() {
+    let endpoint = "https://remote.example.com:9000";
+    for listed in derived_ids_for(endpoint).iter().map(String::as_str).chain([REAL_ID]) {
+        for sent in derived_ids_for(endpoint) {
+            let state = SiteReplicationState {
+                peers: peer_map([&identified(listed, "remote", endpoint)]),
+                ..Default::default()
+            };
+            let state = update_peer(state, identified(&sent, "renamed", endpoint), None);
+            assert_eq!(state.peers.keys().map(String::as_str).collect::<Vec<_>>(), [listed], "sent {sent}");
+            assert_eq!(state.peers[listed].name, "renamed");
+        }
+    }
+}
+
+// A rotation or an add sends the peers of the sending site to every other one.
+// A site that still lists one under a derived ID must not take the real ID away.
+#[test]
+fn test_peer_identity_join_keeps_a_known_real_id() {
+    let endpoint = "https://remote.example.com:9000";
+    let local = identified("local-deployment", "local", "https://local.example.com:9000");
+    let sender = identified("sender-deployment", "sender", "https://sender.example.com:9000");
+    for derived in derived_ids_for(endpoint).into_iter().chain([String::new()]) {
+        for (known, expected) in [(REAL_ID, REAL_ID), ("", derived.as_str())] {
+            let mut state = SiteReplicationState {
+                peers: peer_map([&local, &sender]),
+                ..Default::default()
+            };
+            if !known.is_empty() {
+                state
+                    .peers
+                    .insert(known.to_string(), identified(known, "remote", "http://remote.example.com:9000"));
+            }
+            let mut snapshot = peer_map([&local, &sender]);
+            snapshot.insert("remote".to_string(), identified(&derived, "renamed", endpoint));
+            apply_peer_join(
+                &mut state,
+                &local,
+                SRPeerJoinReq {
+                    peers: snapshot,
+                    ..Default::default()
+                },
+                true,
+            );
+            let joined = existing_peer_for_endpoint(&state, endpoint).expect("the peer stays listed");
+            let expected = if expected.is_empty() {
+                deployment_id_for_endpoint(endpoint)
+            } else {
+                expected.to_string()
+            };
+            assert_eq!(state.peers.len(), 3);
+            assert_eq!((joined.deployment_id.as_str(), joined.name.as_str()), (expected.as_str(), "renamed"));
+        }
+    }
+}
+
+// The snapshot knows that the deployment moved. Its former address belongs to a
+// site that the sender lists under a derived ID.
+#[test]
+fn test_peer_identity_join_does_not_assign_a_real_id_twice() {
+    let local = identified("local-deployment", "local", "https://local.example.com:9000");
+    let (former, current) = ("https://former.example.com:9000", "https://current.example.com:9000");
+    for derived in derived_ids_for(former) {
+        let mut state = SiteReplicationState {
+            peers: peer_map([&local, &identified(REAL_ID, "moved", former)]),
+            ..Default::default()
+        };
+        let join = SRPeerJoinReq {
+            peers: peer_map([
+                &local,
+                &identified(REAL_ID, "moved", current),
+                &identified(&derived, "new", former),
+            ]),
+            ..Default::default()
+        };
+        apply_peer_join(&mut state, &local, join, true);
+        let endpoints = state.peers.iter().map(|(id, peer)| (id.as_str(), peer.endpoint.as_str()));
+        assert_eq!(
+            endpoints.collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("local-deployment", local.endpoint.as_str()),
+                (REAL_ID, current),
+                (derived.as_str(), former)
+            ])
+        );
+    }
+}
+
+#[test]
+fn test_add_preflight_names_a_member_listed_under_a_derived_id() {
+    let member_endpoint = "https://member.example.com";
+    for derived in derived_ids_for(member_endpoint) {
+        let reported = |name: &str, peers: &[PeerInfo]| {
+            let site = PeerSite {
+                name: name.to_string(),
+                endpoint: format!("https://{name}.example.com"),
+                ..Default::default()
+            };
+            let info = SRInfo {
+                name: name.to_string(),
+                deployment_id: format!("{name}-dep"),
+                enabled: peers.len() > 1,
+                state: SRStateInfo {
+                    peers: peers.iter().map(|peer| (peer.deployment_id.clone(), peer.clone())).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            add_preflight_info_from_sr_info(&site, info, IDPSettings::default()).expect("preflight answer")
+        };
+        let local = identified("local-dep", "local", "https://local.example.com");
+        let member = identified("member-dep", "member", member_endpoint);
+        let listed = identified(&derived, "member", "HTTPS://Member.example.com/");
+        let local_group = [local.clone(), listed];
+        let infos = || {
+            vec![
+                reported("local", &local_group),
+                reported("member", &[local.clone(), member.clone()]),
+                reported("new", &[]),
+            ]
+        };
+        validate_add_preflight_topology(&name_derived_group_members(infos()), &local_group_member())
+            .expect("the group with a derived ID is the same group");
+
+        // A member that the request leaves out still makes it another group.
+        let partial = name_derived_group_members(vec![reported("local", &local_group), reported("new", &[])]);
+        validate_add_preflight_topology(&partial, &local_group_member()).expect_err("the member is missing");
+    }
+}
+
+#[test]
+fn test_recorded_site_resync_status_survives_an_identity_repair() {
+    let local = identified("local-dep", "local", "https://local.example.com");
+    let remote = identified(REAL_ID, "remote", "https://remote.example.com");
+    let state = |arn_id: &str| SiteReplicationState {
+        peers: peer_map([&local, &remote]),
+        resync_status: BTreeMap::from([(
+            REAL_ID.to_string(),
+            SRResyncOpStatus {
+                resync_id: "run".to_string(),
+                buckets: vec![ResyncBucketStatus {
+                    bucket: "photos".to_string(),
+                    target_arn: format!("arn:minio:replication::{arn_id}:photos"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    for derived in derived_ids_for("https://remote.example.com") {
+        let (peer_id, _) = recorded_site_resync_status(state(&derived), "local-dep", "run").expect("the run is still readable");
+        assert_eq!(peer_id, REAL_ID);
+    }
+    recorded_site_resync_status(state("a19d8262-7a0d-48df-858d-5606221fb8a3"), "local-dep", "run")
+        .expect_err("a target of another deployment");
+}
+
+/// Rules and targets that were made under a derived ID stay behind when the
+/// peer is listed under its real one. Removing the peer has to take them along,
+/// but not those of a peer that stays: its version deletions can wait for them.
+#[test]
+fn test_removal_finds_what_a_replaced_derived_id_left_behind() {
+    let bucket = "photos";
+    let arn = |id: &str| format!("arn:minio:replication::{id}:{bucket}");
+    let remote = "https://remote.example.com:9000";
+    let other = "https://other.example.com:9000";
+    for derived in derived_ids_for(remote) {
+        let target = |id: &str, endpoint: &str| BucketTarget {
+            arn: arn(id),
+            deployment_id: id.to_string(),
+            target_bucket: bucket.to_string(),
+            target_type: BucketTargetType::ReplicationService,
+            endpoint: endpoint.trim_start_matches("https://").to_string(),
+            secure: true,
+            ..Default::default()
+        };
+        let operator = BucketTarget {
+            arn: format!("arn:minio:replication:us-east-1:{derived}:operator"),
+            target_bucket: "operator".to_string(),
+            ..target(&derived, remote)
+        };
+        let targets = BucketTargets {
+            targets: vec![target(&derived, remote), target("other-dep", other), operator.clone()],
+        };
+        let config = PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![
+                build_site_replication_rule(&arn(&derived), 1, &format!("site-repl-{derived}")),
+                build_site_replication_rule(&arn("other-dep"), 2, "site-repl-other-dep"),
+                build_site_replication_rule(&operator.arn, 3, "operator"),
+            ],
+        };
+        let local = identified("local-dep", "local", "https://local.example.com:9000");
+        let orphaned = |peers: BTreeMap<String, PeerInfo>, removed: &[&str]| {
+            let removed = removed.iter().map(|id| id.to_string()).collect();
+            orphaned_derived_deployment_ids(Some(&config), &targets, &peers, &removed)
+        };
+        let real = identified(REAL_ID, "remote", remote);
+        let listed = identified(&derived, "remote", remote);
+        let staying = identified("other-dep", "other", other);
+        let leftover = HashSet::from([derived.clone()]);
+
+        // The removed peer can still be listed while its buckets are cleaned.
+        assert_eq!(orphaned(peer_map([&local, &real, &staying]), &[REAL_ID]), leftover);
+        assert_eq!(orphaned(peer_map([&local, &staying]), &[REAL_ID]), leftover);
+        assert_eq!(orphaned(peer_map([&local]), &["other-dep", REAL_ID]), leftover);
+        assert!(orphaned(peer_map([&local, &real]), &["other-dep"]).is_empty(), "the peer stays");
+        assert!(
+            orphaned(peer_map([&local, &listed]), &["other-dep"]).is_empty(),
+            "the derived ID is in use"
+        );
+
+        let mut unnamed = config.clone();
+        unnamed.rules[2].id = None;
+        let listed = peer_map([&local, &staying]);
+        let found = orphaned_derived_deployment_ids(Some(&unnamed), &targets, &listed, &HashSet::from([REAL_ID.to_string()]));
+        assert!(found.is_empty(), "the rule of the operator must survive");
+
+        let removed = HashSet::from([REAL_ID.to_string(), derived]);
+        let arns = removed_site_replication_rule_arns(Some(&config), &removed);
+        let (kept, count) = prune_removed_site_replication_bucket_targets(targets.clone(), bucket, &removed, &arns);
+        assert_eq!(count, 1);
+        assert_eq!(
+            kept.targets.iter().map(|target| target.arn.as_str()).collect::<Vec<_>>(),
+            [arn("other-dep").as_str(), operator.arn.as_str()]
+        );
+    }
+}
+
+/// Giving a peer its real ID is committed before the other sites are told. One
+/// peer that cannot be reached must not keep the others from hearing of it, and
+/// what it missed is kept under the ID that it has from now on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn durable_iam_state_test_identity_repair_is_delivered_to_every_site() {
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
+
+    type Edits = Arc<StdMutex<Vec<(String, String)>>>;
+    async fn record_edit(State(edits): State<Edits>, uri: Uri, body: String) -> StatusCode {
+        let peer: PeerInfo = serde_json::from_str(&body).expect("peer edit body");
+        edits
+            .lock()
+            .expect("edits")
+            .push((uri.path().to_string(), peer.deployment_id));
+        StatusCode::OK
+    }
+
+    publish_ready_iam_context().await;
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let edits = Edits::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind management listener");
+        let admin = format!("http://{}", listener.local_addr().expect("management address"));
+        let router = Router::new().fallback(any(record_edit)).with_state(edits.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let register = |id: &'static str, peer: PeerInfo| {
+            let admin = admin.clone();
+            async move {
+                let id = Uuid::parse_str(id).expect("deployment ID");
+                save_verified_site_admin_endpoint(&HOST, &peer, &admin, "", id, id, 0)
+                    .await
+                    .expect("register the management endpoint")
+            }
+        };
+
+        // The peer with the derived ID sorts first, so it is contacted first.
+        const OTHER_ID: &str = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+        let local = current_local_runtime_peer(&SiteReplicationState::default());
+        let listed = identified("0f3c9a5be1d27486", "repaired", "http://127.0.0.1:29911");
+        let other = identified(OTHER_ID, "other", "http://127.0.0.1:29912");
+        register(OTHER_ID, other.clone()).await;
+        save_site_replication_state(&SiteReplicationState {
+            name: local.name.clone(),
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            peers: peer_map([&local, &listed, &other]),
+            updated_at: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        })
+        .await
+        .expect("seed state");
+        let repaired = PeerInfo {
+            deployment_id: REAL_ID.to_string(),
+            ..listed.clone()
+        };
+        let edit = |planned: Vec<PeerInfo>| {
+            let incoming = repaired.clone();
+            async move {
+                let updated_at = load_site_replication_state().await.expect("planning snapshot").updated_at;
+                let precondition = EditPrecondition {
+                    updated_at,
+                    pending_id: None,
+                };
+                commit_and_deliver_peer_edit(incoming, None, planned, precondition, "secret").await
+            }
+        };
+        let delivered = || std::mem::take(&mut *edits.lock().expect("edits"));
+        let told = (SITE_REPLICATION_PEER_EDIT_PATH.to_string(), REAL_ID.to_string());
+
+        let error = edit(vec![listed.clone(), other.clone()])
+            .await
+            .expect_err("the repaired peer has no management endpoint yet");
+        assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+        assert_eq!(delivered(), std::slice::from_ref(&told), "the other site is told in spite of the failure");
+        let state = load_site_replication_state().await.expect("repaired state");
+        assert_eq!(state.peers.len(), 3);
+        assert!(state.peers.contains_key(REAL_ID));
+        assert_eq!(
+            state
+                .retry_queue
+                .iter()
+                .map(|event| (event.peer_deployment_id.as_str(), event.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(REAL_ID, SITE_REPLICATION_PEER_EDIT_PATH)]
+        );
+
+        register(REAL_ID, repaired.clone()).await;
+        // The plan still has the record with the derived ID, as it does when the
+        // endpoint is registered before the repair. Only the real ID leads to it.
+        edit(vec![listed.clone(), other.clone()])
+            .await
+            .expect("the same edit reaches both sites");
+        assert_eq!(delivered(), [told.clone(), told]);
+        let state = load_site_replication_state().await.expect("settled state");
+        assert!(state.retry_queue.is_empty(), "{:?}", state.retry_queue);
+
+        server.abort();
+        save_site_replication_state(&SiteReplicationState::default())
+            .await
+            .expect("clear state");
+    })
+    .await;
 }

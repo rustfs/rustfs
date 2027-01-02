@@ -325,6 +325,18 @@ pub fn replication_target_arn_deployment_id(arn: &str) -> Option<String> {
     (!deployment_id.is_empty()).then(|| deployment_id.to_string())
 }
 
+/// Whether `id` was made up from an endpoint for a site that had not reported
+/// its deployment ID: a UUIDv5, or 16 hexadecimal digits before 1.0.0-rc.4.
+/// Such an ID identifies no deployment. The ID that a deployment gives itself
+/// is a random UUID. Comparing `id` with the current endpoint is not enough,
+/// because an edit of the endpoint keeps the ID.
+pub fn is_derived_deployment_id(id: &str) -> bool {
+    match Uuid::try_parse(id) {
+        Ok(id) => id.get_version() == Some(uuid::Version::Sha1),
+        Err(_) => id.len() == 16 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+    }
+}
+
 /// Rule id prefix the site-replication reconciler stamps on the rules it
 /// derives (`site-repl-<peer deployment id>`).
 pub const SITE_REPLICATION_RULE_ID_PREFIX: &str = "site-repl-";
@@ -2298,6 +2310,21 @@ mod tests {
             vec![target_b.to_string()],
             "the child rule must win for target A while the overlapping child target B remains eligible"
         );
+    }
+
+    #[test]
+    fn a_derived_deployment_id_is_told_from_a_real_one() {
+        let derived = ["4be1d774-9c8c-5c75-8197-874f92f7660c", "0f3c9a5be1d27486"];
+        assert!(derived.into_iter().all(is_derived_deployment_id));
+        let real = [
+            "9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b",
+            "",
+            "site-b",
+            "0F3C9A5BE1D27486",
+            "0f3c9a5be1d2748",
+            "0f3c9a5be1d27486f",
+        ];
+        assert!(!real.into_iter().any(is_derived_deployment_id));
     }
 
     #[test]

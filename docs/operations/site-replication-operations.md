@@ -35,6 +35,22 @@ To read the current revision, send a signed `GET /rustfs/admin/v5/siteReplicatio
 
 For a management address change, register the replacement on each participating site with the same data origin and current revision. Verify both directions and confirm the original S3 origins in the topology. Only administration and guarded replica repair use the registered management transport.
 
+## Replace a derived deployment ID
+
+A site that an early version joined can list a peer under an ID derived from its endpoint, because the peer had not reported its own. `rc admin replicate info` shows such an ID as a UUID of version 5, whose third group starts with `5`, or as 16 hexadecimal digits if it was made before 1.0.0-rc.4. Objects replicate to the peer, but the site sends it no administration requests. They need a registration under the real ID.
+
+Repair every site that lists a peer this way:
+
+1. Read the real ID from the peer itself. It is the deployment ID that the peer reports for its own site.
+2. On the site to repair, send a site replication edit with the real deployment ID, the current site name and the unchanged S3 endpoint, including its scheme. Do this before you register the management endpoint of the peer, because a registration contradicts the derived ID.
+3. Register the management endpoint of the peer on that site.
+
+The edit replaces the ID and moves the queued deliveries, recorded IAM deletions and pending operations of the peer to it. It then notifies all other sites. Without a registration the peer itself cannot be reached yet, so the edit returns an error. The change is saved and the peer's notification stays in `retryStats` until the registration exists. A site that took part in a durable decommission refuses an ID that it does not list, so its notification fails until you repair that site itself. A site that lists the sender under a derived ID accepts the notification without applying it, so check the peer list of every site afterwards. An add that lists every member also replaces derived IDs.
+
+The next reconciliation pass, at most 600 seconds later, points the replication rules to a target under the real ID and keeps the former target without a rule. Deletions of object versions that already wait for the former target are still delivered through it. Before you change the endpoint of the peer, wait for that pass and for these deletions: one that was recorded for the old endpoint stays pending at the new one, as it does for every site target. Removing the peer removes both targets.
+
+Upgrade all nodes of a site before you replace an ID. An older node does not move the records, and it gives up the version deletions that wait for the former target.
+
 ## Routine checks
 
 Initial site-replication peer joins require the owner/root identity on each target site. After a site is joined, steady-state peer joins (such as service-account rotation) accept only the configured `site-replicator-0` service account; delegated accounts holding only `admin:SiteReplicationAdd` cannot provision or reset site-replicator credentials.

@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use rustfs_madmin::{PeerInfo, SyncStatus};
+pub use rustfs_replication::is_derived_deployment_id;
 use rustfs_s3_types::{S3Result, s3_error};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 use uuid::Uuid;
 
@@ -96,6 +97,26 @@ pub fn deployment_id_for_endpoint(endpoint: &str) -> String {
 
 pub fn same_identity_endpoint(left: &str, right: &str) -> bool {
     site_identity_key(left) == site_identity_key(right)
+}
+
+/// Keep the real deployment IDs in `known` when `incoming`, the snapshot of a
+/// site that never learned them, still lists the same addresses under derived
+/// ones. An ID that the snapshot lists itself is not assigned a second time:
+/// that deployment moved, and its former address can belong to another one. The
+/// entries keep their old keys: index them by ID afterwards.
+pub fn keep_known_deployment_ids(known: &BTreeMap<String, PeerInfo>, incoming: &mut BTreeMap<String, PeerInfo>) {
+    let listed: BTreeSet<String> = incoming.values().map(|peer| peer.deployment_id.clone()).collect();
+    for peer in incoming.values_mut() {
+        if (peer.deployment_id.is_empty() || is_derived_deployment_id(&peer.deployment_id))
+            && let Some(real) = known.values().find(|known| {
+                !is_derived_deployment_id(&known.deployment_id)
+                    && !listed.contains(&known.deployment_id)
+                    && same_identity_endpoint(&known.endpoint, &peer.endpoint)
+            })
+        {
+            peer.deployment_id.clone_from(&real.deployment_id);
+        }
+    }
 }
 
 pub fn mark_unknown_peer_sync_enabled(peers: &mut BTreeMap<String, PeerInfo>) {

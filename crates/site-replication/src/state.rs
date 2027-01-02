@@ -688,8 +688,10 @@ fn update_site_replication_state_when_changed_erased(
                 update
             }
         };
+        let listed = state.peers.clone();
         match update(&mut state)? {
             StateCommit::Changed(result) => {
+                carry_over_replaced_ids(&mut state, &listed);
                 persist_state_with_origins(tx.as_ref(), state, origins).await?;
                 Ok(result)
             }
@@ -697,6 +699,112 @@ fn update_site_replication_state_when_changed_erased(
         }
     })
     .boxed()
+}
+
+/// Early versions listed a peer that had not reported its deployment ID under
+/// one derived from its endpoint. An edit, an add or a join replaces it by the
+/// real ID. Carry the records of the peer over in the same commit: nothing else
+/// delivers or settles what stays under an ID that is no longer listed.
+///
+/// `listed` are the peers before the update. Only the address connects the two
+/// IDs, so nothing is carried over when it changes as well, or when the real ID
+/// was already in use at another address.
+fn carry_over_replaced_ids(state: &mut SiteReplicationState, listed: &BTreeMap<String, PeerInfo>) {
+    for (id, before) in listed {
+        if !is_derived_deployment_id(id) || state.peers.contains_key(id) {
+            continue;
+        }
+        let same_address = |peer: &PeerInfo| same_identity_endpoint(&peer.endpoint, &before.endpoint);
+        let replacement = state.peers.values().find(|peer| {
+            same_address(peer)
+                && !is_derived_deployment_id(&peer.deployment_id)
+                && listed.get(&peer.deployment_id).is_none_or(same_address)
+        });
+        if let Some(peer) = replacement.cloned() {
+            carry_over_peer_records(state, id, &peer);
+        }
+    }
+}
+
+/// Move everything that is kept under the ID `from` to the current ID of `peer`.
+fn carry_over_peer_records(state: &mut SiteReplicationState, from: &str, peer: &PeerInfo) {
+    let to = &peer.deployment_id;
+    let rename_peer = |peers: &mut BTreeMap<String, PeerInfo>| {
+        if let Some(mut renamed) = peers.remove(from) {
+            renamed.deployment_id.clone_from(to);
+            peers.entry(to.clone()).or_insert(renamed);
+        }
+    };
+    let rename_ack = |acked: &mut BTreeSet<String>| {
+        if acked.remove(from) {
+            acked.insert(to.clone());
+        }
+    };
+    let pending_refresh = pending_endpoint_refresh(state);
+    // Listing every field makes a new one that is kept by peer ID show up here.
+    let SiteReplicationState {
+        name: _,
+        service_account_access_key: _,
+        service_account_secret_key: _,
+        service_account_parent: _,
+        peers: _,
+        updated_at: _,
+        resync_status,
+        pending_rotation,
+        rotation_receipts: _,
+        ordinary_removals: _,
+        additions: _,
+        pending_remove,
+        // A durable removal is bound to its plan by a digest. No identity is
+        // replaced while one is pending.
+        pending_remove_v2: _,
+        remove_v2_receipts: _,
+        removal_v2_fence: _,
+        pending_endpoint_refresh,
+        retry_queue,
+        iam_deletion_replays,
+        pending_iam_removal: _,
+        sync_state_initialized: _,
+        edit_generation: _,
+        applied_edit_generations,
+        iam_deletion_marks: _,
+        retry_queue_normalized: _,
+    } = state;
+    for event in retry_queue.iter_mut().filter(|event| event.peer_deployment_id == from) {
+        event.peer_deployment_id.clone_from(to);
+        event.peer_endpoint.clone_from(&peer.endpoint);
+    }
+    crate::retry::normalize_collapsed_retry_queue_paths(retry_queue);
+    for record in iam_deletion_replays
+        .iter_mut()
+        .filter(|record| record.peer_deployment_id == from)
+    {
+        record.peer_deployment_id.clone_from(to);
+        record.peer_endpoint.clone_from(&peer.endpoint);
+    }
+    if let Some(applied) = applied_edit_generations.remove(from) {
+        let mark = applied_edit_generations.entry(to.clone()).or_default();
+        *mark = (*mark).max(applied);
+    }
+    if let Some(status) = resync_status.remove(from) {
+        resync_status.entry(to.clone()).or_insert(status);
+    }
+    if let Some(pending) = pending_rotation {
+        rename_peer(&mut pending.peers);
+        rename_ack(&mut pending.acked_deployment_ids);
+    }
+    if let Some(pending) = pending_remove {
+        rename_peer(&mut pending.original_peers);
+        rename_ack(&mut pending.acked_deployment_ids);
+    }
+    if let Some(mut pending) = pending_refresh {
+        if pending.peer.deployment_id == from {
+            pending.peer.deployment_id.clone_from(to);
+        }
+        rename_peer(&mut pending.remote_peers);
+        rename_ack(&mut pending.acked_deployment_ids);
+        *pending_endpoint_refresh = Some(pending);
+    }
 }
 
 /// The site-replication state RMW transaction: load, mutate, persist — all
@@ -737,8 +845,10 @@ where
     Box::pin(async move {
         with_site_replication_state_lock(host, move |tx| async move {
             let (state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+            let listed = state.peers.clone();
             let (result, changed) = transaction(state).await?;
-            if let Some(state) = changed {
+            if let Some(mut state) = changed {
+                carry_over_replaced_ids(&mut state, &listed);
                 persist_state_with_origins(tx.as_ref(), state, origins).await?;
             }
             Ok(result)

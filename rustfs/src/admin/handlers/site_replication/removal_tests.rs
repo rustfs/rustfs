@@ -440,3 +440,87 @@ async fn decommission_durable_cleanup_preserves_disk_shared_target_and_cancels_o
         replication::ResyncStatusType::ResyncPending
     );
 }
+
+// The rules and targets of a bucket are wired once per reconciliation pass. A
+// peer that got its real deployment ID can be removed before the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn cleanup_takes_along_what_a_replaced_derived_id_left_behind() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use std::sync::Arc;
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_cleanup_derived")
+        .disk_count(1)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    let bucket = "cleanup-derived-id";
+    env.make_bucket(bucket, true).await;
+    let (removed, staying) = ("0f3c9a5be1d27486", "4be1d774-9c8c-5c75-8197-874f92f7660c");
+    let arn = |id: &str| format!("arn:minio:replication::{id}:{bucket}");
+    let site = |id: &str, name: &str| PeerInfo {
+        deployment_id: id.to_string(),
+        name: name.to_string(),
+        endpoint: format!("https://{name}.example.com:9000"),
+        ..Default::default()
+    };
+    let local = current_local_runtime_peer(&SiteReplicationState::default());
+    let listed = [
+        site("9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b", "removed"),
+        site("a19d8262-7a0d-48df-858d-5606221fb8a3", "staying"),
+    ];
+    save_site_replication_state(&SiteReplicationState {
+        name: local.name.clone(),
+        peers: [&local, &listed[0], &listed[1]]
+            .map(|peer| (peer.deployment_id.clone(), peer.clone()))
+            .into(),
+        ..Default::default()
+    })
+    .await
+    .expect("repaired topology");
+    let targets = BucketTargets {
+        targets: [(removed, "removed"), (staying, "staying")]
+            .map(|(id, name)| BucketTarget {
+                arn: arn(id),
+                deployment_id: id.to_string(),
+                target_bucket: bucket.to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                endpoint: format!("{name}.example.com:9000"),
+                secure: true,
+                ..Default::default()
+            })
+            .into(),
+    };
+    metadata_sys::update(bucket, BUCKET_TARGETS_FILE, serde_json::to_vec(&targets).expect("encode targets"))
+        .await
+        .expect("seed targets");
+    let config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: [removed, staying]
+            .into_iter()
+            .zip(1..)
+            .map(|(id, priority)| build_site_replication_rule(&arn(id), priority, &format!("site-repl-{id}")))
+            .collect(),
+    };
+    metadata_sys::update(bucket, BUCKET_REPLICATION_CONFIG, serialize(&config).expect("encode rules"))
+        .await
+        .expect("seed rules");
+
+    cleanup_removed_site_replication_bucket(bucket, &HashSet::from([listed[0].deployment_id.clone()]))
+        .await
+        .expect("cleanup");
+
+    let disk = metadata_sys::get_config_from_disk(bucket).await.expect("read metadata");
+    let arns = |targets: BucketTargets| targets.targets.into_iter().map(|target| target.arn).collect::<Vec<_>>();
+    assert_eq!(arns(disk.bucket_target_config.expect("targets")), [arn(staying)]);
+    let rules = disk.replication_config.expect("rules").rules;
+    assert_eq!(
+        rules.iter().map(|rule| rule.destination.bucket.clone()).collect::<Vec<_>>(),
+        [arn(staying)]
+    );
+}

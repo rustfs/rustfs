@@ -76,7 +76,7 @@ use rustfs_madmin::{
 };
 use rustfs_policy::policy::Policy;
 use rustfs_replication::{
-    OperatorRuleContract, assign_site_replication_rule_priorities, is_site_replication_role,
+    OperatorRuleContract, assign_site_replication_rule_priorities, is_derived_deployment_id, is_site_replication_role,
     replication_target_arn_deployment_id, site_replication_rule_deployment_id,
 };
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
