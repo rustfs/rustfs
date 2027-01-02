@@ -89,9 +89,7 @@ impl CatalogRetirementEvidenceReader {
                 .as_ref()
                 != Some(expected)
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "Catalog observation authority changed or disappeared".into(),
-            ));
+            return Err(error::conflict("Catalog observation authority changed or disappeared"));
         }
         if let Some(authority) = &authority {
             let (inventory, closure) = self
@@ -178,15 +176,11 @@ impl CatalogRetirementEvidenceReader {
                 .as_ref()
                 .map(|a| CatalogMetadataRefRecordV1::from(&a.reference))
         {
-            return Err(TableCatalogStoreError::Conflict(
-                "Catalog observation authority changed during pagination".into(),
-            ));
+            return Err(error::conflict("Catalog observation authority changed during pagination"));
         }
         let native = self.native_bucket().await;
         if cursor.native.as_ref().is_some_and(|previous| *previous != native) {
-            return Err(TableCatalogStoreError::Conflict(
-                "native bucket identity changed across observation pages".into(),
-            ));
+            return Err(error::conflict("native bucket identity changed across observation pages"));
         }
         cursor.native = Some(native.clone());
         let status = native["status"]
@@ -242,9 +236,7 @@ impl CatalogRetirementEvidenceReader {
             }
         }
         if self.native_bucket().await != native {
-            return Err(TableCatalogStoreError::Conflict(
-                "native bucket identity changed during observation".into(),
-            ));
+            return Err(error::conflict("native bucket identity changed during observation"));
         }
         let done = matches!(cursor.step, Step::Done) && cursor.pending.is_none();
         Ok((output, (!done).then_some(cursor)))
@@ -264,7 +256,7 @@ impl CatalogRetirementEvidenceReader {
             .ok_or_else(|| TableCatalogStoreError::NotFound("Catalog observation exact record".into()))?;
         let actual = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(reference.object_key.clone())?, &object)?;
         if CatalogMetadataRefRecordV1::from(&actual) != *reference {
-            return Err(TableCatalogStoreError::Conflict("Catalog observation exact record changed".into()));
+            return Err(error::conflict("Catalog observation exact record changed"));
         }
         Ok((record, record_value(reference.clone(), &object)?))
     }
@@ -305,9 +297,7 @@ impl CatalogRetirementEvidenceReader {
                                 .backend
                                 .read_object_limited(self.bucket.storage_bucket_id.as_str(), &key, MAX_DATA_OBJECT_BYTES)
                                 .await?
-                                .ok_or_else(|| {
-                                    TableCatalogStoreError::Conflict("native data object disappeared after listing".into())
-                                })?;
+                                .ok_or_else(|| error::conflict("native data object disappeared after listing"))?;
                             let value = json!({"object_key":key,"exists":true,"body_revision":object.body_revision,"etag":object.etag,
                                 "content_length":object.data.len(),"content_sha256":CatalogContentSha256::digest(&object.data).to_hex(),"mod_time":object.mod_time.map(|value| json!({"unix_seconds":value.unix_timestamp(),"nanosecond":value.nanosecond()}))});
                             cursor.step = Step::Data(Some(key));

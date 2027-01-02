@@ -67,9 +67,7 @@ fn validate_observed_stage_resource(log: &CommitLogEntry, resource: &CatalogReso
         .as_ref()
         .ok_or_else(|| maintenance_error("observed stage lacks Vector identity"))?;
     if Some(&binding.bucket.to_handle()?) != resource.vector_bucket() || binding.table_id != resource.table_id().as_str() {
-        return Err(TableCatalogStoreError::Conflict(
-            "observed stage has a different complete resource identity".into(),
-        ));
+        return Err(error::conflict("observed stage has a different complete resource identity"));
     }
     Ok(())
 }
@@ -90,13 +88,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .paths
                         .vector_maintenance_job_path(guard.resource_identity(), observed.job.job_id)?
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "observed job belongs to another protected resource".into(),
-                ));
+                return Err(error::conflict("observed job belongs to another protected resource"));
             }
             let object = self.maintenance_read_ref(&observed.observed_object).await?;
             if decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&object.data)? != observed.job {
-                return Err(TableCatalogStoreError::Conflict("observed job bytes changed".into()));
+                return Err(error::conflict("observed job bytes changed"));
             }
             guard.check_held()
         })
@@ -197,7 +193,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 || result.attempt != observed.job.attempt
                 || result.text_retry_generation != observed.job.text_retry_generation
             {
-                return Err(TableCatalogStoreError::Conflict("observed Result belongs to another execution".into()));
+                return Err(error::conflict("observed Result belongs to another execution"));
             }
             let exact = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
             self.validate_test_observed_job(guard, observed).await?;
@@ -484,7 +480,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .await?
                     .is_some()
                 {
-                    return Err(TableCatalogStoreError::Conflict("retirement progress appeared during observation".into()));
+                    return Err(error::conflict("retirement progress appeared during observation"));
                 }
             }
             for reference in checked {

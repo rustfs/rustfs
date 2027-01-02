@@ -126,25 +126,26 @@ where
             let max_size = u64::try_from(OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
                 .map_err(|_| TableCatalogStoreError::Internal("backup preparation size limit is invalid".to_string()))?;
             if before.size > max_size || before.etag.as_deref().is_none_or(str::is_empty) {
-                return Err(TableCatalogStoreError::Conflict(
-                    "existing preparation object cannot be safely compared within the size and ETag limits".to_string(),
+                return Err(error::conflict(
+                    "existing preparation object cannot be safely compared within the size and ETag limits",
                 ));
             }
             let stored = self
                 .backend
                 .read_object_limited(table_bucket, object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
                 .await?
-                .ok_or_else(|| TableCatalogStoreError::Conflict("preparation object disappeared during its read".to_string()))?;
-            let after =
-                self.backend.object_metadata(table_bucket, object).await?.ok_or_else(|| {
-                    TableCatalogStoreError::Conflict("preparation object disappeared after its read".to_string())
-                })?;
+                .ok_or_else(|| error::conflict("preparation object disappeared during its read"))?;
+            let after = self
+                .backend
+                .object_metadata(table_bucket, object)
+                .await?
+                .ok_or_else(|| error::conflict("preparation object disappeared after its read"))?;
             if stored.etag != before.etag
                 || after.etag != before.etag
                 || after.size != before.size
                 || u64::try_from(stored.data.len()).ok() != Some(before.size)
             {
-                return Err(TableCatalogStoreError::Conflict("preparation object changed during its read".to_string()));
+                return Err(error::conflict("preparation object changed during its read"));
             }
             Ok(Some(stored))
         })

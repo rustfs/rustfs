@@ -270,8 +270,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let fence_path = self.paths.backing_migration_fence_path(table_bucket);
             if self.read_table_directory_state(table_bucket).await?.is_none() {
                 if !enabled || !fleet_confirmed {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "directory activation requires both directory-index and fleet-confirmed settings after the compatibility rollout".to_string(),
+                    return Err(error::conflict(
+                        "directory activation requires both directory-index and fleet-confirmed settings after the compatibility rollout",
                     ));
                 }
                 // Drain in-flight legacy writers before publishing the durable
@@ -310,9 +310,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     });
                 }
                 if self.read_table_directory_state(table_bucket).await?.is_none() {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "table bucket has an active backing migration".to_string(),
-                    ));
+                    return Err(error::conflict("table bucket has an active backing migration"));
                 }
             }
 
@@ -324,7 +322,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let mut state = self
                 .read_table_directory_state(table_bucket)
                 .await?
-                .ok_or_else(|| TableCatalogStoreError::Conflict("directory activation was cancelled".to_string()))?;
+                .ok_or_else(|| error::conflict("directory activation was cancelled"))?;
             if state.phase == TableDirectoryPhase::Ready {
                 return self.prune_table_directory_page(state, permit, progress).await;
             }
@@ -413,9 +411,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?
                 .is_some()
             {
-                return Err(TableCatalogStoreError::Conflict(
-                    "cannot cancel a backing migration through directory rollback".to_string(),
-                ));
+                return Err(error::conflict("cannot cancel a backing migration through directory rollback"));
             }
             Ok(TableDirectoryStatus {
                 phase: None,
