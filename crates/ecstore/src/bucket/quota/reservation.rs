@@ -703,7 +703,8 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                     #[cfg(test)]
                     tests::pause_before_allocator_refill(&data.bucket, &data.reservation.object).await;
                     if !candidates.is_empty() {
-                        let guards = probe_sharded_orphans(&store, &data.shard_object, candidates).await?;
+                        let guards =
+                            probe_quota_operations(&store, &data.shard_object, candidates, Duration::from_millis(50)).await?;
                         orphan_probe = Some((guards, cursor));
                         continue;
                     }
@@ -2305,10 +2306,15 @@ impl ReconcileJob {
             // Persist the throttle before work, including bootstrap and failed scans.
             self.save_control(&control_object, &control, &guard, &owner).await?;
             drop(guard);
-            let result = self.scan_and_publish(&owner).await;
-            // The throttle outlives a successful scan on purpose: denied requests
-            // keep scheduling the job, and they must not rescan a full bucket more
-            // than once per interval. A scan refused because the bucket generation
+            // Only the current owner may retry an ambiguous overlap, once.
+            // Both walks share the original durable throttle.
+            let result = match self.scan_and_publish(&owner, true).await {
+                Ok(V1ReconcileOutcome::RetryOverlap) if owner.is_lock_lost() => Err(StorageError::SlowDown),
+                Ok(V1ReconcileOutcome::RetryOverlap) => self.scan_and_publish(&owner, false).await,
+                result => result,
+            };
+            // The throttle prevents repeated denials from scheduling more work.
+            // A scan refused because the bucket generation
             // or its quota no longer matches writes nothing back: the retirement
             // cleanup may already have removed this object.
             if !matches!(result, Err(StorageError::PreconditionFailed)) {
@@ -2323,7 +2329,7 @@ impl ReconcileJob {
                 let (published_v1_usage, deferred_for_previous_revision) = match &result {
                     Ok(V1ReconcileOutcome::Published(usage)) => (Some(*usage), false),
                     Ok(V1ReconcileOutcome::DeferredForPreviousRevision) => (None, true),
-                    Ok(V1ReconcileOutcome::NotPublished) | Err(_) => (None, false),
+                    Ok(V1ReconcileOutcome::NotPublished | V1ReconcileOutcome::RetryOverlap) | Err(_) => (None, false),
                 };
                 control.published_v1_usage = published_v1_usage;
                 control.early_v1_walk = control.published_v1_usage.is_some() && self.early_v1_walk();
@@ -2502,7 +2508,7 @@ impl ReconcileJob {
         // A commit-started orphan stays charged until the walk below proves a refund.
         for (index, object, candidates, cursor) in visit(None, None).await? {
             let full_batch = candidates.len() == MAX_ORPHAN_PROBES_PER_WRITE;
-            let guards = probe_sharded_orphans(&self.store, &object, candidates).await?;
+            let guards = probe_quota_operations(&self.store, &object, candidates, Duration::from_millis(50)).await?;
             if !guards.is_empty() || full_batch {
                 visit(None, Some(Probe { index, guards, cursor })).await?;
             }
@@ -2520,7 +2526,11 @@ impl ReconcileJob {
         Ok(())
     }
 
-    fn scan_and_publish<'a>(&'a self, owner: &'a NamespaceLockGuard) -> BoxFuture<'a, Result<V1ReconcileOutcome>> {
+    fn scan_and_publish<'a>(
+        &'a self,
+        owner: &'a NamespaceLockGuard,
+        retry_overlap: bool,
+    ) -> BoxFuture<'a, Result<V1ReconcileOutcome>> {
         Box::pin(async move {
             if let Some(plan) = &self.sharded {
                 return self
@@ -2586,7 +2596,10 @@ impl ReconcileJob {
             tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforePublish).await?;
             let configuration = self.configuration_snapshot().await?;
             let guard = lock_v1_recount(&self.store, &ledger_object).await?;
-            let mut published = match (load_ledger_locked(Arc::clone(&self.store), &ledger_object).await, seed) {
+            let loaded = load_ledger_locked(Arc::clone(&self.store), &ledger_object).await;
+            #[cfg(test)]
+            tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::LedgerLoaded).await?;
+            let mut published = match (loaded, seed) {
                 (
                     Ok(mut ledger),
                     ScanSeed::Overlapping {
@@ -2604,13 +2617,33 @@ impl ReconcileJob {
                         .accounted_usage
                         .checked_sub(base)
                         .ok_or(StorageError::PartMissingOrCorrupt)?;
-                    // An overlapping walk may have observed growth that is already
-                    // charged in this same fenced ledger. Keep that charge intact
-                    // when the walk finds no refund, while never ignoring usage in
-                    // excess of the existing balance.
-                    if usage < base || usage > ledger.accounted_usage {
-                        ledger.accounted_usage = usage.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
+                    // Settlement alone cannot tell whether a rename preceded the
+                    // walk. A pending charge could even abort. If the increase
+                    // could already be in the walk, take a fresh seed and rescan.
+                    // A second overlap keeps the conservative charge.
+                    if retry_overlap && usage > base && usage <= ledger.accounted_usage {
+                        let writers: Vec<_> = ledger
+                            .reservations
+                            .iter()
+                            .filter(|(_, reservation)| reservation.commit_started && reservation.growth() > 0)
+                            .map(|(id, _)| *id)
+                            .take(ORPHAN_PROBE_CONCURRENCY)
+                            .collect();
+                        if !writers.is_empty() || ledger.settled_usage()? > base {
+                            // Writers hold their operation lock before taking the
+                            // ledger. Let one bounded batch settle outside both locks.
+                            drop(guard);
+                            drop(configuration);
+                            if !writers.is_empty() {
+                                drop(
+                                    probe_quota_operations(&self.store, &ledger_object, writers, get_lock_acquire_timeout())
+                                        .await?,
+                                );
+                            }
+                            return Ok(V1ReconcileOutcome::RetryOverlap);
+                        }
                     }
+                    ledger.accounted_usage = usage.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
                     ledger.scan_seed = None;
                     // A write after the seed may have shrunk a key the walk already read.
                     if ledger.writer_revision == writer_revision {
@@ -2646,6 +2679,8 @@ impl ReconcileJob {
 /// Result of a single reconciliation scan attempt.
 #[derive(Clone, Copy)]
 enum V1ReconcileOutcome {
+    /// A write could be included in both the walk and the charge since its seed.
+    RetryOverlap,
     /// Published a V1 ledger with this accounted usage.
     Published(u64),
     /// No V1 ledger was published (sharded recount, active multi-pool reservations, or CAS loss).
@@ -3881,19 +3916,20 @@ fn refill_sharded_credit<'a>(
     })
 }
 
-fn probe_sharded_orphans<'a>(
+fn probe_quota_operations<'a>(
     store: &'a ECStore,
-    shard_object: &'a str,
+    ledger_object: &'a str,
     candidates: Vec<Uuid>,
+    timeout: Duration,
 ) -> BoxFuture<'a, Result<Vec<(Uuid, NamespaceLockGuard)>>> {
     Box::pin(async move {
         let probe_results = stream::iter(candidates)
             .map(|operation_id| async move {
-                let lock_object = operation_lock_object(shard_object, operation_id);
+                let lock_object = operation_lock_object(ledger_object, operation_id);
                 let operation_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &lock_object).await?;
                 Ok::<_, StorageError>(
                     operation_lock
-                        .get_write_lock_quiet(Duration::from_millis(50))
+                        .get_write_lock_quiet(timeout)
                         .await
                         .ok()
                         .map(|guard| (operation_id, guard)),
@@ -3902,13 +3938,13 @@ fn probe_sharded_orphans<'a>(
             .buffer_unordered(ORPHAN_PROBE_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
-        let mut orphan_guards = Vec::new();
+        let mut guards = Vec::new();
         for result in probe_results {
             if let Some(guard) = result? {
-                orphan_guards.push(guard);
+                guards.push(guard);
             }
         }
-        Ok(orphan_guards)
+        Ok(guards)
     })
 }
 
@@ -4264,6 +4300,7 @@ mod tests {
         BeforeScan,
         DuringScan,
         BeforePublish,
+        LedgerLoaded,
     }
 
     struct ReconcilePause {
@@ -5828,6 +5865,133 @@ mod tests {
             put_test_object(&job, "over", 6, &opts).await,
             Err(StorageError::QuotaExceeded { .. })
         ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_recount_charges_a_visible_unsettled_overwrite_once() {
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+
+        let (_directories, job) = reconciliation_fixture_with_usage(6200, 0, 0).await;
+        job.run().await.expect("bootstrap");
+        let versioned = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let suspended = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        put_test_object(&job, "key", 4096, &versioned).await.expect("UUID version");
+        put_test_object(&job, "key", 1024, &suspended).await.expect("null version");
+        wait_for_v1_settlement(&job).await;
+
+        // The 90% scan sees the replacement before the writer can settle
+        // its reservation. Release the writer while the scanner owns the ledger.
+        let scan = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforeScan);
+        let put = PutObjectCommitBarrier::install(&job.bucket, "key", PutObjectCommitPause::AfterRenameHandoff);
+        let overwrite = tokio::spawn({
+            let job = job.clone();
+            async move { put_test_object(&job, "key", 2048, &suspended).await }
+        });
+        put.wait_until_paused().await;
+        scan.reached().await;
+        let loaded = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::LedgerLoaded);
+        drop(scan);
+        loaded.reached().await;
+        put.release();
+        drop(loaded);
+        overwrite.await.expect("join").expect("replace null version");
+        wait_for_v1_settlement(&job).await;
+        drain_reconciliation_scheduler(&job).await;
+
+        let charged = read_test_ledger_synchronized(&job).await.accounted_usage;
+        assert_eq!(charged, 6144, "the walk counted the replacement growth twice");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "fits", 56, &opts).await.expect("remaining capacity");
+        assert!(matches!(
+            put_test_object(&job, "over", 1, &opts).await,
+            Err(StorageError::QuotaExceeded {
+                current: 6200,
+                limit: 6200
+            })
+        ));
+    }
+
+    async fn undercounted_v1_ledger() -> (Vec<tempfile::TempDir>, ReconcileJob) {
+        let (directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        expire_reconciliation_backoff(&job).await;
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_seed", get_lock_acquire_timeout())
+            .await
+            .expect("ledger lock");
+        let mut ledger = read_test_ledger(&job).await;
+        assert_eq!(ledger.accounted_usage, 10);
+        // A stale ledger missed five bytes that the scan will observe.
+        ledger.accounted_usage = 5;
+        save_ledger_locked(Arc::clone(&job.store), &object, &mut ledger, &guard)
+            .await
+            .expect("persist stale ledger");
+        drop(guard);
+        (directories, job)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_recount_charges_a_put_that_publishes_after_the_walk() {
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+
+        let (_directories, job) = undercounted_v1_ledger().await;
+        let scan = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforeScan);
+        let put = PutObjectCommitBarrier::install(&job.bucket, "new", PutObjectCommitPause::BeforeQuotaRename);
+        let writer = tokio::spawn({
+            let job = job.clone();
+            async move { put_test_object(&job, "new", 85, &ObjectOptions::default()).await }
+        });
+        put.wait_until_paused().await;
+        scan.reached().await;
+        let loaded = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::LedgerLoaded);
+        drop(scan);
+        loaded.reached().await;
+        put.release();
+        drop(loaded);
+        writer.await.expect("join").expect("publish new object");
+        wait_for_v1_settlement(&job).await;
+        drain_reconciliation_scheduler(&job).await;
+
+        let ledger = read_test_ledger_synchronized(&job).await;
+        assert_eq!(ledger.accounted_usage, 95, "the first walk could not see the new object");
+        assert!(matches!(
+            quota_reservation(&job, 0, 10).await,
+            Err(StorageError::QuotaExceeded { current: 95, limit: 100 })
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_quota_recount_keeps_live_usage_when_a_reservation_aborts() {
+        let (_directories, job) = undercounted_v1_ledger().await;
+        let scan = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforeScan);
+        let pending = quota_reservation(&job, 0, 85).await.expect("cross 90%");
+        scan.reached().await;
+        scan.0.release.notify_one();
+        drain_reconciliation_scheduler(&job).await;
+        drop(scan);
+        pending.abort().await;
+
+        let ledger = read_test_ledger_synchronized(&job).await;
+        assert!(ledger.reservations.is_empty());
+        assert_eq!(ledger.accounted_usage, 10, "aborting the reservation must not erase observed usage");
+        assert!(matches!(
+            quota_reservation(&job, 0, 95).await,
+            Err(StorageError::QuotaExceeded { current: 10, limit: 100 })
+        ));
+        quota_reservation(&job, 0, 90)
+            .await
+            .expect("the remaining bytes fit")
+            .abort()
+            .await;
     }
 
     #[tokio::test]
