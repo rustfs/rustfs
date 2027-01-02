@@ -2923,6 +2923,61 @@ mod tests {
         assert!(matches!(cold.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
     }
 
+    /// The replication account names the administrator who set up the replication as its parent, and stays when that user
+    /// is deleted.
+    #[test]
+    #[serial]
+    fn the_site_replication_account_does_not_keep_the_name_of_its_parent_in_use() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UserChange::Delete},
+        };
+
+        rustfs_test_utils::run_cascade_test(async || {
+            let (_temp, store) = initialized_user_store().await;
+            let cache = IamCache::new(store.clone()).await.unwrap();
+            let iam = IamSys::new(cache.clone());
+            let parent = "replication-admin";
+            let create = || async {
+                let creation = iam.prepare_user_creation(parent, "test-fixture".into()).await.unwrap();
+                creation.commit().await.unwrap();
+            };
+            create().await;
+            let replicator = NewServiceAccountOpts {
+                access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_owned(),
+                secret_key: "test-fixture-replication".to_owned(),
+                allow_site_replicator_account: true,
+                ..Default::default()
+            };
+            iam.new_service_account(parent, None, replicator).await.unwrap();
+            let ordinary = iam.new_service_account(parent, None, NewServiceAccountOpts::default()).await;
+            let ordinary = ordinary.unwrap().0.access_key;
+            let peer = IamCache::new(store.clone()).await.unwrap();
+
+            iam.delete_user(parent, false).await.unwrap();
+            peer.user_notification_handler(parent, UserType::Reg).await.unwrap();
+            for node in [&cache, &peer] {
+                let users = node.cache.snapshot().users.clone();
+                assert!(users.contains_key(SITE_REPLICATOR_SERVICE_ACCOUNT));
+                assert!(!users.contains_key(&ordinary));
+            }
+            assert!(store.service_account_revision(&ordinary).await.unwrap().is_none());
+            create().await;
+            let deletion = iam.prepare_user_change(parent, Delete, |_| true).await.unwrap();
+            deletion.commit().await.unwrap();
+            create().await;
+            assert!(iam.get_user(SITE_REPLICATOR_SERVICE_ACCOUNT).await.is_some());
+            let stored = store.service_account_revision(SITE_REPLICATOR_SERVICE_ACCOUNT).await.unwrap();
+            assert!(stored.is_some());
+
+            iam.new_service_account(parent, None, NewServiceAccountOpts::default())
+                .await
+                .unwrap();
+            assert!(matches!(iam.prepare_user_change(parent, Delete, |_| true).await, Err(Error::UserInUse)));
+        });
+    }
+
     #[tokio::test]
     #[serial]
     async fn user_deletion_serializes_legacy_group_add_and_rejects_recreated_identity() {

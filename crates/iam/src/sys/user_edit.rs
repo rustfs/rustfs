@@ -77,7 +77,10 @@ impl IamSys<ObjectStore> {
                 .is_some_and(|mapping| !mapping.policies.is_empty())
             || state.users.values().chain(state.sts_accounts.values()).any(|child| {
                 let cred = &child.credentials;
-                cred.parent_user == name && (cred.is_service_account() || !cred.is_expired())
+                // The replication account belongs to the site and outlives the administrator it names.
+                cred.parent_user == name
+                    && cred.access_key != SITE_REPLICATOR_SERVICE_ACCOUNT
+                    && (cred.is_service_account() || !cred.is_expired())
             })
         {
             return Err(Error::UserInUse);
