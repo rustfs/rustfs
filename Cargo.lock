@@ -11872,7 +11872,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "jiff 1.1.1",
  "metrics 0.25.1",
- "percent-encoding",
  "quick-xml 0.43.0",
  "rayon",
  "rustc-hash",

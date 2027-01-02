@@ -680,6 +680,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encoded_event_key_matches_form_encoded_rule_targets() {
+        use crate::event::{EventArgs, NotifyObjectInfo};
+
+        let cases = [
+            ("hello world.txt", "hello+world.txt", &[("hello *", true), ("* world.txt", true)][..]),
+            (
+                "Quarter 2/file 1.csv",
+                "Quarter+2%2Ffile+1.csv",
+                &[("Quarter 2/*.csv", true), ("* 1.csv", true)][..],
+            ),
+            (
+                "Quarter+2/file 1.csv",
+                "Quarter%2B2%2Ffile+1.csv",
+                &[
+                    ("Quarter+2/*.csv", true),
+                    ("* 1.csv", true),
+                    ("Quarter 2/*.csv", false),
+                    // Raw-key matching also accepts the encoded space in this suffix.
+                    ("*+1.csv", true),
+                    ("Quarter+2/*+1.csv", false),
+                ][..],
+            ),
+            (
+                "Quarter%202/file%201.csv",
+                "Quarter%25202%2Ffile%25201.csv",
+                &[("Quarter%20*", true), ("Quarter 2/*", false)][..],
+            ),
+            (
+                "my folder/report final.csv",
+                "my+folder%2Freport+final.csv",
+                &[("my folder/* final.csv", true)][..],
+            ),
+        ];
+
+        let rule_engine = NotifyRuleEngine::new();
+        for (object_name, encoded_key, patterns) in cases {
+            let event = Event::new(EventArgs {
+                bucket_incarnation_id: None,
+                bucket_removed_targets: None,
+                event_name: EventName::ObjectCreatedPut,
+                bucket_name: "test-bucket".to_string(),
+                object: NotifyObjectInfo {
+                    name: object_name.to_string(),
+                    ..Default::default()
+                },
+                req_params: Default::default(),
+                resp_elements: Default::default(),
+                version_id: String::new(),
+                host: String::new(),
+                port: 0,
+                user_agent: String::new(),
+                multipart_upload_event_data: None,
+            });
+            assert_eq!(event.s3.object.key, encoded_key);
+
+            let mut rules_map = RulesMap::new();
+            for &(pattern, _) in patterns {
+                let target_id = TargetID::new(pattern.to_string(), "webhook".to_string());
+                rules_map.add_rule_config(&[event.event_name], pattern.to_string(), target_id);
+            }
+            rule_engine.set_bucket_rules(&event.s3.bucket.name, rules_map).await;
+
+            let targets = rule_engine
+                .match_bucket_targets(&event.s3.bucket.name, event.bucket_incarnation_id, event.event_name, &event.s3.object.key)
+                .await;
+
+            for &(pattern, expected) in patterns {
+                let target_id = TargetID::new(pattern.to_string(), "webhook".to_string());
+                assert_eq!(targets.contains(&target_id), expected, "object {object_name:?}, pattern {pattern:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_event_key_with_invalid_utf8_matches_only_raw_targets() {
+        let raw_target = TargetID::new("raw".to_string(), "webhook".to_string());
+        let decoded_target = TargetID::new("decoded".to_string(), "webhook".to_string());
+        let mut rules_map = RulesMap::new();
+        rules_map.add_rule_config(&[EventName::ObjectCreatedPut], "hello+%FF.txt".to_string(), raw_target.clone());
+        rules_map.add_rule_config(&[EventName::ObjectCreatedPut], "hello *".to_string(), decoded_target.clone());
+
+        let rule_engine = NotifyRuleEngine::new();
+        rule_engine.set_bucket_rules("test-bucket", rules_map).await;
+
+        let targets = rule_engine
+            .match_targets("test-bucket", EventName::ObjectCreatedPut, "hello+%FF.txt")
+            .await;
+
+        assert_eq!(targets.len(), 1);
+        assert!(targets.contains(&raw_target));
+        assert!(!targets.contains(&decoded_target));
+    }
+
+    #[tokio::test]
     async fn encoded_event_key_does_not_bypass_suffix_filter() {
         let target_id = TargetID::new("primary".to_string(), "webhook".to_string());
         let mut rules_map = RulesMap::new();
