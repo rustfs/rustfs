@@ -35,19 +35,30 @@ pub fn fuzz_pool_endpoint_scheme_identity(data: &[u8]) {
     let url_sym = url_endpoints_match_modulo_http_scheme(right, left);
     assert_eq!(ulr, url_sym, "url_endpoints_match_modulo_http_scheme must be symmetric");
 
-    // 2. Round-trip involution and scheme equivalence when `clamped` is itself a valid HTTP(S) pool cmd_line.
+    // 2. Canonicalized round-trip involution and scheme equivalence when `clamped` is itself a valid HTTP(S) pool cmd_line.
+    // RFC 3986 §3.1 schemes are ASCII case-insensitive (`httP://` == `http://`), while
+    // `alternate_http_scheme_pool_cmd_line` emits canonical lowercase `http://` / `https://`.
     if pool_cmd_lines_match_modulo_http_scheme(clamped, clamped) {
         let swapped = alternate_http_scheme_pool_cmd_line(clamped)
             .expect("every valid HTTP(S) pool cmd_line must produce an alternate-scheme cmd_line");
-        assert_ne!(swapped, clamped, "alternate scheme cmd_line must flip http <-> https");
-        assert_eq!(
-            alternate_http_scheme_pool_cmd_line(&swapped).as_deref(),
-            Some(clamped),
-            "alternate_http_scheme_pool_cmd_line must be an involution"
+        assert!(
+            !swapped.eq_ignore_ascii_case(clamped),
+            "alternate scheme cmd_line must flip http <-> https"
         );
+        let roundtrip =
+            alternate_http_scheme_pool_cmd_line(&swapped).expect("canonical alternate-scheme cmd_line must flip back cleanly");
         assert!(
             pool_cmd_lines_match_modulo_http_scheme(clamped, &swapped),
             "valid HTTP(S) pool cmd_line must match its scheme-flipped counterpart"
+        );
+        assert!(
+            pool_cmd_lines_match_modulo_http_scheme(clamped, &roundtrip),
+            "canonicalized round-trip cmd_line must preserve pool endpoint identity"
+        );
+        assert_eq!(
+            alternate_http_scheme_pool_cmd_line(&roundtrip).as_deref(),
+            Some(swapped.as_str()),
+            "alternate_http_scheme_pool_cmd_line must be an exact involution on canonical lowercase schemes"
         );
     }
 
