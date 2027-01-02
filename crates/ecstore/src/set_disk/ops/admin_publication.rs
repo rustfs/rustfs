@@ -1014,6 +1014,15 @@ mod tests {
         object::{ObjectIO as _, ObjectOperations as _},
     };
 
+    // Quorum reads may omit a slow disk. Fixture edits need the exact shard on the selected disk.
+    async fn fixture_file_info(disk: &DiskStore, bucket: &str, key: &str) -> FileInfo {
+        let raw = disk.read_xl(bucket, key, false).await.expect("read fixture metadata");
+        let metadata = FileMeta::load(&raw.buf).expect("decode fixture metadata");
+        metadata.versions[0]
+            .into_fileinfo(bucket, key, true)
+            .expect("fixture file info")
+    }
+
     #[test]
     fn admin_publication_requires_a_consistent_original_write_quorum() {
         let attempt = Uuid::new_v4();
@@ -1092,11 +1101,7 @@ mod tests {
             assert!(!dir.path().join(RUSTFS_META_BUCKET).join(release_path(attempt)).exists());
         }
         let disks = set.disk_inventory().await;
-        let (raw, _) = SetDisks::read_all_raw_file_info(&disks, bucket, key, false).await;
-        let metadata = FileMeta::load(&raw[0].as_ref().expect("native metadata").buf).expect("decode native metadata");
-        let candidate = metadata.versions[0]
-            .into_fileinfo(bucket, key, true)
-            .expect("native candidate");
+        let candidate = fixture_file_info(disks[0].as_ref().expect("disk"), bucket, key).await;
         assert!(matches!(set.prepare_admin_repair(&candidate).await, Err(DiskError::DiskOngoingReq)));
         let mut replacement = PutObjReader::from_vec(vec![7; 1024]);
         assert!(
@@ -1319,9 +1324,7 @@ mod tests {
 
         let set = store.pools[0].get_disks_by_key(key);
         let disks = set.disk_inventory().await;
-        let (raw, _) = SetDisks::read_all_raw_file_info(&disks, bucket, key, false).await;
-        let metadata = FileMeta::load(&raw[0].as_ref().expect("metadata").buf).expect("decode");
-        let candidate = metadata.versions[0].into_fileinfo(bucket, key, true).expect("candidate");
+        let candidate = fixture_file_info(disks[0].as_ref().expect("disk"), bucket, key).await;
 
         // Simulate replacing P = 2 drives in EC 2+2 (leaving 2 surviving release tokens < write_quorum = 3).
         for dir in &dirs[..2] {
@@ -1408,13 +1411,9 @@ mod tests {
             .expect("put versioned object");
         let set = store.pools[0].get_disks_by_key(tiered_key);
         let disks = set.disk_inventory().await;
-        let (raw, _) = SetDisks::read_all_raw_file_info(&disks, bucket, tiered_key, false).await;
-        for (slot, disk) in disks.iter().enumerate() {
+        for disk in &disks {
             let disk = disk.as_ref().expect("disk");
-            let metadata = FileMeta::load(&raw[slot].as_ref().expect("raw").buf).expect("decode");
-            let mut fi = metadata.versions[0]
-                .into_fileinfo(bucket, tiered_key, true)
-                .expect("fileinfo");
+            let mut fi = fixture_file_info(disk, bucket, tiered_key).await;
             fi.data_dir = None;
             fi.data = None;
             fi.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
@@ -1441,13 +1440,9 @@ mod tests {
 
         // A BODY marker with data_dir = None must still not be recovered.
         let body_attempt = Uuid::new_v4();
-        let (raw, _) = SetDisks::read_all_raw_file_info(&disks, bucket, tiered_key, false).await;
-        for (slot, disk) in disks.iter().enumerate() {
+        for disk in &disks {
             let disk = disk.as_ref().expect("disk");
-            let metadata = FileMeta::load(&raw[slot].as_ref().expect("raw").buf).expect("decode");
-            let mut fi = metadata.versions[0]
-                .into_fileinfo(bucket, tiered_key, true)
-                .expect("fileinfo");
+            let mut fi = fixture_file_info(disk, bucket, tiered_key).await;
             insert_str(&mut fi.metadata, BODY, body_attempt.to_string());
             disk.write_metadata("", bucket, tiered_key, fi)
                 .await
@@ -1472,14 +1467,10 @@ mod tests {
             .expect("put migrated object");
         let migrated_set = store.pools[0].get_disks_by_key(migrated_key);
         let migrated_disks = migrated_set.disk_inventory().await;
-        let (raw, _) = SetDisks::read_all_raw_file_info(&migrated_disks, bucket, migrated_key, false).await;
         let stale_upload_id = Uuid::new_v4().to_string();
-        for (slot, disk) in migrated_disks.iter().enumerate() {
+        for disk in &migrated_disks {
             let disk = disk.as_ref().expect("disk");
-            let metadata = FileMeta::load(&raw[slot].as_ref().expect("raw").buf).expect("decode");
-            let mut fi = metadata.versions[0]
-                .into_fileinfo(bucket, migrated_key, true)
-                .expect("fileinfo");
+            let mut fi = fixture_file_info(disk, bucket, migrated_key).await;
             insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID, stale_upload_id.clone());
             // Corrupt/mismatched multipart publication metadata would fail validate_completed_multipart_publication
             // if evaluated for a PROTECTION-only recovery.
@@ -1752,13 +1743,9 @@ mod tests {
         // proving new protection edits on old objects are never bypassed by an older GC horizon.
         let post_horizon_protection = Uuid::new_v4();
         let disks = set.disk_inventory().await;
-        let (raw, _) = SetDisks::read_all_raw_file_info(&disks, bucket, settled_key, false).await;
-        for (slot, disk) in disks.iter().enumerate() {
+        for disk in &disks {
             let disk = disk.as_ref().expect("disk");
-            let metadata = FileMeta::load(&raw[slot].as_ref().expect("raw").buf).expect("decode");
-            let mut fi = metadata.versions[0]
-                .into_fileinfo(bucket, settled_key, true)
-                .expect("fileinfo");
+            let mut fi = fixture_file_info(disk, bucket, settled_key).await;
             insert_str(&mut fi.metadata, PROTECTION, post_horizon_protection.to_string());
             insert_str(
                 &mut fi.metadata,
