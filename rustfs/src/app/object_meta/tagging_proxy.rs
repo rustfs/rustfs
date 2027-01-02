@@ -23,16 +23,39 @@
 //! Downstream: the replication target clients.
 
 use crate::app::object::shared::{ReplicationProxyBlocked, replication_proxy_targets_for_miss};
-use crate::app::storage_api::object_usecase::bucket::replication::record_replication_proxy;
+use crate::app::storage_api::object_usecase::bucket::replication::{proxied_request, record_replication_proxy};
 use crate::app::storage_api::object_usecase::options::get_opts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions as ObjectOptions};
+use aws_sdk_s3::error::SdkError;
 use http::HeaderMap;
 use rustfs_gateway_types::dto::{GetObjectTaggingOutput, Tag};
+use rustfs_s3_types::s3_error;
 use tracing::{debug, warn};
 
 /// A raw 404 covers NoSuchKey and NoSuchVersion alike; the caller then tries the next target.
-fn is_not_found<E>(err: &aws_sdk_s3::error::SdkError<E>) -> bool {
+fn is_not_found<E>(err: &SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
+}
+
+/// Whether a target may have applied the change that failed with `err`. That is open without an
+/// answer and also after a 5xx, which can come from a gateway whose target died after the change or
+/// from a retry after an applied attempt. A 501 is a refusal: a target without object tagging gives
+/// it to every change.
+fn may_be_applied<E>(err: &SdkError<E>) -> bool {
+    match err {
+        SdkError::ConstructionFailure(_) => false,
+        SdkError::ServiceError(answer) => {
+            let status = answer.raw().status();
+            status.is_server_error() && status.as_u16() != 501
+        }
+        _ => true,
+    }
+}
+
+/// What the client gets for a change that a target may have applied. Sending it to another target
+/// could write it twice, and the 404 of this site could deny a change that replicates from there.
+fn unconfirmed_change() -> ReplicationProxyBlocked {
+    ReplicationProxyBlocked::Unconfirmed(s3_error!(ServiceUnavailable, "the tag change could not be confirmed, please retry"))
 }
 
 /// The tag set of `object` from the first replication target that has it; `None` when none does.
@@ -52,10 +75,13 @@ pub(crate) async fn proxy_get_object_tagging(
         return Ok(None);
     }
     for target in targets {
-        match target
-            .get_object_tagging(&target.bucket, object, opts.version_id.clone())
-            .await
-        {
+        let Some(answer) =
+            proxied_request(&target, target.get_object_tagging(&target.bucket, object, opts.version_id.clone())).await
+        else {
+            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
+            continue;
+        };
+        match answer {
             Ok(remote) => {
                 // MinIO-aligned accounting: one total per proxy attempt, one failed when no target
                 // served it.
@@ -111,6 +137,8 @@ pub(crate) async fn proxy_put_object_tagging(
         return Ok(None);
     };
     for target in targets {
+        // Not given up when the target goes offline meanwhile, as a read is: it may have applied
+        // the change already.
         match target
             .put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone())
             .await
@@ -121,6 +149,11 @@ pub(crate) async fn proxy_put_object_tagging(
             }
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
+            }
+            Err(err) if may_be_applied(&err) => {
+                warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm PutObjectTagging");
+                record_replication_proxy(bucket, "PutObjectTagging", true).await;
+                return Err(unconfirmed_change());
             }
             Err(err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: PutObjectTagging against replication target failed");
@@ -143,6 +176,7 @@ pub(crate) async fn proxy_delete_object_tagging(
         return Ok(None);
     }
     for target in targets {
+        // Waited for like the answer to a tag write.
         match target
             .delete_object_tagging(&target.bucket, object, opts.version_id.clone())
             .await
@@ -154,6 +188,11 @@ pub(crate) async fn proxy_delete_object_tagging(
             Err(err) if is_not_found(&err) => {
                 debug!(bucket, object, arn = %target.arn, "tagging proxy: target does not have the object");
             }
+            Err(err) if may_be_applied(&err) => {
+                warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: replication target did not confirm DeleteObjectTagging");
+                record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
+                return Err(unconfirmed_change());
+            }
             Err(err) => {
                 warn!(bucket, object, arn = %target.arn, error = %err, "tagging proxy: DeleteObjectTagging against replication target failed");
             }
@@ -161,4 +200,30 @@ pub(crate) async fn proxy_delete_object_tagging(
     }
     record_replication_proxy(bucket, "DeleteObjectTagging", true).await;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_be_applied;
+    use aws_sdk_s3::error::SdkError;
+    use aws_smithy_runtime_api::http::{Response, StatusCode};
+    use aws_smithy_types::body::SdkBody;
+
+    /// A change goes to another target, or ends in the 404 of this site, only after a failure that
+    /// rules out that it was applied.
+    #[test]
+    fn only_a_refused_tag_change_is_known_not_to_be_applied() {
+        let answered = |status: u16| {
+            let status = StatusCode::try_from(status).expect("valid status");
+            SdkError::service_error((), Response::new(status, SdkBody::empty()))
+        };
+        for status in [500, 502, 503, 504] {
+            assert!(may_be_applied(&answered(status)), "{status}");
+        }
+        for status in [400, 403, 404, 501] {
+            assert!(!may_be_applied(&answered(status)), "{status}");
+        }
+        assert!(may_be_applied(&SdkError::<()>::timeout_error("no answer")));
+        assert!(!may_be_applied(&SdkError::<()>::construction_failure("never sent")));
+    }
 }

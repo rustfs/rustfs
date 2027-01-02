@@ -888,6 +888,9 @@ pub(crate) mod bucket {
             Box::pin(async move { replication_contracts::get_proxy_targets(bucket, object, opts).await })
         }
 
+        /// Await a proxied read no longer than its target is online.
+        pub(crate) use replication_contracts::proxied_request;
+
         pub(crate) fn persist_force_delete_intent(
             store: Arc<crate::storage::storage_api::ECStore>,
             bucket: String,

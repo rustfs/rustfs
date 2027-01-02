@@ -887,6 +887,20 @@ impl BucketTargetSys {
         })
     }
 
+    /// Whether the last health check found the site behind `target` offline. Unlike
+    /// [`Self::is_target_offline`] this does not count a client as offline that has been replaced
+    /// meanwhile, which happens whenever the configuration of the bucket is loaded again.
+    pub(crate) fn is_known_offline<'a>(&'a self, target: &'a TargetClient) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.target_h_mutex
+                .read()
+                .await
+                .get(&target.source_bucket)
+                .and_then(|entries| entries.get(&target.arn))
+                .is_some_and(|health| !health.online)
+        })
+    }
+
     pub(crate) fn mark_target_offline<'a>(&'a self, target: &'a Arc<TargetClient>) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // Lock order: arn_remotes_map, then target_h_mutex. Ignore failures reported
