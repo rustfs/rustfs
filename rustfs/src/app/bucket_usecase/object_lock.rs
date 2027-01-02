@@ -193,12 +193,12 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
         config: Option<ObjectLockConfiguration>,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutObjectLockConfiguration, StatusCode::OK, |envelope| {
-                self.put_object_lock_configuration(envelope, bucket, config)
-            })
-            .await
-        }
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::PutObjectLockConfiguration,
+            StatusCode::OK,
+            move |envelope| self.put_object_lock_configuration(envelope, bucket, config),
+        )
         .boxed()
     }
 
@@ -213,7 +213,7 @@ impl DefaultBucketUsecase {
             let Some(config) = config else {
                 return Err(s3_error!(InvalidArgument, "Invalid argument."));
             };
-            self.ensure_config_bucket(bucket).await?;
+            self.checked_bucket_store(bucket).await?;
             validate_object_lock_configuration_input(&config)?;
 
             match metadata_sys::get_object_lock_config(bucket).await {
@@ -280,14 +280,7 @@ impl DefaultBucketUsecase {
         tracing::Instrument::instrument(
             async move {
                 let bucket = input.bucket.as_str();
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 let config = match metadata_sys::get_object_lock_config(bucket).await {
                     Ok((cfg, _created)) => cfg,

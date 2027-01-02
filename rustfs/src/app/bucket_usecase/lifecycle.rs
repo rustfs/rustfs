@@ -311,35 +311,25 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &str,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketLifecycleOutput> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketLifecycle, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketLifecycle, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket lifecycle", request_context, true).await;
 
-                    notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket lifecycle", request_context, true).await;
+                publish_standard_lifecycle_delete(bucket).await;
 
-                    publish_standard_lifecycle_delete(bucket).await;
-
-                    Ok(gateway_dto::DeleteBucketLifecycleOutput::default())
-                }
-                .boxed()
-            })
-            .await
-        }
+                Ok(gateway_dto::DeleteBucketLifecycleOutput::default())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -358,14 +348,7 @@ impl DefaultBucketUsecase {
         tracing::Instrument::instrument(
             async move {
                 let bucket = input.bucket.as_str();
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 let mut config = match metadata_sys::get_lifecycle_config(bucket).await {
                     Ok((cfg, _)) => cfg,
@@ -405,123 +388,117 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared_configuration: PreparedLifecycleConfiguration,
     ) -> rustfs_s3_types::S3Result<gateway_dto::PutBucketLifecycleConfigurationOutput> {
-        async move {
-            RequestEnvelope::audit_only_operation(
-                envelope,
-                S3Operation::PutBucketLifecycleConfiguration,
-                StatusCode::OK,
-                |envelope| {
-                    async move {
-                        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                        let request_context = envelope.request_context().cloned();
-                        let prepared_configuration = match prepared_configuration {
-                            PreparedLifecycleConfiguration::Missing => {
-                                return Err(rustfs_s3_types::s3_error!(MissingRequestBodyError, "Request body is empty."));
-                            }
-                            PreparedLifecycleConfiguration::InvalidStatus => {
-                                return Err(rustfs_s3_types::s3_error!(
-                                    MalformedXML,
-                                    "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"
-                                ));
-                            }
-                            PreparedLifecycleConfiguration::InvalidTransitionMinimum => {
-                                return Err(rustfs_s3_types::s3_error!(
-                                    InvalidArgument,
-                                    "Invalid x-amz-transition-default-minimum-object-size"
-                                ));
-                            }
-                            PreparedLifecycleConfiguration::Prepared(result) => result,
-                        };
-
-                        let rcfg = match metadata_sys::get_object_lock_config(bucket).await {
-                            Ok((cfg, _)) => cfg,
-                            Err(StorageError::ConfigNotFound) => ObjectLockConfiguration::default(),
-                            Err(err) => {
-                                warn!(
-                                    component = LOG_COMPONENT_APP,
-                                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                                    event = "bucket_object_lock_config_load_failed",
-                                    bucket = %bucket,
-                                    error = ?err,
-                                    "Failed to load bucket object lock configuration"
-                                );
-                                return Err(ApiError::from(err).into());
-                            }
-                        };
-
-                        // Preserve the order of Object Lock, date conversion and rule errors.
-                        let (mut input_cfg, validation) = prepared_configuration.map_err(to_internal_error)?;
-                        validation.map_err(|rejection| {
-                            let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
-                            S3Error::with_message(code, rejection.reason())
-                        })?;
-                        assign_lifecycle_rule_ids(&mut input_cfg.rules);
-                        if let Err(err) = validate_lifecycle_config(&input_cfg, &rcfg).await {
-                            return Err(lifecycle_validation_error(&err));
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::PutBucketLifecycleConfiguration,
+            StatusCode::OK,
+            move |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
+                    let prepared_configuration = match prepared_configuration {
+                        PreparedLifecycleConfiguration::Missing => {
+                            return Err(rustfs_s3_types::s3_error!(MissingRequestBodyError, "Request body is empty."));
                         }
-
-                        if let Err(err) = validate_transition_tier(&input_cfg).await {
-                            return Err(rustfs_s3_types::s3_error!(InvalidArgument, "{err}"));
+                        PreparedLifecycleConfiguration::InvalidStatus => {
+                            return Err(rustfs_s3_types::s3_error!(MalformedXML, "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"));
                         }
+                        PreparedLifecycleConfiguration::InvalidTransitionMinimum => {
+                            return Err(rustfs_s3_types::s3_error!(
+                                InvalidArgument,
+                                "Invalid x-amz-transition-default-minimum-object-size"
+                            ));
+                        }
+                        PreparedLifecycleConfiguration::Prepared(result) => result,
+                    };
 
-                        // Stamp the expiry axis only when the expiry subset can have changed
-                        // (MinIO: HasExpiry() || expiryRuleRemoved). Site-replication peers
-                        // judge lc-config staleness on this axis; a transition-only edit that
-                        // advanced it would let this site's stale expiry subset shadow — and
-                        // roll back — a newer peer expiry edit fleet-wide.
-                        let previous_expiry_updated_at = match metadata_sys::get_lifecycle_config(bucket).await {
-                            Ok((previous, _)) => {
-                                if lifecycle_rules_have_expiry(&input_cfg) || lifecycle_rules_have_expiry(&previous) {
-                                    Some(
-                                        lifecycle_expiry_time()
-                                            .format(&time::format_description::well_known::Rfc3339)
-                                            .map_err(to_internal_error)?,
-                                    )
-                                } else {
-                                    previous.expiry_updated_at
-                                }
-                            }
-                            // No previous config (or unreadable): stamping is the
-                            // conservative pre-existing behavior.
-                            Err(_) => {
-                                if lifecycle_rules_have_expiry(&input_cfg) {
-                                    Some(
-                                        lifecycle_expiry_time()
-                                            .format(&time::format_description::well_known::Rfc3339)
-                                            .map_err(to_internal_error)?,
-                                    )
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        input_cfg.expiry_updated_at = previous_expiry_updated_at;
-                        let data = serialize_config(&input_cfg)?;
-                        update_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
-                            .await
-                            .map_err(ApiError::from)?;
+                    let rcfg = match metadata_sys::get_object_lock_config(bucket).await {
+                        Ok((cfg, _)) => cfg,
+                        Err(StorageError::ConfigNotFound) => ObjectLockConfiguration::default(),
+                        Err(err) => {
+                            warn!(
+                                component = LOG_COMPONENT_APP,
+                                subsystem = LOG_SUBSYSTEM_BUCKET,
+                                event = "bucket_object_lock_config_load_failed",
+                                bucket = %bucket,
+                                error = ?err,
+                                "Failed to load bucket object lock configuration"
+                            );
+                            return Err(ApiError::from(err).into());
+                        }
+                    };
 
-                        notify_bucket_metadata_reload(bucket.to_owned(), "put bucket lifecycle", request_context, true).await;
-
-                        publish_standard_lifecycle_update(
-                            bucket,
-                            &input_cfg,
-                            self.object_store(),
-                            envelope.request_context().cloned(),
-                        )
-                        .await?;
-
-                        Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
-                            transition_default_minimum_object_size: input_cfg
-                                .transition_default_minimum_object_size
-                                .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
-                        })
+                    // Preserve the order of Object Lock, date conversion and rule errors.
+                    let (mut input_cfg, validation) = prepared_configuration.map_err(to_internal_error)?;
+                    validation.map_err(|rejection| {
+                        let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
+                        S3Error::with_message(code, rejection.reason())
+                    })?;
+                    assign_lifecycle_rule_ids(&mut input_cfg.rules);
+                    if let Err(err) = validate_lifecycle_config(&input_cfg, &rcfg).await {
+                        return Err(lifecycle_validation_error(&err));
                     }
-                    .boxed()
-                },
-            )
-            .await
-        }
+
+                    if let Err(err) = validate_transition_tier(&input_cfg).await {
+                        return Err(rustfs_s3_types::s3_error!(InvalidArgument, "{err}"));
+                    }
+
+                    // Stamp the expiry axis only when the expiry subset can have changed
+                    // (MinIO: HasExpiry() || expiryRuleRemoved). Site-replication peers
+                    // judge lc-config staleness on this axis; a transition-only edit that
+                    // advanced it would let this site's stale expiry subset shadow — and
+                    // roll back — a newer peer expiry edit fleet-wide.
+                    let previous_expiry_updated_at = match metadata_sys::get_lifecycle_config(bucket).await {
+                        Ok((previous, _)) => {
+                            if lifecycle_rules_have_expiry(&input_cfg) || lifecycle_rules_have_expiry(&previous) {
+                                Some(
+                                    lifecycle_expiry_time()
+                                        .format(&time::format_description::well_known::Rfc3339)
+                                        .map_err(to_internal_error)?,
+                                )
+                            } else {
+                                previous.expiry_updated_at
+                            }
+                        }
+                        // No previous config (or unreadable): stamping is the
+                        // conservative pre-existing behavior.
+                        Err(_) => {
+                            if lifecycle_rules_have_expiry(&input_cfg) {
+                                Some(
+                                    lifecycle_expiry_time()
+                                        .format(&time::format_description::well_known::Rfc3339)
+                                        .map_err(to_internal_error)?,
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    input_cfg.expiry_updated_at = previous_expiry_updated_at;
+                    let data = serialize_config(&input_cfg)?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+
+                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket lifecycle", request_context, true).await;
+
+                    publish_standard_lifecycle_update(
+                        bucket,
+                        &input_cfg,
+                        self.object_store(),
+                        envelope.request_context().cloned(),
+                    )
+                    .await?;
+
+                    Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
+                        transition_default_minimum_object_size: input_cfg
+                            .transition_default_minimum_object_size
+                            .map(|size| gateway_dto::TransitionDefaultMinimumObjectSize::custom(size.as_str())),
+                    })
+                }
+                .boxed()
+            },
+        )
         .boxed()
         .await
     }

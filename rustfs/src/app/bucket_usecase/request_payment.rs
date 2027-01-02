@@ -30,7 +30,7 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
     ) -> BoxFuture<'a, S3Result<PersistedRequestPaymentConfiguration>> {
         async move {
-            self.ensure_config_bucket(bucket).await?;
+            self.checked_bucket_store(bucket).await?;
             match metadata_sys::get_request_payment_config(bucket).await {
                 Ok((config, _)) => Ok(config),
                 Err(StorageError::ConfigNotFound) => Ok(PersistedRequestPaymentConfiguration {
@@ -48,23 +48,20 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
         configuration: impl FnOnce() -> S3Result<PersistedRequestPaymentConfiguration> + Send + 'a,
     ) -> BoxFuture<'a, S3Result<()>> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketRequestPayment, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    self.ensure_config_bucket(bucket).await?;
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketRequestPayment, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                self.checked_bucket_store(bucket).await?;
 
-                    let config = configuration()?;
-                    let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_REQUEST_PAYMENT_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-        }
+                let config = configuration()?;
+                let data = serialize(&config).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_REQUEST_PAYMENT_CONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
     }
 }

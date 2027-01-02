@@ -140,14 +140,7 @@ impl DefaultBucketUsecase {
                 let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
                 let request_context = envelope.request_context().cloned();
 
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 delete_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, expected_incarnation_id)
                     .await
@@ -178,14 +171,7 @@ impl DefaultBucketUsecase {
         bucket: &'a str,
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<PersistedBucketEncryptionConfiguration>> {
         async move {
-            let Some(store) = self.object_store() else {
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-            };
-
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+            let _store = self.checked_bucket_store(bucket).await?;
 
             let server_side_encryption_configuration = match metadata_sys::get_sse_config(bucket).await {
                 Ok((cfg, _)) => cfg,
@@ -219,45 +205,35 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared: rustfs_s3_types::S3Result<PersistedBucketEncryptionConfiguration>,
     ) -> rustfs_s3_types::S3Result<()> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketEncryption, StatusCode::OK, |envelope| {
-                async move {
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketEncryption, StatusCode::OK, move |envelope| {
+            async move {
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let mut server_side_encryption_configuration = prepared?;
-                    prepare_bucket_encryption(&mut server_side_encryption_configuration).await?;
+                let mut server_side_encryption_configuration = prepared?;
+                prepare_bucket_encryption(&mut server_side_encryption_configuration).await?;
 
-                    let Some(store) = self.object_store() else {
-                        return Err(s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                let data = serialize_config(&server_side_encryption_configuration)?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
 
-                    let data = serialize_config(&server_side_encryption_configuration)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                notify_bucket_metadata_reload(bucket.to_owned(), "put bucket encryption", request_context, false).await;
 
-                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket encryption", request_context, false).await;
-
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
-                    item.sse_config = Some(
-                        serialize_config(&server_side_encryption_configuration)
-                            .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-                    );
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket encryption hook failed");
-                    }
-                    Ok(())
+                let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
+                item.sse_config = Some(
+                    serialize_config(&server_side_encryption_configuration)
+                        .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
+                );
+                if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                    warn!(bucket = %bucket, error = ?err, "site replication bucket encryption hook failed");
                 }
-                .boxed()
-            })
-            .await
-        }
+                Ok(())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }

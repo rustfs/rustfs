@@ -34,33 +34,23 @@ impl DefaultBucketUsecase {
         input: gateway_dto::DeleteBucketCorsInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketCorsOutput> {
         // The audit entry records 200, as on main; the wire answer is the operation's 204.
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketCors, StatusCode::OK, |envelope| {
-                async move {
-                    let bucket = input.bucket.as_str();
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketCors, StatusCode::OK, move |envelope| {
+            async move {
+                let bucket = input.bucket.as_str();
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                let updated = delete_bucket_config_for_incarnation(bucket, BUCKET_CORS_CONFIG, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
+                publish_bucket_cors(bucket, None, updated, request_context).await;
 
-                    let updated = delete_bucket_config_for_incarnation(bucket, BUCKET_CORS_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                    publish_bucket_cors(bucket, None, updated, request_context).await;
-
-                    Ok(gateway_dto::DeleteBucketCorsOutput::default())
-                }
-                .boxed()
-            })
-            .await
-        }
+                Ok(gateway_dto::DeleteBucketCorsOutput::default())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
@@ -77,14 +67,7 @@ impl DefaultBucketUsecase {
     ) -> BoxFuture<'a, rustfs_s3_types::S3Result<PersistedCorsConfiguration>> {
         tracing::Instrument::instrument(
             async move {
-                let Some(store) = self.object_store() else {
-                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                };
-
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                let _store = self.checked_bucket_store(bucket).await?;
 
                 let cors_configuration = match metadata_sys::get_cors_config(bucket).await {
                     Ok((config, _)) => config,
@@ -128,39 +111,29 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::PutBucketCorsInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::PutBucketCorsOutput> {
-        async move {
-            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketCors, StatusCode::OK, |envelope| {
-                async move {
-                    let bucket = input.bucket.as_str();
-                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                    let request_context = envelope.request_context().cloned();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketCors, StatusCode::OK, move |envelope| {
+            async move {
+                let bucket = input.bucket.as_str();
+                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
 
-                    let Some(store) = self.object_store() else {
-                        return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-                    };
+                let _store = self.checked_bucket_store(bucket).await?;
 
-                    store
-                        .get_bucket_info(bucket, &BucketOptions::default())
-                        .await
-                        .map_err(ApiError::from)?;
+                let document = encode_bucket_cors(&input.cors_configuration)?;
+                let updated = update_bucket_config_for_incarnation(
+                    bucket,
+                    BUCKET_CORS_CONFIG,
+                    document.as_bytes().to_vec(),
+                    expected_incarnation_id,
+                )
+                .await
+                .map_err(ApiError::from)?;
+                publish_bucket_cors(bucket, Some(document), updated, request_context).await;
 
-                    let document = encode_bucket_cors(&input.cors_configuration)?;
-                    let updated = update_bucket_config_for_incarnation(
-                        bucket,
-                        BUCKET_CORS_CONFIG,
-                        document.as_bytes().to_vec(),
-                        expected_incarnation_id,
-                    )
-                    .await
-                    .map_err(ApiError::from)?;
-                    publish_bucket_cors(bucket, Some(document), updated, request_context).await;
-
-                    Ok(gateway_dto::PutBucketCorsOutput::default())
-                }
-                .boxed()
-            })
-            .await
-        }
+                Ok(gateway_dto::PutBucketCorsOutput::default())
+            }
+            .boxed()
+        })
         .boxed()
         .await
     }
