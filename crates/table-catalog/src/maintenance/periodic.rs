@@ -831,10 +831,11 @@ fn vector_reference_heap_bytes(reference: &CatalogMetadataRefRecordV1) -> Option
         .checked_add(reference.etag.as_ref().map_or(0, String::capacity))
 }
 
-fn vector_head_heap_bytes(head: &VectorMaintenanceHeadV1) -> Option<usize> {
+// Account for retirement tips separately. A cursor can retain both resource and head tips.
+fn vector_head_capacities(head: &VectorMaintenanceHeadV1) -> Option<[usize; 10]> {
     let binding = head.binding();
     let bucket = &binding.bucket;
-    let mut bytes = [
+    Some([
         head.version_token().capacity(),
         binding.table_id.capacity(),
         bucket.storage_bucket_id.capacity(),
@@ -845,9 +846,13 @@ fn vector_head_heap_bytes(head: &VectorMaintenanceHeadV1) -> Option<usize> {
         binding.descriptor.payload_base64.capacity(),
         vector_reference_heap_bytes(&binding.metadata)?,
         vector_reference_heap_bytes(&binding.descriptor.metadata)?,
-    ]
-    .into_iter()
-    .try_fold(0usize, usize::checked_add)?;
+    ])
+}
+
+fn vector_head_heap_bytes(head: &VectorMaintenanceHeadV1) -> Option<usize> {
+    let mut bytes = vector_head_capacities(head)?
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)?;
     if let Some(reference) = head
         .maintenance()
         .as_ref()
@@ -863,38 +868,27 @@ fn vector_retirement_cursor_reference_bytes(reference: &CatalogMetadataRefRecord
         || reference.content_sha256.len() > 4096
         || reference.etag.as_ref().is_some_and(|etag| etag.len() > 4096)
     {
-        return Err(TableCatalogStoreError::Invalid("retirement cursor reference exceeds 4096 bytes".into()));
+        return Err(error::invalid("retirement cursor reference exceeds 4096 bytes"));
     }
-    vector_reference_heap_bytes(reference)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))
+    vector_reference_heap_bytes(reference).ok_or_else(|| error::invalid("maintenance reference size overflow"))
 }
 
 fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> TableCatalogStoreResult<u64> {
     // Cursor continuation strings are each limited to 4096 bytes by the Catalog reader.
     // Reserve their bounded identity storage as well as every retained descriptor capacity.
-    let mut bytes = 8192usize
-        .checked_add(
-            cursor
-                .active_buckets
-                .capacity()
-                .checked_mul(std::mem::size_of::<VectorMaintenanceActiveBucketCursor>())
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?,
-        )
-        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
-    let reference_bytes = |reference: &CatalogMetadataRefRecordV1| -> Option<usize> {
-        reference
-            .object_key
-            .capacity()
-            .checked_add(reference.content_sha256.capacity())?
-            .checked_add(reference.etag.as_ref().map_or(0, String::capacity))
-    };
+    let cursor_overflow = || error::invalid("maintenance cursor size overflow");
+    let reference_overflow = || error::invalid("maintenance reference size overflow");
+    let mut bytes = cursor
+        .active_buckets
+        .capacity()
+        .checked_mul(std::mem::size_of::<VectorMaintenanceActiveBucketCursor>())
+        .and_then(|size| 8192usize.checked_add(size))
+        .ok_or_else(cursor_overflow)?;
     for active in &cursor.active_buckets {
         let mut retained = 32_768usize;
         if let Some(retirements) = &active.retirements {
             // The cursor retains another validated resource identity and two independent exact references.
-            retained = retained
-                .checked_add(32_768)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+            retained = retained.checked_add(32_768).ok_or_else(cursor_overflow)?;
             for reference in [
                 retirements.binding().and_then(|binding| binding.retirement_tip().as_ref()),
                 retirements.next(),
@@ -904,34 +898,15 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
             {
                 retained = retained
                     .checked_add(vector_retirement_cursor_reference_bytes(reference)?)
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                    .ok_or_else(cursor_overflow)?;
             }
         }
         if let Some(resource) = &active.current_resource {
             // The non-serialized exact references have individually bounded keys/ETags.
-            retained = retained
-                .checked_add(32_768)
-                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+            retained = retained.checked_add(32_768).ok_or_else(cursor_overflow)?;
             if let Some(head) = resource.head() {
-                let binding = head.binding();
-                let bucket = &binding.bucket;
-                for capacity in [
-                    head.version_token().capacity(),
-                    binding.table_id.capacity(),
-                    bucket.storage_bucket_id.capacity(),
-                    bucket.account_namespace_id.capacity(),
-                    bucket.region.capacity(),
-                    bucket.public_name.capacity(),
-                    binding.descriptor.format.capacity(),
-                    binding.descriptor.payload_base64.capacity(),
-                    reference_bytes(&binding.metadata)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
-                    reference_bytes(&binding.descriptor.metadata)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
-                ] {
-                    retained = retained
-                        .checked_add(capacity)
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                for capacity in vector_head_capacities(head).ok_or_else(reference_overflow)? {
+                    retained = retained.checked_add(capacity).ok_or_else(cursor_overflow)?;
                 }
             }
             for maintenance in [
@@ -943,19 +918,14 @@ fn vector_discovery_cursor_bytes(cursor: &VectorMaintenanceDiscoveryCursor) -> T
             {
                 if let Some(reference) = maintenance.retirement_tip() {
                     retained = retained
-                        .checked_add(
-                            reference_bytes(reference)
-                                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance reference size overflow".into()))?,
-                        )
-                        .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+                        .checked_add(vector_reference_heap_bytes(reference).ok_or_else(reference_overflow)?)
+                        .ok_or_else(cursor_overflow)?;
                 }
             }
         }
-        bytes = bytes
-            .checked_add(retained)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))?;
+        bytes = bytes.checked_add(retained).ok_or_else(cursor_overflow)?;
     }
-    u64::try_from(bytes).map_err(|_| TableCatalogStoreError::Invalid("maintenance cursor size overflow".into()))
+    u64::try_from(bytes).map_err(|_| cursor_overflow())
 }
 
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
