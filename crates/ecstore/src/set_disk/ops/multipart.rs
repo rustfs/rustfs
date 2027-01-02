@@ -7324,14 +7324,15 @@ impl SetDisks {
             && !opts.restore_copyback
             && !crate::bucket::utils::is_meta_bucketname(bucket)
             && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
-        let replication_lww_applicable = crate::set_disk::ops::object::replication_lww_applicable(opts);
         let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
-        if (need_worm_lookup || replication_lww_applicable)
+        if (need_worm_lookup || opts.replication_request)
             && let Some(version_id) = target_version_id
         {
             let local;
             let existing = match &predecessors {
-                Some(predecessors) => Ok(predecessors.replaced().filter(|info| !info.delete_marker)),
+                Some(predecessors) => Ok(predecessors
+                    .replaced()
+                    .filter(|info| !info.delete_marker || info.version_purge_status.is_pending())),
                 None => {
                     local = self
                         .get_object_info(
@@ -7350,8 +7351,11 @@ impl SetDisks {
                     local.as_ref().map(Some).map_err(Clone::clone)
                 }
             };
+            if let Some(purged) = crate::set_disk::ops::object::replica_of_purged_version(Some(version_id), opts, &existing) {
+                return Err(purged);
+            }
             match existing {
-                Ok(Some(existing)) => {
+                Ok(Some(existing)) if !existing.delete_marker => {
                     if !opts.data_movement && !opts.restore_copyback && !crate::bucket::utils::is_meta_bucketname(bucket) {
                         let effective_state = snapshot_state.unwrap_or(&ObjectLockConfigState::ConfirmedAbsent);
                         if check_object_lock_for_deletion_with_state(effective_state, existing, false)?.is_some() {
@@ -7469,11 +7473,11 @@ impl SetDisks {
                             ));
                         }
                     }
-                    if replication_lww_applicable {
+                    if opts.replication_request {
                         crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, Some(existing), opts);
                     }
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 // A null delete marker has no protected payload to replace.
                 Err(StorageError::MethodNotAllowed) if version_id.is_nil() => {}
                 // Version absent: a fresh version id or the first replication

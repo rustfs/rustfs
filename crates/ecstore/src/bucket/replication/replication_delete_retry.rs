@@ -32,7 +32,9 @@ use super::replication_metadata_boundary::{
     BucketMetadata, ReplicationMetadataStore, capture_commit_metadata_snapshot_for_options_in,
     get_cached_bucket_incarnation_id_in, load_bucket_metadata_parse_with_presence,
 };
-use super::replication_object_decision_boundary::{delete_replication_creates_marker, is_version_delete_replication};
+use super::replication_object_decision_boundary::{
+    delete_replication_creates_marker, is_version_delete_replication, purges_delete_marker,
+};
 use super::replication_queue_boundary::DeletedObjectReplicationInfo;
 use super::replication_resync_boundary::{DeleteRetryRecord, DeleteRetryTarget, map_replication_error};
 use super::replication_resyncer::{DeleteReplicationAttempt, replicate_delete_retry_attempt};
@@ -41,9 +43,10 @@ use super::replication_storage_boundary::{
     ReplicationStorage, StorageNamespaceLocking,
 };
 #[cfg(test)]
-use super::replication_target_boundary::BucketTarget;
+use super::replication_target_boundary::BucketTargets;
 use super::replication_target_boundary::{
-    ReplicationTargetStore, VersionIdentityCapability, configured_delete_retry_target, delete_retry_target_matches,
+    BucketTarget, ReplicationTargetStore, VersionIdentityCapability, configured_delete_retry_target, delete_retry_target_matches,
+    recorded_target_as_defined,
 };
 use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use rustfs_lifecycle::VersionPurgeStatusType as LifecycleVersionPurgeStatus;
@@ -212,6 +215,7 @@ pub(crate) struct DeleteRetryFence {
     metadata: Arc<NamespaceLockGuard>,
     object: NamespaceLockGuard,
     targets: BTreeMap<String, DeleteRetryTarget>,
+    unchanged: BTreeMap<String, DeleteRetryTarget>,
     configured: HashSet<String>,
     previous_version: Option<Uuid>,
 }
@@ -223,6 +227,14 @@ impl DeleteRetryFence {
 
     pub(crate) fn target(&self, arn: &str) -> Option<&DeleteRetryTarget> {
         self.targets.get(arn)
+    }
+
+    /// The recorded targets that the delete may address, as they are defined
+    /// now, those that have confirmed it included. An ARN that an operator has
+    /// pointed at another endpoint is not among them: that one never had the
+    /// version. A site peer that moved is; see [`recorded_target_as_defined`].
+    pub(crate) fn unchanged(&self) -> &BTreeMap<String, DeleteRetryTarget> {
+        &self.unchanged
     }
 
     pub(crate) fn decision(&self) -> ReplicateDecision {
@@ -319,14 +331,13 @@ fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn stored_target(metadata: &BucketMetadata, arn: &str) -> Option<DeleteRetryTarget> {
+fn stored_target<'a>(metadata: &'a BucketMetadata, arn: &str) -> Option<&'a BucketTarget> {
     metadata
         .bucket_target_config
         .as_ref()?
         .targets
         .iter()
         .find(|target| target.arn == arn)
-        .map(configured_delete_retry_target)
 }
 
 fn validate_metadata(metadata: &BucketMetadata, present: bool, incarnation: Uuid) -> Result<()> {
@@ -351,15 +362,19 @@ pub(crate) fn is_live_client_delete(delete: &DeletedObjectReplicationInfo) -> bo
 /// journaled. The source drops that marker in the commit that accepts the
 /// delete and keeps no tombstone for it, so a replay finds no source
 /// generation and retires the record without sending the purge. The ordinary
-/// worker sends it from the replication state captured at that commit.
+/// worker sends it from the replication state captured at that commit, and
+/// leaves an entry for the targets that did not confirm it.
 fn journaled_version(delete: &DeletedObjectReplicationInfo) -> Option<Uuid> {
     let object = &delete.delete_object;
     let version = object
         .version_id
         .or(object.delete_marker_version_id)
         .filter(|id| !id.is_nil())?;
-    let purges_delete_marker = !object.delete_marker && object.delete_marker_version_id.is_some();
-    if object.force_delete || object.delete_marker_mtime.is_none() || !is_live_client_delete(delete) || purges_delete_marker {
+    if object.force_delete
+        || object.delete_marker_mtime.is_none()
+        || !is_live_client_delete(delete)
+        || purges_delete_marker(object)
+    {
         return None;
     }
     Some(version)
@@ -394,7 +409,10 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
         }
         // The durable worker owns the whole pending delete once admitted.
         // Keep ordinary dispatch when a pending target cannot be bound.
-        let Some(mut target) = stored_target(&metadata, &arn).filter(|_| configured.contains(&arn)) else {
+        let Some(mut target) = stored_target(&metadata, &arn)
+            .filter(|_| configured.contains(&arn))
+            .map(configured_delete_retry_target)
+        else {
             return Ok(false);
         };
         if let Some(purge) = marker_purge.as_mut() {
@@ -432,14 +450,31 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     Ok(true)
 }
 
+/// See [`DeleteRetryFence::unchanged`].
+fn unchanged_targets(
+    record: &DeleteRetryRecord,
+    configured: &HashSet<String>,
+    metadata: &BucketMetadata,
+) -> BTreeMap<String, DeleteRetryTarget> {
+    record
+        .targets
+        .iter()
+        .filter(|(arn, _)| configured.contains(*arn))
+        .filter_map(|(arn, recorded)| {
+            let target = recorded_target_as_defined(recorded, stored_target(metadata, arn)?)?;
+            Some((arn.clone(), target))
+        })
+        .collect()
+}
+
 /// The recorded targets that a replay of `delete` drives, and whether another
-/// one is still owed but cannot be driven: the target `stored` under its ARN is
-/// not the one the delete was admitted for.
+/// one is still owed but cannot be driven: it is not among the `unchanged`
+/// ones, so the delete was not admitted for the target that its ARN names now.
 fn replay_targets(
     record: &DeleteRetryRecord,
     delete: &DeletedObjectReplicationInfo,
     configured: &HashSet<String>,
-    stored: impl Fn(&str) -> Option<DeleteRetryTarget>,
+    unchanged: &BTreeMap<String, DeleteRetryTarget>,
 ) -> (BTreeMap<String, DeleteRetryTarget>, bool) {
     let mut targets = BTreeMap::new();
     let mut conflicted = false;
@@ -456,10 +491,10 @@ fn replay_targets(
             }
             continue;
         }
-        if stored(arn).is_none_or(|current| target.fingerprint != current.fingerprint) {
+        let Some(target) = unchanged.get(arn) else {
             conflicted = true;
             continue;
-        }
+        };
         targets.insert(arn.clone(), target.clone());
     }
     (targets, conflicted)
@@ -468,7 +503,7 @@ fn replay_targets(
 /// `true` means this retry is terminal for the recorded identity. If the
 /// source disappeared or now belongs to a newer bucket generation, there is
 /// no ordinary delete to replay. Special marker purges keep their own journal.
-async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
+pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
     if store.ctx.lock_manager().is_disabled() {
         return Err(Error::PreconditionFailed);
     }
@@ -519,7 +554,8 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
     };
     let mut delete = reconstruct(record, source);
     let configured = configured_target_arns(&metadata);
-    let (targets, conflicted) = replay_targets(record, &delete, &configured, |arn| stored_target(&metadata, arn));
+    let unchanged = unchanged_targets(record, &configured, &metadata);
+    let (targets, conflicted) = replay_targets(record, &delete, &configured, &unchanged);
     if targets.is_empty() {
         return if conflicted {
             Err(Error::PreconditionFailed)
@@ -542,6 +578,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStor
         metadata: metadata_guard,
         object,
         targets,
+        unchanged,
         configured,
         previous_version,
     };
@@ -684,15 +721,21 @@ mod tests {
             delete.to_mrf_entry(),
             BTreeMap::from([(
                 "arn:replication:target".to_owned(),
-                configured_delete_retry_target(&BucketTarget {
-                    endpoint: "https://target.example".to_owned(),
-                    target_bucket: "target".to_owned(),
-                    secure: true,
-                    ..Default::default()
-                }),
+                configured_delete_retry_target(&target_at("https://target.example")),
             )]),
         )
         .expect("valid admitted delete")
+    }
+
+    /// The target of [`record`], with this endpoint.
+    fn target_at(endpoint: &str) -> BucketTarget {
+        BucketTarget {
+            arn: "arn:replication:target".to_owned(),
+            endpoint: endpoint.to_owned(),
+            target_bucket: "target".to_owned(),
+            secure: true,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -805,12 +848,7 @@ mod tests {
         source.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
         assert!(current_source(&purge, &[source]).expect("exact tombstone").is_some());
         let original = &purge.targets["arn:replication:target"];
-        let redirected = configured_delete_retry_target(&BucketTarget {
-            endpoint: "https://other.example".to_owned(),
-            target_bucket: "target".to_owned(),
-            secure: true,
-            ..Default::default()
-        });
+        let redirected = configured_delete_retry_target(&target_at("https://other.example"));
         assert_ne!(original.fingerprint, redirected.fingerprint);
     }
 
@@ -936,16 +974,21 @@ mod tests {
             let mut statuses = vec![("arn:other", Failed)];
             statuses.extend(status.map(|status| (ARN, status)));
             let delete = heal_delete(true, &[], &statuses);
-            let mut stored = record.targets[ARN].clone();
-            if edited {
-                stored.fingerprint = [0; 32];
-            }
+            let mut metadata = BucketMetadata::new("source");
+            metadata.bucket_target_config = Some(BucketTargets {
+                targets: vec![target_at(if edited {
+                    "https://other.example"
+                } else {
+                    "https://target.example"
+                })],
+            });
             let configured = if owed {
                 HashSet::from([ARN.to_owned()])
             } else {
                 HashSet::new()
             };
-            let (targets, conflict) = replay_targets(&record, &delete, &configured, |_| Some(stored.clone()));
+            let unchanged = unchanged_targets(&record, &configured, &metadata);
+            let (targets, conflict) = replay_targets(&record, &delete, &configured, &unchanged);
             assert_eq!((targets.contains_key(ARN), conflict), (driven, conflicted), "{case}");
         }
 
@@ -953,7 +996,7 @@ mod tests {
         let purge = heal_delete(false, &[], &[]);
         let record = record(Uuid::from_u128(1), Uuid::from_u128(9), false);
         let configured = HashSet::from([ARN.to_owned()]);
-        let (targets, conflict) = replay_targets(&record, &purge, &configured, |_| None);
+        let (targets, conflict) = replay_targets(&record, &purge, &configured, &BTreeMap::new());
         assert_eq!((targets.is_empty(), conflict), (true, false));
     }
 }
