@@ -25,6 +25,8 @@ use rustfs_cgroup_resources::memory::MemoryPressure;
 pub(crate) mod admin_publication;
 mod commit;
 mod delete_log;
+#[cfg(target_os = "linux")]
+pub(super) mod listing_warmup;
 #[cfg(all(unix, any(test, feature = "test-util")))]
 pub use delete_log::committed_paths_for_test;
 #[cfg(feature = "fuzzing")]
@@ -903,10 +905,13 @@ fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec
 fn read_listing_metadata_bytes_std(
     opened: std::io::Result<std::fs::File>,
 ) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
-    read_listing_opened(&opened.map_err(ReadAllError::Open)?)
+    read_listing_opened(&opened.map_err(ReadAllError::Open)?, false)
 }
 
-fn read_listing_opened(mut file: &std::fs::File) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
+fn read_listing_opened(
+    mut file: &std::fs::File,
+    prefix_only: bool,
+) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
     #[cfg(target_os = "linux")]
     suppress_read_ahead_under_pressure(file);
     let mut initial_buf = [0u8; LISTING_META_INITIAL_READ_BYTES];
@@ -950,6 +955,12 @@ fn read_listing_opened(mut file: &std::fs::File) -> core::result::Result<(Vec<u8
     }
 
     if n == 0 {
+        return Ok((Vec::new(), None));
+    }
+
+    // A background index probe never needs a second block. Small XL2
+    // prefixes have already returned above, including inline objects.
+    if prefix_only {
         return Ok((Vec::new(), None));
     }
 
@@ -1395,7 +1406,7 @@ fn read_listing_entry(
         let (dir_fd, meta_file) = root
             .open_directory_and_readonly_child(object_dir, STORAGE_FORMAT_FILE)
             .map_err(ReadAllError::Open)?;
-        let source = |file: &std::fs::File| read_listing_opened(file).map(|(bytes, _)| bytes);
+        let source = |file: &std::fs::File| read_listing_opened(file, false).map(|(bytes, _)| bytes);
         let bytes = match index {
             Some((ticket, stamps)) => dir_listing_cache::ssd::read(object_dir, meta_file, ticket, stamps, source)?,
             None => source(&meta_file)?,

@@ -190,29 +190,51 @@ pub(in crate::disk) fn read<E>(
     stamps: ObjectStamps,
     source: impl FnOnce(&File) -> Result<Vec<u8>, E>,
 ) -> Result<Vec<u8>, E> {
-    let Some(index) = INDEX.as_ref() else { return source(&file) };
-    let valid = || observe(ticket.slot) == (ticket.generation, 0);
-    if !ticket.clean || !stamps.dir.quiet_before(ticket.started) || !stamps.meta.quiet_before(ticket.started) {
-        return source(&file);
-    }
-    // A nested mount may differ from the batch parent's filesystem.
-    if stamps.dir.dev != stamps.meta.dev || !super::stamps_trusted_on(&file, dir) {
-        return source(&file);
-    }
-    let Some(key) = identity(dir, &file, stamps) else { return source(&file) };
-    match index.probe(&key, ticket.generation) {
-        Some(Probe::Hit(bytes)) if valid() => {
+    let Some((index, key, probe)) = lookup(dir, &file, ticket, stamps) else { return source(&file) };
+    match probe {
+        Probe::Hit(bytes) => {
             metrics::counter!("rustfs_listing_metadata_index_hits_total").increment(1);
             Ok(bytes)
         }
-        Some(Probe::Vacant(offset)) => {
+        Probe::Vacant(offset) => {
             metrics::counter!("rustfs_listing_metadata_index_misses_total").increment(1);
             let bytes = source(&file)?;
-            if valid() && identity(dir, &file, stamps) == Some(key) {
+            if observe(ticket.slot) == (ticket.generation, 0) && identity(dir, &file, stamps) == Some(key) {
                 index.store(offset, &key, ticket.generation, &bytes);
             }
             Ok(bytes)
         }
-        _ => source(&file),
+    }
+}
+
+fn lookup(dir: &Path, file: &File, ticket: ReadTicket, stamps: ObjectStamps) -> Option<(&'static Index, [u8; KEY], Probe)> {
+    let index = INDEX.as_ref()?;
+    if !ticket.clean || !stamps.dir.quiet_before(ticket.started) || !stamps.meta.quiet_before(ticket.started) {
+        return None;
+    }
+    // A nested mount may differ from the batch parent's filesystem.
+    if stamps.dir.dev != stamps.meta.dev || !super::stamps_trusted_on(file, dir) {
+        return None;
+    }
+    let key = identity(dir, file, stamps)?;
+    let probe = index.probe(&key, ticket.generation)?;
+    (observe(ticket.slot) == (ticket.generation, 0)).then_some((index, key, probe))
+}
+
+/// Never read content for ineligible, resident or unprobeable records.
+pub(in crate::disk) fn warm(
+    dir: &Path,
+    file: &File,
+    ticket: ReadTicket,
+    stamps: ObjectStamps,
+    source: impl FnOnce() -> Option<Vec<u8>>,
+) {
+    let Some((index, key, Probe::Vacant(offset))) = lookup(dir, file, ticket, stamps) else { return };
+    metrics::counter!("rustfs_listing_metadata_warmup_reads_total").increment(1);
+    if let Some(bytes) = source()
+        && observe(ticket.slot) == (ticket.generation, 0)
+        && identity(dir, file, stamps) == Some(key)
+    {
+        index.store(offset, &key, ticket.generation, &bytes);
     }
 }
