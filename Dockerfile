@@ -111,10 +111,10 @@ LABEL name="RustFS" \
       url="https://rustfs.com" \
       license="Apache-2.0"
 
-# Upgrade base-image packages so published images pick up security fixes
-# (e.g. openssl/libssl3 CVEs) without waiting for a new Alpine point release.
+# A lagging Alpine mirror can leave the base BusyBox in place after apk upgrade.
 RUN apk upgrade --no-cache && \
     apk add --no-cache \
+    'busybox>=1.38.0-r13' \
     ca-certificates \
     coreutils \
     curl \
