@@ -235,6 +235,9 @@ impl ServiceAccountSummary {
 pub struct IamSys<T> {
     store: Arc<IamCache<T>>,
     roles_map: HashMap<ARN, String>,
+    /// Access keys the store did not have a moment ago. Consulted only for a key that is not among the loaded accounts, so an
+    /// account works as soon as this node knows it, however often its key was refused before.
+    missing_keys: moka::future::Cache<String, ()>,
 }
 
 /// An empty group whose storage generation matched under the group transaction
@@ -270,6 +273,11 @@ enum SessionParent {
     Authenticated(String),
     Replicated(OffsetDateTime),
 }
+
+/// How long a key found missing is not looked up in the store again. An account created on another node is loaded here when that
+/// node announces it; this bounds the delay when the announcement is lost.
+const MISSING_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const MISSING_KEY_CAPACITY: u64 = 4096;
 
 struct ResourcePolicyAuth {
     identity_policy: Policy,
@@ -769,6 +777,10 @@ impl<T: Store> IamSys<T> {
         Self {
             store,
             roles_map: HashMap::new(),
+            missing_keys: moka::future::Cache::builder()
+                .max_capacity(MISSING_KEY_CAPACITY)
+                .time_to_live(MISSING_KEY_TTL)
+                .build(),
         }
     }
 
@@ -2257,7 +2269,22 @@ where
         })
     }
 
+    /// Resolves an access key. An unknown one is read from the store each time.
     pub fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool)>> {
+        self.resolve_key(access_key, false)
+    }
+
+    /// [`Self::check_key`] for the credentials of a request. Anyone can send an unknown key, and each
+    /// lookup of one reads the store several times, so its absence is remembered for a short time.
+    pub fn check_request_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool)>> {
+        self.resolve_key(access_key, true)
+    }
+
+    fn resolve_key<'a>(
+        &'a self,
+        access_key: &'a str,
+        remember_missing: bool,
+    ) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool)>> {
         Box::pin(async move {
             if let Some(sys_cred) = effective_root_credentials()
                 && bool::from(sys_cred.access_key.as_bytes().ct_eq(access_key.as_bytes()))
@@ -2268,8 +2295,14 @@ where
             let identity = match self.store.get_user(access_key).await {
                 Some(user) => user,
                 None => {
+                    if remember_missing && self.missing_keys.contains_key(access_key) {
+                        return Ok((None, false));
+                    }
                     self.store.load_user(access_key).await?;
                     let Some(user) = self.store.get_user(access_key).await else {
+                        if remember_missing {
+                            self.missing_keys.insert(access_key.to_owned(), ()).await;
+                        }
                         return Ok((None, false));
                     };
                     user
@@ -13625,6 +13658,42 @@ mod tests {
             iam_sys.get_user("alice-policy-reject").await.is_none(),
             "rejected user creation must not leave a user in cache"
         );
+    }
+
+    #[tokio::test]
+    async fn an_account_works_at_once_although_its_key_was_just_refused() {
+        let _ = init_global_action_credentials(Some("missing-key-root".to_owned()), Some("missing-key-secret".to_owned()));
+        let store = StsTestMockStore::new(true);
+        let iam_sys = IamSys::new(IamCache::new(store.clone()).await.expect("IAM cache should initialize"));
+        let known = |key: &'static str| {
+            let iam_sys = &iam_sys;
+            async move { iam_sys.check_request_key(key).await.expect("lookup should succeed").1 }
+        };
+
+        assert!(!known("early-user").await);
+        let loads = store.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!known("early-user").await);
+        assert_eq!(
+            store.load_user_calls.load(std::sync::atomic::Ordering::SeqCst),
+            loads,
+            "a key just found missing is not read from the store again"
+        );
+        // An administrator or a peer that asks for the account gets the current answer.
+        assert!(iam_sys.get_user("early-user").await.is_none());
+        assert!(store.load_user_calls.load(std::sync::atomic::Ordering::SeqCst) > loads);
+
+        iam_sys
+            .create_user(
+                "early-user",
+                &AddOrUpdateUserReq {
+                    secret_key: "early-user-secret".to_owned(),
+                    policy: None,
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("user should be created");
+        assert!(known("early-user").await, "the refusal must not outlive the creation of the account");
     }
 
     #[tokio::test]

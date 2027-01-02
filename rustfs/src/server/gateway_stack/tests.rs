@@ -1080,6 +1080,71 @@ async fn live_root_reads_strictly_from_server_context_and_ignores_global_signing
     assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
 }
 
+/// Anyone can repeat a key that does not exist. The lookup of the authenticators reads the store for
+/// it once, and the account still works as soon as this node knows it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_repeated_unknown_key_is_read_once_and_its_new_account_works_at_once() {
+    use rustfs_iam::store::object::{IAM_CONFIG_PREFIX, ObjectStore};
+    use rustfs_iam::store::{Store as _, UserType};
+
+    let _ = rustfs_credentials::init_global_action_credentials(
+        Some("unknown-key-root".to_owned()),
+        Some("unknown-key-root-secret".to_owned()),
+    );
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("unknown_key_lookup")
+        .disk_count(1)
+        .init_bucket_metadata(true)
+        .build()
+        .await;
+    ObjectStore::new(env.ecstore.clone())
+        .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+        .await
+        .expect("initialize isolated IAM format");
+    let iam = rustfs_iam::build_iam_sys(env.ecstore.clone())
+        .await
+        .expect("initialize the IAM of this node");
+    // It shares the store with this node, and its notifications do not arrive here.
+    let other_node = rustfs_iam::build_iam_sys(env.ecstore.clone())
+        .await
+        .expect("initialize the IAM of another node");
+    let slot = ServerContextSlot::new();
+    assert!(slot.install(Arc::new(crate::runtime_sources::AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam.clone(),
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    ))));
+    let lookup = ServerIam { server_ctx: slot };
+    let known = async |key: &str| lookup.check_key(key).await.expect("lookup should succeed").1;
+    let account = rustfs_madmin::AddOrUpdateUserReq {
+        secret_key: "unknown-key-user-secret".to_owned(),
+        policy: None,
+        status: rustfs_madmin::AccountStatus::Enabled,
+    };
+
+    assert!(!known("other-node-user").await);
+    other_node
+        .create_user("other-node-user", &account)
+        .await
+        .expect("create a user on the other node");
+    assert!(
+        !known("other-node-user").await,
+        "the store has the account by now, so the repeated key must not have been read from it"
+    );
+    iam.load_user("other-node-user", UserType::Reg)
+        .await
+        .expect("deliver the notification of the other node");
+    assert!(known("other-node-user").await, "the account must work once this node was told about it");
+
+    assert!(!known("this-node-user").await);
+    assert!(!known("this-node-user").await);
+    iam.create_user("this-node-user", &account)
+        .await
+        .expect("create a user on this node");
+    assert!(known("this-node-user").await, "the refusal must not outlive the creation of the account");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn scoped_iam_signature_lookup_does_not_accept_ambient_root_secret_for_same_key_user() {

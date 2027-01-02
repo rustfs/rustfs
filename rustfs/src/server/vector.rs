@@ -16,7 +16,7 @@ use crate::vector::{
     },
 };
 use rustfs_gateway::{BoxFuture, Decision, MintedTraces, RegionSet, ServiceBuilder, SigService, SigV4Authenticator, decide_with};
-use rustfs_gateway_adapter::{IamCredentials, RootCredentials};
+use rustfs_gateway_adapter::{IamCredentials, RootCredentials, credential_guard};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tower::{Service, ServiceExt};
 
@@ -178,7 +178,8 @@ pub(crate) fn assemble(
     });
     let root = Arc::new(live_root(assembly.server_ctx.clone()));
     let authenticator =
-        SigV4Authenticator::new(Arc::new(IamCredentials::new(iam, root)), regions).verify_paths_double_encoded_under(&["/tags"]);
+        SigV4Authenticator::with_guard_config(Arc::new(IamCredentials::new(iam, root)), regions, credential_guard())
+            .verify_paths_double_encoded_under(&["/tags"]);
     let builder = ServiceBuilder::for_service(SigService::S3Vectors)
         .authenticator(authenticator)
         .authorizer(decide_with(|request| {

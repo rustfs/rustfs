@@ -16,8 +16,8 @@
 //!
 //! Responsible for: resolving one access key id to the secret the gateway verifies a signature
 //! with, and classifying every other outcome as either a business result
-//! ([`CredentialLookup::NotFound`], eligible for the gateway's negative cache) or an operational
-//! fault ([`ProviderError`], counted and never cached).
+//! ([`CredentialLookup::NotFound`]) or an operational fault ([`ProviderError`], counted and never
+//! cached). Repeated lookups of an unknown key are absorbed by IAM itself: see [`credential_guard`].
 //! NOT responsible for: authorization of any kind, session-token claim validation, or deciding
 //! what the client is answered with. The gateway answers every unusable credential identically.
 //!
@@ -32,8 +32,8 @@
 use std::sync::Arc;
 
 use rustfs_gateway::{
-    BoxFuture, CredentialLookup, CredentialLookupContext, CredentialProvider, Credentials, ProviderError, SessionBinding,
-    SessionSurface,
+    BoxFuture, CredentialGuardConfig, CredentialLookup, CredentialLookupContext, CredentialProvider, Credentials, ProviderError,
+    SessionBinding, SessionSurface,
 };
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::store::Store;
@@ -51,15 +51,32 @@ pub const STS_SESSION_ISSUER: &str = "rustfs-sts";
 /// One Zone sealed session credential.
 pub const S3_EXPRESS_SESSION_ISSUER: &str = "rustfs-s3express";
 
+/// The lookup guard of an authenticator over [`IamCredentials`]: the gateway's deadline without
+/// its negative cache.
+///
+/// That cache sits in front of IAM and keeps answering "unknown" for 30 to 60 seconds after the
+/// account has been created. A client that tried its key too early waits that long, and a site
+/// that joins site replication refuses its peers, whose health probes use the shared account
+/// before the join installs it. [`IamSys::check_request_key`] remembers missing keys behind its
+/// loaded accounts instead, where creating the account takes effect at once.
+#[must_use]
+pub fn credential_guard() -> CredentialGuardConfig {
+    CredentialGuardConfig {
+        negative_entries: 0,
+        ..CredentialGuardConfig::default()
+    }
+}
+
 /// The narrow slice of IAM that a credential lookup needs.
 ///
 /// Exists so the adapter can be tested against a fake: IAM exports no in-memory backend.
-/// Implemented for [`IamSys`], whose `check_key` loads a user from storage on a cache miss.
+/// Implemented for [`IamSys`] by its `check_request_key`, which loads a user from storage on a cache
+/// miss and remembers for a short time that there is none.
 pub trait IamKeyLookup: Send + Sync + 'static {
     /// Whether the IAM store has finished loading.
     fn is_ready(&self) -> bool;
 
-    /// Resolves an access key, with [`IamSys::check_key`]'s contract: `Ok((None, _))` for an
+    /// Resolves an access key, with [`IamSys::check_request_key`]'s contract: `Ok((None, _))` for an
     /// unknown key, `Ok((Some(identity), valid))` otherwise, where `valid` is false for a
     /// disabled, expired, or malformed credential.
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>>;
@@ -71,7 +88,7 @@ impl<T: Store> IamKeyLookup for IamSys<T> {
     }
 
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>> {
-        Box::pin(IamSys::check_key(self, access_key))
+        Box::pin(IamSys::check_request_key(self, access_key))
     }
 }
 
@@ -179,9 +196,10 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
 
 /// A cold node, newly created bucket, recreated bucket (new `bucket_instance_id` causing an AAD
 /// `InvalidToken` mismatch on stale state), or expired local lease may need one authoritative
-/// refresh. Pre-authentication amplification is bounded by `has_valid_wire_envelope`, gateway
-/// `GuardedCredentialProvider` negative caching per `(access_key_id, bucket, session_token)`, and
-/// per-bucket refresh throttling inside the sync hook.
+/// refresh. Pre-authentication amplification is bounded by `has_valid_wire_envelope` and by the sync
+/// hook, which refreshes a bucket again only after a cooldown and limits the rate over all buckets.
+/// Nothing remembers a refused token: [`credential_guard`] turns the gateway's negative cache off, so
+/// every request with a forged one is verified again and may ask the hook for a refresh.
 async fn verify_with_express_refresh<T>(
     verify: impl Fn() -> Result<T, ExpressError>,
     refresh: impl Future<Output = Result<(), ExpressError>>,
@@ -366,6 +384,27 @@ mod tests {
 
     fn is_not_found(result: &Result<CredentialLookup, ProviderError>) -> bool {
         matches!(result, Ok(CredentialLookup::NotFound))
+    }
+
+    /// Positive — behind the guard RustFS installs, an account created after its key was refused is
+    /// found by the next lookup.
+    #[tokio::test]
+    async fn credentials_guard_does_not_remember_a_missing_key() {
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let iam = fake(true, {
+            let created = Arc::clone(&created);
+            move || match created.load(Ordering::SeqCst) {
+                true => found(user("on"), true),
+                false => Ok((None, false)),
+            }
+        });
+        let provider = rustfs_gateway::GuardedCredentialProvider::with_config(
+            Arc::new(IamCredentials::new(iam, root_cell())),
+            credential_guard(),
+        );
+        assert!(is_not_found(&provider.lookup(ACCESS_KEY).await));
+        created.store(true, Ordering::SeqCst);
+        assert_eq!(expect_found(provider.lookup(ACCESS_KEY).await).identity().access_key_id(), ACCESS_KEY);
     }
 
     /// Positive — an enabled user resolves to exactly its secret, as a long-term credential.

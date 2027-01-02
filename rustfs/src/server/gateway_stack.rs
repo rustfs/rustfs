@@ -78,7 +78,7 @@ use rustfs_gateway::{
 use rustfs_gateway::{Decision, decide_with};
 use rustfs_gateway_adapter::{
     IamCredentials, IamKeyLookup, KeystoneEstablished, KeystoneVerifier, RequestIdCarrier, RootCredentials, RootCredentialsError,
-    RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim,
+    RootSource, credential_guard, establish_keystone_identity, host_request_id, keystone_header_token_claim,
 };
 use rustfs_iam::error::Error as IamError;
 use rustfs_policy::auth::UserIdentity;
@@ -368,7 +368,8 @@ impl GatewayStack {
             // the refusal once authorization succeeds.
             .defer_encryption_header_refusals_to_handlers()
             .authenticator(authenticator(
-                SigV4Authenticator::new(credentials, regions).rustfs_profile_with_checks(&checks),
+                SigV4Authenticator::with_guard_config(credentials, regions, credential_guard())
+                    .rustfs_profile_with_checks(&checks),
             ))
             .authorizer(authorizer)
             .authz_audit(indeterminate_audit::IndeterminateAudit)
@@ -1033,7 +1034,9 @@ impl IamKeyLookup for ServerIam {
                 return Err(IamError::IamSysNotInitialized);
             };
             let iam = context.iam().handle();
-            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
+            // `credential_guard` leaves it to IAM to remember the keys that it does not have.
+            let lookup = iam.check_request_key(access_key);
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), lookup).await
         })
     }
 }

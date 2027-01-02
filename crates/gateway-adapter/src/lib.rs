@@ -33,7 +33,7 @@ use rustfs_gateway::{Authenticator, CredentialProvider, ServiceBuilder};
 
 pub use authz_audit::{DenialAdmission, DenialAuditSink, GatewayDenialRecord, RustfsAuthzAudit};
 pub use bucket_owner::{BucketLookup, OwnerLookupError, RustfsBucketOwners};
-pub use credentials::{IamCredentials, IamKeyLookup, STS_SESSION_ISSUER};
+pub use credentials::{IamCredentials, IamKeyLookup, STS_SESSION_ISSUER, credential_guard};
 pub use host::rustfs_host_resolver;
 pub use keystone::{
     KeystoneEstablished, KeystoneNotEstablished, KeystoneVerifier, establish_keystone_identity, keystone_header_token_claim,
