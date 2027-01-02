@@ -1392,7 +1392,7 @@ pub(crate) mod options {
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
         preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-        validate_archive_content_encoding,
+        response_user_metadata_value, validate_archive_content_encoding,
     };
 }
 
@@ -1517,6 +1517,7 @@ pub(crate) mod bucket_usecase {
         }
     }
 
+    pub(crate) use super::options::response_user_metadata_value;
     pub(crate) use super::{access, bucket, error, helper, request_context, s3_api, sse};
     pub(crate) use crate::storage::storage_api::{
         ECStore, StorageObjectInfo, StorageObjectOptions, get_lock_acquire_timeout, get_validated_store,
@@ -1553,7 +1554,7 @@ pub(crate) mod express_usecase {
     #[cfg(test)]
     pub(crate) use super::capacity::{PoolDecommissionInfo, PoolStatus};
     pub(crate) use super::error::{StorageError, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found};
-    pub(crate) use super::options::get_opts;
+    pub(crate) use super::options::{collect_object_metadata_btree, get_opts};
     pub(crate) use super::runtime::NotificationSys;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;

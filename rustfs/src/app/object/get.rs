@@ -5436,7 +5436,12 @@ impl DefaultObjectUsecase {
                     .last_modified
                     .and_then(|dt| OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok())
                     .map(timestamp),
-                metadata: remote.metadata.unwrap_or_default().into_iter().collect(),
+                metadata: remote
+                    .metadata
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(key, value)| (key, response_user_metadata_value(value)))
+                    .collect(),
                 version_id: remote.version_id,
                 server_side_encryption: remote
                     .server_side_encryption
@@ -6147,7 +6152,12 @@ fn odm_get_output(
             expires: head.expires.clone().map(Into::into),
             accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
             last_modified: head.last_modified.map(OffsetDateTime::from).map(timestamp),
-            metadata: head.user_metadata.clone().into_iter().collect(),
+            metadata: head
+                .user_metadata
+                .clone()
+                .into_iter()
+                .map(|(key, value)| (key, response_user_metadata_value(value)))
+                .collect(),
             website_redirect_location: head.website_redirect_location.clone(),
             ..Default::default()
         },
@@ -6659,16 +6669,21 @@ mod on_demand_migration_tests {
     #[test]
     fn remote_reads_preserve_utf8_content_type() {
         let value = "text/plain; title=café";
+        let encoded = "=?UTF-8?B?w7xidW5nLnR4dA==?=";
         let remote = aws_sdk_s3::operation::get_object::GetObjectOutput::builder()
             .content_type(value)
+            .set_metadata(Some(HashMap::from([("name".to_owned(), encoded.to_owned())])))
             .build();
         let proxy = DefaultObjectUsecase::proxy_sdk_get_output(remote);
         assert_eq!(proxy.dto.content_type.as_deref(), Some(value));
+        assert_eq!(proxy.dto.metadata.get("name").map(String::as_str), Some("übung.txt"));
 
         let mut head = source_head(b"");
         head.content_type = Some(value.to_owned());
+        head.user_metadata = HashMap::from([("name".to_owned(), encoded.to_owned())]);
         let migrated = odm_get_output(&head, 0, None, GetObjectBody::Bytes(Bytes::new()));
         assert_eq!(migrated.dto.content_type.as_deref(), Some(value));
+        assert_eq!(migrated.dto.metadata.get("name").map(String::as_str), Some("übung.txt"));
     }
 
     async fn collect_body(output: &mut GetObjectOutputFacts) -> Bytes {

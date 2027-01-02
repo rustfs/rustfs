@@ -259,7 +259,11 @@ pub(super) fn odm_head_output(head: SourceHead) -> S3Result<HeadObjectOutputFact
         expires: head.expires.map(Into::into),
         accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
         last_modified: head.last_modified.map(OffsetDateTime::from).map(timestamp),
-        metadata: head.user_metadata.into_iter().collect(),
+        metadata: head
+            .user_metadata
+            .into_iter()
+            .map(|(key, value)| (key, response_user_metadata_value(value)))
+            .collect(),
         website_redirect_location: head.website_redirect_location,
         ..Default::default()
     };
@@ -446,7 +450,12 @@ impl DefaultObjectUsecase {
                 .last_modified
                 .and_then(|dt| OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanos()).ok())
                 .map(timestamp),
-            metadata: remote.metadata.unwrap_or_default().into_iter().collect(),
+            metadata: remote
+                .metadata
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, value)| (key, response_user_metadata_value(value)))
+                .collect(),
             version_id: remote.version_id,
             server_side_encryption: remote
                 .server_side_encryption
@@ -1314,6 +1323,10 @@ mod tests {
             output.dto.metadata,
             std::collections::BTreeMap::from([("owner".to_string(), "alice".to_string())])
         );
+        let mut encoded = source_head();
+        encoded.user_metadata = HashMap::from([("name".to_string(), "=?UTF-8?B?w7xidW5nLnR4dA==?=".to_string())]);
+        let encoded = odm_head_output(encoded).expect("source HEAD with encoded metadata maps");
+        assert_eq!(encoded.dto.metadata.get("name").map(String::as_str), Some("übung.txt"));
         assert_eq!(output.dto.version_id, None, "no x-amz-version-id for a source answer");
         assert_eq!(output.dto.server_side_encryption, None);
         assert_eq!(output.dto.ssekms_key_id, None);

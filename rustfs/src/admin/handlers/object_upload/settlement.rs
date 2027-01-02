@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::shared_types::offset_date_time_to_timestamp;
+use crate::storage::options::response_user_metadata_value;
 use rustfs_notify::{EventArgs, EventArgsBuilder, NotifyObjectInfo};
 use rustfs_s3_types::EventName;
 use rustfs_scanner::SegmentInvalidationProducerIdentity;
@@ -67,7 +68,7 @@ impl Session {
             user_defined: file
                 .metadata
                 .iter()
-                .map(|(key, value)| (format!("x-amz-meta-{key}"), value.clone()))
+                .map(|(key, value)| (format!("x-amz-meta-{key}"), response_user_metadata_value(value.clone())))
                 .collect(),
             version_id,
             mod_time: Some(modified),

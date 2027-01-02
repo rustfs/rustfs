@@ -323,7 +323,7 @@ pub(crate) mod options_consumer {
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
         preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
-        validate_archive_content_encoding,
+        response_user_metadata_value, validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
