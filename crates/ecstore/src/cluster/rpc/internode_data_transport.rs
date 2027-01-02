@@ -1273,128 +1273,64 @@ pub trait InternodeDataTransport: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 pub struct TcpHttpInternodeDataTransport;
 
+// Keep the read request and response negotiation identical for byte and chunk readers.
+// The caller selects the connection constructor and the matching response adapter.
+macro_rules! open_http_read {
+    ($request:ident, $open:path, $authenticated:ident) => {{
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_read_file_stream_url(&$request, auth_nonce);
+        let mut headers = json_headers();
+        headers.insert(STREAM_RESPONSE_AUTH_ACCEPT_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
+        build_auth_headers(&url, &Method::GET, &mut headers)?;
+        let reader = $open(url.clone(), Method::GET, headers, None, $request.stall_timeout).await?;
+        if let Some(version) =
+            negotiate_response_stream_auth_async(&$request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
+        {
+            Box::new($authenticated::new_with_spec(
+                reader,
+                AuthenticatedStreamSpec {
+                    endpoint: $request.endpoint,
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    url,
+                    method: Method::GET,
+                    nonce: auth_nonce,
+                    version,
+                    expected_len: $request.length,
+                },
+            ))
+        } else {
+            Box::new(reader)
+        }
+    }};
+}
+
 #[async_trait]
 impl InternodeDataTransport for TcpHttpInternodeDataTransport {
     async fn open_read(&self, request: ReadStreamRequest) -> Result<FileReader> {
-        let auth_nonce = Uuid::new_v4();
-        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
-        let mut headers = json_headers();
-        headers.insert(STREAM_RESPONSE_AUTH_ACCEPT_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
-        build_auth_headers(&url, &Method::GET, &mut headers)?;
-        let reader = HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if let Some(version) =
-            negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-                .await?
-        {
-            Ok(Box::new(AuthenticatedStreamReader::new_with_spec(
-                reader,
-                AuthenticatedStreamSpec {
-                    endpoint: request.endpoint,
-                    domain: StreamResponseAuthDomain::ReadFileStream,
-                    url,
-                    method: Method::GET,
-                    nonce: auth_nonce,
-                    version,
-                    expected_len: request.length,
-                },
-            )))
-        } else {
-            Ok(Box::new(reader))
-        }
+        let reader: FileReader = open_http_read!(request, HttpReader::new_with_stall_timeout, AuthenticatedStreamReader);
+        Ok(reader)
     }
 
     async fn open_read_fresh(&self, request: ReadStreamRequest) -> Result<FileReader> {
-        let auth_nonce = Uuid::new_v4();
-        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
-        let mut headers = json_headers();
-        headers.insert(STREAM_RESPONSE_AUTH_ACCEPT_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
-        build_auth_headers(&url, &Method::GET, &mut headers)?;
-        let reader =
-            HttpReader::new_fresh_connection_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout)
-                .await?;
-        if let Some(version) =
-            negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-                .await?
-        {
-            Ok(Box::new(AuthenticatedStreamReader::new_with_spec(
-                reader,
-                AuthenticatedStreamSpec {
-                    endpoint: request.endpoint,
-                    domain: StreamResponseAuthDomain::ReadFileStream,
-                    url,
-                    method: Method::GET,
-                    nonce: auth_nonce,
-                    version,
-                    expected_len: request.length,
-                },
-            )))
-        } else {
-            Ok(Box::new(reader))
-        }
+        let reader: FileReader =
+            open_http_read!(request, HttpReader::new_fresh_connection_with_stall_timeout, AuthenticatedStreamReader);
+        Ok(reader)
     }
 
     async fn open_read_chunks(&self, request: ReadStreamRequest) -> Result<Option<ChunkReaderBox>> {
-        let auth_nonce = Uuid::new_v4();
-        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
-        let mut headers = json_headers();
-        headers.insert(STREAM_RESPONSE_AUTH_ACCEPT_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
-        build_auth_headers(&url, &Method::GET, &mut headers)?;
-        let reader =
-            HttpChunkReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if let Some(version) =
-            negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-                .await?
-        {
-            Ok(Some(Box::new(AuthenticatedChunkStreamReader::new_with_spec(
-                reader,
-                AuthenticatedStreamSpec {
-                    endpoint: request.endpoint,
-                    domain: StreamResponseAuthDomain::ReadFileStream,
-                    url,
-                    method: Method::GET,
-                    nonce: auth_nonce,
-                    version,
-                    expected_len: request.length,
-                },
-            ))))
-        } else {
-            Ok(Some(Box::new(reader)))
-        }
+        let reader: ChunkReaderBox =
+            open_http_read!(request, HttpChunkReader::new_with_stall_timeout, AuthenticatedChunkStreamReader);
+        Ok(Some(reader))
     }
 
     async fn open_read_chunks_fresh(&self, request: ReadStreamRequest) -> Result<Option<ChunkReaderBox>> {
-        let auth_nonce = Uuid::new_v4();
-        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
-        let mut headers = json_headers();
-        headers.insert(STREAM_RESPONSE_AUTH_ACCEPT_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
-        build_auth_headers(&url, &Method::GET, &mut headers)?;
-        let reader = HttpChunkReader::new_fresh_connection_with_stall_timeout(
-            url.clone(),
-            Method::GET,
-            headers,
-            None,
-            request.stall_timeout,
-        )
-        .await?;
-        if let Some(version) =
-            negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-                .await?
-        {
-            Ok(Some(Box::new(AuthenticatedChunkStreamReader::new_with_spec(
-                reader,
-                AuthenticatedStreamSpec {
-                    endpoint: request.endpoint,
-                    domain: StreamResponseAuthDomain::ReadFileStream,
-                    url,
-                    method: Method::GET,
-                    nonce: auth_nonce,
-                    version,
-                    expected_len: request.length,
-                },
-            ))))
-        } else {
-            Ok(Some(Box::new(reader)))
-        }
+        let reader: ChunkReaderBox = open_http_read!(
+            request,
+            HttpChunkReader::new_fresh_connection_with_stall_timeout,
+            AuthenticatedChunkStreamReader
+        );
+        Ok(Some(reader))
     }
 
     async fn open_write(&self, request: WriteStreamRequest) -> Result<FileWriter> {
