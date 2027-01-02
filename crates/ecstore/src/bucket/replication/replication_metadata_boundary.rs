@@ -26,6 +26,7 @@ use rustfs_utils::path::path_join_buf;
 use time::OffsetDateTime;
 
 use super::replication_error_boundary::{Error, Result};
+use super::replication_target_boundary::BucketTargets;
 #[cfg(test)]
 pub(crate) use crate::bucket::metadata_sys::{
     bucket_metadata_sys_of, init_bucket_metadata_sys, set_bucket_metadata_in, test_support,
@@ -54,9 +55,15 @@ impl ReplicationMetadataStore {
     /// target client cache, which can be empty while targets sync. No
     /// persisted targets reads as an empty set.
     pub(crate) async fn persisted_bucket_target_arns(bucket: &str) -> Result<std::collections::HashSet<String>> {
+        let targets = Self::persisted_bucket_targets(bucket).await?;
+        Ok(targets.targets.into_iter().map(|target| target.arn).collect())
+    }
+
+    /// The definitions behind [`Self::persisted_bucket_target_arns`].
+    pub(crate) async fn persisted_bucket_targets(bucket: &str) -> Result<BucketTargets> {
         match metadata_sys::get_bucket_targets_config(bucket).await {
-            Ok(targets) => Ok(targets.targets.into_iter().map(|target| target.arn).collect()),
-            Err(Error::ConfigNotFound) => Ok(std::collections::HashSet::new()),
+            Ok(targets) => Ok(targets),
+            Err(Error::ConfigNotFound) => Ok(BucketTargets::default()),
             Err(err) => Err(err),
         }
     }

@@ -15,8 +15,9 @@
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use std::collections::HashSet;
 
-use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt, is_derived_deployment_id};
 use super::replication_filemeta_boundary::ReplicationType;
+use super::replication_target_boundary::{BucketTarget, BucketTargets};
 
 pub(crate) struct ReplicationTargetConfigBridge;
 
@@ -59,9 +60,51 @@ impl ReplicationTargetConfigBridge {
         owed
     }
 
+    /// The targets a pending version purge is still owed to: the
+    /// [owed](Self::owed_target_arns) ones, and the former targets of a site.
+    ///
+    /// Site replication can list a peer under an ID derived from its endpoint
+    /// until it learns the real one. Then the rule names a new target for the
+    /// same destination, and the former one stays defined without a rule. The
+    /// operator did not give it up. Objects and delete markers are replicated
+    /// again through the new target. A purge is bound to the ARN it was
+    /// admitted for, so it has to be delivered through the former one: finished
+    /// locally, it would leave the version on the peer for good.
+    pub(crate) fn purge_owed_target_arns(config: &PersistedReplicationConfiguration, targets: &BucketTargets) -> HashSet<String> {
+        let defined: HashSet<String> = targets.targets.iter().map(|target| target.arn.clone()).collect();
+        let owed = Self::owed_target_arns(config, &defined);
+        let former = targets
+            .targets
+            .iter()
+            .filter(|target| {
+                targets
+                    .targets
+                    .iter()
+                    .any(|current| owed.contains(&current.arn) && is_former_target_of(target, current))
+            })
+            .map(|target| target.arn.clone());
+        former.chain(owed.iter().cloned()).collect()
+    }
+
     pub(crate) fn target_is_used_by_rules(config: &PersistedReplicationConfiguration, arn: &str) -> bool {
         Self::rule_target_arns(config).contains(arn)
     }
+}
+
+/// Whether site replication defined `target` for the destination of `current`
+/// before it knew the real deployment ID of that site. Both then use the
+/// account of site replication, which an operator target does not.
+fn is_former_target_of(target: &BucketTarget, current: &BucketTarget) -> bool {
+    let account = |target: &BucketTarget| target.credentials.as_ref().map(|credentials| credentials.access_key.clone());
+    is_derived_deployment_id(target.deployment_id.trim())
+        && !current.deployment_id.trim().is_empty()
+        && !is_derived_deployment_id(current.deployment_id.trim())
+        && target.target_type == current.target_type
+        && target.target_bucket == current.target_bucket
+        && target.secure == current.secure
+        && target.endpoint == current.endpoint
+        && account(target).is_some()
+        && account(target) == account(current)
 }
 
 #[cfg(test)]
@@ -117,6 +160,80 @@ mod tests {
         assert_eq!(
             ReplicationTargetConfigBridge::owed_target_arns(&config, &HashSet::from(["arn:off".to_string()])),
             HashSet::from(["arn:live".to_string(), "arn:off".to_string()])
+        );
+    }
+
+    /// A purge is also owed to the former target of a site that an enabled or a
+    /// paused rule still names. Objects and markers are not: the current target
+    /// gets them again.
+    #[test]
+    fn a_purge_is_owed_to_the_former_target_of_a_site() {
+        use super::super::replication_target_boundary::{BucketTargetType, Credentials};
+
+        const FORMER: &str = "arn:minio:replication::0f3c9a5be1d27486:photos";
+        const CURRENT: &str = "arn:minio:replication::9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b:photos";
+        let target = |arn: &str| BucketTarget {
+            arn: arn.to_string(),
+            deployment_id: arn.split(':').nth(4).expect("deployment ID").to_string(),
+            endpoint: "site-b.example.com:9000".to_string(),
+            secure: true,
+            target_bucket: "photos".to_string(),
+            target_type: BucketTargetType::ReplicationService,
+            credentials: Some(Credentials {
+                access_key: "site-replicator-0".to_string(),
+                secret_key: "secret".to_string(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let config = |status: &str| PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![PersistedReplicationRule {
+                delete_marker_replication: None,
+                delete_replication: None,
+                destination: PersistedReplicationDestination {
+                    bucket: CURRENT.to_string(),
+                    ..Default::default()
+                },
+                existing_object_replication: None,
+                filter: None,
+                id: Some("site-repl-9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b".to_string()),
+                prefix: Some(String::new()),
+                priority: Some(1),
+                source_selection_criteria: None,
+                status: status.to_string(),
+            }],
+        };
+        let arns = |arns: &[&str]| arns.iter().map(|arn| (*arn).to_string()).collect::<HashSet<_>>();
+        let both = BucketTargets {
+            targets: vec![target(FORMER), target(CURRENT)],
+        };
+        for status in ["Enabled", "Disabled"] {
+            let config = config(status);
+            assert_eq!(
+                ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &both),
+                arns(&[FORMER, CURRENT])
+            );
+            assert_eq!(
+                ReplicationTargetConfigBridge::owed_target_arns(&config, &arns(&[FORMER, CURRENT])),
+                arns(&[CURRENT])
+            );
+        }
+
+        // The site left: no rule names its current target any more.
+        let removed = PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: Vec::new(),
+        };
+        assert!(ReplicationTargetConfigBridge::purge_owed_target_arns(&removed, &both).is_empty());
+        // Only the former target is kept: nothing says where the site is now.
+        let former = BucketTargets {
+            targets: vec![target(FORMER)],
+        };
+        assert_eq!(
+            ReplicationTargetConfigBridge::purge_owed_target_arns(&config("Enabled"), &former),
+            arns(&[CURRENT])
         );
     }
 }

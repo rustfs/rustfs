@@ -3773,7 +3773,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                         Err(attempt) => return attempt,
                     },
                     if is_version_delete_replication(&dobj.delete_object) {
-                        owed_replication_arns(&bucket).await
+                        purge_owed_replication_arns(&bucket).await
                     } else {
                         None
                     },
@@ -4493,7 +4493,9 @@ fn purge_stale_delete_marker_targets<'a>(
         // have given up a target since, and one that stays unreachable would
         // keep the purge forever.
         let owed: Option<Vec<String>> = if dobj.op_type == ReplicationType::Heal {
-            owed_replication_arns(bucket).await.map(|owed| owed.into_iter().collect())
+            purge_owed_replication_arns(bucket)
+                .await
+                .map(|owed| owed.into_iter().collect())
         } else {
             None
         };
@@ -4941,6 +4943,22 @@ pub(super) fn owed_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSe
             Ok(Some(config)) => {
                 let defined = ReplicationMetadataStore::persisted_bucket_target_arns(bucket).await.ok()?;
                 Some(ReplicationTargetConfigBridge::owed_target_arns(&config, &defined))
+            }
+            Ok(None) => Some(HashSet::new()),
+            Err(_) => None,
+        }
+    })
+}
+
+/// The targets a pending version purge is still owed to (see
+/// [`ReplicationTargetConfigBridge::purge_owed_target_arns`]), or `None` when
+/// that cannot be decided, as for [`owed_replication_arns`].
+fn purge_owed_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSet<String>>> {
+    Box::pin(async move {
+        match get_replication_config(bucket).await {
+            Ok(Some(config)) => {
+                let targets = ReplicationMetadataStore::persisted_bucket_targets(bucket).await.ok()?;
+                Some(ReplicationTargetConfigBridge::purge_owed_target_arns(&config, &targets))
             }
             Ok(None) => Some(HashSet::new()),
             Err(_) => None,
@@ -12167,6 +12185,163 @@ mod tests {
         stop_scripted_target_server(&endpoint);
         let seen = server.join().expect("target requests");
         assert!(seen.is_empty(), "a completed target must not be sent the marker again: {seen:?}");
+    }
+
+    /// Site replication learned the real deployment ID of a peer that it listed
+    /// under a derived one. The rule names a new target, and the target under
+    /// the derived ID is only kept. A version purge stays bound to the ARN it
+    /// was admitted for, so it has to reach the peer through the kept target.
+    /// Finishing it locally would leave the version on the peer for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_version_purge_reaches_a_site_that_was_listed_under_a_derived_id() {
+        use super::super::replication_metadata_boundary::{bucket_metadata_sys_of, set_bucket_metadata_in};
+        use super::super::replication_storage_boundary::{ObjectIO, ObjectOperations, PutObjReader};
+        use super::super::replication_target_boundary::{BucketTargetType, Credentials};
+
+        const SITE: &str = "9f0c6b1e-5a77-4d2e-8f3b-1c2d3e4f5a6b";
+        const DERIVED: &str = "4be1d774-9c8c-5c75-8197-874f92f7660c";
+        const LEGACY: &str = "0f3c9a5be1d27486";
+        const OTHER_SITE: &str = "a19d8262-7a0d-48df-858d-5606221fb8a3";
+
+        let deletes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, {
+            let deletes = deletes.clone();
+            move |line| {
+                if line.starts_with("DELETE ") {
+                    deletes.lock().expect("requests").push(line.to_owned());
+                    empty_response("204 No Content")
+                } else {
+                    empty_response("404 Not Found")
+                }
+            }
+        });
+        let bucket = format!("renamed-site-{}", Uuid::new_v4());
+        let arn = |id: &str| format!("arn:minio:replication::{id}:{bucket}");
+        let (_dirs, store) = install_owed_targets(&bucket, &[&arn(SITE)]).await;
+        let target = |id: &str| BucketTarget {
+            source_bucket: bucket.clone(),
+            target_bucket: bucket.clone(),
+            arn: arn(id),
+            deployment_id: id.to_owned(),
+            endpoint: "site-b.example.com:9000".to_owned(),
+            target_type: BucketTargetType::ReplicationService,
+            credentials: Some(Credentials {
+                access_key: "site-replicator-0".to_owned(),
+                secret_key: "secret".to_owned(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let elsewhere = BucketTarget {
+            endpoint: "site-c.example.com:9000".to_owned(),
+            ..target(DERIVED)
+        };
+        let other_bucket = BucketTarget {
+            target_bucket: "operator".to_owned(),
+            ..target(DERIVED)
+        };
+        let mut operator = target(DERIVED);
+        operator.credentials.as_mut().expect("credentials").access_key = "operator".to_owned();
+
+        for (case, former, delivered) in [
+            ("derived from the endpoint", target(DERIVED), true),
+            ("a plain hash", target(LEGACY), true),
+            ("another address", elsewhere, false),
+            ("another bucket", other_bucket, false),
+            ("credentials of the operator", operator, false),
+            ("another deployment", target(OTHER_SITE), false),
+        ] {
+            let sys = bucket_metadata_sys_of(&store.ctx).expect("metadata owner");
+            let mut metadata = (*sys.read().await.get(&bucket).await.expect("bucket metadata")).clone();
+            metadata.bucket_targets_config_json = serde_json::to_vec(&BucketTargets {
+                targets: vec![former.clone(), target(SITE)],
+            })
+            .expect("encode targets");
+            set_bucket_metadata_in(&store.ctx, metadata).await.expect("install targets");
+            let mut client = test_target_client(endpoint.clone());
+            let unique = Arc::get_mut(&mut client).expect("unique test client");
+            unique.source_bucket = bucket.clone();
+            unique.arn = former.arn.clone();
+            register_test_target(&client).await;
+
+            let object = case.replace(' ', "-");
+            let versioned = ObjectOptions {
+                versioned: true,
+                ..Default::default()
+            };
+            let version = store
+                .put_object(&bucket, &object, &mut PutObjReader::from_vec(b"payload".to_vec()), &versioned)
+                .await
+                .expect("store the version")
+                .version_id
+                .expect("version id");
+            let purge = ReplicationState {
+                version_purge_status_internal: Some(format!("{}=PENDING;", former.arn)),
+                purge_targets: HashMap::from([(former.arn.clone(), VersionPurgeStatusType::Pending)]),
+                replicate_decision_str: replicate_decision_for_admitted_targets(std::slice::from_ref(&former.arn)).to_string(),
+                ..Default::default()
+            };
+            store
+                .delete_object(
+                    &bucket,
+                    &object,
+                    ObjectOptions {
+                        version_id: Some(version.to_string()),
+                        delete_replication: Some(purge.clone()),
+                        ..versioned
+                    },
+                )
+                .await
+                .expect("admit the purge");
+
+            let task = DeletedObjectReplicationInfo {
+                bucket: bucket.clone(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object.clone(),
+                    version_id: Some(version),
+                    replication_state: Some(purge),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                heal_target_arns: vec![former.arn.clone()],
+                ..Default::default()
+            };
+            assert_eq!(
+                replicate_delete_attempt(&task, store.clone(), false).await,
+                DeleteReplicationAttempt::Completed,
+                "{case}"
+            );
+            let sent = std::mem::take(&mut *deletes.lock().expect("requests"));
+            assert_eq!(sent.len(), usize::from(delivered), "{case}: {sent:?}");
+            assert!(sent.iter().all(|line| line.contains(&version.to_string())), "{case}: {sent:?}");
+            let error = read_source_delete_marker(&*store, &bucket, &object, version)
+                .await
+                .expect_err("the purge is finished on the source");
+            assert!(is_err_object_not_found(&error) || is_err_version_not_found(&error), "{case}: {error}");
+
+            // Removing a replicated delete marker by its version is journaled
+            // on its own, and its replay asks the same question.
+            let marker = Uuid::new_v4();
+            let task = DeletedObjectReplicationInfo {
+                bucket: bucket.clone(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object,
+                    delete_marker_version_id: Some(marker),
+                    ..Default::default()
+                },
+                op_type: ReplicationType::Heal,
+                ..Default::default()
+            };
+            let decision = replicate_decision_for_admitted_targets(std::slice::from_ref(&former.arn));
+            assert!(purge_stale_delete_marker_targets(&bucket, &task, &decision).await, "{case}");
+            let sent = std::mem::take(&mut *deletes.lock().expect("requests"));
+            assert_eq!(sent.len(), usize::from(delivered), "{case}, marker: {sent:?}");
+            assert!(sent.iter().all(|line| line.contains(&marker.to_string())), "{case}, marker: {sent:?}");
+        }
+        stop_scripted_target_server(&endpoint);
+        server.join().expect("target requests");
     }
 
     /// A target for delete markers that counts the DELETE requests it receives.

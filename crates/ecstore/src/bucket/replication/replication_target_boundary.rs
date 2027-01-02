@@ -47,6 +47,8 @@ pub(crate) use crate::bucket::bucket_target_sys::{
     ReplicaLocation, ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
 pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
+#[cfg(test)]
+pub(crate) use crate::bucket::target::{BucketTargetType, Credentials};
 pub use rustfs_replication::SsecPassthroughCapability;
 pub use rustfs_replication::{ObjectLockIntegrity, object_lock_put_integrity};
 pub(crate) use rustfs_replication::{
