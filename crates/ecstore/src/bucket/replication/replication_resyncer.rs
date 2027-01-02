@@ -10031,6 +10031,88 @@ mod tests {
         );
     }
 
+    /// A target that refuses the request for its user metadata would never
+    /// get the object. Encoded values are sent only as far as the target has
+    /// room for them, and never in place of the source version marker.
+    #[test]
+    fn encoded_user_metadata_is_limited_by_what_the_target_takes() {
+        const MARKER: &str = "x-amz-meta-rustfs-replication-source-version";
+        // 15 characters make one encoded word of 72 bytes and a separator.
+        let title = |words: usize| "\u{4e2d}".repeat(15 * words);
+        let generic = test_target_client("http://127.0.0.1:1".to_string());
+        let adopting = test_target_client("http://127.0.0.1:1".to_string());
+        adopting.record_version_identity_capability(VersionIdentityCapability::Adopts);
+        let mut site_peer = test_target_client("http://127.0.0.1:1".to_string());
+        Arc::get_mut(&mut site_peer)
+            .expect("test target is uniquely owned")
+            .site_peer_deployment_id = "peer-deployment".to_string();
+
+        for (target, limit, words, sent, marked) in [
+            (&generic, 2048, 26, true, true),
+            (&generic, 2048, 27, false, true),
+            (&adopting, 2048, 27, true, false),
+            (&adopting, 2048, 28, false, false),
+            (&site_peer, 12 * 1024, 167, true, false),
+            (&site_peer, 12 * 1024, 168, false, false),
+        ] {
+            let object_info = ObjectInfo {
+                version_id: Some(Uuid::new_v4()),
+                user_defined: HashMap::from([
+                    ("title".to_string(), title(words)),
+                    ("x-amz-meta-plain".to_string(), "a b".to_string()),
+                ])
+                .into(),
+                ..Default::default()
+            };
+            let (options, _) =
+                replication_put_object_options_for_target(target, &object_info, false).expect("put options must build");
+            let headers = options.header();
+            let case = format!("{words} words of at most {limit} bytes");
+            assert_eq!(headers.contains_key("x-amz-meta-title"), sent, "{case}");
+            assert_eq!(headers.contains_key(MARKER), marked, "{case}");
+            assert_eq!(headers["x-amz-meta-plain"], "a b", "{case}");
+            let size: usize = headers
+                .iter()
+                .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
+                .map(|(name, value)| name.as_str().len() + value.len())
+                .sum();
+            assert!(size <= limit, "{case}: {size}");
+        }
+    }
+
+    /// The room kept for the source version marker must not push out a user
+    /// value of the same name, which the marker would then replace.
+    #[test]
+    fn a_user_value_under_the_marker_name_is_not_replaced_by_the_marker() {
+        const MARKER: &str = "x-amz-meta-rustfs-replication-source-version";
+        let target = test_target_client("http://127.0.0.1:1".to_string());
+        // 15 characters make one encoded word of 72 bytes and a separator. With
+        // the name, 27 words take 2014 bytes of the 2048 that the target
+        // accepts, and the marker another 80. 28 words do not fit at all.
+        let word = format!("=?UTF-8?B?{}?=", "5Lit".repeat(15));
+        for key in [
+            MARKER,
+            "rustfs-replication-source-version",
+            "X-Amz-Meta-Rustfs-Replication-Source-Version",
+        ] {
+            for (words, sent) in [(27, Some([word.as_str(); 27].join(" "))), (28, None)] {
+                let object_info = ObjectInfo {
+                    version_id: Some(Uuid::new_v4()),
+                    user_defined: HashMap::from([(key.to_string(), "\u{4e2d}".repeat(15 * words))]).into(),
+                    ..Default::default()
+                };
+                let (options, _) =
+                    replication_put_object_options_for_target(&target, &object_info, false).expect("put options must build");
+                assert!(!options.custom_header.contains_key(MARKER), "{key} with {words} words");
+                let header = options
+                    .header()
+                    .get(MARKER)
+                    .map(|value| value.to_str().expect("encoded words are ASCII").to_string());
+                assert_eq!(header, sent, "{key} with {words} words");
+            }
+        }
+    }
+
     fn test_target_client(endpoint: String) -> Arc<TargetClient> {
         let config = aws_sdk_s3::Config::builder()
             .endpoint_url(endpoint.clone())
