@@ -526,7 +526,12 @@ impl SimpleQueryDispatcher {
                         .with_newlines_in_values(true);
                 }
                 let options = file_format.options().clone();
-                csv_format = Some(CsvFormat::default().with_options(options.clone()));
+                let mut inference_options = options.clone();
+                if need_ignore_volume_name {
+                    // Infer positional names before ignored header names can be merged.
+                    inference_options.has_header = Some(false);
+                }
+                csv_format = Some(CsvFormat::default().with_options(inference_options));
                 (DelimitedFormat::Csv(Box::new(options)), need_rename_volume_name, need_ignore_volume_name)
             } else if self.input.request.input_serialization.json.is_some() {
                 (DelimitedFormat::JsonLines, false, false)
@@ -572,11 +577,11 @@ impl SimpleQueryDispatcher {
             for (i, field) in resolve_schema.fields().iter().enumerate() {
                 let f_name = field.name();
                 let mut_field = field.deref().clone();
-                if f_name.starts_with("column_") {
-                    let re_name = f_name.replace("column_", "_");
-                    new_fields.push(mut_field.with_name(re_name));
-                } else if need_ignore_volume_name {
+                if need_ignore_volume_name {
                     let re_name = format!("_{}", i + 1);
+                    new_fields.push(mut_field.with_name(re_name));
+                } else if f_name.starts_with("column_") {
+                    let re_name = f_name.replace("column_", "_");
                     new_fields.push(mut_field.with_name(re_name));
                 } else {
                     new_fields.push(mut_field);
@@ -1873,6 +1878,97 @@ mod tests {
             .await
             .expect("put object");
         (dispatcher, machine)
+    }
+
+    async fn assert_csv_header_query(
+        header: FileHeaderInfo,
+        comments: Option<&str>,
+        data: &str,
+        sql: &str,
+        expected_fields: [&str; 2],
+        expected_rows: &[(&str, &str)],
+    ) {
+        let mut input = test_input();
+        input.request.expression = sql.to_owned();
+        let csv = input.request.input_serialization.csv.as_mut().expect("CSV input");
+        csv.file_header_info = Some(header.clone());
+        csv.comments = comments.map(str::to_owned);
+        let (dispatcher, machine) = bounded_inference_machine(input, data.as_bytes().to_vec()).await;
+        let plan = dispatcher
+            .build_logical_plan(Arc::clone(&machine))
+            .await
+            .unwrap_or_else(|error| panic!("plan CSV query for FileHeaderInfo={header}, data={data:?}, sql={sql}: {error}"))
+            .expect("SELECT plan");
+        let output = dispatcher
+            .execute_logical_plan(plan, machine)
+            .await
+            .expect("execute CSV header query");
+        assert_eq!(
+            field_names(output.schema().fields()),
+            expected_fields,
+            "FileHeaderInfo={header}, data={data:?}, sql={sql}"
+        );
+        let batches = output.chunk_result().await.expect("collect CSV header query results");
+        let mut rows = Vec::new();
+        for batch in &batches {
+            assert_eq!(batch.num_columns(), 2);
+            let first = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("first CSV string column");
+            let second = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("second CSV string column");
+            rows.extend(
+                first
+                    .iter()
+                    .zip(second.iter())
+                    .map(|(first, second)| (first.expect("first CSV value"), second.expect("second CSV value"))),
+            );
+        }
+        assert_eq!(rows, expected_rows, "FileHeaderInfo={header}, data={data:?}, sql={sql}");
+    }
+
+    #[tokio::test]
+    async fn csv_ignore_header_preserves_positional_columns() {
+        let cases = [
+            ("column_2,column_1\nalpha,beta\n", None, vec![("alpha", "beta")]),
+            ("column_name,age\nalice,30\n", None, vec![("alice", "30")]),
+            ("dup,dup\nalpha,beta\n", None, vec![("alpha", "beta")]),
+            (",\nalpha,beta\n", None, vec![("alpha", "beta")]),
+            ("# comment\ndup,dup\nalpha,beta\n", Some("#"), vec![("alpha", "beta")]),
+            ("dup,dup\n", None, vec![]),
+        ];
+        for (data, comments, expected_rows) in cases {
+            for sql in ["SELECT _1, _2 FROM S3Object", "SELECT * FROM S3Object"] {
+                assert_csv_header_query(FileHeaderInfo::IGNORE, comments, data, sql, ["_1", "_2"], &expected_rows).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn csv_none_and_use_header_modes_preserve_columns() {
+        assert_csv_header_query(
+            FileHeaderInfo::NONE,
+            None,
+            "column_2,column_1\nalpha,beta\n",
+            "SELECT _1, _2 FROM S3Object",
+            ["_1", "_2"],
+            &[("column_2", "column_1"), ("alpha", "beta")],
+        )
+        .await;
+        assert_csv_header_query(
+            FileHeaderInfo::USE,
+            None,
+            "name,age\nalice,30\n",
+            "SELECT name, age FROM S3Object",
+            ["name", "age"],
+            &[("alice", "30")],
+        )
+        .await;
     }
 
     #[tokio::test]
