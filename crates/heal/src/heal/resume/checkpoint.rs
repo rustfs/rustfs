@@ -474,9 +474,7 @@ impl CheckpointManager {
             Ok(bytes) if bytes.is_empty() => Ok(()),
             Err(crate::heal::DiskError::FileNotFound) => Ok(()),
             Ok(bytes) => Self::load_from_data(disk.clone(), task_id, bytes.to_vec()).await.map(|_| ()),
-            Err(error) => Err(Error::TaskExecutionFailed {
-                message: format!("Failed to read blocked checkpoint: {error}"),
-            }),
+            Err(error) => Err(Error::task_failed(format!("Failed to read blocked checkpoint: {error}"))),
         };
         let reason = match verification {
             Ok(()) => {
@@ -619,9 +617,7 @@ impl CheckpointManager {
         if let Err(error) = EcstoreDiskAPI::make_volume(disk.as_ref(), &checkpoint_volume).await
             && error != crate::heal::DiskError::VolumeExists
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Failed to create checkpoint volume: {error}"),
-            });
+            return Err(Error::task_failed(format!("Failed to create checkpoint volume: {error}")));
         }
         let checkpoint = ResumeCheckpoint::new(task_id);
         let manager = Self {
@@ -674,9 +670,7 @@ impl CheckpointManager {
                 Ok(bytes) => Some(bytes),
                 Err(crate::heal::DiskError::FileNotFound) => None,
                 Err(error) => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to read checkpoint digest: {error}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to read checkpoint digest: {error}")));
                 }
             }
         } else {
@@ -1089,18 +1083,17 @@ impl CheckpointManager {
         let _save_guard = self.save_lock.lock().await;
         let checkpoint = self.checkpoint.read().await.clone();
         validate_resume_task_id(&checkpoint.task_id)?;
-        let checkpoint_value = serde_json::to_value(&checkpoint).map_err(|e| Error::TaskExecutionFailed {
-            message: format!("Failed to serialize checkpoint: {e}"),
-        })?;
+        let checkpoint_value =
+            serde_json::to_value(&checkpoint).map_err(|e| Error::task_failed(format!("Failed to serialize checkpoint: {e}")))?;
         let mut persisted_checkpoint = CheckpointJson::from_value(checkpoint_value)?;
         persisted_checkpoint.sort_all_objects();
         let unsigned_checkpoint_data = persisted_checkpoint.unsigned_bytes()?;
         let digest = Self::checkpoint_digest(&unsigned_checkpoint_data);
         persisted_checkpoint.set_digest(Some(digest))?;
-        let checkpoint_data =
-            EcstoreDiskBytes::from(serde_json::to_vec(&persisted_checkpoint).map_err(|e| Error::TaskExecutionFailed {
-                message: format!("Failed to serialize checkpoint: {e}"),
-            })?);
+        let checkpoint_data = EcstoreDiskBytes::from(
+            serde_json::to_vec(&persisted_checkpoint)
+                .map_err(|e| Error::task_failed(format!("Failed to serialize checkpoint: {e}")))?,
+        );
 
         let file_path = Path::new(BUCKET_META_PREFIX).join(format!("{}_{}", checkpoint.task_id, RESUME_CHECKPOINT_FILE));
 
@@ -1108,9 +1101,7 @@ impl CheckpointManager {
         let last_saved = self
             .last_saved
             .lock()
-            .map_err(|_| Error::TaskExecutionFailed {
-                message: "Checkpoint save state lock is poisoned; refusing to save".to_string(),
-            })?
+            .map_err(|_| Error::task_failed("Checkpoint save state lock is poisoned; refusing to save"))?
             .clone();
         let update = EcstoreDiskAPI::compare_and_update_file(
             self.disk.as_ref(),
@@ -1120,16 +1111,14 @@ impl CheckpointManager {
             Some(checkpoint_data.clone()),
         )
         .await
-        .map_err(|e| Error::TaskExecutionFailed {
-            message: format!("Failed to save checkpoint: {e}"),
-        })?;
+        .map_err(|e| Error::task_failed(format!("Failed to save checkpoint: {e}")))?;
 
         let expected = match update {
             EcstoreConditionalFileUpdate::Updated => None,
             EcstoreConditionalFileUpdate::Missing => {
-                return Err(Error::TaskExecutionFailed {
-                    message: "Checkpoint was removed after this manager saved it; refusing to recreate it".to_string(),
-                });
+                return Err(Error::task_failed(
+                    "Checkpoint was removed after this manager saved it; refusing to recreate it",
+                ));
             }
             EcstoreConditionalFileUpdate::Mismatch => {
                 // A healthy manager normally completes the CAS above without
@@ -1138,14 +1127,12 @@ impl CheckpointManager {
                 let existing = match HealDiskExt::read_all(self.disk.as_ref(), RUSTFS_META_BUCKET, path_str).await {
                     Ok(existing) => existing,
                     Err(crate::heal::DiskError::FileNotFound) => {
-                        return Err(Error::TaskExecutionFailed {
-                            message: "Checkpoint was removed after this manager saved it; refusing to recreate it".to_string(),
-                        });
+                        return Err(Error::task_failed(
+                            "Checkpoint was removed after this manager saved it; refusing to recreate it",
+                        ));
                     }
                     Err(error) => {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Failed to inspect checkpoint after CAS mismatch: {error}"),
-                        });
+                        return Err(Error::task_failed(format!("Failed to inspect checkpoint after CAS mismatch: {error}")));
                     }
                 };
 
@@ -1155,17 +1142,13 @@ impl CheckpointManager {
                     let current: ResumeCheckpoint = match serde_json::from_slice(&existing) {
                         Ok(current) => current,
                         Err(error) => {
-                            let error = Error::TaskExecutionFailed {
-                                message: format!("Existing checkpoint is corrupt: {error}"),
-                            };
+                            let error = Error::task_failed(format!("Existing checkpoint is corrupt: {error}"));
                             Self::block_invalid_snapshot(&self.disk, &checkpoint.task_id, &error.to_string()).await;
                             return Err(error);
                         }
                     };
                     if current.task_id != checkpoint.task_id {
-                        let error = Error::TaskExecutionFailed {
-                            message: "Existing checkpoint task id does not match filename".to_string(),
-                        };
+                        let error = Error::task_failed("Existing checkpoint task id does not match filename");
                         Self::block_invalid_snapshot(&self.disk, &checkpoint.task_id, &error.to_string()).await;
                         return Err(error);
                     }
@@ -1175,20 +1158,17 @@ impl CheckpointManager {
                         CURRENT_CHECKPOINT_SCHEMA
                     };
                     if current.schema_version > supported_schema {
-                        let error = Error::TaskExecutionFailed {
-                            message: format!(
-                                "Existing checkpoint schema {} is newer than supported schema {supported_schema}",
-                                current.schema_version
-                            ),
-                        };
+                        let error = Error::task_failed(format!(
+                            "Existing checkpoint schema {} is newer than supported schema {supported_schema}",
+                            current.schema_version
+                        ));
                         Self::block_invalid_snapshot(&self.disk, &checkpoint.task_id, &error.to_string()).await;
                         return Err(error);
                     }
                     if last_saved.as_ref().is_none_or(|saved| saved.as_ref() != existing.as_ref()) {
-                        return Err(Error::TaskExecutionFailed {
-                            message: "Checkpoint changed since this manager loaded it; refusing to overwrite newer progress"
-                                .to_string(),
-                        });
+                        return Err(Error::task_failed(
+                            "Checkpoint changed since this manager loaded it; refusing to overwrite newer progress",
+                        ));
                     }
                     Some(existing)
                 }
@@ -1204,21 +1184,21 @@ impl CheckpointManager {
                 Some(checkpoint_data.clone()),
             )
             .await
-            .map_err(|e| Error::TaskExecutionFailed {
-                message: format!("Failed to save checkpoint after CAS mismatch: {e}"),
-            })? {
+            .map_err(|e| Error::task_failed(format!("Failed to save checkpoint after CAS mismatch: {e}")))?
+            {
                 EcstoreConditionalFileUpdate::Updated => {}
                 EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => {
-                    return Err(Error::TaskExecutionFailed {
-                        message: "Checkpoint changed while saving; refusing to overwrite newer progress".to_string(),
-                    });
+                    return Err(Error::task_failed(
+                        "Checkpoint changed while saving; refusing to overwrite newer progress",
+                    ));
                 }
             }
         }
 
-        let mut last_saved = self.last_saved.lock().map_err(|_| Error::TaskExecutionFailed {
-            message: "Checkpoint save state lock is poisoned after save".to_string(),
-        })?;
+        let mut last_saved = self
+            .last_saved
+            .lock()
+            .map_err(|_| Error::task_failed("Checkpoint save state lock is poisoned after save"))?;
         *last_saved = Some(checkpoint_data);
 
         debug!(
@@ -1242,9 +1222,7 @@ impl CheckpointManager {
         HealDiskExt::read_all(disk.as_ref(), RUSTFS_META_BUCKET, path_str)
             .await
             .map(|bytes| bytes.to_vec())
-            .map_err(|e| Error::TaskExecutionFailed {
-                message: format!("Failed to read checkpoint file: {e}"),
-            })
+            .map_err(|e| Error::task_failed(format!("Failed to read checkpoint file: {e}")))
     }
 
     fn checkpoint_digest(checkpoint_data: &[u8]) -> String {

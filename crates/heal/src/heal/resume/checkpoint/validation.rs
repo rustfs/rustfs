@@ -55,9 +55,7 @@ impl PreparedCheckpoint {
             .map_err(|error| {
                 summary.clone().rejected(
                     CheckpointValidationStage::Malformed,
-                    Error::TaskExecutionFailed {
-                        message: format!("Failed to deserialize checkpoint: {error}"),
-                    },
+                    Error::task_failed(format!("Failed to deserialize checkpoint: {error}")),
                     true,
                 )
             })?;
@@ -67,9 +65,7 @@ impl PreparedCheckpoint {
         if checkpoint.task_id != task_id {
             return Err(summary.rejected(
                 CheckpointValidationStage::IdentityConflict,
-                Error::TaskExecutionFailed {
-                    message: "Resume checkpoint task id does not match filename".to_string(),
-                },
+                Error::task_failed("Resume checkpoint task id does not match filename"),
                 true,
             ));
         }
@@ -98,12 +94,10 @@ impl PreparedCheckpoint {
         if checkpoint.schema_version > supported_schema {
             return Err(summary.rejected(
                 CheckpointValidationStage::FutureSchema,
-                Error::TaskExecutionFailed {
-                    message: format!(
-                        "Checkpoint schema {} is newer than supported schema {supported_schema}",
-                        checkpoint.schema_version
-                    ),
-                },
+                Error::task_failed(format!(
+                    "Checkpoint schema {} is newer than supported schema {supported_schema}",
+                    checkpoint.schema_version
+                )),
                 true,
             ));
         }

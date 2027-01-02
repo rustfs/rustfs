@@ -631,9 +631,9 @@ impl HealTask {
             return Ok(());
         }
 
-        Err(Error::TaskExecutionFailed {
-            message: format!("Replacement target changed during {stage} for automatic heal {set_disk_id}"),
-        })
+        Err(Error::task_failed(format!(
+            "Replacement target changed during {stage} for automatic heal {set_disk_id}"
+        )))
     }
 
     pub fn from_request(request: HealRequest, storage: Arc<dyn HealStorageAPI>) -> Self {
@@ -1006,7 +1006,7 @@ impl HealTask {
         self.batch_failure_recorded.store(true, Ordering::Release);
         let message = failure.to_string();
         *self.batch_failure.write().await = Some(failure);
-        Error::TaskExecutionFailed { message }
+        Error::task_failed(message)
     }
 
     async fn take_batch_failure(&self) -> Option<BatchHealFailure> {

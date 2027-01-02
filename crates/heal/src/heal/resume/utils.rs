@@ -115,9 +115,7 @@ impl ResumeUtils {
             Ok(entries) => Ok(entries),
             Err(DiskError::FileNotFound) => Ok(Vec::new()),
             Err(error @ DiskError::UnformattedDisk) => Err(error.into()),
-            Err(error) => Err(Error::TaskExecutionFailed {
-                message: format!("Failed to list replacement recovery records: {error}"),
-            }),
+            Err(error) => Err(Error::task_failed(format!("Failed to list replacement recovery records: {error}"))),
         }
     }
 
@@ -128,9 +126,7 @@ impl ResumeUtils {
         let entries = disk
             .list_dir("", RUSTFS_META_BUCKET, BUCKET_META_PREFIX, -1)
             .await
-            .map_err(|error| Error::TaskExecutionFailed {
-                message: format!("Failed to list legacy replacement records: {error}"),
-            })?;
+            .map_err(|error| Error::task_failed(format!("Failed to list legacy replacement records: {error}")))?;
         let ordinary_suffix = format!("_{RESUME_STATE_FILE}");
         let intent_suffix = format!("_{REPLACEMENT_INTENT_FILE}");
         let proof_suffix = format!("_{REPLACEMENT_COMPLETION_PROOF_FILE}");

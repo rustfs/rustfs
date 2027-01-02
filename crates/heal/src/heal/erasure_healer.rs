@@ -509,9 +509,7 @@ impl ErasureSetHealer {
             return Ok(());
         }
 
-        Err(Error::TaskExecutionFailed {
-            message: format!("Replacement target changed during {stage}"),
-        })
+        Err(Error::task_failed(format!("Replacement target changed during {stage}")))
     }
 
     /// execute erasure set heal with resume
@@ -659,9 +657,7 @@ impl ErasureSetHealer {
             || state.replacement_targets.as_slice() != self.target_endpoints.as_ref()
             || state.replacement_generation.as_deref() != Some(task_id)
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement resume intent does not match task {task_id}"),
-            });
+            return Err(Error::task_failed(format!("Replacement resume intent does not match task {task_id}")));
         }
 
         let checkpoint = match CheckpointManager::load_resumable(&self.disk, task_id).await? {
@@ -683,9 +679,7 @@ impl ErasureSetHealer {
         buckets: &[String],
     ) -> Result<(ResumeManager, CheckpointManager)> {
         if CheckpointManager::is_blocked(&self.disk, task_id).await {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Resume task {task_id} has a blocked checkpoint"),
-            });
+            return Err(Error::task_failed(format!("Resume task {task_id} has a blocked checkpoint")));
         }
         // check if resume state exists
         if ResumeManager::has_resume_state(&self.disk, task_id).await {
@@ -1063,9 +1057,7 @@ impl ErasureSetHealer {
                 }
 
                 if targets.is_empty() {
-                    return Err(Error::TaskExecutionFailed {
-                        message: "Replacement pool metadata heal requires target endpoints".to_string(),
-                    });
+                    return Err(Error::task_failed("Replacement pool metadata heal requires target endpoints"));
                 }
                 let mut pass = ReplacementPass {
                     set_disk_id,

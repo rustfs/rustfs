@@ -134,6 +134,10 @@ impl Error {
         Error::TransientSkip { message: message.into() }
     }
 
+    pub(crate) fn task_failed(message: impl Into<String>) -> Self {
+        Self::TaskExecutionFailed { message: message.into() }
+    }
+
     /// S3 `SlowDown` ("Please reduce your request rate") is a rate signal.
     /// Callers must cut their own concurrency instead of retrying at full speed.
     pub(crate) fn is_slow_down(&self) -> bool {

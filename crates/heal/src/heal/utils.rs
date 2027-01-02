@@ -46,17 +46,15 @@ pub fn normalize_set_disk_id(raw: &str) -> Option<String> {
 pub fn parse_set_disk_id(raw: &str) -> Result<(usize, usize)> {
     let parts: Vec<&str> = raw.split('_').collect();
     if parts.len() != 4 || parts[0] != POOL_PREFIX || parts[2] != SET_PREFIX {
-        return Err(Error::TaskExecutionFailed {
-            message: format!("Invalid set_disk_id format: {raw}"),
-        });
+        return Err(Error::task_failed(format!("Invalid set_disk_id format: {raw}")));
     }
 
-    let pool_idx = parts[1].parse::<usize>().map_err(|_| Error::TaskExecutionFailed {
-        message: format!("Invalid pool index in set_disk_id: {raw}"),
-    })?;
-    let set_idx = parts[3].parse::<usize>().map_err(|_| Error::TaskExecutionFailed {
-        message: format!("Invalid set index in set_disk_id: {raw}"),
-    })?;
+    let pool_idx = parts[1]
+        .parse::<usize>()
+        .map_err(|_| Error::task_failed(format!("Invalid pool index in set_disk_id: {raw}")))?;
+    let set_idx = parts[3]
+        .parse::<usize>()
+        .map_err(|_| Error::task_failed(format!("Invalid set index in set_disk_id: {raw}")))?;
     Ok((pool_idx, set_idx))
 }
 

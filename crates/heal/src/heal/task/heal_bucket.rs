@@ -227,9 +227,7 @@ impl HealTask {
                 result = "missing",
                 "Heal bucket failed because the bucket does not exist"
             );
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Bucket not found: {bucket}"),
-            });
+            return Err(Error::task_failed(format!("Bucket not found: {bucket}")));
         }
 
         {

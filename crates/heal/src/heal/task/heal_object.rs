@@ -44,9 +44,9 @@ impl HealTask {
             return Err(error);
         }
         if !self.record_verified_storage_receipt(&expected, storage_result.receipt).await {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("delete-marker purge returned no exact storage proof for {bucket}/{object}/{version_id}"),
-            });
+            return Err(Error::task_failed(format!(
+                "delete-marker purge returned no exact storage proof for {bucket}/{object}/{version_id}"
+            )));
         }
         self.progress.write().await.update_object_progress(1, 1, 0, 0, 0);
         Ok(())
@@ -321,9 +321,7 @@ impl HealTask {
                         return Err(e);
                     }
 
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to heal object {bucket}/{object}: {e}"),
-                    });
+                    return Err(Error::task_failed(format!("Failed to heal object {bucket}/{object}: {e}")));
                 }
 
                 // Step 3: Verify heal result
@@ -345,11 +343,9 @@ impl HealTask {
                     && !result.after.drives.is_empty()
                     && result.after.drives.iter().any(|drive| drive.state != ok_drive_state)
                 {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!(
-                            "Heal left one or more drives unhealthy for {bucket}/{object}; retry after the missing drives are restored"
-                        ),
-                    });
+                    return Err(Error::task_failed(format!(
+                        "Heal left one or more drives unhealthy for {bucket}/{object}; retry after the missing drives are restored"
+                    )));
                 }
                 debug!(
                     target: "rustfs::heal::task",
@@ -426,9 +422,7 @@ impl HealTask {
                 if Self::should_return_typed_heal_error(&e) {
                     Err(e)
                 } else {
-                    Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to heal object {bucket}/{object}: {e}"),
-                    })
+                    Err(Error::task_failed(format!("Failed to heal object {bucket}/{object}: {e}")))
                 }
             }
         }
@@ -506,14 +500,10 @@ impl HealTask {
         let current_bucket_incarnation_id = self
             .outcome_bucket_incarnation_id(bucket, self.options.dry_run)
             .await?
-            .ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Missing bucket incarnation for durable MRF repair {bucket}/{object}"),
-            })?;
-        let bucket_incarnation_id = self
-            .expected_mrf_bucket_incarnation_id
-            .ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Missing source bucket incarnation for durable MRF repair {bucket}/{object}"),
-            })?;
+            .ok_or_else(|| Error::task_failed(format!("Missing bucket incarnation for durable MRF repair {bucket}/{object}")))?;
+        let bucket_incarnation_id = self.expected_mrf_bucket_incarnation_id.ok_or_else(|| {
+            Error::task_failed(format!("Missing source bucket incarnation for durable MRF repair {bucket}/{object}"))
+        })?;
         if current_bucket_incarnation_id != bucket_incarnation_id {
             return Err(Error::StaleBucketIncarnation {
                 bucket: bucket.to_owned(),
@@ -534,9 +524,9 @@ impl HealTask {
         if let Some(error) = storage_result.error {
             if error.is_dangling_delete_grace() {
                 // Preserve the existing MRF grace retry ownership.
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to recreate missing object {bucket}/{object}: {error}"),
-                });
+                return Err(Error::task_failed(format!(
+                    "Failed to recreate missing object {bucket}/{object}: {error}"
+                )));
             }
             self.outcome.write().await.read_quorum_failure_scope = storage_result.item.read_quorum_failure_scope;
             return Err(error);

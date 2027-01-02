@@ -143,15 +143,11 @@ fn path_to_str(path: &Path) -> Result<&str> {
 }
 
 fn replacement_recovery_conflict(message: impl std::fmt::Display) -> Error {
-    Error::TaskExecutionFailed {
-        message: format!("{REPLACEMENT_RECOVERY_CONFLICT_PREFIX} {message}"),
-    }
+    Error::task_failed(format!("{REPLACEMENT_RECOVERY_CONFLICT_PREFIX} {message}"))
 }
 
 fn replacement_recovery_corruption(message: impl std::fmt::Display) -> Error {
-    Error::TaskExecutionFailed {
-        message: format!("{REPLACEMENT_RECOVERY_CORRUPTION_PREFIX} {message}"),
-    }
+    Error::task_failed(format!("{REPLACEMENT_RECOVERY_CORRUPTION_PREFIX} {message}"))
 }
 
 pub(crate) fn replacement_recovery_error_requires_block(error: &Error) -> bool {
@@ -183,18 +179,14 @@ fn validate_resume_task_id(task_id: &str) -> Result<()> {
     let is_single_normal_component = matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
 
     let Ok(uuid) = Uuid::parse_str(task_id) else {
-        return Err(Error::TaskExecutionFailed {
-            message: "Invalid resume task id".to_string(),
-        });
+        return Err(Error::task_failed("Invalid resume task id"));
     };
 
     if is_single_normal_component && uuid.hyphenated().to_string() == task_id {
         return Ok(());
     }
 
-    Err(Error::TaskExecutionFailed {
-        message: "Invalid resume task id".to_string(),
-    })
+    Err(Error::task_failed("Invalid resume task id"))
 }
 
 #[cfg(test)]
@@ -845,9 +837,9 @@ impl ResumeManager {
             .collect::<Vec<_>>()
             != replacement_targets.iter().collect::<Vec<_>>()
         {
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement identities do not match targets for task {task_id}"),
-            });
+            return Err(Error::task_failed(format!(
+                "Replacement identities do not match targets for task {task_id}"
+            )));
         }
 
         let recovery_expected = if Self::has_replacement_intent(&disk, &task_id).await {
@@ -870,9 +862,7 @@ impl ResumeManager {
                                 | ReplacementPhase::CleanupPending
                         )
                     {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Replacement intent does not match task {task_id}"),
-                        });
+                        return Err(Error::task_failed(format!("Replacement intent does not match task {task_id}")));
                     }
                     manager.ensure_replacement_intent_seal().await?;
                     return Ok(manager);
@@ -995,31 +985,24 @@ impl ResumeManager {
     async fn load_from_disk_at(disk: DiskStore, task_id: &str, state_file: ResumeStateFile) -> Result<Self> {
         validate_resume_task_id(task_id)?;
         let state_data = Self::read_state_file(&disk, task_id, state_file).await?;
-        let mut state: ResumeState = serde_json::from_slice(&state_data).map_err(|e| Error::TaskExecutionFailed {
-            message: format!("Failed to deserialize resume state: {e}"),
-        })?;
+        let mut state: ResumeState = serde_json::from_slice(&state_data)
+            .map_err(|e| Error::task_failed(format!("Failed to deserialize resume state: {e}")))?;
         if state.task_id != task_id {
-            return Err(Error::TaskExecutionFailed {
-                message: "Resume state task id does not match filename".to_string(),
-            });
+            return Err(Error::task_failed("Resume state task id does not match filename"));
         }
         if state
             .dangling_delete_retry_not_before
             .is_some_and(|deadline| !dangling_delete_deadline_is_representable(deadline))
         {
-            return Err(Error::TaskExecutionFailed {
-                message: "Resume state has an unrepresentable dangling-delete grace deadline".to_string(),
-            });
+            return Err(Error::task_failed("Resume state has an unrepresentable dangling-delete grace deadline"));
         }
 
         // Older progress cannot prove that the exact null slot was inspected.
         if state.schema_version > CURRENT_RESUME_SCHEMA {
-            return Err(Error::TaskExecutionFailed {
-                message: format!(
-                    "Resume state schema {} is newer than supported schema {CURRENT_RESUME_SCHEMA}",
-                    state.schema_version
-                ),
-            });
+            return Err(Error::task_failed(format!(
+                "Resume state schema {} is newer than supported schema {CURRENT_RESUME_SCHEMA}",
+                state.schema_version
+            )));
         }
         if state.schema_version == 6 && state.replacement_generation.is_none() && state.replacement_targets.is_empty() {
             // Schema 7 adds replacement ownership only. Ordinary schema-6
@@ -1174,16 +1157,12 @@ impl ResumeManager {
                 match disk.read_all(RUSTFS_META_BUCKET, seal).await {
                     Err(DiskError::FileNotFound) => Ok(Some(bytes)),
                     Ok(_) => Ok(None),
-                    Err(error) => Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to read replacement intent seal: {error}"),
-                    }),
+                    Err(error) => Err(Error::task_failed(format!("Failed to read replacement intent seal: {error}"))),
                 }
             }
             Ok(_) => Ok(None),
             Err(DiskError::FileNotFound) => Ok(None),
-            Err(error) => Err(Error::TaskExecutionFailed {
-                message: format!("Failed to read replacement intent: {error}"),
-            }),
+            Err(error) => Err(Error::task_failed(format!("Failed to read replacement intent: {error}"))),
         }
     }
 
@@ -1352,9 +1331,7 @@ impl ResumeManager {
     /// durable deadline also fences checkpoint reset recovery after a crash.
     pub(crate) async fn defer_retry_until_dangling_delete_ready(&self, retry_not_before: u64) -> Result<()> {
         if !dangling_delete_deadline_is_representable_with_runtime(&self.runtime, retry_not_before) {
-            return Err(Error::TaskExecutionFailed {
-                message: "Cannot defer to an unrepresentable dangling-delete grace deadline".to_string(),
-            });
+            return Err(Error::task_failed("Cannot defer to an unrepresentable dangling-delete grace deadline"));
         }
         let mut state = self.state.write().await;
         if !state.can_retry() {
@@ -1644,9 +1621,9 @@ impl ResumeManager {
         let _persistence = self.persistence_lock.lock().await;
         let state = self.state.read().await.clone();
         validate_resume_task_id(&state.task_id)?;
-        let state_data = EcstoreDiskBytes::from(serde_json::to_vec(&state).map_err(|e| Error::TaskExecutionFailed {
-            message: format!("Failed to serialize resume state: {e}"),
-        })?);
+        let state_data = EcstoreDiskBytes::from(
+            serde_json::to_vec(&state).map_err(|e| Error::task_failed(format!("Failed to serialize resume state: {e}")))?,
+        );
 
         let file_path = self.state_file.path(&state.task_id);
 
@@ -1670,9 +1647,7 @@ impl ResumeManager {
                 );
                 return Ok(());
             }
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Failed to save resume state: {e}"),
-            });
+            return Err(Error::task_failed(format!("Failed to save resume state: {e}")));
         }
 
         debug!(

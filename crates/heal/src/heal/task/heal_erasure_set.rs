@@ -157,17 +157,17 @@ impl HealTask {
                     if let Some(anchor) = &self.replacement_resume_endpoint
                         && disk.endpoint().to_string() != *anchor
                     {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Replacement resume anchor changed for automatic heal {set_disk_id}"),
-                        });
+                        return Err(Error::task_failed(format!(
+                            "Replacement resume anchor changed for automatic heal {set_disk_id}"
+                        )));
                     }
                     Some(disk)
                 }
                 crate::heal::storage::ReplacementResumeDisk::Fresh => {
                     if self.replacement_resume_endpoint.is_some() {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Replacement resume anchor is unavailable for automatic heal {set_disk_id}"),
-                        });
+                        return Err(Error::task_failed(format!(
+                            "Replacement resume anchor is unavailable for automatic heal {set_disk_id}"
+                        )));
                     }
                     None
                 }
@@ -243,8 +243,8 @@ impl HealTask {
             self.check_control_flags().await?;
             // Bind durable intent to the mounts whose execution leases we hold.
             let identities = execution.identities().to_vec();
-            let disk = replacement_resume_disk.clone().ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Replacement resume disk is missing for automatic heal {set_disk_id}"),
+            let disk = replacement_resume_disk.clone().ok_or_else(|| {
+                Error::task_failed(format!("Replacement resume disk is missing for automatic heal {set_disk_id}"))
             })?;
             let manager = ResumeManager::new_replacement_intent(
                 disk.clone(),
@@ -302,30 +302,31 @@ impl HealTask {
         );
         if is_auto_replacement {
             let Some((_, _, expected_identities)) = replacement_resume.as_ref() else {
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Replacement intent is missing for automatic heal {set_disk_id}"),
-                });
+                return Err(Error::task_failed(format!(
+                    "Replacement intent is missing for automatic heal {set_disk_id}"
+                )));
             };
             self.verify_replacement_identity_fence(expected_identities, &set_disk_id, "format")
                 .await?;
         }
-        let format_result = if is_auto_replacement {
-            let pool_index = self.options.pool_index.ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Missing pool scope for automatic replacement heal {set_disk_id}"),
-            })?;
-            let set_index = self.options.set_index.ok_or_else(|| Error::TaskExecutionFailed {
-                message: format!("Missing set scope for automatic replacement heal {set_disk_id}"),
-            })?;
-            self.await_with_control(self.storage.heal_replacement_format(
-                self.options.dry_run,
-                pool_index,
-                set_index,
-                &self.heal_endpoints,
-            ))
-            .await
-        } else {
-            self.await_with_control(self.storage.heal_format(self.options.dry_run)).await
-        };
+        let format_result =
+            if is_auto_replacement {
+                let pool_index = self.options.pool_index.ok_or_else(|| {
+                    Error::task_failed(format!("Missing pool scope for automatic replacement heal {set_disk_id}"))
+                })?;
+                let set_index = self.options.set_index.ok_or_else(|| {
+                    Error::task_failed(format!("Missing set scope for automatic replacement heal {set_disk_id}"))
+                })?;
+                self.await_with_control(self.storage.heal_replacement_format(
+                    self.options.dry_run,
+                    pool_index,
+                    set_index,
+                    &self.heal_endpoints,
+                ))
+                .await
+            } else {
+                self.await_with_control(self.storage.heal_format(self.options.dry_run)).await
+            };
 
         match format_result {
             Ok((result, error)) => {
@@ -361,9 +362,7 @@ impl HealTask {
                             let mut progress = self.progress.write().await;
                             progress.update_stage(4, 4);
                         }
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Failed to heal disk format for {set_disk_id}: {error}"),
-                        });
+                        return Err(Error::task_failed(format!("Failed to heal disk format for {set_disk_id}: {error}")));
                     }
                 } else {
                     debug!(
@@ -380,18 +379,18 @@ impl HealTask {
                     );
                 }
                 if !self.options.dry_run && !target_outcomes_complete(&result, &self.heal_endpoints) {
-                    return Err(Error::TaskExecutionFailed {
-                        message: format!("Failed to verify formatted replacement targets for {set_disk_id}"),
-                    });
+                    return Err(Error::task_failed(format!(
+                        "Failed to verify formatted replacement targets for {set_disk_id}"
+                    )));
                 }
                 if let Some((_, _, expected_identities)) = &replacement_resume {
                     let identities = self
                         .await_with_control(self.storage.replacement_target_identities(&self.heal_endpoints))
                         .await?;
                     if !replacement_target_identities_match(expected_identities, &identities) {
-                        return Err(Error::TaskExecutionFailed {
-                            message: format!("Replacement target changed after format for automatic heal {set_disk_id}"),
-                        });
+                        return Err(Error::task_failed(format!(
+                            "Replacement target changed after format for automatic heal {set_disk_id}"
+                        )));
                     }
                 }
             }
@@ -416,9 +415,7 @@ impl HealTask {
                     let mut progress = self.progress.write().await;
                     progress.update_stage(4, 4);
                 }
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal disk format for {set_disk_id}: {e}"),
-                });
+                return Err(Error::task_failed(format!("Failed to heal disk format for {set_disk_id}: {e}")));
             }
         }
 
@@ -701,9 +698,7 @@ impl HealTask {
                     error = %e,
                     "Heal erasure set failed"
                 );
-                Err(Error::TaskExecutionFailed {
-                    message: format!("Failed to heal erasure set {set_disk_id}: {e}"),
-                })
+                Err(Error::task_failed(format!("Failed to heal erasure set {set_disk_id}: {e}")))
             }
         }
     }
