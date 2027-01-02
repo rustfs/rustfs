@@ -23,8 +23,8 @@ use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use p256::pkcs8::DecodePrivateKey as _;
 use rand::{TryRng as _, rngs::SysRng};
 use rustfs_common::trace_bus::{
-    TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, subscribe_telemetry_trace_events, telemetry_trace_emit,
-    telemetry_trace_subscriber_count,
+    TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, TelemetryTraceSubscription,
+    subscribe_telemetry_trace_events, telemetry_trace_emit, telemetry_trace_subscriber_count,
 };
 use rustfs_io_metrics::install_s3_http_completion_observer;
 use rustfs_s3_ops::S3Operation;
@@ -316,19 +316,47 @@ pub fn capture_top_api<'a>(
     operation: TopApiOperation,
     cancel: &'a CancellationToken,
 ) -> futures::future::BoxFuture<'a, Result<TopResult<TopApiData>, TopCaptureError>> {
-    Box::pin(async move {
-        const TOOL_ID: &str = "top.api";
+    capture_trace_window(
+        request,
+        cancel,
+        "top.api",
+        move || {
+            install_top_api_s3_completion_observer();
+            (subscribe_telemetry_trace_events(), telemetry_operation(operation))
+        },
+        move |window| TopApiData {
+            operation,
+            request_count: window.request_count,
+            error_count: window.error_count,
+            window_millis: window.window_millis,
+            total_duration_micros: window.total_duration_micros,
+        },
+    )
+}
 
-        request.validate_capture(TOOL_ID)?;
+pub(super) struct TraceWindow {
+    pub(super) request_count: u64,
+    pub(super) error_count: u64,
+    pub(super) window_millis: u64,
+    pub(super) total_duration_micros: u64,
+}
+
+pub(super) fn capture_trace_window<'a, T: Serialize>(
+    request: &'a TopCaptureRequest,
+    cancel: &'a CancellationToken,
+    tool_id: &'static str,
+    subscribe: impl FnOnce() -> (TelemetryTraceSubscription, TelemetryTraceOperation) + Send + 'a,
+    data: impl FnOnce(TraceWindow) -> T + Send + 'a,
+) -> futures::future::BoxFuture<'a, Result<TopResult<T>, TopCaptureError>> {
+    Box::pin(async move {
+        request.validate_capture(tool_id)?;
         if cancel.is_cancelled() {
-            return request.cancelled(TOOL_ID);
+            return request.cancelled(tool_id);
         }
         let Some(_permit) = request.acquire(cancel).await? else {
-            return request.cancelled(TOOL_ID);
+            return request.cancelled(tool_id);
         };
-        install_top_api_s3_completion_observer();
-        let mut subscription = subscribe_telemetry_trace_events();
-        let source_operation = telemetry_operation(operation);
+        let (mut subscription, source_operation) = subscribe();
         let started = tokio::time::Instant::now();
         let deadline = started + request.window;
         let mut request_count = 0_u64;
@@ -338,20 +366,20 @@ pub fn capture_top_api<'a>(
         loop {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return request.cancelled(TOOL_ID),
+                () = cancel.cancelled() => return request.cancelled(tool_id),
                 () = tokio::time::sleep_until(deadline) => break,
                 received = subscription.recv() => match received {
                     Ok(event) if event.operation == source_operation => {
                         if request_count >= u64::from(request.limits.max_operations)
                             || request_count >= u64::from(request.limits.max_records)
                         {
-                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
+                            return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
                         }
                         let Ok(duration_micros) = u64::try_from(event.duration.as_micros()) else {
-                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+                            return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
                         };
                         let Some(next_duration) = total_duration_micros.checked_add(duration_micros) else {
-                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+                            return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
                         };
                         request_count += 1;
                         error_count += u64::from(event.status == TelemetryTraceStatus::Error);
@@ -359,34 +387,30 @@ pub fn capture_top_api<'a>(
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
+                        return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::SourceUnavailable);
+                        return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::SourceUnavailable);
                     }
                 }
             }
         }
 
-        request.validate_scope(TOOL_ID)?;
+        request.validate_scope(tool_id)?;
         if request_count > MAX_SAFE_INTEGER || error_count > MAX_SAFE_INTEGER || total_duration_micros > MAX_SAFE_INTEGER {
-            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+            return request.failed(tool_id, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
         }
         if request_count == 0 {
-            return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedTool);
+            return request.unsupported(tool_id, TopReasonCode::UnsupportedTool);
         }
         let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
-        request.succeeded(
-            TOOL_ID,
+        let window = TraceWindow {
+            request_count,
+            error_count,
             window_millis,
-            TopApiData {
-                operation,
-                request_count,
-                error_count,
-                window_millis,
-                total_duration_micros,
-            },
-        )
+            total_duration_micros,
+        };
+        request.succeeded(tool_id, window_millis, data(window))
     })
 }
 
