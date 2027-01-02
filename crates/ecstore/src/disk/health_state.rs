@@ -96,6 +96,13 @@ pub fn get_drive_returning_probe_interval() -> Duration {
     ))
 }
 
+/// Period for the local and remote recovery monitoring timers. `0` is a valid
+/// value that disables the read-reconnect cooldown in `set_disk`, but
+/// `tokio::time::interval(Duration::ZERO)` panics, so timers use at least 1 second.
+pub fn drive_returning_probe_timer_interval() -> Duration {
+    get_drive_returning_probe_interval().max(Duration::from_secs(1))
+}
+
 pub fn get_drive_offline_grace_period() -> Duration {
     Duration::from_secs(rustfs_utils::get_env_u64(
         rustfs_config::ENV_DRIVE_OFFLINE_GRACE_PERIOD_SECS,
@@ -249,5 +256,25 @@ mod tests {
         assert!(RuntimeDriveHealthState::Returning.should_probe_for_admin());
         assert!(!RuntimeDriveHealthState::Suspect.should_probe_for_admin());
         assert!(!RuntimeDriveHealthState::Offline.should_probe_for_admin());
+    }
+
+    #[test]
+    fn returning_probe_interval_keeps_zero_cooldown_and_floors_monitor_timer() {
+        temp_env::with_var(rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS, Some("0"), || {
+            assert_eq!(
+                get_drive_returning_probe_interval(),
+                Duration::ZERO,
+                "zero disables the read-reconnect cooldown"
+            );
+            assert_eq!(
+                drive_returning_probe_timer_interval(),
+                Duration::from_secs(1),
+                "monitor timers cannot use a zero period"
+            );
+        });
+        temp_env::with_var(rustfs_config::ENV_DRIVE_RETURNING_PROBE_INTERVAL_SECS, Some("5"), || {
+            assert_eq!(get_drive_returning_probe_interval(), Duration::from_secs(5));
+            assert_eq!(drive_returning_probe_timer_interval(), Duration::from_secs(5));
+        });
     }
 }
