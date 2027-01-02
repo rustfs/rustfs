@@ -5189,13 +5189,14 @@ fn get_codec_streaming_reader_gate_with_plan(
     plan: ReadPathPlan,
 ) -> GetCodecStreamingGate {
     let config = get_codec_streaming_config();
+    let fallback = |reason| GetCodecStreamingGate {
+        object_class,
+        decision: GetCodecStreamingDecision::Fallback(reason),
+        prefer_data_blocks_first_reader_setup: false,
+    };
 
     if !config.enabled {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Disabled),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::Disabled);
     }
     if has_object_sink {
         // A caller-provided GetObjectSink (for example the S3-over-RDMA
@@ -5203,59 +5204,31 @@ fn get_codec_streaming_reader_gate_with_plan(
         // enforced by the legacy producer before any byte is written. The
         // codec streaming reader has no sink wiring and would silently discard
         // the caller's sink, so keep the legacy duplex reader for it.
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::ObjectSink),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::ObjectSink);
     }
     if matches!(get_object_read_policy(), GetObjectReadPolicy::CopySource) {
         // The codec reader has its own bounded fill worker.  It may still
         // request an additional stripe for a plain single-part object even
         // when multipart setup prefetch is disabled, so copy sources use the
         // legacy demand-bound reader for every object class.
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::CopySourceDemandBound),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::CopySourceDemandBound);
     }
     let auto_selected =
         matches!(config.rollout, GetCodecStreamingRollout::Auto) && codec_streaming_auto_preferred(fi, object_info.size);
     if !config.rollout.is_opted_in() && !auto_selected {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn);
     }
     if !should_use_codec_streaming(config, bucket, object) {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutPctNotSelected),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::RolloutPctNotSelected);
     }
     if !config.body_compat_confirmed {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::BodyCompatibilityUnconfirmed),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::BodyCompatibilityUnconfirmed);
     }
     if !config.header_compat_confirmed {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::HeaderCompatibilityUnconfirmed),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::HeaderCompatibilityUnconfirmed);
     }
     if object_class == GetCodecStreamingObjectClass::Range {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Range),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::Range);
     }
     // A partNumber GET arrives with `range == None`, so it is not caught by the
     // Range class above, yet it still requires a non-zero storage offset/length
@@ -5265,79 +5238,34 @@ fn get_codec_streaming_reader_gate_with_plan(
     // Mirror the direct-memory part_number fallback and route these requests back
     // to the legacy duplex path, which applies the offset/length correctly.
     if part_number.is_some() {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::PartNumber),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::PartNumber);
     }
     if !lock_optimization_enabled {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::LockOptimizationDisabled),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::LockOptimizationDisabled);
     }
 
     if object_class == GetCodecStreamingObjectClass::Encrypted {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Encrypted),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::Encrypted);
     }
     if object_class == GetCodecStreamingObjectClass::Compressed {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Compressed),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::Compressed);
     }
     if object_class == GetCodecStreamingObjectClass::Remote {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Remote),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(GetCodecStreamingFallbackReason::Remote);
     }
     if object_class == GetCodecStreamingObjectClass::Multipart {
         if !is_codec_streaming_multipart_enabled() {
-            return GetCodecStreamingGate {
-                object_class,
-                decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Multipart),
-                prefer_data_blocks_first_reader_setup: false,
-            };
+            return fallback(GetCodecStreamingFallbackReason::Multipart);
         }
         if fi.parts.len() > get_codec_streaming_multipart_max_parts() {
-            return GetCodecStreamingGate {
-                object_class,
-                decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::MultipartPartLimit),
-                prefer_data_blocks_first_reader_setup: false,
-            };
+            return fallback(GetCodecStreamingFallbackReason::MultipartPartLimit);
         }
     }
-    if object_class == GetCodecStreamingObjectClass::PlainSinglePart {
-        let Some(_shape) = plan.shape() else {
-            return GetCodecStreamingGate {
-                object_class,
-                decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::InvalidMetadataShape),
-                prefer_data_blocks_first_reader_setup: false,
-            };
-        };
-        if !plan.is_plain() {
-            return GetCodecStreamingGate {
-                object_class,
-                decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::InvalidMetadataShape),
-                prefer_data_blocks_first_reader_setup: false,
-            };
-        }
+    if object_class == GetCodecStreamingObjectClass::PlainSinglePart && (plan.shape().is_none() || !plan.is_plain()) {
+        return fallback(GetCodecStreamingFallbackReason::InvalidMetadataShape);
     }
     if let Some(reason) = codec_streaming_size_fallback(config, object_info.size) {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(reason),
-            prefer_data_blocks_first_reader_setup: false,
-        };
+        return fallback(reason);
     }
 
     GetCodecStreamingGate {
