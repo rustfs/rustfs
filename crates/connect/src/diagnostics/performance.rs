@@ -12,6 +12,81 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Only these performance probes use the L1 envelope with the same validation,
+// signing and expiry order. Each declares which outcomes it can export.
+macro_rules! define_l1_signer {
+    (
+        $sign:ident($request:ident, $measurement:ident) -> Result<$export:ident, $error:ident> {
+            accepted: $allowed:pat,
+            schema_version: $schema:ident,
+            tool_id: $tool:ident,
+            capability: $capability:ident,
+            result_limit: $limit:ident,
+        }
+    ) => {
+        pub fn $sign(
+            request: &$request,
+            measurement: &$measurement,
+            key: &DeviceIdentity,
+            cancel: &CancellationToken,
+        ) -> Result<$export, $error> {
+            request.validate(unix_now()?)?;
+            check_cancel(cancel)?;
+            let result = &measurement.result;
+            if !matches!(result.outcome, $allowed)
+                || result.data.is_none()
+                || result.run_uid != request.run_uid
+                || result.schema_version != $schema
+                || result.tool_id != $tool
+                || result.capability != $capability
+            {
+                return Err($error::InvalidRequest);
+            }
+            let result_json = serde_json::to_vec(result).map_err(|_| $error::Encoding)?;
+            if result_json.is_empty() || result_json.len() > $limit {
+                return Err($error::LimitExceeded);
+            }
+            let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
+                organization_name: &request.organization_name,
+                cluster_name: &request.cluster_name,
+                device_name: &request.device_name,
+                run_uid: &request.run_uid,
+                artifact_uid: &request.artifact_uid,
+                tool_id: $tool,
+                schema_version: $schema,
+                classification: "L1",
+                consent_uid: &request.consent.consent_uid,
+                policy_revision: request.consent.policy_revision,
+                produced_at: timestamp(request.produced_at_unix)?,
+                expires_at: timestamp(request.expires_at_unix)?,
+                nonce: request.nonce,
+            }
+            .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
+            check_cancel(cancel)?;
+            if unix_now()? >= request.expires_at_unix {
+                return Err($error::Expired);
+            }
+            let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
+            if archive_bytes.len() > MAX_ARCHIVE_BYTES {
+                return Err($error::LimitExceeded);
+            }
+            let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
+            Ok($export {
+                artifact_uid: request.artifact_uid.clone(),
+                outcome: result.outcome,
+                reason_code: result.reason_code,
+                envelope_json,
+                envelope_signature,
+                result_json,
+                archive_bytes,
+                archive_sha256,
+            })
+        }
+    };
+}
+
+pub(super) use define_l1_signer;
+
 // The performance tools share one result schema but expose distinct Rust
 // types and Serde names. Each tool supplies its own coverage unit and count.
 macro_rules! define_result {

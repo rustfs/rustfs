@@ -363,63 +363,14 @@ fn measure_network_with_harness_at<'a>(
     })
 }
 
-pub fn sign_network_export(
-    request: &NetworkPerformanceRequest,
-    measurement: &NetworkMeasurement,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedNetworkExport, NetworkPerformanceError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let result = &measurement.result;
-    if !matches!(result.outcome, NetworkOutcome::Succeeded | NetworkOutcome::Partial)
-        || result.data.is_none()
-        || result.run_uid != request.run_uid
-        || result.schema_version != NETWORK_SCHEMA_VERSION
-        || result.tool_id != NETWORK_TOOL_ID
-        || result.capability != NETWORK_CAPABILITY
-    {
-        return Err(NetworkPerformanceError::InvalidRequest);
-    }
-    let result_json = serde_json::to_vec(result).map_err(|_| NetworkPerformanceError::Encoding)?;
-    if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
-    }
-    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
-        organization_name: &request.organization_name,
-        cluster_name: &request.cluster_name,
-        device_name: &request.device_name,
-        run_uid: &request.run_uid,
-        artifact_uid: &request.artifact_uid,
-        tool_id: NETWORK_TOOL_ID,
+super::performance::define_l1_signer! {
+    sign_network_export(NetworkPerformanceRequest, NetworkMeasurement) -> Result<SignedNetworkExport, NetworkPerformanceError> {
+        accepted: NetworkOutcome::Succeeded | NetworkOutcome::Partial,
         schema_version: NETWORK_SCHEMA_VERSION,
-        classification: "L1",
-        consent_uid: &request.consent.consent_uid,
-        policy_revision: request.consent.policy_revision,
-        produced_at: timestamp(request.produced_at_unix)?,
-        expires_at: timestamp(request.expires_at_unix)?,
-        nonce: request.nonce,
+        tool_id: NETWORK_TOOL_ID,
+        capability: NETWORK_CAPABILITY,
+        result_limit: MAX_RESULT_BYTES,
     }
-    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
-    check_cancel(cancel)?;
-    if unix_now()? >= request.expires_at_unix {
-        return Err(NetworkPerformanceError::Expired);
-    }
-    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
-    if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(NetworkPerformanceError::LimitExceeded);
-    }
-    let archive_sha256 = hex_lower(&Sha256::digest(&archive_bytes));
-    Ok(SignedNetworkExport {
-        artifact_uid: request.artifact_uid.clone(),
-        outcome: result.outcome,
-        reason_code: result.reason_code,
-        envelope_json,
-        envelope_signature,
-        result_json,
-        archive_bytes,
-        archive_sha256,
-    })
 }
 
 pub fn save_signed_network_export(
