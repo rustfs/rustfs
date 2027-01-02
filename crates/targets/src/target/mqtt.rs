@@ -73,6 +73,20 @@ const LOG_SUBSYSTEM_MQTT: &str = "mqtt";
 const EVENT_MQTT_TARGET_STATE: &str = "mqtt_target_state";
 const EVENT_MQTT_DELIVERY_STATE: &str = "mqtt_delivery_state";
 
+// Each expansion retains its own tracing callsite and file log budget.
+macro_rules! mqtt_target_state {
+    ($level:ident, $target_id:expr, $state:literal) => {
+        $level!(
+            event = EVENT_MQTT_TARGET_STATE,
+            component = LOG_COMPONENT_TARGETS,
+            subsystem = LOG_SUBSYSTEM_MQTT,
+            target_id = %$target_id,
+            state = $state,
+            "mqtt target state"
+        )
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MQTTTlsPolicy {
     SystemCa,
@@ -598,14 +612,7 @@ where
             Some(MAX_MQTT_PACKET_SIZE_BYTES),
         )?;
 
-        info!(
-            event = EVENT_MQTT_TARGET_STATE,
-            component = LOG_COMPONENT_TARGETS,
-            subsystem = LOG_SUBSYSTEM_MQTT,
-            target_id = %target_id,
-            state = "created",
-            "mqtt target state"
-        );
+        mqtt_target_state!(info, target_id, "created");
         Ok(MQTTTarget::<E> {
             id: target_id,
             args,
@@ -624,14 +631,7 @@ where
     #[instrument(skip(self), fields(target_id = %self.id))]
     async fn init(&self) -> Result<(), TargetError> {
         if self.connected.load(Ordering::SeqCst) {
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "already_connected",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "already_connected");
             return Ok(());
         }
 
@@ -645,37 +645,16 @@ where
         let _ = bg_task_manager
             .init_cell
             .get_or_try_init(|| async {
-                debug!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %target_id_clone,
-                    state = "background_task_initializing",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(debug, target_id_clone, "background_task_initializing");
 
                 let mut rx_guard = bg_task_manager.initial_cancel_rx.lock().await;
                 let cancel_rx = rx_guard.take().ok_or_else(|| {
-                    error!(
-                        event = EVENT_MQTT_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_MQTT,
-                        target_id = %target_id_clone,
-                        state = "cancel_receiver_unavailable",
-                        "mqtt target state"
-                    );
+                    mqtt_target_state!(error, target_id_clone, "cancel_receiver_unavailable");
                     TargetError::Configuration("MQTT cancel receiver already taken for task".to_string())
                 })?;
                 drop(rx_guard);
 
-                info!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %target_id_clone,
-                    state = "supervisor_spawning",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(info, target_id_clone, "supervisor_spawning");
                 // Spawn a supervisor that owns the reconnect loop. Building the
                 // client/event loop, subscribing, and publishing the client to
                 // `client_arc` all happen per session inside the supervisor, so a
@@ -704,14 +683,7 @@ where
                 );
                 e
             })?;
-        debug!(
-            event = EVENT_MQTT_TARGET_STATE,
-            component = LOG_COMPONENT_TARGETS,
-            subsystem = LOG_SUBSYSTEM_MQTT,
-            target_id = %self.id,
-            state = "background_task_initialized",
-            "mqtt target state"
-        );
+        mqtt_target_state!(debug, self.id, "background_task_initialized");
 
         match tokio::time::timeout(DEFAULT_CONNECTION_TIMEOUT, async {
             while !self.connected.load(Ordering::SeqCst) {
@@ -719,51 +691,23 @@ where
                     && handle.is_finished()
                     && !self.connected.load(Ordering::SeqCst)
                 {
-                    error!(
-                        event = EVENT_MQTT_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_MQTT,
-                        target_id = %self.id,
-                        state = "background_task_exited_before_connect",
-                        "mqtt target state"
-                    );
+                    mqtt_target_state!(error, self.id, "background_task_exited_before_connect");
                     return Err(TargetError::Network("MQTT background task exited prematurely".to_string()));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "connected",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "connected");
             Ok(())
         })
         .await
         {
             Ok(Ok(_)) => {
-                info!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "ready",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(info, self.id, "ready");
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                error!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "connect_timeout",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(error, self.id, "connect_timeout");
                 Err(TargetError::Network("Timeout waiting for MQTT connection".to_string()))
             }
         }
@@ -1005,14 +949,7 @@ async fn supervise_mqtt_event_loop(
     target_id: TargetID,
     cancel_rx: mpsc::Receiver<()>,
 ) {
-    info!(
-        event = EVENT_MQTT_TARGET_STATE,
-        component = LOG_COMPONENT_TARGETS,
-        subsystem = LOG_SUBSYSTEM_MQTT,
-        target_id = %target_id,
-        state = "supervisor_started",
-        "mqtt target state"
-    );
+    mqtt_target_state!(info, target_id, "supervisor_started");
 
     reconnect_supervisor(cancel_rx, || {
         let pending_mqtt_options = Arc::clone(&pending_mqtt_options);
@@ -1025,14 +962,7 @@ async fn supervise_mqtt_event_loop(
     .await;
 
     connected_status.store(false, Ordering::SeqCst);
-    info!(
-        event = EVENT_MQTT_TARGET_STATE,
-        component = LOG_COMPONENT_TARGETS,
-        subsystem = LOG_SUBSYSTEM_MQTT,
-        target_id = %target_id,
-        state = "supervisor_stopped",
-        "mqtt target state"
-    );
+    mqtt_target_state!(info, target_id, "supervisor_stopped");
 }
 
 /// Builds a client and event loop, subscribes, publishes the client for
@@ -1065,14 +995,7 @@ async fn run_one_mqtt_session(
     *client_arc.lock().await = Some(new_client);
     connected_status.store(false, Ordering::SeqCst);
 
-    info!(
-        event = EVENT_MQTT_TARGET_STATE,
-        component = LOG_COMPONENT_TARGETS,
-        subsystem = LOG_SUBSYSTEM_MQTT,
-        target_id = %target_id,
-        state = "event_loop_spawning",
-        "mqtt target state"
-    );
+    mqtt_target_state!(info, target_id, "event_loop_spawning");
 
     run_mqtt_event_loop(eventloop, connected_status, target_id).await
 }
@@ -1082,14 +1005,7 @@ async fn run_one_mqtt_session(
 /// Cancellation is handled by the supervisor dropping this future, so no cancel
 /// channel is needed here.
 async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<AtomicBool>, target_id: TargetID) -> bool {
-    info!(
-        event = EVENT_MQTT_TARGET_STATE,
-        component = LOG_COMPONENT_TARGETS,
-        subsystem = LOG_SUBSYSTEM_MQTT,
-        target_id = %target_id,
-        state = "event_loop_started",
-        "mqtt target state"
-    );
+    mqtt_target_state!(info, target_id, "event_loop_started");
     let mut initial_connection_established = false;
 
     loop {
@@ -1097,14 +1013,7 @@ async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<Ato
             match tokio::time::timeout(EVENT_LOOP_POLL_TIMEOUT, eventloop.poll()).await {
                 Ok(result) => Some(result),
                 Err(_) => {
-                    debug!(
-                        event = EVENT_MQTT_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_MQTT,
-                        target_id = %target_id,
-                        state = "poll_timeout",
-                        "mqtt target state"
-                    );
+                    mqtt_target_state!(debug, target_id, "poll_timeout");
                     connected_status.store(false, Ordering::SeqCst);
                     None
                 }
@@ -1118,14 +1027,7 @@ async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<Ato
                 trace!(target_id = %target_id, event = ?notification, "Received MQTT event");
                 match notification {
                     rumqttc::Event::Incoming(Incoming::ConnAck(_conn_ack)) => {
-                        info!(
-                            event = EVENT_MQTT_TARGET_STATE,
-                            component = LOG_COMPONENT_TARGETS,
-                            subsystem = LOG_SUBSYSTEM_MQTT,
-                            target_id = %target_id,
-                            state = "connack_received",
-                            "mqtt target state"
-                        );
+                        mqtt_target_state!(info, target_id, "connack_received");
                         connected_status.store(true, Ordering::SeqCst);
                         initial_connection_established = true;
                     }
@@ -1142,14 +1044,7 @@ async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<Ato
                         );
                     }
                     rumqttc::Event::Incoming(Incoming::Disconnect(_)) => {
-                        info!(
-                            event = EVENT_MQTT_TARGET_STATE,
-                            component = LOG_COMPONENT_TARGETS,
-                            subsystem = LOG_SUBSYSTEM_MQTT,
-                            target_id = %target_id,
-                            state = "broker_disconnected",
-                            "mqtt target state"
-                        );
+                        mqtt_target_state!(info, target_id, "broker_disconnected");
                         connected_status.store(false, Ordering::SeqCst);
                     }
                     rumqttc::Event::Incoming(Incoming::PingResp) => {
@@ -1163,14 +1058,7 @@ async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<Ato
                     }
                     // Process other incoming packet types as needed (PubRec, PubRel, PubComp, UnsubAck)
                     rumqttc::Event::Outgoing(Outgoing::Disconnect) => {
-                        info!(
-                            event = EVENT_MQTT_TARGET_STATE,
-                            component = LOG_COMPONENT_TARGETS,
-                            subsystem = LOG_SUBSYSTEM_MQTT,
-                            target_id = %target_id,
-                            state = "client_disconnect_requested",
-                            "mqtt target state"
-                        );
+                        mqtt_target_state!(info, target_id, "client_disconnect_requested");
                         connected_status.store(false, Ordering::SeqCst);
                     }
                     rumqttc::Event::Outgoing(Outgoing::PingReq) => {
@@ -1232,27 +1120,13 @@ async fn run_mqtt_event_loop(mut eventloop: EventLoop, connected_status: Arc<Ato
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             None => {
-                warn!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %target_id,
-                    state = "poll_retry_scheduled",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(warn, target_id, "poll_retry_scheduled");
                 continue;
             }
         }
     }
     connected_status.store(false, Ordering::SeqCst);
-    info!(
-        event = EVENT_MQTT_TARGET_STATE,
-        component = LOG_COMPONENT_TARGETS,
-        subsystem = LOG_SUBSYSTEM_MQTT,
-        target_id = %target_id,
-        state = "event_loop_finished",
-        "mqtt target state"
-    );
+    mqtt_target_state!(info, target_id, "event_loop_finished");
 
     initial_connection_established
 }
@@ -1347,61 +1221,26 @@ where
 
     #[instrument(skip(self), fields(target_id = %self.id))]
     async fn is_active(&self) -> Result<bool, TargetError> {
-        debug!(
-            event = EVENT_MQTT_TARGET_STATE,
-            component = LOG_COMPONENT_TARGETS,
-            subsystem = LOG_SUBSYSTEM_MQTT,
-            target_id = %self.id,
-            state = "activity_check",
-            "mqtt target state"
-        );
+        mqtt_target_state!(debug, self.id, "activity_check");
         if self.client.lock().await.is_none() && !self.connected.load(Ordering::SeqCst) {
             // Check if the background task is running and has not panicked
             if let Some(handle) = self.bg_task_manager.init_cell.get()
                 && handle.is_finished()
             {
-                error!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "inactive_background_task_finished",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(error, self.id, "inactive_background_task_finished");
                 return Err(TargetError::Network("MQTT background task terminated".to_string()));
             }
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "inactive_client_unavailable",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "inactive_client_unavailable");
             return Err(TargetError::Configuration(
                 "MQTT client not available or not initialized/connected".to_string(),
             ));
         }
 
         if self.connected.load(Ordering::SeqCst) {
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "active",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "active");
             Ok(true)
         } else {
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "inactive_not_connected",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "inactive_not_connected");
             Err(TargetError::NotConnected)
         }
     }
@@ -1457,24 +1296,10 @@ where
             }
 
             if !self.connected.load(Ordering::SeqCst) {
-                warn!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "direct_send_requires_init",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(warn, self.id, "direct_send_requires_init");
                 // Call the struct's init method, not the trait's default
                 match MQTTTarget::<E>::init(self).await {
-                    Ok(_) => debug!(
-                        event = EVENT_MQTT_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_MQTT,
-                        target_id = %self.id,
-                        state = "init_completed",
-                        "mqtt target state"
-                    ),
+                    Ok(_) => mqtt_target_state!(debug, self.id, "init_completed"),
                     Err(e) => {
                         error!(
                             event = EVENT_MQTT_TARGET_STATE,
@@ -1490,14 +1315,7 @@ where
                     }
                 }
                 if !self.connected.load(Ordering::SeqCst) {
-                    error!(
-                        event = EVENT_MQTT_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_MQTT,
-                        target_id = %self.id,
-                        state = "init_completed_not_connected",
-                        "mqtt target state"
-                    );
+                    mqtt_target_state!(error, self.id, "init_completed_not_connected");
                     self.delivery_counters.record_final_failure();
                     return Err(TargetError::NotConnected);
                 }
@@ -1527,23 +1345,9 @@ where
         }
 
         if !self.connected.load(Ordering::SeqCst) {
-            warn!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "store_replay_requires_init",
-                "mqtt target state"
-            );
+            mqtt_target_state!(warn, self.id, "store_replay_requires_init");
             match MQTTTarget::<E>::init(self).await {
-                Ok(_) => debug!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "init_completed",
-                    "mqtt target state"
-                ),
+                Ok(_) => mqtt_target_state!(debug, self.id, "init_completed"),
                 Err(e) => {
                     error!(
                         event = EVENT_MQTT_TARGET_STATE,
@@ -1558,14 +1362,7 @@ where
                 }
             }
             if !self.connected.load(Ordering::SeqCst) {
-                error!(
-                    event = EVENT_MQTT_TARGET_STATE,
-                    component = LOG_COMPONENT_TARGETS,
-                    subsystem = LOG_SUBSYSTEM_MQTT,
-                    target_id = %self.id,
-                    state = "init_completed_not_connected",
-                    "mqtt target state"
-                );
+                mqtt_target_state!(error, self.id, "init_completed_not_connected");
                 return Err(TargetError::NotConnected);
             }
         }
@@ -1618,14 +1415,7 @@ where
     }
 
     async fn close(&self) -> Result<(), TargetError> {
-        info!(
-            event = EVENT_MQTT_TARGET_STATE,
-            component = LOG_COMPONENT_TARGETS,
-            subsystem = LOG_SUBSYSTEM_MQTT,
-            target_id = %self.id,
-            state = "closing",
-            "mqtt target state"
-        );
+        mqtt_target_state!(info, self.id, "closing");
 
         if let Err(e) = self.bg_task_manager.cancel_tx.send(()).await {
             warn!(
@@ -1645,25 +1435,11 @@ where
         // taken out to be joined here; we rely on the cancel signal for a prompt,
         // graceful stop.
         if self.bg_task_manager.init_cell.get().is_some() {
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "supervisor_stop_signalled",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "supervisor_stop_signalled");
         }
 
         if let Some(client_instance) = self.client.lock().await.take() {
-            info!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "disconnecting_client",
-                "mqtt target state"
-            );
+            mqtt_target_state!(info, self.id, "disconnecting_client");
             if let Err(e) = client_instance.disconnect().await {
                 warn!(
                     event = EVENT_MQTT_TARGET_STATE,
@@ -1685,27 +1461,13 @@ where
         }
 
         self.connected.store(false, Ordering::SeqCst);
-        info!(
-            event = EVENT_MQTT_TARGET_STATE,
-            component = LOG_COMPONENT_TARGETS,
-            subsystem = LOG_SUBSYSTEM_MQTT,
-            target_id = %self.id,
-            state = "closed",
-            "mqtt target state"
-        );
+        mqtt_target_state!(info, self.id, "closed");
         Ok(())
     }
 
     async fn init(&self) -> Result<(), TargetError> {
         if !self.is_enabled() {
-            debug!(
-                event = EVENT_MQTT_TARGET_STATE,
-                component = LOG_COMPONENT_TARGETS,
-                subsystem = LOG_SUBSYSTEM_MQTT,
-                target_id = %self.id,
-                state = "disabled",
-                "mqtt target state"
-            );
+            mqtt_target_state!(debug, self.id, "disabled");
             return Ok(());
         }
         // Call the internal init logic
